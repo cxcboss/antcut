@@ -103,9 +103,6 @@ int main(int argc, char **argv) {
     try {
         QTemporaryDir dir;
         check(dir.isValid(), "temporary directory unavailable");
-        verifyStickerFrames(dir.filePath("stickers.mp4"), check,
-                            [](const auto &ready) { waitFor(ready); },
-                            [](const auto &path, double position) { return frameAt(path, position); });
         QString original = dir.filePath("original.mp4"), rotated = dir.filePath("rotated.mp4");
         QString landscape = dir.filePath("landscape.mp4"), audio = dir.filePath("music.wav"),
                 output = dir.filePath("export.mp4");
@@ -665,6 +662,31 @@ int main(int argc, char **argv) {
         seekFrame(1100);
         check(std::abs(inkStats(engine.previewFrame()).first.center().x() - rightInk.first.center().x()) < 3,
               "caption preview alignment differs from exported pixels");
+        MediaEngine stickerFileReader;
+        QString stickerFile;
+        int stickerFileFrames = 0;
+        QObject::connect(&stickerFileReader, &MediaEngine::frameChanged, &stickerFileReader, [&] {
+            if (!stickerFileReader.previewFrame().isNull()) ++stickerFileFrames;
+        });
+        verifyStickerFrames(dir.filePath("stickers.mp4"), check,
+                            [](const auto &ready) { waitFor(ready); },
+                            [&](const QString &path, double position) {
+            if (stickerFile != path) {
+                stickerFile = path;
+                auto asset = MediaEngine::probe(path);
+                asset["id"] = "encoded-sticker";
+                asset["path"] = path;
+                const QJsonObject clip{{"assetId", "encoded-sticker"}, {"track", "video"},
+                                       {"startMs", 0}, {"durationMs", asset["durationMs"]}};
+                const QJsonObject document{{"width", 320}, {"height", 180}, {"fps", 25},
+                                           {"assets", QJsonArray{asset}}, {"clips", QJsonArray{clip}}};
+                stickerFileReader.setTimeline(document);
+            }
+            const auto previous = stickerFileFrames;
+            stickerFileReader.seek(qRound64(position * 1000));
+            waitFor([&] { return stickerFileFrames > previous; });
+            return stickerFileReader.previewFrame().copy();
+        });
         qInfo() << "Native media smoke passed";
         return 0;
     } catch (const std::exception &failure) {

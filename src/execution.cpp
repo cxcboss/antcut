@@ -493,8 +493,9 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
             media->seek(cmd["atMs"].toInteger());
     }
     const auto index = j["index"].toInt();
-    j["phase"] = type == "narrate" ? QString("生成旁白 · %1 / %2").arg(index + 1).arg(j["commands"].toArray().size())
-                                  : commandLabel(cmd);
+    j["phase"] = type == "readClip" ? QStringLiteral("正在朗读已有片段")
+                 : type == "narrate" ? QString("生成旁白 · %1 / %2").arg(index + 1).arg(j["commands"].toArray().size())
+                                     : commandLabel(cmd);
     j["activityStepId"] = cmd["stepId"];
     j["activeClipId"] = cmd["clipId"];
     updateJob(j);

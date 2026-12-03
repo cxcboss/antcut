@@ -10,6 +10,7 @@
 #include <QGuiApplication>
 #include <QStandardPaths>
 #include <QTimer>
+#include <cstdio>
 
 namespace {
 void writeTestAudio(const QString &path, bool silent = false) {
@@ -157,7 +158,9 @@ int main(int argc, char **argv) {
         writeTestAudio(path);
         const auto silentPath = temp.filePath("静音.wav");
         writeTestAudio(silentPath, true);
-        const auto fakeModelPath = temp.filePath("模型.bin");
+        // Keep environment-variable values representable in Windows' locale.
+        // The media path still exercises Unicode arguments and filenames.
+        const auto fakeModelPath = temp.filePath("fixture-model.bin");
         QFile fakeModel(fakeModelPath);
         require(fakeModel.open(QIODevice::WriteOnly) && fakeModel.write("fixture") == 7, "无法创建模型占位");
         fakeModel.close();
@@ -265,7 +268,7 @@ int main(int argc, char **argv) {
         studio.openProject(doc["id"].toString());
         require(recognized(studio, source) == regenerated, "切换项目后旧识别任务不得写入");
     } catch (const std::exception &error) {
-        qCritical("%s", error.what());
+        std::fprintf(stderr, "%s\n", error.what());
         return 1;
     }
     return 0;
