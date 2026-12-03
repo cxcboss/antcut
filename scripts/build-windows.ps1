@@ -23,7 +23,10 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
 
 function Get-VerifiedDownload([string]$Url, [string]$Path, [string]$Sha256) {
     if (!(Test-Path $Path) -or (Get-FileHash -LiteralPath $Path).Hash -ne $Sha256) {
-        Invoke-WebRequest -Uri $Url -OutFile $Path
+        Write-Host "Downloading $(Split-Path -Leaf $Path)"
+        Invoke-Checked curl.exe @('--fail', '--location', '--retry', '2', '--retry-max-time', '210',
+                                 '--connect-timeout', '20', '--max-time', '100', '--silent', '--show-error',
+                                 '--output', $Path, $Url)
     }
     if ((Get-FileHash -LiteralPath $Path).Hash -ne $Sha256) {
         throw "SHA-256 mismatch for $Url"
@@ -59,7 +62,8 @@ function Add-SpeechRuntime([string]$Stage) {
     $modelDir = (New-Item -ItemType Directory "$Stage/models").FullName
     Copy-Item $model $modelDir
     $licenseDir = (New-Item -ItemType Directory "$Stage/ThirdParty/Whisper").FullName
-    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.3/LICENSE' -OutFile "$licenseDir/LICENSE.txt"
+    Write-Host 'Adding Whisper notices'
+    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.3/LICENSE' -OutFile "$licenseDir/LICENSE.txt" -TimeoutSec 30
     @($whisperUrl, $modelUrl, 'https://github.com/openai/whisper/blob/main/LICENSE') |
         Set-Content "$licenseDir/source.txt" -Encoding utf8
 
@@ -79,7 +83,8 @@ function Add-SpeechRuntime([string]$Stage) {
     Get-VerifiedDownload $stemModelUrl $stemModel 'e411182ce2c53541fefdcc99a8f46f2fe03978eb22038b9497c1d9d95a00fad4'
     Copy-Item $stemModel $modelDir
     $stemLicense = (New-Item -ItemType Directory "$Stage/ThirdParty/Sherpa").FullName
-    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/LICENSE' -OutFile "$stemLicense/LICENSE.txt"
+    Write-Host 'Adding Sherpa notices'
+    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/LICENSE' -OutFile "$stemLicense/LICENSE.txt" -TimeoutSec 30
     @($stemUrl, $stemModelUrl, 'https://github.com/microsoft/onnxruntime/blob/main/LICENSE') |
         Set-Content "$stemLicense/source.txt" -Encoding utf8
 }
