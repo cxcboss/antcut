@@ -75,17 +75,12 @@ function Add-SpeechRuntime([string]$Stage) {
     $stemRoot = Join-Path $build $stemName
     if (!(Test-Path "$stemRoot/bin/sherpa-onnx-offline-source-separation.exe")) {
         Write-Host 'Extracting the Sherpa speech runtime'
-        Push-Location $build
-        try {
-            # Use Windows bsdtar and a relative name so a drive letter cannot be read as a remote archive.
-            Invoke-Checked "$env:SystemRoot/System32/tar.exe" @('-xf', (Split-Path -Leaf $stemArchive))
-        } finally {
-            Pop-Location
-        }
+        Invoke-Checked python @('-m', 'tarfile', '-e', $stemArchive, $build)
     }
+    Write-Host 'Copying the Sherpa executable and its runtime DLLs'
     $stemBin = (New-Item -ItemType Directory "$Stage/Helpers/StemSeparation").FullName
     Copy-Item "$stemRoot/bin/sherpa-onnx-offline-source-separation.exe" $stemBin
-    Get-ChildItem -LiteralPath $stemRoot -Filter '*.dll' -File -Recurse | Copy-Item -Destination $stemBin
+    Copy-Item "$stemRoot/bin/*.dll", "$stemRoot/lib/sherpa-onnx*.dll" -Destination $stemBin
     $stemModelUrl = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR-MDX-NET-Voc_FT.onnx'
     $stemModel = Join-Path $build 'UVR-MDX-NET-Voc_FT.onnx'
     Get-VerifiedDownload $stemModelUrl $stemModel 'e411182ce2c53541fefdcc99a8f46f2fe03978eb22038b9497c1d9d95a00fad4'
