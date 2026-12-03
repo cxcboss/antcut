@@ -1,11 +1,13 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
+import Ant.Media 1.0
 import QtCore
 
 Panel {
     id: root
     required property var host
+    signal stickerDropped(string templateId, real at)
     property bool interactionLocked: false
     property string selection: studio.selectedClipId || ""
     onSelectionChanged: if (studio.selectedClipId !== selection)
@@ -74,13 +76,30 @@ Panel {
         const unit = Math.pow(10, Math.floor(Math.log10(minimumMs)))
         return ([1, 2, 5, 10].find(n => n * unit >= minimumMs) || 10) * unit
     }
-    property var lanes: [["subtitle", "字幕", "editCc"], ["video", "视频", "editVideo"], ["audio", "原声", "editWave"], ["voice", "配音", "editNote"]]
+    readonly property var lanes: [["subtitle", "字幕", "editCc"], ["sticker", "贴纸", "editAssist"],
+                                  ["video", "视频", "editVideo"], ["audio", "原声", "editWave"], ["voice", "配音", "editNote"]]
+    readonly property bool showsStickerLane: studio.panel === "贴纸" || (studio.project.clips || []).some(clip => clip.track === "sticker")
+    readonly property int visibleLaneCount: showsStickerLane ? lanes.length : lanes.length - 1
     readonly property var selectedAsset: selected.assetId ? host.assetFor(selected.assetId) : ({})
     readonly property bool canSeparate: !!selected.id && ["video", "audio", "voice"].includes(selected.track)
         && !selected.audioDetached && selectedAsset.kind !== "image" && selectedAsset.hasAudio !== false
     readonly property bool canRunStem: canSeparate && !selected.audioStem && !studio.busy
         && studio.stemTasks[selection]?.status !== "running"
     readonly property bool canDetach: canSeparate && selected.track === "video"
+    readonly property bool hasCaptionSource: ["video", "audio", "voice"].includes(selected.track)
+    readonly property var captionTasks: studio.transcriptionTasks || ({})
+    readonly property string runningCaptionSource: Object.keys(captionTasks).find(key => captionTasks[key].state === "running") || ""
+    readonly property bool canGenerateCaptions: hasCaptionSource && selectedAsset.kind !== "image" &&
+        selectedAsset.hasAudio !== false && !selected.audioDetached && !selected.disabled && !studio.busy &&
+        !runningCaptionSource
+    property string captionTaskSource: ""
+    readonly property var captionTask: {
+        const clips = studio.project.clips || []
+        const id = [root.runningCaptionSource, root.captionTaskSource, root.selection].find(key => key &&
+            root.captionTasks[key] && clips.some(clip => clip.id === key))
+        return id ? Object.assign({clipId: id}, root.captionTasks[id]) : ({})
+    }
+    onCaptionTaskChanged: if (captionTask.state === "succeeded") root.showResult(captionTask.message)
     property string lastSplitResult: ""
     property string lastSplitSource: ""
     property string lastSplitAsset: ""
@@ -143,6 +162,17 @@ Panel {
         AntMenuItem { text: "分割"; enabled: root.canSplit(); onTriggered: root.split() }
         AntMenuItem { text: "复制"; onTriggered: studio.copyTimeline(false, false, false) }
         AntMenuItem { text: "删除"; onTriggered: root.remove() }
+        MenuSeparator { visible: root.hasCaptionSource }
+        AntMenuItem {
+            objectName: "generateCaptionsItem"
+            text: "生成字幕"
+            visible: root.hasCaptionSource
+            enabled: root.canGenerateCaptions
+            onTriggered: {
+                root.captionTaskSource = root.selection
+                studio.generateCaptions(root.selection)
+            }
+        }
         MenuSeparator { visible: root.canSeparate }
         AntMenuItem {
             objectName: "detachAudioItem"
@@ -392,6 +422,35 @@ Panel {
             }
         }
         RowLayout {
+            visible: ["running", "failed", "cancelled"].includes(root.captionTask.state)
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            LabelText {
+                objectName: "captionRecognitionStatus"
+                text: root.captionTask.message || "本机识别中"
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                Accessible.name: text
+            }
+            AntProgressBar {
+                visible: root.captionTask.state === "running"
+                indeterminate: true
+                Layout.preferredWidth: 72
+            }
+            ActionButton {
+                objectName: "cancelCaptionRecognition"
+                visible: root.captionTask.state === "running"
+                text: "取消"
+                onClicked: studio.cancelCaptions(root.captionTask.clipId)
+            }
+            ActionButton {
+                visible: root.captionTask.state === "failed" && !studio.busy && !root.runningCaptionSource
+                text: "重试"
+                onClicked: studio.generateCaptions(root.captionTask.clipId)
+            }
+        }
+        RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
@@ -414,7 +473,8 @@ Panel {
                     Rectangle {
                         required property var modelData
                         width: parent.width
-                        height: Math.max(24, (parent.height - 34) / 4)
+                        visible: modelData[0] !== "sticker" || root.showsStickerLane
+                        height: Math.max(24, (parent.height - 34) / root.visibleLaneCount)
                         color: Theme.inset
                         border.color: Theme.line
                         Row {
@@ -460,11 +520,16 @@ Panel {
                     anchors.fill: parent
                     z: 5
                     enabled: !root.interactionLocked && !studio.busy
+                    readonly property string targetTrack: drag.source?.draggedStickerId ? "sticker" : drag.source?.draggedAssetTrack || ""
+                    readonly property var targetLane: laneRows.itemAt(root.lanes.findIndex(entry => entry[0] === targetTrack))
                     onEntered: event => {
-                        if (!event.hasUrls && !event.source?.draggedAssetId) event.accepted = false
+                        if (!event.hasUrls && !event.source?.draggedAssetId && !event.source?.draggedStickerId) event.accepted = false
                     }
                     onDropped: event => {
-                        if (event.source?.draggedAssetId) {
+                        if (event.source?.draggedStickerId) {
+                            const cursor = event.source.mapToItem(trackScroll, 0, 0)
+                            root.stickerDropped(event.source.draggedStickerId, root.timeAt(cursor.x))
+                        } else if (event.source?.draggedAssetId) {
                             const cursor = event.source.mapToItem(trackScroll, 0, 0)
                             studio.dropTimelineAsset(event.source.draggedAssetId, root.timeAt(cursor.x))
                         } else if (event.hasUrls) {
@@ -474,6 +539,14 @@ Panel {
                             studio.dropTimelineUrls(event.urls, root.timeAt(cursor.x))
                         } else return
                         event.accept(Qt.CopyAction)
+                    }
+                    Rectangle {
+                        visible: timelineDrop.containsDrag && !!timelineDrop.targetLane
+                        y: timelineDrop.targetLane?.mapToItem(timelineDrop, 0, 0).y ?? 0
+                        width: parent.width
+                        height: timelineDrop.targetLane?.height ?? 0
+                        color: Theme.focus
+                        opacity: .11
                     }
                     Rectangle {
                         visible: timelineDrop.containsDrag
@@ -575,7 +648,8 @@ Panel {
                                 id: lane
                                 required property var modelData
                                 width: root.rulerWidth
-                                height: Math.max(24, (trackScroll.height - 34) / 4)
+                                visible: modelData[0] !== "sticker" || root.showsStickerLane
+                                height: Math.max(24, (trackScroll.height - 34) / root.visibleLaneCount)
                                 color: Theme.surface
                                 border.color: Theme.line
                                 clip: true
@@ -683,7 +757,7 @@ Panel {
                                         id: block
                                         objectName: "timelineClip-" + modelData.id
                                         Accessible.role: Accessible.ListItem
-                                        Accessible.name: modelData.text || asset.name || "片段"
+                                        Accessible.name: block.clipName
                                         required property var modelData
                                         property real displayedStart
                                         property real displayedDuration
@@ -787,14 +861,22 @@ Panel {
                                         opacity: reveal * (modelData.disabled ? 0.38 : 1)
                                         property var asset: root.host.assetFor(modelData.assetId)
                                         property real shift: 0
+                                        property real trimOffset: 0
+                                        readonly property bool moving: Math.abs(shift) > 3
+                                        readonly property string clipName: modelData.track === "sticker"
+                                            ? (modelData.stickerText || StickerCatalog.templates.find(art => art.id === modelData.stickerId)?.name || "贴纸")
+                                            : modelData.text || asset.name || "片段"
+                                        z: moving || trimGrip.pressed ? 5 : root.selection === modelData.id ? 2 : 1
                                         x: displayedStart * root.scale + shift +
                                            (exiting ? Math.max(6, displayedDuration * root.scale) * .44 * (1 - reveal) : 0)
-                                        y: 3
-                                        width: Math.max(6, displayedDuration * root.scale) * (0.12 + 0.88 * reveal)
+                                        y: moving && !Theme.reduceMotion ? 1 : 3
+                                        width: Math.max(6, (displayedDuration + trimOffset) * root.scale) * (0.12 + 0.88 * reveal)
                                         height: lane.height - 6
                                         radius: 4
                                         clip: true
-                                        color: modelData.track === "subtitle" ? (Theme.dark ? "#594832" : "#fae9c9") : modelData.track === "video" ? (Theme.dark ? "#33574f" : "#c6ddd6") : (Theme.dark ? "#344b46" : "#dcece7")
+                                        color: modelData.track === "sticker" ? (Theme.dark ? "#524568" : "#eadcf9")
+                                            : modelData.track === "subtitle" ? (Theme.dark ? "#594832" : "#fae9c9")
+                                            : modelData.track === "video" ? (Theme.dark ? "#33574f" : "#c6ddd6") : (Theme.dark ? "#344b46" : "#dcece7")
                                         property var frames: asset.filmstrip || []
                                         property bool hasPictures: modelData.track === "video" && (frames.length > 0 || !!asset.thumbnail)
                                         property bool hasWave: ["audio", "voice"].includes(modelData.track) && (asset.waveform || []).length > 0
@@ -851,7 +933,7 @@ Panel {
                                             width: Math.max(0, parent.width - 8)
                                             height: block.hasPictures || block.hasWave ? 15 : parent.height
                                             text: (block.modelData.separatedFrom && !block.modelData.audioStem ? "原声 · " : "")
-                                                + (block.modelData.audioStem ? block.asset.name : block.modelData.text || block.asset.name || "片段")
+                                                + (block.modelData.audioStem ? block.asset.name : block.clipName)
                                             color: block.hasPictures ? (Theme.dark ? Theme.text : Theme.inverseText) : Theme.text
                                             font.pixelSize: 11
                                             font.weight: Font.DemiBold
@@ -869,6 +951,15 @@ Panel {
                                             x: (parent.width - width) * block.replacementProgress
                                             color: Theme.focus
                                             opacity: 1 - block.replacementProgress
+                                        }
+                                        Rectangle {
+                                            parent: lane
+                                            z: 4
+                                            visible: block.moving && block.enabled && lane.visible
+                                            x: root.snapPosition(block.modelData.startMs + block.shift / root.scale, block.modelData) * root.scale
+                                            width: 2
+                                            height: lane.height
+                                            color: Theme.focus
                                         }
                                         MouseArea {
                                             anchors.fill: parent
@@ -912,10 +1003,54 @@ Panel {
                                                 } else
                                                     media.seek(Math.max(0, block.modelData.startMs + m.x / root.scale))
                                             }
-                                            onCanceled: block.shift = 0
+                                            onCanceled: {
+                                                if (block.moving && !Theme.reduceMotion) {
+                                                    startMotion.stop()
+                                                    startMotion.from = block.displayedStart + block.shift / root.scale
+                                                    startMotion.to = block.modelData.startMs
+                                                    startMotion.start()
+                                                }
+                                                block.shift = 0
+                                            }
                                             onDoubleClicked: {
                                                 if (block.modelData.track === "subtitle")
                                                     studio.panel = "字幕"
+                                                else if (block.modelData.track === "sticker")
+                                                    studio.panel = "贴纸"
+                                            }
+                                        }
+                                        MouseArea {
+                                            id: trimGrip
+                                            objectName: "stickerTrim-" + block.modelData.id
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            anchors.right: parent.right
+                                            width: 9
+                                            visible: block.modelData.track === "sticker" && root.selection === block.modelData.id &&
+                                                (pressed || block.width >= 22) && !root.blade
+                                            hoverEnabled: true
+                                            cursorShape: Qt.SizeHorCursor
+                                            property real originX
+                                            onPressed: mouse => originX = mapToItem(lane, mouse.x, mouse.y).x
+                                            onPositionChanged: mouse => {
+                                                if (!pressed) return
+                                                const offset = (mapToItem(lane, mouse.x, mouse.y).x - originX) / root.scale
+                                                block.trimOffset = Math.max(1 - block.modelData.durationMs, Math.round(offset))
+                                            }
+                                            onReleased: {
+                                                const duration = block.modelData.durationMs + block.trimOffset
+                                                block.trimOffset = 0
+                                                if (duration !== block.modelData.durationMs)
+                                                    studio.perform("setSticker", {clipId: block.modelData.id, durationMs: duration})
+                                            }
+                                            onCanceled: block.trimOffset = 0
+                                            Rectangle {
+                                                anchors.centerIn: parent
+                                                width: 2
+                                                height: Math.min(15, parent.height - 4)
+                                                radius: 1
+                                                color: Theme.focus
+                                                opacity: parent.containsMouse || parent.pressed ? 1 : .56
                                             }
                                         }
                                     }

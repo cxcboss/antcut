@@ -51,6 +51,7 @@ Panel {
         }
         if (item.track === "audio" || item.track === "voice") return {kind:item.track, pages:["音频", "变速"]}
         if (item.track === "subtitle") return {kind:"subtitle", pages:["文本", "朗读"]}
+        if (item.track === "sticker") return {kind:"sticker", pages:["贴纸"]}
         return {kind:"empty", pages:[]}
     }
     function selectPairedClip() {
@@ -224,7 +225,7 @@ Panel {
             }
             LabelText {
                 objectName: "selectedAssetName"
-                visible: root.kind !== "subtitle"
+                visible: root.kind !== "subtitle" && root.kind !== "sticker"
                 text: root.asset.name || ""
                 Layout.fillWidth: true
                 Layout.preferredWidth: 20
@@ -344,10 +345,19 @@ Panel {
                             }
                         }
                     }
-                    RowLayout {
+                    GridLayout {
+                        id: positionFields
                         Layout.fillWidth: true
-                        spacing: 4
-                        LabelText { text: "位置"; font.pixelSize: 11; Layout.preferredWidth: 35 }
+                        readonly property bool compact: width < 245
+                        columns: compact ? 2 : 3
+                        columnSpacing: 4
+                        rowSpacing: 4
+                        LabelText {
+                            text: "位置"
+                            font.pixelSize: 11
+                            Layout.preferredWidth: 35
+                            Layout.columnSpan: positionFields.compact ? 2 : 1
+                        }
                         Repeater {
                             model: ["X","Y"]
                             RowLayout {
@@ -358,7 +368,8 @@ Panel {
                                 InspectorNumber {
                                     objectName: "position" + parent.modelData
                                     Layout.fillWidth: true
-                                    Layout.preferredWidth: 48
+                                    Layout.preferredWidth: 102
+                                    Layout.minimumWidth: 86
                                     minimum: -32768; maximum: 32768
                                     label: "位置 " + parent.modelData
                                     amount: root.clip["position"+parent.modelData] || 0
@@ -566,6 +577,12 @@ Panel {
                     caption: root.kind === "subtitle" ? root.clip : ({})
                     hasVoice: !!root.pairedClip.id
                     onGoToVoice: root.selectPairedClip()
+                }
+                StickerInspector {
+                    objectName: "stickerInspector"
+                    visible: root.activeTab === "贴纸"
+                    Layout.fillWidth: true
+                    sticker: root.kind === "sticker" ? root.clip : ({})
                 }
             }
         }

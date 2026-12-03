@@ -64,7 +64,7 @@ RowLayout {
     }
     InspectorNumber {
         objectName: root.objectName + "Number"
-        Layout.preferredWidth: root.width < 216 ? 57 : 66
+        Layout.preferredWidth: root.width < 235 ? 99 : 110
         label: root.label
         amount: root.amount
         minimum: root.minimum

@@ -14,9 +14,19 @@ Item {
     property string observedProject: ""
     property string highlightedAsset: ""
     property bool effectTool: ["滤镜", "调节", "转场"].includes(studio.panel)
-    readonly property bool canShowEdit: visible && host.editing && !host.editorObscured && !playerFocused &&
+    readonly property bool canShowEdit: visible && host.editing && !host.editorObscured && !playerFocused && !douyinPreview.visible &&
                                          !canvasDialog.visible && !trim.visible
     readonly property var readingSources: new Map()
+    function insertSticker(templateId, at) {
+        if (interactionLocked || studio.busy) return
+        const count = (studio.project.clips || []).length
+        studio.perform("addSticker", {stickerId: templateId, startMs: at})
+        const clips = studio.project.clips || []
+        if (clips.length === count + 1) {
+            studio.selectedClipId = clips[clips.length - 1].id
+            media.seek(at)
+        }
+    }
     function keepFocusOnChat() {
         if (!interactionLocked) return
         for (let item = host.activeFocusItem; item; item = item.parent) {
@@ -200,24 +210,35 @@ Item {
     property alias inspectorTab: inspector.tab
     property bool playerFocused: false
     property int previousVisibility: Window.Windowed
+    property Item previousFocusItem
     function togglePlayerFocus() {
         if (playerFocused) {
             playerFocused = false
             host.visibility = previousVisibility
+            if (previousFocusItem?.visible && previousFocusItem.enabled)
+                previousFocusItem.forceActiveFocus()
+            previousFocusItem = null
             return
         }
         previousVisibility = host.visibility
+        previousFocusItem = host.activeFocusItem
+        media.clearHoverPreview()
         playerFocused = true
         host.showFullScreen()
         focusPane.forceActiveFocus()
     }
-    Item {
+    FullscreenPreview {
         id: focusPane
+        objectName: "fullscreenPreview"
         parent: root.host.contentItem
         anchors.fill: parent
         z: 20
         visible: root.playerFocused
-        Keys.onEscapePressed: event => { root.togglePlayerFocus(); event.accepted = true }
+        onCloseRequested: root.togglePlayerFocus()
+    }
+    DouyinPreview {
+        id: douyinPreview
+        videoAspect: (studio.project.width || 16) / (studio.project.height || 9)
     }
     readonly property var layoutOptions: [
         {id:"default", name:"默认布局"}, {id:"audio", name:"音频创作"},
@@ -357,6 +378,8 @@ Item {
     Item {
         id: assetDrag
         property string draggedAssetId: ""
+        property string draggedAssetTrack: ""
+        property string draggedStickerId: ""
         property string assetName: ""
         z: 20
         Drag.supportedActions: Qt.CopyAction
@@ -366,15 +389,22 @@ Item {
             visible: assetDrag.Drag.active
             x: 12
             y: 12
-            width: Math.min(220, draggedName.implicitWidth + 20)
-            height: 28
+            width: Math.min(220, draggedName.implicitWidth + (stickerIcon.visible ? 48 : 20))
+            height: stickerIcon.visible ? 34 : 28
             radius: Theme.controlRadius
             color: Theme.raised
             border.color: Theme.focus
+            StickerArt {
+                id: stickerIcon
+                visible: assetDrag.draggedStickerId !== ""
+                width: 30
+                height: parent.height
+                sticker: ({stickerId: assetDrag.draggedStickerId})
+            }
             LabelText {
                 id: draggedName
                 anchors.fill: parent
-                anchors.leftMargin: 10
+                anchors.leftMargin: stickerIcon.visible ? 32 : 10
                 anchors.rightMargin: 10
                 verticalAlignment: Text.AlignVCenter
                 elide: Text.ElideRight
@@ -422,7 +452,7 @@ Item {
                 Layout.fillWidth: true
                 spacing: 2
                 Repeater {
-                    model: [["素材", "editFilm"], ["音频", "editNote"], ["字幕", "editCc"], ["滤镜", "editFx"], ["调节", "editTune1"], ["转场", "editTrans"]]
+                    model: [["素材", "editFilm"], ["音频", "editNote"], ["字幕", "editCc"], ["贴纸", "editAssist"], ["滤镜", "editFx"], ["调节", "editTune1"], ["转场", "editTrans"]]
                     AbstractButton {
                         id: toolTab
                         objectName: "binTab-" + text
@@ -474,6 +504,15 @@ Item {
                 height: 1
                 color: Theme.line
             }
+            StickerBin {
+                objectName: "stickerLibrary"
+                visible: studio.panel === "贴纸"
+                enabled: !root.interactionLocked && !studio.busy
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                dragProxy: assetDrag
+                onInsert: templateId => root.insertSticker(templateId, media.positionMs)
+            }
             ClipEffects {
                 visible: root.effectTool
                 Layout.fillWidth: true
@@ -500,7 +539,7 @@ Item {
                 }
             }
             RowLayout {
-                visible: !root.effectTool
+                visible: !root.effectTool && studio.panel !== "贴纸"
                 Layout.fillWidth: true
                 ActionButton {
                     id: binAction
@@ -521,12 +560,13 @@ Item {
                 }
             }
             LabelText {
-                visible: !root.effectTool
+                visible: !root.effectTool && studio.panel !== "贴纸"
                 text: studio.panel === "字幕" ? "时间线字幕" : studio.panel === "音频" ? "音频素材" : "全部素材  ·  " + studio.assets.length
                 font.pixelSize: 11
                 color: Theme.secondary
             }
             ImportFeedback {
+                visible: studio.panel !== "贴纸"
                 Layout.fillWidth: true
                 projectId: studio.project.id || ""
                 onLocate: assetId => {
@@ -543,7 +583,7 @@ Item {
             GridView {
                 id: bin
                 objectName: "assetBin"
-                visible: !root.effectTool && studio.panel !== "字幕"
+                visible: !root.effectTool && !["字幕", "贴纸"].includes(studio.panel)
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
@@ -648,6 +688,9 @@ Item {
                         onPressed: mouse => {
                             if (mouse.button === Qt.LeftButton && placeable) {
                                 assetDrag.draggedAssetId = modelData.id
+                                assetDrag.draggedAssetTrack = ["subtitle", "text"].includes(modelData.kind) ? "subtitle"
+                                    : modelData.kind === "audio" ? "audio" : "video"
+                                assetDrag.draggedStickerId = ""
                                 assetDrag.assetName = modelData.name
                                 moveDrag(mouse.x, mouse.y)
                             }
@@ -769,8 +812,9 @@ Item {
     }
     Panel {
         objectName: "playerPane"
-        parent: root.playerFocused ? focusPane : root.workspaceLayout === "portraitLeft" ? leftDock : root.workspaceLayout === "portraitRight" ? rightDock : playerDock
+        parent: root.workspaceLayout === "portraitLeft" ? leftDock : root.workspaceLayout === "portraitRight" ? rightDock : playerDock
         anchors.fill: parent
+        visible: !root.playerFocused
         ColumnLayout {
             anchors.fill: parent
             spacing: 0
@@ -782,6 +826,14 @@ Item {
                     font.weight: Font.DemiBold
                 }
                 Item { Layout.fillWidth: true }
+                ActionButton {
+                    objectName: "douyinPreviewAction"
+                    text: "抖音预览"
+                    plain: true
+                    implicitHeight: 26
+                    enabled: media.durationMs > 0
+                    onClicked: douyinPreview.open()
+                }
                 AntComboBox {
                     objectName: "previewQuality"
                     Accessible.name: "预览画质"
@@ -796,8 +848,8 @@ Item {
                 }
                 ActionButton {
                     objectName: "playerFullscreen"
-                    text: root.playerFocused ? "退出全屏" : ""
-                    hint: root.playerFocused ? "退出全屏（Esc）" : "播放器全屏"
+                    hint: "播放器全屏"
+                    enabled: media.durationMs > 0
                     glyph: "editFit"
                     plain: true
                     implicitHeight: 24
@@ -810,8 +862,19 @@ Item {
                 color: Theme.inset
                 PreviewSurface {
                     anchors.fill: parent
-                    engine: media
-                    visible: media.durationMs > 0
+                    engine: visible ? media : null
+                    visible: media.durationMs > 0 && !douyinPreview.visible
+                }
+                StickerOverlay {
+                    objectName: "stickerCanvasOverlay"
+                    anchors.centerIn: parent
+                    readonly property real aspect: (studio.project.width || 16) / (studio.project.height || 9)
+                    width: Math.min(parent.width, parent.height * aspect)
+                    height: width / aspect
+                    sticker: timeline.selected.track === "sticker" ? timeline.selected : ({})
+                    positionMs: media.positionMs
+                    visible: !!sticker.id && !sticker.disabled && !media.playing && !root.interactionLocked
+                        && positionMs >= sticker.startMs && positionMs < sticker.startMs + sticker.durationMs
                 }
                 LabelText {
                     anchors.centerIn: parent
@@ -885,6 +948,7 @@ Item {
         parent: timelineDock
         anchors.fill: parent
         host: root.host
+        onStickerDropped: (templateId, at) => root.insertSticker(templateId, at)
         interactionLocked: root.interactionLocked || !root.canShowEdit
     }
     component ClipFlight: ResultFlight {

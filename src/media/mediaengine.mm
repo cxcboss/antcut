@@ -1,5 +1,6 @@
 #include "mediaengine.h"
 #include "audioeffects.h"
+#include "stickers.h"
 #include "core/edits.h"
 
 #include <QGlyphRun>
@@ -59,6 +60,38 @@ static QString errorText(NSError *error) {
     return error ? QString::fromNSString(error.localizedDescription) : QString();
 }
 
+static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time) {
+    const QRect crop = Sticker::bounds(clip, canvas);
+    if (crop.isEmpty())
+        return nil;
+    QImage overlay(crop.size(), QImage::Format_ARGB32_Premultiplied);
+    if (overlay.isNull())
+        return nil;
+    overlay.fill(Qt::transparent);
+    QPainter painter(&overlay);
+    painter.translate(-crop.topLeft());
+    Sticker::paint(painter, clip, canvas, time);
+    painter.end();
+    CGImageRef image = overlay.toCGImage();
+    if (!image)
+        return nil;
+    CIImage *layer = [[CIImage imageWithCGImage:image]
+        imageByApplyingTransform:CGAffineTransformMakeTranslation(crop.x(),
+                                                                   canvas.height() - crop.y() - crop.height())];
+    CGImageRelease(image);
+    return layer;
+}
+
+@interface AntStickerLayer : NSObject {
+@public
+    QJsonObject clip;
+}
+@property(nonatomic, strong) CIImage *still;
+@property(nonatomic) BOOL animated;
+@end
+@implementation AntStickerLayer
+@end
+
 // All instruction data is immutable by the time AVFoundation hands it to the compositor.
 @interface AntFrameInstruction : NSObject <AVVideoCompositionInstruction>
 @property(nonatomic) CMTimeRange timeRange;
@@ -70,6 +103,8 @@ static QString errorText(NSError *error) {
 @property(nonatomic) CMPersistentTrackID picture;
 @property(nonatomic) CGAffineTransform orientation;
 @property(nonatomic, strong) CIImage *still;
+@property(nonatomic, copy) NSArray<AntStickerLayer *> *stickers;
+@property(nonatomic) BOOL animatedStickers;
 @property(nonatomic, strong) CIImage *caption;
 @property(nonatomic, strong) NSArray<NSValue *> *requiredSourceTrackIDs;
 @end
@@ -78,7 +113,8 @@ static QString errorText(NSError *error) {
     return NO;
 }
 - (BOOL)containsTweening {
-    return self.picture == kCMPersistentTrackID_Invalid || self.fadeIn > 0 || self.fadeOut > 0;
+    return self.picture == kCMPersistentTrackID_Invalid || self.fadeIn > 0 || self.fadeOut > 0 ||
+           self.animatedStickers;
 }
 - (CMPersistentTrackID)passthroughTrackID {
     return kCMPersistentTrackID_Invalid;
@@ -216,6 +252,19 @@ static QString errorText(NSError *error) {
             transform = CGAffineTransformTranslate(transform, -CGRectGetMidX(canvas), -CGRectGetMidY(canvas));
             result = [[fitted imageByApplyingTransform:transform] imageByCompositingOverImage:result];
         }
+        if (instruction.stickers.count) {
+            const QSize size(int(canvas.size.width), int(canvas.size.height));
+            const qint64 time = CMTimeConvertScale(request.compositionTime, 1000,
+                                                  kCMTimeRoundingMethod_RoundTowardNegativeInfinity).value;
+            const auto previewScale = CGAffineTransformMakeScale(canvas.size.width / instruction.projectSize.width,
+                                                                  canvas.size.height / instruction.projectSize.height);
+            for (AntStickerLayer *sticker in instruction.stickers) {
+                CIImage *layer = sticker.animated ? stickerImage(sticker->clip, size, time)
+                                                  : [sticker.still imageByApplyingTransform:previewScale];
+                if (layer)
+                    result = [layer imageByCompositingOverImage:result];
+            }
+        }
         if (instruction.caption) {
             auto scaled = [instruction.caption
                 imageByApplyingTransform:CGAffineTransformMakeScale(
@@ -239,6 +288,7 @@ struct Segment {
     QString text;
     QJsonObject look, clip;
     qint64 fadeIn = 0, fadeOut = 0;
+    AntStickerLayer *sticker = nil;
 };
 
 struct Timeline {
@@ -542,6 +592,12 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
         seg.fadeOut = std::clamp<qint64>(c["fadeOutMs"].toInteger(), 0, length - seg.fadeIn);
         if (lane == "subtitle") {
             seg.text = c["text"].toString();
+        } else if (lane == "sticker") {
+            seg.sticker = [AntStickerLayer new];
+            seg.sticker->clip = c;
+            seg.sticker.animated = Sticker::animated(c);
+            if (!seg.sticker.animated)
+                seg.sticker.still = stickerImage(c, QSize(width, height), start);
         } else {
             QJsonObject a = assets.value(c["assetId"].toString());
             QString path = a["path"].toString();
@@ -694,7 +750,7 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
                     return timeline;
             }
         }
-        if (lane == "video" || lane == "subtitle") {
+        if (lane == "video" || lane == "subtitle" || lane == "sticker") {
             boundaries.push_back(start);
             boundaries.push_back(seg.end);
             segments.push_back(std::move(seg));
@@ -711,6 +767,7 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
         instruction.timeRange = CMTimeRangeFromTimeToTime(ms(at), ms(boundaries[i]));
         instruction.picture = kCMPersistentTrackID_Invalid;
         QJsonArray activeCaptions;
+        NSMutableArray<AntStickerLayer *> *activeStickers = [NSMutableArray array];
         for (const auto &seg : segments) {
             if (at < seg.start || at >= seg.end)
                 continue;
@@ -719,6 +776,10 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
                 for (const auto key : Edit::captionAppearanceKeys)
                     caption.insert(key, seg.clip.value(key));
                 activeCaptions.append(caption);
+            }
+            if (seg.sticker) {
+                [activeStickers addObject:seg.sticker];
+                instruction.animatedStickers |= seg.sticker.animated;
             }
             if (seg.track != kCMPersistentTrackID_Invalid || seg.still) {
                 instruction.picture = seg.track;
@@ -774,6 +835,7 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
         instruction.requiredSourceTrackIDs = instruction.picture == kCMPersistentTrackID_Invalid
                                                  ? @[ @(clockTrack.trackID) ]
                                                  : @[ @(instruction.picture) ];
+        instruction.stickers = activeStickers;
         if (!activeCaptions.isEmpty()) {
             const QByteArray signature = QJsonDocument(activeCaptions).toJson(QJsonDocument::Compact);
             NSString *key = QString::fromUtf8(signature).toNSString();
@@ -1073,6 +1135,10 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
             entry.insert(key, clip.value(key));
         for (const auto key : Edit::captionAppearanceKeys)
             entry.insert(key, clip.value(key));
+        if (clip["track"] == "sticker")
+            for (const auto key : {"stickerId", "stickerX", "stickerY", "stickerScale", "stickerRotation",
+                                   "stickerText", "stickerColor"})
+                entry.insert(key, clip.value(key));
         needed.insert(clip["assetId"].toString());
         timeline.append(entry);
     }
@@ -1840,6 +1906,7 @@ void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
 }
 void MediaEngine::cancelExport() { [d->session cancelExport]; }
 void registerMediaTypes() {
+    Sticker::registerTypes();
     qmlRegisterAnonymousType<MediaEngine>("Ant.Media", 1);
     qmlRegisterType<PreviewSurface>("Ant.Media", 1, 0, "PreviewSurface");
 }

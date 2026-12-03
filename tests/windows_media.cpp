@@ -1,5 +1,6 @@
 #include "media/mediaengine.h"
 #include "studio.h"
+#include "sticker_media_fixture.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -149,6 +150,12 @@ int main(int argc, char **argv) {
         const auto fixture = directory + "/示例输入.mp4";
         const auto exportPath = directory + "/剪辑导出.mp4";
         const auto library = directory + "/资料库";
+        verifyStickerFrames(directory + "/贴纸输出.mp4", check,
+                            [](const auto &ready) { waitFor("贴纸预览或导出", ready); },
+                            [](const auto &path, double position) {
+            return QImage::fromData(run("ffmpeg", {"-nostdin", "-v", "error", "-ss", QString::number(position),
+                "-i", path, "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"}), "PNG");
+        });
         run("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i",
                        "testsrc2=size=320x180:rate=25:duration=3", "-f", "lavfi", "-i",
                        "sine=f=440:sample_rate=48000:duration=3", "-c:v", "mpeg4", "-c:a", "aac", fixture});

@@ -61,6 +61,7 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
         emit reduceMotionChanged();
     });
     prefs = db.get("app", "preferences");
+    projectOrdering = db.get("app", "projectOrdering");
     media->setPreviewLimit(previewQuality() == "480" ? 854 : previewQuality() == "original" ? 0 : 1280);
     if (db.count("jobHeads") != db.count("jobs"))
         for (auto value : db.list("jobs")) {
@@ -151,6 +152,65 @@ QVariantList Studio::projects() const {
 }
 QVariantList Studio::folders() const {
     return db.list("folders").toVariantList();
+}
+QString Studio::projectSortMode() const {
+    return projectOrdering["mode"].toString("modified");
+}
+QStringList Studio::manualProjectOrder() const {
+    QStringList ids;
+    for (const auto &value : projectOrdering["ids"].toArray())
+        ids.append(value.toString());
+    return ids;
+}
+QStringList Studio::completeManualProjectOrder(QVariantList projectHeads) const {
+    const auto saved = manualProjectOrder();
+    if (saved.isEmpty() && projectSortMode() == "name")
+        std::stable_sort(projectHeads.begin(), projectHeads.end(), [](const QVariant &a, const QVariant &b) {
+            return QString::localeAwareCompare(a.toMap()["name"].toString(), b.toMap()["name"].toString()) < 0;
+        });
+    QSet<QString> remaining;
+    for (const auto &head : projectHeads)
+        remaining.insert(head.toMap()["id"].toString());
+    QStringList order;
+    for (const auto &id : saved)
+        if (remaining.remove(id))
+            order.append(id);
+    for (const auto &head : projectHeads) {
+        const auto id = head.toMap()["id"].toString();
+        if (remaining.remove(id))
+            order.append(id);
+    }
+    return order;
+}
+void Studio::saveProjectOrdering(const QString &mode, const QStringList &ids) {
+    const QJsonObject next{{"mode", mode}, {"ids", QJsonArray::fromStringList(ids)}};
+    if (next == projectOrdering)
+        return;
+    db.transaction([&] { db.put("app", "projectOrdering", next); });
+    projectOrdering = next;
+    emit projectOrderingChanged();
+}
+void Studio::reorderProjects(const QJsonArray &ids) {
+    const auto projectHeads = projects();
+    require(ids.size() >= 2 && ids.size() <= projectHeads.size(), "没有可调整的项目顺序");
+    QSet<QString> active, reordered;
+    for (const auto &head : projectHeads) {
+        const auto project = head.toMap();
+        if (project["trashedAt"].toString().isEmpty())
+            active.insert(project["id"].toString());
+    }
+    for (const auto &value : ids) {
+        const auto id = value.toString();
+        require(active.contains(id) && !reordered.contains(id), "项目列表已变更，请重新排序");
+        reordered.insert(id);
+    }
+    auto order = completeManualProjectOrder(projectHeads);
+    // Keep projects hidden by search, folder, favorites, or trash in their existing slots.
+    qsizetype visible = 0;
+    for (auto &id : order)
+        if (reordered.contains(id))
+            id = ids.at(visible++).toString();
+    saveProjectOrdering("manual", order);
 }
 QVariantList Studio::jobs() const {
     return newest(db.list("jobHeads"), "createdAt");
@@ -385,6 +445,16 @@ void Studio::perform(const QString &type, const QVariantMap &input) {
             auto id = newId();
             db.put("folders", id, {{"id", id}, {"name", name}});
             emit libraryChanged();
+            return;
+        }
+        if (type == "setProjectSort") {
+            const auto mode = a["mode"].toString();
+            require(mode == "modified" || mode == "name" || mode == "manual", "无效的项目排序方式");
+            saveProjectOrdering(mode, mode == "manual" ? completeManualProjectOrder(projects()) : manualProjectOrder());
+            return;
+        }
+        if (type == "reorderProjects") {
+            reorderProjects(a["projectIds"].toArray());
             return;
         }
         if (type == "setAutoMemory") {
@@ -725,8 +795,17 @@ void Studio::setMessageStatus(const QString &s, const QString &id, const QString
         recordMessage(s, m);
     }
 }
-void Studio::say(const QString &s, const QString &text) {
-    if (!text.isEmpty())
-        recordMessage(s, {{"role", "assistant"}, {"text", text}, {"status", "done"}});
+void Studio::say(const QString &s, const QString &text, const QJsonObject &job) {
+    if (!text.isEmpty()) {
+        QJsonObject message{{"role", "assistant"}, {"text", text}, {"status", "done"}};
+        if (!job.isEmpty()) {
+            message["jobId"] = job["id"];
+            message["replyTo"] = job["messageId"];
+            const auto execution = assistantExecution(job);
+            if (!execution.isEmpty())
+                message["execution"] = execution;
+        }
+        recordMessage(s, message);
+    }
     emit conversationChanged();
 }

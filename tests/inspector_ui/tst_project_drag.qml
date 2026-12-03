@@ -1,0 +1,143 @@
+import QtQuick
+import QtTest
+import "../../ui" as Ant
+
+Item {
+    Ant.Main { id: app; width: 1370; height: 850; visible: true }
+
+    TestCase {
+        name: "ProjectLibraryDrag"
+        when: windowShown
+
+        function lookup(name) {
+            return findChild(app.contentItem, name) || findChild(app, name)
+        }
+        function item(name) {
+            tryVerify(() => !!lookup(name), 2000, name)
+            return lookup(name)
+        }
+        function project(name) {
+            return studio.projects.find(p => p.name === name)
+        }
+        function search(text) {
+            const field = item("libraryProjectSearch")
+            mouseClick(field)
+            field.forceActiveFocus()
+            field.selectAll()
+            inspectorFixture.enterText(field, text)
+            compare(field.text, text)
+        }
+        function row(id) {
+            return item("libraryProject-" + id)
+        }
+        function order(ids) {
+            return ids.slice().sort((a, b) =>
+                row(a).mapToItem(app.contentItem, 0, 0).y - row(b).mapToItem(app.contentItem, 0, 0).y
+            ).join(",")
+        }
+        function beginDrag(id, x, y) {
+            const source = row(id)
+            mousePress(source, 92, 25)
+            mouseMove(source, 116, 25, 30, Qt.LeftButton)
+            mouseMove(source, 126, 25, 30, Qt.LeftButton)
+            mouseMove(app.contentItem, x, y, 30, Qt.LeftButton)
+            tryCompare(item("libraryDragPreview"), "visible", true)
+        }
+        function test_dragBeyondTheViewport() {
+            studio.clearError()
+            const ids = []
+            for (let index = 0; index < 20; index++) {
+                studio.newProject("库长列表 " + String(index).padStart(2, "0"))
+                ids.push(studio.project.id)
+            }
+            studio.goHome()
+            app.requestActivate()
+            waitForPolish(app.contentItem)
+            search("库长列表")
+            studio.perform("setProjectSort", {mode: "name"})
+            const view = item("libraryProjectList")
+            tryCompare(view, "count", 20)
+            view.positionViewAtBeginning()
+            tryVerify(() => !!lookup("libraryProject-" + ids[0]))
+            const bottom = view.mapToItem(app.contentItem, 94, view.height - 6)
+            beginDrag(ids[0], bottom.x, bottom.y)
+            const bottomContentY = view.originY + view.contentHeight - view.height
+            tryVerify(() => Math.abs(view.contentY - bottomContentY) < 2, 4800, "拖到下边缘应滚至底部")
+            tryCompare(item("libraryDragPreview"), "dragging", true)
+            mouseRelease(app.contentItem, bottom.x, bottom.y)
+            tryVerify(() => studio.manualProjectOrder.indexOf(ids[0]) > studio.manualProjectOrder.indexOf(ids[19]))
+            tryCompare(item("libraryDragPreview"), "visible", false)
+        }
+        function test_reorderCancelAndDropTargets() {
+            studio.clearError()
+            studio.newProject("库拖拽 A")
+            const a = studio.project.id
+            studio.newProject("库拖拽 B")
+            const b = studio.project.id
+            studio.newProject("库拖拽 C")
+            const c = studio.project.id
+            studio.goHome()
+            studio.perform("addFolder", {name: "库拖拽文件夹"})
+            const folderId = studio.folders.find(f => f.name === "库拖拽文件夹").id
+            const ids = [a, b, c]
+
+            app.requestActivate()
+            waitForPolish(app.contentItem)
+            search("库拖拽")
+            mouseClick(item("librarySort"))
+            tryVerify(() => !!item("librarySort-name").Window.window, 2000)
+            mouseClick(item("librarySort-name"))
+            tryVerify(() => order(ids) === [a, b, c].join(","))
+            const original = project("库拖拽 C").updatedAt
+            const at = row(a).mapToItem(app.contentItem, 92, 10)
+
+            beginDrag(c, at.x, at.y)
+            tryCompare(item("libraryInsertionMarker"), "visible", true)
+            keyClick(Qt.Key_Escape)
+            mouseRelease(app.contentItem, at.x, at.y)
+            tryCompare(item("libraryDragPreview"), "visible", false)
+            compare(order(ids), [a, b, c].join(","))
+
+            beginDrag(c, at.x, at.y)
+            tryCompare(item("libraryInsertionMarker"), "visible", true)
+            mouseRelease(app.contentItem, at.x, at.y)
+            tryVerify(() => order(ids) === [c, a, b].join(","))
+            tryCompare(item("libraryDragPreview"), "visible", false)
+            compare(project("库拖拽 C").updatedAt, original)
+
+            studio.openProject(a)
+            studio.goHome()
+            waitForPolish(app.contentItem)
+            search("库拖拽")
+            tryVerify(() => order(ids) === [c, a, b].join(","))
+
+            mouseClick(row(a), 90, 24)
+            keyClick(Qt.Key_Down, Qt.AltModifier)
+            tryVerify(() => order(ids) === [c, b, a].join(","))
+
+            const chat = item("projectLibraryChat")
+            const chatAt = chat.mapToItem(app.contentItem, chat.width / 2, chat.height / 2)
+            beginDrag(a, chatAt.x, chatAt.y)
+            mouseRelease(app.contentItem, chatAt.x, chatAt.y)
+            tryVerify(() => studio.attachments.some(ref => ref.kind === "project" && ref.projectId === a))
+            compare(order(ids), [c, b, a].join(","))
+
+            const folder = item("libraryFolder-" + folderId)
+            const folderAt = folder.mapToItem(app.contentItem, 50, 28)
+            mousePress(folder, 48, 27)
+            mouseMove(app.contentItem, folderAt.x + 28, folderAt.y, 30, Qt.LeftButton)
+            mouseMove(app.contentItem, chatAt.x, chatAt.y, 30, Qt.LeftButton)
+            tryCompare(item("libraryDragPreview"), "visible", true)
+            mouseRelease(app.contentItem, chatAt.x, chatAt.y)
+            tryVerify(() => studio.attachments.some(ref => ref.kind === "folder" && ref.folderId === folderId))
+            tryCompare(item("libraryDragPreview"), "visible", false)
+
+            beginDrag(b, folderAt.x, folderAt.y)
+            tryCompare(folder, "dropHighlighted", true)
+            mouseRelease(app.contentItem, folderAt.x, folderAt.y)
+            tryVerify(() => project("库拖拽 B").folderId === folderId)
+            tryCompare(item("libraryDragPreview"), "visible", false)
+            compare(studio.error, "")
+        }
+    }
+}

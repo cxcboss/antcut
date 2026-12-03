@@ -2,6 +2,7 @@
 #include "store.h"
 #include "common.h"
 #include <cmath>
+#include <limits>
 
 namespace {
 void shiftFollowing(QJsonArray &clips, qint64 from, qint64 delta, const QString &except) {
@@ -13,9 +14,98 @@ void shiftFollowing(QJsonArray &clips, qint64 from, qint64 delta, const QString 
         }
     }
 }
+
+bool overlapsCaption(qint64 from, qint64 to, const QJsonObject &caption) {
+    const auto start = caption["startMs"].toInteger();
+    const auto end = start + caption["durationMs"].toInteger();
+    return qMin(to, end) - qMax(from, start) >= qMax<qint64>(1, qMin(to - from, end - start) / 2);
+}
+
+void insertTranscription(QJsonObject &doc, const QJsonObject &args) {
+    const auto id = args["clipId"].toString();
+    const auto source = Edit::transcriptionSource(doc, id);
+    require(source == args["source"].toObject(), "片段的源区间已变化，请重新生成字幕");
+    const auto original = doc["clips"].toArray();
+    const auto start = original.at(indexOfId(original, id)).toObject()["startMs"].toInteger();
+    const auto sourceLength = source["sourceDurationMs"].toInteger();
+    const auto timelineLength = source["durationMs"].toInteger();
+    const auto cues = args["cues"].toArray();
+    require(!cues.isEmpty(), "片段内没有识别到语音");
+
+    QJsonArray clips, editedCaptions;
+    for (const auto &value : original) {
+        const auto caption = value.toObject();
+        if (caption["track"] == "subtitle" && caption["transcribedFrom"] == id) {
+            const auto snapshot = caption["transcriptionOriginal"].toObject();
+            if (!snapshot.isEmpty() && snapshot == without(caption, {"id", "transcriptionOriginal"})) continue;
+            editedCaptions.append(caption);
+        }
+        clips.append(value);
+    }
+
+    qint64 last = 0;
+    for (const auto &value : cues) {
+        const auto cue = value.toObject();
+        const auto first = cue["fromMs"].toInteger(-1);
+        const auto end = cue["toMs"].toInteger(-1);
+        require(first >= 0 && end > first && end <= sourceLength, "识别返回了无效的字幕时间码");
+        const auto from = qMax(last, qRound64(double(first) * timelineLength / sourceLength));
+        const auto to = qRound64(double(end) * timelineLength / sourceLength);
+        if (from >= to) continue;
+        last = to;
+
+        bool hasEditedCaption = false;
+        for (const auto &entry : editedCaptions) {
+            const auto caption = entry.toObject();
+            if (overlapsCaption(start + from, start + to, caption) ||
+                overlapsCaption(start + from, start + to, caption["transcriptionOriginal"].toObject())) {
+                hasEditedCaption = true;
+                break;
+            }
+        }
+        if (hasEditedCaption) continue;
+
+        QJsonObject captionDoc;
+        Edit::apply(captionDoc, "subtitle", {{"text", cue["text"]}, {"startMs", start + from}, {"durationMs", to - from}});
+        auto caption = captionDoc["clips"].toArray().first().toObject();
+        caption["transcribedFrom"] = id;
+        caption["transcriptionOriginal"] = without(caption, {"id"});
+        clips.append(caption);
+    }
+    doc["clips"] = clips;
+}
+}
+
+QJsonObject Edit::transcriptionSource(const QJsonObject &doc, const QString &clipId) {
+    require(!doc.isEmpty() && doc["trashedAt"].toString().isEmpty(), "草稿已移除");
+    const auto clips = doc["clips"].toArray();
+    const auto index = indexOfId(clips, clipId);
+    require(index >= 0 && !clipId.isEmpty(), "找不到要生成字幕的片段");
+    const auto clip = clips.at(index).toObject();
+    const auto track = clip["track"].toString();
+    require(track == "video" || track == "audio" || track == "voice", "请先选择视频或音频片段");
+    require(!clip["disabled"].toBool(), "请先启用此片段");
+    require(track != "video" || !clip["audioDetached"].toBool(), "原声已分离，请在对应音频片段上生成字幕");
+    const auto assetId = clip["assetId"].toString();
+    const auto assets = doc["assets"].toArray();
+    const auto assetIndex = indexOfId(assets, assetId);
+    require(assetIndex >= 0 && !assetId.isEmpty(), "找不到片段原始素材");
+    const auto asset = assets.at(assetIndex).toObject();
+    require(asset["kind"] != "image" && asset["hasAudio"].toBool(true), "片段没有音轨");
+    const auto duration = clip["durationMs"].toInteger();
+    const auto in = clip["inMs"].toInteger();
+    const auto sourceDuration = clip["sourceDurationMs"].toInteger(qRound64(duration * clip["speed"].toDouble(1)));
+    require(duration > 0 && in >= 0 && sourceDuration > 0 && sourceDuration <= std::numeric_limits<qint32>::max(),
+            "片段源区间无效");
+    return {{"assetId", assetId}, {"path", asset["path"]}, {"track", track}, {"inMs", in},
+            {"durationMs", duration}, {"sourceDurationMs", sourceDuration}};
 }
 
 QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const QJsonObject &args) {
+    if (type == "transcribeCaptions") {
+        insertTranscription(doc, args);
+        return QStringLiteral("生成字幕");
+    }
     if (type == "setWorkRange") {
         if (args.isEmpty() || args["clear"].toBool()) {
             doc.remove("workRange");
@@ -82,7 +172,7 @@ QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const Q
                 }
             }
         }
-        clip = without(clip, {"pairId", "generatedState", "generatedCaption"});
+        clip = without(clip, {"pairId", "generatedState", "generatedCaption", "transcribedFrom", "transcriptionOriginal"});
         clip["id"] = args["newId"].toString();
         Edit::insertCopiedClip(doc, clip, args["atMs"].toInteger());
         return QStringLiteral("粘贴片段");

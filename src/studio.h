@@ -18,16 +18,20 @@ class Studio : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList projects READ projects NOTIFY libraryChanged)
     Q_PROPERTY(QVariantList folders READ folders NOTIFY libraryChanged)
+    Q_PROPERTY(QString projectSortMode READ projectSortMode NOTIFY projectOrderingChanged)
+    Q_PROPERTY(QStringList manualProjectOrder READ manualProjectOrder NOTIFY projectOrderingChanged)
     Q_PROPERTY(QVariantMap proxyEncoding READ proxyEncoding NOTIFY proxyEncodingChanged)
     Q_PROPERTY(QVariantList importActivity READ importActivity NOTIFY importActivityChanged)
     Q_PROPERTY(QVariantList assets READ assets NOTIFY projectChanged)
     Q_PROPERTY(QVariantMap project READ project NOTIFY projectChanged)
     Q_PROPERTY(QVariantList messages READ messages NOTIFY conversationChanged)
+    Q_PROPERTY(QVariantList activeAssistantMessages READ activeAssistantMessages NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList attachments READ attachments NOTIFY conversationChanged)
     Q_PROPERTY(QVariantList jobs READ jobs NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList styles READ styles NOTIFY settingsChanged)
     Q_PROPERTY(QVariantMap referenceTasks READ referenceTasks NOTIFY referenceTasksChanged)
     Q_PROPERTY(QVariantMap stemTasks READ stemTasks NOTIFY stemTasksChanged)
+    Q_PROPERTY(QVariantMap transcriptionTasks READ transcriptionTasks NOTIFY transcriptionTasksChanged)
     Q_PROPERTY(bool stemModelReady READ stemModelReady NOTIFY stemTasksChanged)
     Q_PROPERTY(QVariantList connections READ connections NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList voiceOptions READ voiceOptions CONSTANT)
@@ -59,6 +63,8 @@ class Studio : public QObject {
     ~Studio() override;
     QVariantList projects() const;
     QVariantList folders() const;
+    QString projectSortMode() const;
+    QStringList manualProjectOrder() const;
     QVariantMap project() const {
         return current.toVariantMap();
     }
@@ -72,11 +78,13 @@ class Studio : public QObject {
         return current["assets"].toArray().toVariantList();
     }
     QVariantList messages() const;
+    QVariantList activeAssistantMessages() const;
     QVariantList attachments() const;
     QVariantList jobs() const;
     QVariantList styles() const;
     QVariantMap referenceTasks() const { return referenceStates; }
     QVariantMap stemTasks() const { return stemStates; }
+    QVariantMap transcriptionTasks() const { return transcriptionStates; }
     bool stemModelReady() const;
     QVariantList connections() const;
     QVariantList voiceOptions() const { return voices; }
@@ -165,6 +173,8 @@ class Studio : public QObject {
     Q_INVOKABLE void importVoiceReference(const QString &styleId, const QUrl &url);
     Q_INVOKABLE void separateVocals(const QString &clipId, const QString &keep = "both");
     Q_INVOKABLE void cancelStemSeparation(const QString &clipId);
+    Q_INVOKABLE void generateCaptions(const QString &clipId);
+    Q_INVOKABLE void cancelCaptions(const QString &clipId);
     Q_INVOKABLE void previewVoice(const QString &presetId, const QString &styleId);
     Q_INVOKABLE void stopVoicePreview();
     Q_INVOKABLE bool addCaption(const QString &text, qint64 at);
@@ -187,6 +197,7 @@ class Studio : public QObject {
     void importActivityChanged();
     void assetsArrived(QString projectId, QString assetId, int count);
     void libraryChanged();
+    void projectOrderingChanged();
     void projectChanged();
     void connectionSaved(QString id);
     void jobsChanged();
@@ -205,6 +216,7 @@ class Studio : public QObject {
     void referenceSaved(QString styleId, QString taskId, bool clonedVoice);
     void audioSplitCommitted(QString projectId, QString sourceClipId, QString resultClipId, QString label);
     void stemTasksChanged();
+    void transcriptionTasksChanged();
     void stemsSeparated(QString projectId, QString clipId);
     void feedbackChanged();
     void reduceMotionChanged();
@@ -219,7 +231,10 @@ class Studio : public QObject {
     QString directory;
     Store db;
     MediaEngine *media;
-    QJsonObject current, prefs;
+    QJsonObject current, prefs, projectOrdering;
+    QStringList completeManualProjectOrder(QVariantList projectHeads) const;
+    void saveProjectOrdering(const QString &mode, const QStringList &ids);
+    void reorderProjects(const QJsonArray &ids);
     int usageRequestId = 0, usagePage = 0;
     bool readingUsage = false, usageChoicesRequested = false;
     QVariantMap usageFilters;
@@ -229,6 +244,14 @@ class Studio : public QObject {
     QVariantMap modelState;
     QVariantMap referenceStates;
     QVariantMap stemStates;
+    QVariantMap transcriptionStates;
+    QString activeTranscriptionClip;
+    QPointer<QProcess> transcriptionProcess;
+    void updateTranscription(const QString &clipId, const QString &state, const QString &message, int count = 0);
+    void finishTranscription(const QString &clipId, const QString &state, const QString &message, int count = 0);
+    void launchTranscriptionProcess(const QString &projectId, const QString &clipId, const QString &program,
+                                    const QStringList &arguments,
+                                    std::function<void(const QString &, const QByteArray &)> completed);
     QString auditionId, auditionStatus, auditionWorker;
     VoicePlayer *auditionPlayer = nullptr;
     std::shared_ptr<QTemporaryDir> auditionDir;
@@ -285,7 +308,8 @@ class Studio : public QObject {
     void saveSource(const QString &path);
     void recordMessage(const QString &scope, QJsonObject message);
     void setMessageStatus(const QString &scope, const QString &id, const QString &status);
-    void say(const QString &scope, const QString &text);
+    void say(const QString &scope, const QString &text, const QJsonObject &job = {});
+    QJsonObject assistantExecution(const QJsonObject &job) const;
     void guardManual() const;
     bool isLocked(const QString &projectId) const;
     bool edit(const QString &id, const QString &type, QJsonObject args, const QString &actor = "用户",

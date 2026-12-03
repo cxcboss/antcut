@@ -1,5 +1,6 @@
 #include "mediaengine.h"
 #include "audioeffects.h"
+#include "stickers.h"
 
 #include <QAudioOutput>
 #include <QCoreApplication>
@@ -324,6 +325,9 @@ QImage compose(QImage frame, const Timeline &timeline, QSize size, qint64 positi
         painter.drawImage(QPointF(-fit.width() / 2., -fit.height() / 2.), frame);
         painter.restore();
     }
+    for (const auto &sticker : timeline.clips)
+        if (sticker["track"] == "sticker" && active(sticker, position))
+            Sticker::paint(painter, sticker, size, position);
     drawCaptions(painter, timeline.captionsAt(position), size, timeline.size);
     return canvas;
 }
@@ -411,7 +415,56 @@ struct ExportInputs {
         args << "-f" << "concat" << "-safe" << "0" << "-i" << path;
         return count++;
     }
+    int stickerFrames(QString pattern, int fps, bool repeat) {
+        if (repeat) args << "-stream_loop" << "-1";
+        args << "-f" << "image2" << "-framerate" << QString::number(fps) << "-start_number" << "0"
+             << "-i" << pattern;
+        return count++;
+    }
 };
+
+// Image2 loops a single animation cycle from disk instead of keeping an RGBA frame
+// for each project frame in memory. The crop stays fixed so the overlaid position
+// is identical across the cycle, including when a rotated sticker touches an edge.
+bool addSticker(QStringList &graph, QString &picture, ExportInputs &inputs, const QTemporaryDir &work,
+                const Timeline &timeline, const QJsonObject &clip,
+                const std::shared_ptr<std::atomic_bool> &cancel) {
+    QRect crop = Sticker::bounds(clip, timeline.size);
+    if (crop.isEmpty()) return true;
+    // The overlay filter positions in luma pixels but rounds 4:2:0 chroma origins.
+    crop.setLeft(crop.x() & ~1);
+    crop.setTop(crop.y() & ~1);
+    const int fps = timeline.fps;
+    const qint64 firstFrame = (startOf(clip) * fps + 999) / 1000;
+    const qint64 endFrame = (endOf(clip) * fps + 999) / 1000;
+    if (firstFrame >= endFrame) return true;
+    const int period = Sticker::periodMs(clip);
+    const int cycleFrames = qMax(1, period * fps / 1000);
+    const int count = int(qMin<qint64>(endFrame - firstFrame, cycleFrames));
+    const auto prefix = "sticker-" + QString::number(inputs.count) + "-";
+    QImage frame(crop.size(), QImage::Format_ARGB32_Premultiplied);
+    if (frame.isNull()) throw std::runtime_error("无法分配贴纸缓存");
+    for (int index = 0; index < count; ++index) {
+        if (cancel->load()) return false;
+        frame.fill(Qt::transparent);
+        QPainter painter(&frame);
+        painter.translate(-crop.topLeft());
+        Sticker::paint(painter, clip, timeline.size, (firstFrame + index) * 1000 / fps);
+        painter.end();
+        if (!frame.save(work.filePath(prefix + QString::number(index) + ".png"), "PNG"))
+            throw std::runtime_error("无法保存贴纸缓存");
+    }
+    const auto pattern = work.filePath(prefix).replace('%', "%%") + "%d.png";
+    const int input = inputs.stickerFrames(pattern, fps, period > 0 && endFrame - firstFrame > count);
+    const auto overlay = "sticker" + QString::number(input);
+    graph << QString("[%1:v:0]trim=end_frame=%2,settb=expr=1/%3,setpts=N+%4[%5]")
+                 .arg(input).arg(endFrame - firstFrame).arg(fps).arg(firstFrame).arg(overlay);
+    const auto next = "picture" + QString::number(graph.size());
+    graph << QString("[%1][%2]overlay=x=%3:y=%4:enable='gte(n,%5)*lt(n,%6)'[%7]")
+                 .arg(picture, overlay).arg(crop.x()).arg(crop.y()).arg(firstFrame).arg(endFrame).arg(next);
+    picture = next;
+    return true;
+}
 
 QString buildCaptionSequence(const Timeline &timeline, const QTemporaryDir &work) {
     QList<qint64> boundaries{0, timeline.duration};
@@ -538,6 +591,11 @@ QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &
             if (!audioStreams.contains(path)) audioStreams.insert(path, MediaEngine::probe(path)["hasAudio"].toBool());
             if (audioStreams.value(path)) audio << addAudio(graph, clip, input);
         }
+    }
+    for (const auto &clip : timeline.clips) {
+        if (clip["track"] == "sticker" && startOf(clip) < last && endOf(clip) > first &&
+            !addSticker(graph, picture, inputs, work, timeline, clip, cancel))
+            return QStringLiteral("导出已取消");
     }
     const auto manifest = buildCaptionSequence(timeline, work);
     if (!manifest.isEmpty()) {
@@ -1095,6 +1153,7 @@ private:
 };
 
 void registerMediaTypes() {
+    Sticker::registerTypes();
     qmlRegisterAnonymousType<MediaEngine>("Ant.Media", 1);
     qmlRegisterType<PortablePreviewSurface>("Ant.Media", 1, 0, "PreviewSurface");
 }

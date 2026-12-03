@@ -9,10 +9,30 @@ Panel {
     property bool projectChat: host.editing
     property var pausedJob: studio.jobs.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
     property string scopeKey: studio.project.id || "home"
+    property var expandedMessages: new Set()
+    readonly property var liveMessages: studio.activeAssistantMessages || []
+    property var liveMessageIds: []
+    onLiveMessagesChanged: {
+        const ids = liveMessages.map(message => message.id)
+        if (ids.join(",") === liveMessageIds.join(","))
+            return
+        liveMessageIds = ids
+        if (ids.length)
+            Qt.callLater(conversation.positionViewAtEnd)
+    }
     onScopeKeyChanged: Qt.callLater(function () {
+        expandedMessages = new Set()
         if (draft)
             draft.text = studio.draft()
     })
+    function setExpanded(id, expanded) {
+        const next = new Set(expandedMessages)
+        if (expanded)
+            next.add(id)
+        else
+            next.delete(id)
+        expandedMessages = next
+    }
     function focusDraft() { draft.forceActiveFocus() }
     function sendDraft() {
         if (!draft.text.trim())
@@ -32,6 +52,159 @@ Panel {
             return
         drop.acceptProposedAction()
     }
+    component MessageBubble: Column {
+        id: row
+        required property var message
+        readonly property bool fromUser: message.role === "user"
+        readonly property var execution: message.execution || ({})
+        readonly property bool hasExecution: !fromUser && (execution.steps || []).length > 0
+        readonly property bool expanded: root.expandedMessages.has(message.id)
+        readonly property bool live: message.progress !== undefined
+        readonly property string statusText: ({
+            "queued": "等待中", "pending": "待处理", "steering": "正在引导",
+            "received": "已接收", "running": "处理中", "error": "执行失败", "stopped": "已停止"
+        })[message.status] || ""
+        spacing: 4
+
+        Rectangle {
+            id: bubble
+            objectName: "chatBubble-" + row.message.id
+            anchors.left: row.fromUser ? undefined : parent.left
+            anchors.right: row.fromUser ? parent.right : undefined
+            width: Math.min(row.width * (row.fromUser ? .84 : .94),
+                Math.max(row.hasExecution ? 248 : 56, measure.implicitWidth + 24))
+            height: contents.implicitHeight + 18
+            radius: 10
+            color: row.fromUser ? Theme.selected : Theme.inset
+
+            Text {
+                id: measure
+                visible: false
+                text: body.text
+                textFormat: Text.PlainText
+                font: body.font
+            }
+            Column {
+                id: contents
+                x: 12
+                y: 9
+                width: parent.width - 24
+                spacing: 6
+                TextEdit {
+                    id: body
+                    width: parent.width
+                    readOnly: true
+                    selectByMouse: true
+                    text: row.message.text || ""
+                    wrapMode: TextEdit.Wrap
+                    font.pixelSize: 13
+                    color: Theme.text
+                    textFormat: TextEdit.PlainText
+                }
+                AntProgressBar {
+                    visible: row.live
+                    width: parent.width
+                    value: row.live ? row.message.progress : 0
+                    implicitHeight: 4
+                }
+                ActionButton {
+                    id: disclosure
+                    objectName: "chatDetails-" + row.message.id
+                    visible: row.hasExecution
+                    width: Math.min(parent.width, implicitWidth)
+                    implicitWidth: 108
+                    implicitHeight: 26
+                    plain: true
+                    checkable: true
+                    checked: row.expanded
+                    text: "思路与操作"
+                    Accessible.description: checked ? "已展开" : "已折叠"
+                    onToggled: root.setExpanded(row.message.id, checked)
+                    contentItem: Item {
+                        Row {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 5
+                            ThemedIcon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                source: "icons/homeRight.svg"
+                                width: 10
+                                height: 10
+                                rotation: disclosure.checked ? 90 : 0
+                                Behavior on rotation {
+                                    enabled: !Theme.reduceMotion
+                                    NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                }
+                            }
+                            LabelText { text: disclosure.text; color: Theme.secondary; font.pixelSize: 11 }
+                        }
+                    }
+                }
+                Loader {
+                    width: parent.width
+                    active: row.hasExecution && row.expanded
+                    visible: active
+                    sourceComponent: Column {
+                        objectName: "chatExecution-" + row.message.id
+                        spacing: 6
+                        Rectangle { width: parent.width; height: 1; color: Theme.line }
+                        LabelText {
+                            width: parent.width
+                            visible: !!text
+                            text: row.execution.plan || ""
+                            color: Theme.secondary
+                            wrapMode: Text.Wrap
+                            font.pixelSize: 11
+                        }
+                        Repeater {
+                            model: row.execution.steps || []
+                            RowLayout {
+                                required property var modelData
+                                width: parent.width
+                                spacing: 8
+                                LabelText {
+                                    Layout.fillWidth: true
+                                    text: modelData.label + (modelData.count > 1 ? " × " + modelData.count : "")
+                                    wrapMode: Text.Wrap
+                                    font.pixelSize: 11
+                                }
+                                LabelText {
+                                    text: ({
+                                        "pending": "待执行", "running": "进行中", "completed": "已处理",
+                                        "failed": "未完成", "paused": "已暂停", "cancelled": "已停止",
+                                        "queued": "等待中"
+                                    })[modelData.status] || ""
+                                    color: modelData.status === "failed" ? Theme.danger
+                                        : modelData.status === "running" ? Theme.accent : Theme.secondary
+                                    font.pixelSize: 10
+                                }
+                            }
+                        }
+                        LabelText {
+                            visible: row.execution.omitted > 0
+                            text: visible ? "另有 " + row.execution.omitted + " 项操作" : ""
+                            color: Theme.muted
+                            font.pixelSize: 10
+                        }
+                    }
+                }
+            }
+        }
+        Row {
+            anchors.right: row.fromUser ? parent.right : undefined
+            anchors.left: row.fromUser ? undefined : parent.left
+            spacing: 5
+            visible: row.statusText.length > 0
+            LabelText { text: row.statusText; color: Theme.secondary; font.pixelSize: 11 }
+            ActionButton {
+                visible: row.message.status === "queued"
+                text: "立即引导"
+                onClicked: studio.steer(row.message.id)
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 10
@@ -64,86 +237,32 @@ Panel {
                 onClicked: root.host.showManager("编辑历史")
             }
         }
-        ColumnLayout {
-            visible: studio.busy
-            Layout.fillWidth: true
-            spacing: 3
-            Repeater {
-                model: studio.jobs.filter(j => j.status === "running" && (root.projectChat ? j.projectId === studio.project.id : j.scope === "home"))
-                ColumnLayout {
-                    required property var modelData
-                    Layout.fillWidth: true
-                    spacing: 2
-                    LabelText {
-                        text: modelData.phase || "处理中"
-                        Layout.fillWidth: true
-                        color: Theme.secondary
-                        font.pixelSize: 11
-                    }
-                    AntProgressBar {
-                        Layout.fillWidth: true
-                        value: modelData.progress || 0
-                        implicitHeight: 5
-                    }
-                }
-            }
-        }
         ListView {
             id: conversation
             objectName: "assistantConversation"
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
-            spacing: 9
+            spacing: 16
             model: studio.messages
             onCountChanged: Qt.callLater(positionViewAtEnd)
             ScrollBar.vertical: ScrollBar {}
-            delegate: Column {
+            delegate: MessageBubble {
                 required property var modelData
+                message: modelData
                 width: ListView.view.width - 8
-                spacing: 4
-                LabelText {
-                    text: modelData.role === "user" ? "你" : "剪辑助手"
-                    color: Theme.secondary
-                    font.pixelSize: 11
-                }
-                Rectangle {
-                    width: parent.width
-                    height: bubble.implicitHeight + 16
-                    radius: 7
-                    color: modelData.role === "user" ? Theme.inset : Theme.surface
-                    TextEdit {
-                        id: bubble
-                        x: 8
-                        y: 8
-                        width: parent.width - 16
-                        readOnly: true
-                        selectByMouse: true
-                        text: modelData.text || ""
-                        wrapMode: TextEdit.Wrap
-                        font.pixelSize: 13
-                        color: Theme.text
-                        textFormat: TextEdit.PlainText
-                    }
-                }
-                Row {
-                    spacing: 5
-                    LabelText {
-                        text: ({
-                                "queued": "等待中",
-                                "pending": "待处理",
-                                "steering": "正在引导",
-                                "received": "已接收",
-                                "running": "处理中",
-                                "error": "执行失败",
-                                "stopped": "已停止"
-                            })[modelData.status] || ""
-                        font.pixelSize: 11
-                    }
-                    ActionButton {
-                        visible: modelData.status === "queued"
-                        text: "立即引导"
-                        onClicked: studio.steer(modelData.id)
+            }
+            footer: Column {
+                width: conversation.width - 8
+                topPadding: runningRows.count > 0 && conversation.count > 0 ? conversation.spacing : 0
+                spacing: conversation.spacing
+                Repeater {
+                    id: runningRows
+                    model: root.liveMessageIds
+                    delegate: MessageBubble {
+                        required property string modelData
+                        message: root.liveMessages.find(entry => entry.id === modelData) || ({})
+                        width: conversation.width - 8
                     }
                 }
             }
@@ -209,6 +328,7 @@ Panel {
                 spacing: 2
                 AntTextArea {
                     id: draft
+                    objectName: "assistantDraft"
                     Component.onCompleted: text = studio.draft()
                     onTextChanged: studio.setDraft(text)
                     Layout.fillWidth: true
@@ -318,6 +438,7 @@ Panel {
                         onClicked: studio.resumeQueue()
                     }
                     ActionButton {
+                        objectName: "assistantSend"
                         glyph: root.projectChat && !studio.busy ? "editSend" : ""
                         hint: "发送消息"
                         text: studio.busy ? "排队" : root.projectChat ? "" : "发送"

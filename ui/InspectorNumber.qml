@@ -12,7 +12,8 @@ SpinBox {
     required property string label
     signal edited(real number)
     readonly property int precision: Math.pow(10, decimals)
-    implicitWidth: 66
+    readonly property real arrowWidth: Math.max(22, height)
+    implicitWidth: 105
     implicitHeight: 26
     editable: true
     hoverEnabled: true
@@ -22,8 +23,8 @@ SpinBox {
     to: Math.max(from, Math.round(maximum * precision))
     stepSize: Math.max(1, Math.round(increment * precision))
     value: Math.round(amount * precision)
-    leftPadding: 3
-    rightPadding: 15
+    leftPadding: 5
+    rightPadding: arrowWidth * 2 + 4
     validator: DoubleValidator {
         bottom: field.minimum
         top: field.maximum
@@ -63,25 +64,31 @@ SpinBox {
     }
     component Arrow: Item {
         required property bool upward
-        implicitWidth: 14
-        implicitHeight: 12
-        width: 14
-        height: field.height / 2
-        x: field.width - width
-        y: upward ? 0 : height
+        width: field.arrowWidth
+        height: field.height
+        x: field.width - width * (upward ? 1 : 2)
+        y: 0
+        Rectangle {
+            height: parent.height - 4
+            width: 1
+            anchors.verticalCenter: parent.verticalCenter
+            color: Theme.line
+        }
         Rectangle {
             anchors.fill: parent
+            anchors.margins: 1
             radius: 3
             color: (parent.upward ? field.up.pressed : field.down.pressed) ? Theme.pressed
                    : (parent.upward ? field.up.hovered : field.down.hovered) ? Theme.hover : "transparent"
         }
         ThemedIcon {
             color: Theme.secondary
+            opacity: (parent.upward ? field.value < field.to : field.value > field.from) ? 1 : .42
             anchors.centerIn: parent
-            width: 11
-            height: 11
+            width: 15
+            height: 15
             source: "icons/homeRight.svg"
-            rotation: parent.upward ? -90 : 90
+            rotation: parent.upward ? 0 : 180
         }
     }
     up.indicator: Arrow { upward: true }

@@ -229,5 +229,48 @@ int main() {
     auto right = speedDoc["clips"].toArray().at(1).toObject();
     CHECK(right["inMs"].toInteger() == 200 &&
           right["sourceDurationMs"].toInteger() == one["durationMs"].toInteger() - 200);
+    auto stickerDoc = fresh;
+    Edit::apply(stickerDoc, "addSticker", {{"stickerId", "tag-note"}, {"startMs", 300}, {"durationMs", 1500}});
+    const auto sticker = stickerDoc["clips"].toArray().first().toObject();
+    CHECK(sticker["track"] == "sticker" && sticker["assetId"].toString().isEmpty());
+    CHECK(sticker["startMs"] == 300 && sticker["durationMs"] == 1500);
+    auto stickerBefore = stickerDoc;
+    Edit::apply(stickerDoc, "setSticker", {{"clipId", sticker["id"]}, {"stickerX", .2}, {"stickerY", .8},
+                 {"stickerScale", 1.6}, {"stickerRotation", -25}, {"stickerColor", "#228866"},
+                 {"stickerText", "可编辑"}, {"durationMs", 2100}});
+    const auto styledSticker = stickerDoc["clips"].toArray().first().toObject();
+    CHECK(styledSticker["stickerText"] == "可编辑" && styledSticker["stickerColor"] == "#228866" &&
+          styledSticker["stickerScale"] == 1.6 && styledSticker["stickerRotation"] == -25);
+    auto stickerPatch = Edit::diff(stickerBefore, stickerDoc);
+    CHECK(Edit::replay(stickerDoc, stickerPatch, true) == 0 && stickerDoc == stickerBefore);
+    CHECK(Edit::replay(stickerDoc, stickerPatch, false) == 0 &&
+          stickerDoc["clips"].toArray().first().toObject() == styledSticker);
+    Edit::apply(stickerDoc, "split", {{"clipId", sticker["id"]}, {"atMs", 800}});
+    CHECK(stickerDoc["clips"].toArray().last().toObject()["inMs"] == 500);
+    Edit::apply(stickerDoc, "trim", {{"clipId", sticker["id"]}, {"durationMs", 700}});
+    CHECK(stickerDoc["clips"].toArray().first().toObject()["durationMs"] == 700);
+    try {
+        Edit::apply(stickerDoc, "addSticker", {{"stickerId", "missing-template"}});
+        return 6;
+    } catch (const std::runtime_error &) {
+    }
+    auto linkedDoc = all;
+    const auto soundId = linkedDoc["clips"].toArray().at(2).toObject()["id"].toString();
+    Edit::apply(linkedDoc, "subtitle", {{"text", "识别结果"}, {"startMs", 200}, {"durationMs", 350}});
+    Edit::apply(linkedDoc, "subtitle", {{"text", "手动字幕"}, {"startMs", 100}, {"durationMs", 300}});
+    auto linkedClips = linkedDoc["clips"].toArray();
+    auto linkedCaption = linkedClips.at(3).toObject();
+    linkedCaption["transcribedFrom"] = soundId;
+    auto snapshot = linkedCaption;
+    snapshot.remove("id");
+    linkedCaption["transcriptionOriginal"] = snapshot;
+    linkedCaption["text"] = "修正识别文字";
+    linkedClips[3] = linkedCaption;
+    linkedDoc["clips"] = linkedClips;
+    Edit::apply(linkedDoc, "move", {{"clipId", soundId}, {"startMs", 600}});
+    linkedClips = linkedDoc["clips"].toArray();
+    CHECK(linkedClips.at(3).toObject()["startMs"] == 800 &&
+          linkedClips.at(3).toObject()["transcriptionOriginal"].toObject()["startMs"] == 800 &&
+          linkedClips.at(3).toObject()["text"] == "修正识别文字" && linkedClips.at(4).toObject()["startMs"] == 100);
     qInfo() << "编辑：去重、纵向尺寸、重排、分割、撤销与重复、字段冲突、素材引用和手动名称保护均通过";
 }

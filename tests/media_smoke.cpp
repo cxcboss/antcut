@@ -1,5 +1,6 @@
 #include "mediaengine.h"
 #include "edits.h"
+#include "sticker_media_fixture.h"
 #include <QElapsedTimer>
 #include <QUrl>
 #include <QDir>
@@ -27,8 +28,10 @@ void check(bool ok, const QString &message) {
 QByteArray run(const QString &name, const QStringList &args) {
     QProcess process;
     process.start(name, args);
-    check(process.waitForStarted() && process.waitForFinished(45000) && process.exitCode() == 0,
-          QStringLiteral("%1 failed: %2").arg(name, QString::fromUtf8(process.readAllStandardError())));
+    const bool finished = process.waitForStarted() && process.waitForFinished(45000);
+    check(finished && process.exitCode() == 0,
+          QStringLiteral("%1 %2 failed: %3 %4")
+              .arg(name, args.join(' '), process.errorString(), QString::fromUtf8(process.readAllStandardError())));
     return process.readAllStandardOutput();
 }
 QByteArray ff(QStringList args) {
@@ -100,6 +103,9 @@ int main(int argc, char **argv) {
     try {
         QTemporaryDir dir;
         check(dir.isValid(), "temporary directory unavailable");
+        verifyStickerFrames(dir.filePath("stickers.mp4"), check,
+                            [](const auto &ready) { waitFor(ready); },
+                            [](const auto &path, double position) { return frameAt(path, position); });
         QString original = dir.filePath("original.mp4"), rotated = dir.filePath("rotated.mp4");
         QString landscape = dir.filePath("landscape.mp4"), audio = dir.filePath("music.wav"),
                 output = dir.filePath("export.mp4");

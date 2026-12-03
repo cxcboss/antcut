@@ -1,6 +1,7 @@
 #include "edits.h"
 #include "store.h"
 #include "media/audioeffects.h"
+#include "media/stickers.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -431,6 +432,37 @@ void moveVideo(QJsonArray &clips, const QJsonObject &c, const QJsonObject &args)
         cursor = end(item) + (i < gaps.size() ? gaps[i] : 0);
     }
 }
+void moveSourceCaptions(const QJsonArray &before, QJsonArray &after) {
+    QHash<QString, qint64> starts;
+    for (const auto &value : before) {
+        const auto clip = value.toObject();
+        if (clip["track"] != "subtitle") starts.insert(clip["id"].toString(), start(clip));
+    }
+    QHash<QString, qint64> shifts;
+    for (const auto &value : after) {
+        const auto clip = value.toObject();
+        const auto id = clip["id"].toString();
+        const auto delta = start(clip) - starts.value(id, start(clip));
+        if (delta) shifts.insert(id, delta);
+    }
+    if (shifts.isEmpty()) return;
+    for (qsizetype index = 0; index < after.size(); ++index) {
+        auto caption = after.at(index).toObject();
+        const auto delta = shifts.value(caption["transcribedFrom"].toString());
+        auto original = caption["transcriptionOriginal"].toObject();
+        // Text and style corrections remain attached. Manually retimed captions
+        // keep their chosen positions independently of the audio source.
+        if (!delta || original.isEmpty() || original["startMs"] != caption["startMs"] ||
+            original["durationMs"] != caption["durationMs"] || original["inMs"] != caption["inMs"])
+            continue;
+        const auto at = qMax<qint64>(0, start(caption) + delta);
+        caption["startMs"] = at;
+        original["startMs"] = at;
+        caption["transcriptionOriginal"] = original;
+        after[index] = caption;
+    }
+}
+
 QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
     if (type == "rename") {
         bool manual = args["manual"].toBool(true);
@@ -708,6 +740,43 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         upsertVoice(clips, doc["assets"].toArray(), a, args);
         label =
             args["committingCaption"].toBool() ? QStringLiteral("添加同步字幕") : QStringLiteral("添加配音");
+    } else if (type == "addSticker" || type == "setSticker") {
+        const bool adding = type == "addSticker";
+        auto sticker = adding ? clip({}, "sticker", 2200)
+                              : entity(clips, requiredText(args, "clipId"));
+        if (sticker["track"] != "sticker")
+            fail(QStringLiteral("请先选择贴纸片段"));
+        if (adding)
+            sticker["stickerId"] = requiredText(args, "stickerId");
+        const auto artwork = Sticker::find(sticker["stickerId"].toString());
+        if (!artwork)
+            fail(QStringLiteral("找不到贴纸模板"));
+        if (args.contains("stickerText")) {
+            const auto value = args["stickerText"].toString();
+            if (!artwork->text || !args["stickerText"].isString() || value.toUcs4().size() > 16 ||
+                value.contains('\n') || value.contains('\r'))
+                fail(QStringLiteral("请输入一行、最多 16 个字的贴纸文字"));
+            sticker["stickerText"] = value.trimmed();
+        }
+        if (args.contains("stickerColor")) {
+            static const QRegularExpression pattern(QStringLiteral("^#[0-9a-fA-F]{6}$"));
+            const auto color = args["stickerColor"].toString();
+            if (!pattern.match(color).hasMatch())
+                fail(QStringLiteral("贴纸颜色需要六位十六进制颜色"));
+            sticker["stickerColor"] = color.toLower();
+        }
+        for (const auto field : {"stickerX", "stickerY"})
+            if (args.contains(field))
+                sticker[field] = bounded(args, field, 0, 1);
+        if (args.contains("stickerScale"))
+            sticker["stickerScale"] = bounded(args, "stickerScale", .1, 4);
+        if (args.contains("stickerRotation"))
+            sticker["stickerRotation"] = bounded(args, "stickerRotation", -180, 180);
+        sticker["durationMs"] = number(args, "durationMs", sticker["durationMs"].toInteger());
+        if (sticker["durationMs"].toInteger() <= 0)
+            fail(QStringLiteral("贴纸时长必须大于零"));
+        place(clips, sticker, number(args, "startMs", start(sticker)));
+        label = adding ? QStringLiteral("添加贴纸") : QStringLiteral("调整贴纸");
     } else if (type == "subtitle") {
         QString id = args["clipId"].toString();
         QJsonObject c;
@@ -955,7 +1024,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             qint64 length = number(args, "durationMs", c["durationMs"].toInteger());
             if (length <= 0)
                 fail(QStringLiteral("片段时长必须大于零"));
-            if (c["track"] != "subtitle") {
+            if (c["track"] != "subtitle" && c["track"] != "sticker") {
                 auto a = entity(doc["assets"].toArray(), c["assetId"].toString());
                 qint64 span = length == c["durationMs"].toInteger()
                                   ? sourceSpan(c)
@@ -979,6 +1048,8 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
                 moveVideo(clips, c, args);
             else
                 place(clips, c, number(args, "startMs"));
+            if (c["track"] == "video" || c["track"] == "audio" || c["track"] == "voice")
+                moveSourceCaptions(doc["clips"].toArray(), clips);
             label = QStringLiteral("移动片段");
         } else
             fail(QStringLiteral("未知编辑操作：%1").arg(type));

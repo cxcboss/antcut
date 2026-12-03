@@ -1,0 +1,362 @@
+#include "stickers.h"
+
+#include <QColor>
+#include <QFontMetricsF>
+#include <QPainter>
+#include <QPainterPath>
+#include <QQmlEngine>
+#include <QQuickPaintedItem>
+#include <QTransform>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <numbers>
+
+namespace {
+using T = Sticker::Template;
+constexpr T templates[] = {
+    {"star", "星星", "装饰", "收藏 奖励 star", "#ffc83c", nullptr, T::Star},
+    {"sparkles", "闪光", "装饰", "亮点 闪亮 sparkle", "#f8ad36", nullptr, T::Spark},
+    {"sun", "太阳", "装饰", "天气 晴天 sun", "#f69f31", nullptr, T::Sun},
+    {"cloud", "云朵", "装饰", "天气 白云 cloud", "#8ec8ee", nullptr, T::Cloud},
+    {"flower", "小花", "装饰", "春天 玫瑰 flower", "#f588aa", nullptr, T::Flower},
+    {"confetti", "彩纸", "装饰", "庆祝 生日 礼花 confetti", "#ff9c63", nullptr, T::Confetti},
+    {"check", "完成", "标注", "对勾 正确 通过 check", "#36bd86", nullptr, T::Check},
+    {"arrow", "右箭头", "标注", "方向 指向 arrow", "#488af0", nullptr, T::Arrow},
+    {"circle", "重点圈", "标注", "圈选 高亮 circle", "#f15e68", nullptr, T::Ring},
+    {"pointer", "定位", "标注", "位置 地点 地图 location pin", "#7168eb", nullptr, T::Pointer},
+    {"heart", "爱心", "表情", "喜欢 点赞 heart like", "#fa667f", nullptr, T::Heart},
+    {"smile", "微笑", "表情", "开心 笑脸 smile emoji", "#ffc83c", nullptr, T::Smile},
+    {"wink", "眨眼", "表情", "俏皮 眨眼 wink emoji", "#f8b843", nullptr, T::Wink},
+    {"surprise", "惊讶", "表情", "吃惊 wow emoji", "#fed060", nullptr, T::Surprise},
+    {"tag-note", "便签", "文字", "标题 标签 备注 note label", "#ffd86f", "记一下", T::Tag},
+    {"bubble", "消息气泡", "文字", "对白 对话 说话 bubble", "#a6d6ff", "看这里", T::Bubble},
+    {"banner", "标题条", "文字", "横幅 标题 banner", "#bbafff", "今日份", T::Banner},
+    {"pop-star", "弹跳星星", "装饰", "奖励 star pop 动态", "#ffc83c", nullptr, T::Star, T::Pop},
+    {"twinkle", "闪烁星光", "装饰", "亮点 星星 sparkle 动态", "#f9b14d", nullptr, T::Spark, T::Twinkle},
+    {"spin-flower", "旋转小花", "装饰", "花朵 flower 动态", "#fc82a5", nullptr, T::Flower, T::Spin},
+    {"party", "飘落彩纸", "装饰", "庆祝 生日 confetti 动态", "#ff9964", nullptr, T::Confetti, T::Drift},
+    {"wave-cloud", "漂浮云朵", "装饰", "云 天气 cloud 动态", "#8ec8ee", nullptr, T::Cloud, T::Drift},
+    {"bounce-arrow", "跳动箭头", "标注", "强调 指向 arrow 动态", "#488af0", nullptr, T::Arrow, T::Bounce},
+    {"pulse-circle", "呼吸重点圈", "标注", "关注 高亮 circle 动态", "#f15e68", nullptr, T::Ring, T::Pulse},
+    {"bounce-pin", "跳动定位", "标注", "地点 pin 动态", "#7168eb", nullptr, T::Pointer, T::Bounce},
+    {"pulse-heart", "心跳", "表情", "爱心 点赞 heart 动态", "#fa667f", nullptr, T::Heart, T::Pulse},
+    {"pop-smile", "弹跳笑脸", "表情", "开心 emoji 动态", "#ffc83c", nullptr, T::Smile, T::Pop},
+    {"bounce-bubble", "弹出消息", "文字", "对话 标签 bubble 动态", "#a6d6ff", "有消息", T::Bubble, T::Pop},
+    {"drift-banner", "浮动标题", "文字", "横幅 标签 banner 动态", "#bbafff", "新发现", T::Banner, T::Drift}
+};
+
+QTransform placement(const QJsonObject &clip, QSize canvas) {
+    const qreal proportion = .26 * std::min(canvas.width(), canvas.height()) / 100.;
+    const qreal scale = clip["stickerScale"].toDouble(1) * proportion;
+    QTransform transform;
+    transform.translate(clip["stickerX"].toDouble(.5) * canvas.width(),
+                        clip["stickerY"].toDouble(.5) * canvas.height());
+    transform.rotate(clip["stickerRotation"].toDouble());
+    transform.scale(scale, scale);
+    return transform;
+}
+
+QPainterPath star(int points, qreal outer, qreal inner) {
+    QPainterPath path;
+    for (int i = 0; i < points * 2; ++i) {
+        const qreal angle = i * std::numbers::pi / points - std::numbers::pi / 2;
+        const qreal radius = i % 2 ? inner : outer;
+        const QPointF point(std::cos(angle) * radius, std::sin(angle) * radius);
+        if (i == 0) path.moveTo(point);
+        else path.lineTo(point);
+    }
+    path.closeSubpath();
+    return path;
+}
+
+void drawText(QPainter &painter, const QString &text, const QRectF &area) {
+    QFont font;
+    font.setWeight(QFont::Bold);
+    font.setPixelSize(21);
+    const qreal advance = QFontMetricsF(font).horizontalAdvance(text);
+    if (advance > area.width())
+        font.setPixelSize(std::max(1, qFloor(font.pixelSize() * area.width() / advance)));
+    painter.setFont(font);
+    painter.setPen(QColor("#18262d"));
+    painter.drawText(area, Qt::AlignCenter | Qt::TextSingleLine, text);
+}
+
+void drawArt(QPainter &p, const T &art, const QColor &ink, const QString &text) {
+    const QColor dark("#24313d");
+    const QColor white("#fffdf8");
+    p.setPen(Qt::NoPen);
+    p.setBrush(ink);
+    switch (art.shape) {
+    case T::Star:
+        p.setPen(QPen(ink.darker(117), 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPath(star(5, 43, 21));
+        break;
+    case T::Heart: {
+        QPainterPath path(QPointF(0, 37));
+        path.cubicTo(-12, 28, -47, 7, -43, -17);
+        path.cubicTo(-39, -42, -11, -44, 0, -23);
+        path.cubicTo(11, -44, 39, -42, 43, -17);
+        path.cubicTo(47, 7, 12, 28, 0, 37);
+        p.drawPath(path);
+        p.setPen(QPen(white, 4, Qt::SolidLine, Qt::RoundCap));
+        p.drawArc(QRectF(-34, -29, 24, 23), 48 * 16, 95 * 16);
+        break;
+    }
+    case T::Spark:
+        p.translate(-9, 4);
+        p.drawPath(star(4, 35, 9));
+        p.translate(32, -25);
+        p.setBrush(ink.lighter(130));
+        p.drawPath(star(4, 16, 5));
+        p.translate(9, 35);
+        p.setBrush(ink);
+        p.drawPath(star(4, 11, 4));
+        break;
+    case T::Sun:
+        p.setPen(QPen(ink, 5, Qt::SolidLine, Qt::RoundCap));
+        for (int i = 0; i < 12; ++i) {
+            p.drawLine(QPointF(0, -31), QPointF(0, -43));
+            p.rotate(30);
+        }
+        p.setPen(Qt::NoPen);
+        p.setBrush(ink.lighter(115));
+        p.drawEllipse(QPointF(), 25, 25);
+        break;
+    case T::Cloud:
+        p.drawRoundedRect(QRectF(-43, -11, 86, 34), 17, 17);
+        p.drawEllipse(QPointF(-18, -9), 20, 20);
+        p.setBrush(ink.lighter(120));
+        p.drawEllipse(QPointF(9, -10), 23, 23);
+        p.drawRoundedRect(QRectF(-31, -6, 64, 28), 14, 14);
+        break;
+    case T::Flower:
+        for (int i = 0; i < 6; ++i) {
+            p.drawEllipse(QPointF(0, -25), 14, 16);
+            p.rotate(60);
+        }
+        p.setBrush(QColor("#ffe286"));
+        p.drawEllipse(QPointF(), 15, 15);
+        break;
+    case T::Confetti: {
+        const std::array<QColor, 3> palette{ink, QColor("#a597fa"), QColor("#56cbb0")};
+        for (int i = 0; i < 12; ++i) {
+            p.save();
+            p.translate((i * 31 % 75) - 36, (i * 43 % 72) - 34);
+            p.rotate(i * 33);
+            p.setBrush(palette[i % palette.size()]);
+            p.drawRoundedRect(QRectF(-3, -7, 6, i % 2 ? 16 : 8), 2, 2);
+            p.restore();
+        }
+        break;
+    }
+    case T::Check: {
+        p.drawEllipse(QPointF(), 35, 35);
+        p.setPen(QPen(white, 7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        const QPointF mark[]{QPointF(-15, 1), QPointF(-4, 13), QPointF(17, -11)};
+        p.drawPolyline(mark, 3);
+        break;
+    }
+    case T::Arrow: {
+        QPainterPath path(QPointF(-40, 0));
+        path.lineTo(35, 0);
+        path.moveTo(12, -20);
+        path.lineTo(35, 0);
+        path.lineTo(12, 20);
+        p.setPen(QPen(ink, 10, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPath(path);
+        break;
+    }
+    case T::Ring:
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(ink, 5, Qt::SolidLine, Qt::RoundCap));
+        p.drawArc(QRectF(-36, -28, 72, 56), -12 * 16, 347 * 16);
+        p.setPen(QPen(ink.lighter(125), 1.5, Qt::SolidLine, Qt::RoundCap));
+        p.drawArc(QRectF(-40, -32, 80, 64), 200 * 16, 130 * 16);
+        break;
+    case T::Pointer: {
+        QPainterPath path(QPointF(0, 42));
+        path.cubicTo(-9, 30, -29, 11, -29, -8);
+        path.cubicTo(-29, -45, 29, -45, 29, -8);
+        path.cubicTo(29, 11, 9, 30, 0, 42);
+        p.drawPath(path);
+        p.setBrush(white);
+        p.drawEllipse(QPointF(0, -9), 9, 9);
+        break;
+    }
+    case T::Smile:
+    case T::Wink:
+    case T::Surprise: {
+        p.drawEllipse(QPointF(), 39, 39);
+        p.setBrush(dark);
+        p.drawEllipse(QPointF(-14, -8), 4, 6);
+        if (art.shape == T::Wink) {
+            p.setPen(QPen(dark, 3.5, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(9, -7), QPointF(19, -9));
+        } else p.drawEllipse(QPointF(14, -8), 4, 6);
+        if (art.shape == T::Surprise)
+            p.drawEllipse(QPointF(0, 13), 7, 10);
+        else {
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(dark, 4, Qt::SolidLine, Qt::RoundCap));
+            p.drawArc(QRectF(-15, -2, 30, 24), 205 * 16, 130 * 16);
+        }
+        break;
+    }
+    case T::Bubble: {
+        QPainterPath outline;
+        outline.addRoundedRect(QRectF(-46, -29, 92, 55), 18, 18);
+        QPainterPath tail(QPointF(-25, 20));
+        tail.lineTo(-25, 37);
+        tail.lineTo(-2, 20);
+        tail.closeSubpath();
+        p.drawPath(outline.united(tail));
+        drawText(p, text, QRectF(-37, -23, 74, 43));
+        break;
+    }
+    case T::Tag:
+        p.drawRoundedRect(QRectF(-45, -29, 90, 58), 12, 12);
+        p.setBrush(ink.darker(110));
+        p.drawEllipse(QPointF(0, -22), 3.7, 3.7);
+        drawText(p, text, QRectF(-37, -13, 74, 33));
+        break;
+    case T::Banner:
+        p.drawRoundedRect(QRectF(-47, -21, 94, 42), 9, 9);
+        p.setBrush(ink.darker(120));
+        p.drawRoundedRect(QRectF(-42, -12, 4, 24), 2, 2);
+        drawText(p, text, QRectF(-34, -19, 73, 38));
+        break;
+    }
+}
+
+class StickerArt : public QQuickPaintedItem {
+    Q_OBJECT
+    Q_PROPERTY(QVariantMap sticker READ sticker WRITE setSticker NOTIFY stickerChanged)
+    Q_PROPERTY(int elapsedMs READ elapsedMs WRITE setElapsedMs NOTIFY elapsedMsChanged)
+    Q_PROPERTY(bool thumbnail READ thumbnail WRITE setThumbnail NOTIFY thumbnailChanged)
+public:
+    explicit StickerArt(QQuickItem *parent = nullptr) : QQuickPaintedItem(parent) { setAntialiasing(true); }
+    QVariantMap sticker() const { return data; }
+    int elapsedMs() const { return time; }
+    bool thumbnail() const { return small; }
+    void setSticker(const QVariantMap &value) {
+        if (data == value) return;
+        data = value;
+        update();
+        emit stickerChanged();
+    }
+    void setElapsedMs(int value) {
+        if (time == value) return;
+        time = value;
+        update();
+        emit elapsedMsChanged();
+    }
+    void setThumbnail(bool value) {
+        if (small == value) return;
+        small = value;
+        update();
+        emit thumbnailChanged();
+    }
+    void paint(QPainter *painter) override {
+        auto draw = QJsonObject::fromVariantMap(data);
+        if (small) {
+            draw["stickerX"] = .5;
+            draw["stickerY"] = .5;
+            draw["stickerScale"] = 2.75;
+            draw["durationMs"] = 2000;
+        }
+        Sticker::paint(*painter, draw, QSize(qRound(width()), qRound(height())), draw["startMs"].toInteger() + time);
+    }
+signals:
+    void stickerChanged();
+    void elapsedMsChanged();
+    void thumbnailChanged();
+private:
+    QVariantMap data;
+    int time = 0;
+    bool small = true;
+};
+}
+
+const Sticker::Template *Sticker::find(const QString &id) {
+    for (const auto &art : templates)
+        if (id == QLatin1String(art.id)) return &art;
+    return nullptr;
+}
+
+QVariantList Sticker::catalog() {
+    QVariantList entries;
+    for (const auto &art : templates)
+        entries.append(QVariantMap{{"id", QString::fromLatin1(art.id)}, {"name", QString::fromUtf8(art.name)},
+                                   {"category", QString::fromUtf8(art.category)}, {"keywords", QString::fromUtf8(art.keywords)},
+                                   {"color", QString::fromLatin1(art.color)}, {"text", QString::fromUtf8(art.text)},
+                                   {"animated", art.motion != T::Still}, {"editableText", art.text != nullptr}});
+    return entries;
+}
+
+int Sticker::periodMs(const QJsonObject &clip) {
+    const auto art = find(clip["stickerId"].toString());
+    return art && art->motion != T::Still ? 1000 : 0;
+}
+
+bool Sticker::animated(const QJsonObject &clip) { return periodMs(clip) != 0; }
+
+QRect Sticker::bounds(const QJsonObject &clip, QSize canvas) {
+    if (canvas.isEmpty() || !find(clip["stickerId"].toString())) return {};
+    const qreal radius = animated(clip) ? 67 : 50;
+    return placement(clip, canvas).mapRect(QRectF(-radius, -radius, radius * 2, radius * 2))
+        .adjusted(-2, -2, 2, 2).toAlignedRect().intersected(QRect(QPoint(), canvas));
+}
+
+void Sticker::paint(QPainter &painter, const QJsonObject &clip, QSize canvas, qint64 timelineMs) {
+    const auto art = find(clip["stickerId"].toString());
+    const auto elapsed = timelineMs - clip["startMs"].toInteger();
+    if (!art || elapsed < 0 || elapsed >= clip["durationMs"].toInteger() || clip["disabled"].toBool()) return;
+    const QColor ink(clip["stickerColor"].toString(QString::fromLatin1(art->color)));
+    const auto phaseMs = (elapsed + clip["inMs"].toInteger()) % 1000;
+    const qreal phase = phaseMs * (2 * std::numbers::pi / 1000);
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setWorldTransform(placement(clip, canvas), true);
+    switch (art->motion) {
+    case T::Pop: {
+        const auto growth = 1 + .17 * std::sin(phase);
+        painter.scale(growth, growth);
+        painter.rotate(7 * std::sin(phase));
+        break;
+    }
+    case T::Pulse: {
+        const auto growth = 1 + .16 * std::sin(phase);
+        painter.scale(growth, growth);
+        break;
+    }
+    case T::Twinkle:
+        painter.setOpacity(.72 + .25 * std::sin(phase));
+        painter.rotate(14 * std::sin(phase));
+        break;
+    case T::Spin:
+        painter.rotate(phaseMs * .36);
+        break;
+    case T::Bounce:
+        painter.translate(0, -13 * std::abs(std::sin(phase / 2)));
+        break;
+    case T::Drift:
+        painter.translate(6 * std::sin(phase), 8 * std::cos(phase));
+        break;
+    case T::Still:
+        break;
+    }
+    drawArt(painter, *art, ink, clip["stickerText"].toString(QString::fromUtf8(art->text)));
+    painter.restore();
+}
+
+void Sticker::registerTypes() {
+    qmlRegisterType<StickerArt>("Ant.Media", 1, 0, "StickerArt");
+    qmlRegisterSingletonType("Ant.Media", 1, 0, "StickerCatalog", [](QQmlEngine *, QJSEngine *engine) -> QJSValue {
+        QJSValue value = engine->newObject();
+        value.setProperty("templates", engine->toScriptValue(catalog()));
+        return value;
+    });
+}
+
+#include "stickers.moc"

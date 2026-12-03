@@ -61,13 +61,51 @@ void runChild(const QStringList &args, bool crash) {
         insist(p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0,
                QString::fromUtf8(p.readAllStandardError()));
 }
+void testProjectOrdering() {
+    QTemporaryDir area;
+    insist(area.isValid(), "无法创建排序测试资料库");
+    QString a, b, c;
+    {
+        MediaEngine media;
+        Studio studio(area.path(), &media);
+        studio.newProject("A");
+        a = studio.project()["id"].toString();
+        studio.newProject("B");
+        b = studio.project()["id"].toString();
+        studio.newProject("C");
+        c = studio.project()["id"].toString();
+        studio.goHome();
+        studio.perform("setProjectSort", {{"mode", "name"}});
+        studio.perform("reorderProjects", {{"projectIds", QVariantList{c, a}}});
+        insist(studio.error().isEmpty(), studio.error());
+    }
+    {
+        MediaEngine media;
+        Studio studio(area.path(), &media);
+        const QStringList ordered{c, b, a};
+        insist(studio.projectSortMode() == "manual" && studio.manualProjectOrder() == ordered,
+               "新建 Studio 后未恢复自定义排序，或改变了筛选掉的项目位置");
+        studio.perform("reorderProjects", {{"projectIds", QVariantList{a, a}}});
+        insist(!studio.error().isEmpty() && studio.manualProjectOrder() == ordered, "重复的项目参与了排序");
+        studio.clearError();
+        studio.perform("trashProject", {{"projectId", b}});
+        studio.perform("reorderProjects", {{"projectIds", QVariantList{a, b}}});
+        insist(!studio.error().isEmpty() && studio.manualProjectOrder() == ordered, "已删除的项目参与了排序");
+    }
+}
 } // namespace
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     try {
         const auto args = app.arguments();
+        if (args == QStringList{args.first(), "--project-order"}) {
+            testProjectOrdering();
+            qInfo("项目排序通过重新打开、筛选位置保留以及无效排序校验");
+            return 0;
+        }
         if (args.size() == 1) {
+            testProjectOrdering();
             QTemporaryDir area;
             insist(area.isValid(), "无法创建工作区");
             auto ffmpeg = QStandardPaths::findExecutable("ffmpeg");

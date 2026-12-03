@@ -4,6 +4,7 @@
 #include <QString>
 
 namespace Edit {
+QJsonObject transcriptionSource(const QJsonObject &doc, const QString &clipId);
 inline constexpr const char *captionAppearanceKeys[] = {
     "fontSize", "color", "bold", "verticalAlign", "backplate", "backplateOpacity", "backplateColor",
     "fontFamily", "italic", "underline", "letterSpacing", "lineSpacing", "horizontalAlign",

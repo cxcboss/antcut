@@ -267,13 +267,23 @@ ColumnLayout {
             }
         }
     }
-    RowLayout {
+    GridLayout {
+        id: captionPositionFields
         visible: root.precisePosition || root.layoutOpen
         Layout.fillWidth: true
-        spacing: 4
-        LabelText { text: "精确位置"; font.pixelSize: 11; Layout.fillWidth: true }
+        readonly property bool compact: width < 270
+        columns: compact ? 2 : 3
+        columnSpacing: 4
+        rowSpacing: 4
+        LabelText {
+            text: "精确位置"
+            font.pixelSize: 11
+            Layout.fillWidth: true
+            Layout.columnSpan: captionPositionFields.compact ? 2 : 1
+        }
         InspectorNumber {
             objectName: "captionPositionX"
+            Layout.fillWidth: captionPositionFields.compact
             label: "字幕横向位置"
             amount: (root.caption.captionX ?? .5) * 100
             minimum: 0; maximum: 100; decimals: 1; increment: 1; suffix: "%"
@@ -281,6 +291,7 @@ ColumnLayout {
         }
         InspectorNumber {
             objectName: "captionPositionY"
+            Layout.fillWidth: captionPositionFields.compact
             label: "字幕纵向位置"
             amount: (root.caption.captionY ?? (root.caption.verticalAlign === "top" ? .12 :
                                               root.caption.verticalAlign === "center" ? .5 : .88)) * 100
