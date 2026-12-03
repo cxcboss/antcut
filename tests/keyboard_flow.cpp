@@ -341,6 +341,10 @@ int main(int argc, char **argv) {
             QTest::qWait(30);
         check(scan->isVisible() && hoverFrames >= scanStart + 2 && !media.playing() &&
                   media.positionMs() == parkBeforeScan, "analysis shows advancing muted frames and preserves playhead");
+        if (const auto folder = qEnvironmentVariable("ANT_KEYBOARD_CAPTURE_DIR"); !folder.isEmpty()) {
+            const auto preview = win->grabWindow();
+            check(!preview.isNull() && preview.save(QDir(folder).filePath("visual-analysis.png")), "save scan appearance");
+        }
         database.erase("jobHeads", "key-test");
         studio.jobsChanged();
         QTest::qWait(280);
@@ -369,9 +373,14 @@ int main(int argc, char **argv) {
             QList<QUrl> urls;
             for (const auto &path : paths) urls.append(QUrl::fromLocalFile(path));
             mime.setUrls(urls);
-            QDragEnterEvent enter(position, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 11, 0)
+            const QPointF dragPosition(position);
+#else
+            const QPoint dragPosition(position);
+#endif
+            QDragEnterEvent enter(dragPosition, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(win, &enter);
-            QDragMoveEvent move(position, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QDragMoveEvent move(dragPosition, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(win, &move);
             QDropEvent drop(position, Qt::CopyAction, &mime, Qt::NoButton, Qt::NoModifier);
             QCoreApplication::sendEvent(win, &drop);
@@ -409,7 +418,13 @@ int main(int argc, char **argv) {
             return QString{};
         };
         const auto pictureId = findAsset("image");
-        auto *tile = win->findChild<QQuickItem *>("assetTile-" + pictureId);
+        const auto findTile = [&](auto &&self, QQuickItem *item) -> QQuickItem * {
+            if (item->objectName() == "assetTile-" + pictureId) return item;
+            for (auto *child : item->childItems())
+                if (auto *match = self(self, child)) return match;
+            return nullptr;
+        };
+        auto *tile = findTile(findTile, bin);
         check(tile && tile->isVisible(), "draggable image tile");
         const auto tilePoint = tile->mapToScene(QPointF(tile->width() / 2, 22)).toPoint();
         QTest::mousePress(win, Qt::LeftButton, Qt::NoModifier, tilePoint);
@@ -442,6 +457,25 @@ int main(int argc, char **argv) {
         }
         studio.undo();
         check(clips().size() == 3 && studio.assets().size() == 2, "one undo reverses the complete drop");
+        const auto textPath = sandbox.filePath("notes.txt");
+        QFile textFile(textPath);
+        check(textFile.open(QIODevice::WriteOnly), "open text fixture");
+        textFile.write("First paragraph.\n\nSecond paragraph.");
+        textFile.close();
+        const auto textPlacement = positionAt(3540, 33);
+        dropFiles(textPlacement.first, {textPath});
+        waitForAssets(3);
+        check(clips().size() == 5, "plain text paragraphs create subtitle cues");
+        QVariantMap firstParagraph, secondParagraph;
+        for (const auto &value : clips()) {
+            const auto placed = value.toMap();
+            if (placed["text"] == "First paragraph.") firstParagraph = placed;
+            if (placed["text"] == "Second paragraph.") secondParagraph = placed;
+        }
+        check(firstParagraph["track"] == "subtitle" && secondParagraph["track"] == "subtitle" &&
+                  firstParagraph["startMs"].toLongLong() == textPlacement.second &&
+                  secondParagraph["startMs"].toLongLong() == textPlacement.second + firstParagraph["durationMs"].toLongLong(),
+              "paragraph timings use the release position and reading duration");
         if (qEnvironmentVariableIsSet("ANT_KEYBOARD_CAPTURE_DIR")) {
             studio.goHome();
             checkTheme("light", "library");

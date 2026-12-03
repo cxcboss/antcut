@@ -11,6 +11,7 @@
 #include <QFutureWatcher>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QStringDecoder>
 #include <QTimer>
 #include <QtConcurrent>
 #include <algorithm>
@@ -24,11 +25,31 @@ QVariantList newest(QJsonArray arr, const QString &field) {
     return v;
 }
 bool timelineAssetKind(const QString &kind) {
-    return kind == "video" || kind == "image" || kind == "audio" || kind == "subtitle";
+    return kind == "video" || kind == "image" || kind == "audio" || kind == "subtitle" || kind == "text";
 }
-QJsonArray dropSubtitleCues(const QString &path) {
-    const auto cues = readSubtitles(path);
-    require(!cues.isEmpty(), "字幕文件没有可用的时间码和文字");
+QJsonArray dropSubtitleCues(const QString &path, const QString &kind) {
+    if (kind == "subtitle") {
+        const auto cues = readSubtitles(path);
+        require(!cues.isEmpty(), "字幕文件没有可用的时间码和文字");
+        return cues;
+    }
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly), "无法打开文本素材");
+    constexpr qint64 maxBytes = 64 * 1024;
+    const auto bytes = file.read(maxBytes + 1);
+    require(bytes.size() <= maxBytes, "文本素材超过 64 KB");
+    QStringDecoder utf8(QStringDecoder::Utf8);
+    auto text = QString(utf8(bytes)).trimmed().replace("\r\n", "\n").replace('\r', '\n');
+    require(!utf8.hasError() && !text.contains(QChar::Null) && !text.startsWith(QStringLiteral("{\\rtf")),
+            "请选择 UTF-8 纯文本或支持的字幕文件");
+    require(!text.isEmpty(), "文本素材为空");
+    static const QRegularExpression blankLines(QStringLiteral("\\n[ \\t]*\\n+"));
+    QJsonArray cues;
+    for (const auto &paragraph : text.split(blankLines, Qt::SkipEmptyParts)) {
+        const auto cleaned = paragraph.trimmed();
+        if (!cleaned.isEmpty()) cues.append(QJsonObject{{"text", cleaned}});
+    }
+    require(cues.size() <= 300, "文本素材段落超过 300 段");
     return cues;
 }
 } // namespace
@@ -537,10 +558,11 @@ void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination 
         });
         for (const auto &entry : probed) {
             const auto asset = entry.toObject();
-            if (destination == ImportDestination::Timeline && asset["kind"] == "subtitle") {
+            const auto kind = asset["kind"].toString();
+            if (destination == ImportDestination::Timeline && (kind == "subtitle" || kind == "text")) {
                 const auto path = asset["path"].toString();
                 try {
-                    result.subtitles[path] = dropSubtitleCues(path);
+                    result.subtitles[path] = dropSubtitleCues(path, kind);
                 } catch (const std::exception &e) {
                     result.errors << asset["name"].toString() + " " + QString::fromUtf8(e.what());
                     continue;
@@ -568,11 +590,12 @@ void Studio::dropTimelineAsset(const QString &assetId, qint64 at) {
         const int index = indexOfId(assets, assetId);
         require(index >= 0, "找不到指定素材");
         const auto asset = assets.at(index).toObject();
-        require(timelineAssetKind(asset["kind"].toString()), "该素材无法添加到时间线");
+        const auto kind = asset["kind"].toString();
+        require(timelineAssetKind(kind), "该素材无法添加到时间线");
         const auto path = asset["path"].toString();
         require(QFileInfo(path).isFile(), "原素材已移动，请重新关联后继续");
         QJsonObject subtitles;
-        if (asset["kind"] == "subtitle") subtitles[path] = dropSubtitleCues(path);
+        if (kind == "subtitle" || kind == "text") subtitles[path] = dropSubtitleCues(path, kind);
         edit(scope(), "dropAssets", {{"assets", QJsonArray{asset}}, {"subtitles", subtitles}, {"startMs", at}});
     });
 }

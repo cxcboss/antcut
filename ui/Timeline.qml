@@ -147,7 +147,7 @@ Panel {
         AntMenuItem {
             objectName: "detachAudioItem"
             text: "分离音频"
-            shortcutText: "⌘⌥S"
+            shortcutText: Qt.platform.os === "osx" ? "⌘⌥S" : "Ctrl+Alt+S"
             visible: root.canDetach
             enabled: !studio.busy
             onTriggered: studio.perform("detachAudio", {clipId: root.selection})
@@ -464,12 +464,15 @@ Panel {
                         if (!event.hasUrls && !event.source?.draggedAssetId) event.accepted = false
                     }
                     onDropped: event => {
-                        const at = root.timeAt(event.x)
-                        if (event.source?.draggedAssetId)
-                            studio.dropTimelineAsset(event.source.draggedAssetId, at)
-                        else if (event.hasUrls)
-                            studio.dropTimelineUrls(event.urls, at)
-                        else return
+                        if (event.source?.draggedAssetId) {
+                            const cursor = event.source.mapToItem(trackScroll, 0, 0)
+                            studio.dropTimelineAsset(event.source.draggedAssetId, root.timeAt(cursor.x))
+                        } else if (event.hasUrls) {
+                            // Qt rounds drop coordinates after mapping to the item's fractional origin.
+                            const scene = mapToItem(null, event.x, event.y)
+                            const cursor = trackScroll.mapFromItem(null, Math.round(scene.x), Math.round(scene.y))
+                            studio.dropTimelineUrls(event.urls, root.timeAt(cursor.x))
+                        } else return
                         event.accept(Qt.CopyAction)
                     }
                     Rectangle {

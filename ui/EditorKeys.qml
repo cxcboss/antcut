@@ -148,7 +148,6 @@ Item {
                     }
                 }
                 Item { Layout.fillWidth: true }
-                LabelText { text: "Mac · Final Cut Pro X"; font.pixelSize: 12; color: Theme.secondary }
             }
             ListView {
                 Layout.fillWidth: true
@@ -162,9 +161,14 @@ Item {
                     height: 33
                     LabelText { text: modelData[1]; Layout.fillWidth: true }
                     LabelText {
-                        text: modelData[2][0].replace("Ctrl+","⌘ ").replace("Alt+","⌥ ").replace("Shift+","⇧ ")
-                              .replace("Right","→").replace("Left","←").replace("Up","↑").replace("Down","↓")
-                              .replace("Backspace","⌫").replace("Space","空格")
+                        text: {
+                            let sequence = modelData[2][0]
+                            if (Qt.platform.os === "osx")
+                                sequence = sequence.replace("Ctrl+", "⌘ ").replace("Alt+", "⌥ ")
+                                    .replace("Shift+", "⇧ ").replace("Backspace", "⌫")
+                            return sequence.replace("Right", "→").replace("Left", "←").replace("Up", "↑")
+                                .replace("Down", "↓").replace("Space", "空格")
+                        }
                         font.weight: Font.DemiBold
                     }
                 }

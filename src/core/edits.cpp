@@ -584,22 +584,29 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             bool added = false;
             const auto asset = addAsset(doc, incoming, added);
             const auto kind = asset["kind"].toString();
-            const QString track = kind == "audio" ? "audio" : kind == "subtitle" ? "subtitle" : "video";
+            QString track = "video";
+            if (kind == "audio") track = "audio";
+            if (kind == "subtitle" || kind == "text") track = "subtitle";
             const auto at = cursors.value(track, first);
             if (track == "subtitle") {
                 const auto cues = subtitles[incoming["path"].toString()].toArray();
                 if (cues.isEmpty()) fail(QStringLiteral("字幕文件没有可用的时间码和文字"));
+                const bool timed = kind == "subtitle";
                 auto origin = std::numeric_limits<qint64>::max();
-                for (const auto &cue : cues)
-                    origin = std::min(origin, number(cue.toObject(), "startMs"));
+                if (timed)
+                    for (const auto &cue : cues)
+                        origin = std::min(origin, number(cue.toObject(), "startMs"));
                 auto next = at;
                 for (const auto &cue : cues) {
                     const auto data = cue.toObject();
-                    const auto time = number(data, "startMs") - origin + at;
-                    auto caption = clip({}, track, number(data, "durationMs"));
-                    caption["text"] = requiredText(data, "text");
+                    const auto time = timed ? number(data, "startMs") - origin + at : next;
+                    const auto text = requiredText(data, "text");
+                    const auto duration = timed ? number(data, "durationMs") : readingDuration(text);
+                    auto caption = clip({}, track, duration);
+                    caption["text"] = text;
+                    if (!timed) caption["autoReadingMs"] = duration;
                     place(clips, caption, time);
-                    next = std::max(next, time + caption["durationMs"].toInteger());
+                    next = std::max(next, time + duration);
                 }
                 cursors[track] = next;
                 continue;

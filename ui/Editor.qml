@@ -636,7 +636,7 @@ Item {
                         ToolTip.visible: containsMouse
                         acceptedButtons: Qt.LeftButton | Qt.RightButton
                         property bool playable: ["video", "audio", "image"].includes(modelData.kind)
-                        property bool placeable: playable || modelData.kind === "subtitle"
+                        property bool placeable: playable || ["subtitle", "text"].includes(modelData.kind)
                         drag.target: placeable && pressedButtons === Qt.LeftButton ? assetDrag : null
                         drag.smoothed: false
                         ToolTip.text: placeable ? "拖到时间线，右键打开素材菜单" : "双击显示文件"
@@ -704,7 +704,7 @@ Item {
                             onTriggered: root.host.relink(modelData.id)
                         }
                         AntMenuItem {
-                            text: "在 Finder 中显示"
+                            text: "显示文件位置"
                             onTriggered: studio.showFile(modelData.path)
                         }
                     }
