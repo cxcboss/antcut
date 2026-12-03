@@ -5,6 +5,11 @@
 #include <QTimer>
 
 void Studio::runLocalVision(const QString &key, const QString &action, std::function<void(QString)> done) {
+#ifdef Q_OS_WIN
+    Q_UNUSED(key)
+    Q_UNUSED(action)
+    done("Windows 版可在模型连接中使用支持图片的 API 模型");
+#else
     const QString parent = QCoreApplication::applicationDirPath();
     QString executable;
     for (const QString &candidate :
@@ -71,8 +76,12 @@ void Studio::runLocalVision(const QString &key, const QString &action, std::func
     });
     timer->start(action == "install" ? 60 * 60 * 1000 : 60 * 1000);
     proc->start();
+#endif
 }
 void Studio::installLocalVision() {
+#ifdef Q_OS_WIN
+    failure("Windows 版可在模型连接中使用支持图片的 API 模型");
+#else
     safe([&] {
         require(!workers.contains("vision/install"), "本机画面模型正在安装");
         feedback("正在准备本机画面模型，首次下载约 1.9 GB");
@@ -96,4 +105,5 @@ void Studio::installLocalVision() {
             feedback("本机画面模型已就绪");
         });
     });
+#endif
 }

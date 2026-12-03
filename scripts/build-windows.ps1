@@ -21,6 +21,48 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     }
 }
 
+function Test-Package([string]$Archive, [string]$Work) {
+    Expand-Archive -LiteralPath $Archive -DestinationPath "$Work\Unpacked"
+    $packageRoot = Join-Path $Work 'Unpacked\AntCut'
+    $fixture = Join-Path $Work '试剪 素材.mp4'
+    $library = Join-Path $Work '试剪 资料库'
+    Invoke-Checked "$packageRoot\Helpers\ffmpeg.exe" @(
+        '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=320x180:r=25:d=2',
+        '-c:v', 'libopenh264', '-pix_fmt', 'yuv420p', $fixture
+    )
+
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = "$packageRoot\AntCut.exe"
+    $start.WorkingDirectory = $packageRoot
+    foreach ($option in @('--data-dir', $library, '--open-media', $fixture)) { $start.ArgumentList.Add($option) }
+    $start.UseShellExecute = $false
+    $start.RedirectStandardError = $true
+    $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+    foreach ($key in @('QT_PLUGIN_PATH', 'QML_IMPORT_PATH', 'QML2_IMPORT_PATH', 'QT_QPA_PLATFORM')) {
+        $null = $start.Environment.Remove($key)
+    }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $until = [DateTime]::UtcNow.AddSeconds(35)
+        while ([DateTime]::UtcNow -lt $until -and !$process.HasExited) {
+            $cover = Get-ChildItem "$library\covers" -Filter '*.png' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cover -and (Test-Path "$library\library.sqlite3") -and $process.MainWindowHandle -ne 0) {
+                Write-Output 'Unpacked app opened a real Windows window and imported Unicode media.'
+                return
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($process.HasExited) { throw "Unpacked app exited: $($process.StandardError.ReadToEnd())" }
+        throw 'Unpacked app did not create a window and import the test media.'
+    } finally {
+        if (!$process.HasExited) {
+            $null = $process.CloseMainWindow()
+            if (!$process.WaitForExit(5000)) { $process.Kill($true); $process.WaitForExit() }
+        }
+        $process.Dispose()
+    }
+}
+
 if (!(Test-Path $qtDeploy)) { throw 'Set QT_ROOT_DIR to the Qt 6.9.3 MSVC 2022 x64 installation directory.' }
 if (!(Test-Path $toolchain)) { throw 'Set VCPKG_INSTALLATION_ROOT to the vcpkg installation directory.' }
 
@@ -95,12 +137,14 @@ Build scripts and pinned dependency sources: https://github.com/FFmpeg-Builds/FF
     if (!$crt) { throw 'Could not find the redistributable Visual C++ x64 CRT.' }
     Copy-Item "$($crt.FullName)\*.dll" -Destination $stage
 
-    foreach ($required in @('platforms\qwindows.dll', 'Qt6Multimedia.dll', 'Qt6Network.dll', 'Qt6Quick.dll', 'vcruntime140.dll')) {
+    foreach ($required in @('platforms\qwindows.dll', 'tls\qschannelbackend.dll', 'Qt6Multimedia.dll',
+                            'Qt6Network.dll', 'Qt6Quick.dll', 'vcruntime140.dll')) {
         if (!(Test-Path (Join-Path $stage $required))) { throw "Package is missing $required" }
     }
     Invoke-Checked "$stage\Helpers\ffmpeg.exe" @('-hide_banner', '-h', 'encoder=libopenh264')
     $archive = Join-Path $output "AntCut_${version}_Windows-x64.zip"
     Compress-Archive -Path $stage -DestinationPath $archive -Force
+    if ($Test) { Test-Package $archive $temp }
     $sha = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     "$sha  $(Split-Path -Leaf $archive)" | Set-Content "$archive.sha256" -Encoding ascii
     Write-Output $archive

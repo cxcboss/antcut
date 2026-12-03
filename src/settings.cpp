@@ -525,6 +525,10 @@ void Studio::testConnection(const QString &id) {
     });
 }
 void Studio::authorizeConnection(const QString &id) {
+#ifdef Q_OS_WIN
+    Q_UNUSED(id)
+    failure("Windows 版请在模型连接中填写服务地址和 API 密钥");
+#else
     safe([&] {
         auto c = db.get("connections", id);
         const bool codex = c["kind"] == "codex";
@@ -578,6 +582,7 @@ void Studio::authorizeConnection(const QString &id) {
             login(exe.isEmpty() ? QStandardPaths::findExecutable("agy", dirs) : exe, dirs.join(':'));
         }
     });
+#endif
 }
 void Studio::saveStyle(const QVariantMap &map) {
     safe([&] {
@@ -865,8 +870,12 @@ void Studio::logUsage(const QJsonObject &reply, const QJsonObject &job, const QS
 }
 QString Studio::helperPath() const {
     const auto bin = QCoreApplication::applicationDirPath();
-    for (const QString &path :
-         {bin + "/../Helpers/AntAssistant", bin + "/AntAssistant", qEnvironmentVariable("ANT_ASSISTANT_PATH")})
+#ifdef Q_OS_WIN
+    const auto paths = {bin + "/AntAssistant.exe", qEnvironmentVariable("ANT_ASSISTANT_PATH")};
+#else
+    const auto paths = {bin + "/../Helpers/AntAssistant", bin + "/AntAssistant", qEnvironmentVariable("ANT_ASSISTANT_PATH")};
+#endif
+    for (const QString &path : paths)
         if (!path.isEmpty() && QFileInfo(path).isExecutable())
             return QDir::cleanPath(path);
     return {};
@@ -890,9 +899,11 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
     auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
     p->setProgram(exe);
     auto env = QProcessEnvironment::systemEnvironment();
+#ifndef Q_OS_WIN
     env.insert("PATH",
                QDir::homePath() + "/.local/bin:" + QDir::homePath() +
                    "/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:" + env.value("PATH", "/usr/bin:/bin"));
+#endif
     p->setProcessEnvironment(env);
     auto delivered = std::make_shared<bool>(false);
     std::function<void()> drainStages;

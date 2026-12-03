@@ -26,12 +26,18 @@ QVariantMap Studio::voiceOption(const QString &id) const {
 
 void Studio::initializeVoices() {
     const auto bin = QCoreApplication::applicationDirPath();
+#ifdef Q_OS_WIN
+    voices.append(QVariantMap{{"id", "system"}, {"name", "Windows 系统语音"}, {"backend", "system"}});
+#endif
     for (const auto &path : {bin + "/../Resources/Voices/catalog.json", bin + "/Voices/catalog.json"}) {
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly))
             continue;
         for (const auto &item : QJsonDocument::fromJson(file.readAll()).array()) {
             auto v = item.toObject();
+#ifdef Q_OS_WIN
+            if (v["backend"] != "azure") continue;
+#endif
             if (!v["id"].toString().isEmpty() && !v["name"].toString().isEmpty())
                 voices.append(QVariantMap{{"id", v["id"].toString()}, {"name", v["name"].toString()},
                                           {"detail", v["detail"].toString()}, {"backend", v["backend"].toString()}});

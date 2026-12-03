@@ -55,10 +55,17 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     if (db.get("connections", "local").isEmpty())
         db.put("connections", "local",
                {{"id", "local"},
+#ifdef Q_OS_WIN
+                {"name", "本机剪辑与配音"},
+                {"kind", "local"},
+                {"model", "本机剪辑指令 · Windows 系统语音"},
+#else
                 {"name", "本机分析与配音"},
                 {"kind", "local"},
                 {"model", "Apple Vision · 本机配音"},
+#endif
                 {"builtIn", true}});
+#ifndef Q_OS_WIN
     else {
         auto local = db.get("connections", "local");
         if (local["model"] == "Apple Vision · 系统语音") {
@@ -69,6 +76,7 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     if (db.get("connections", "codex-official").isEmpty())
         db.put("connections", "codex-official",
                {{"id", "codex-official"}, {"name", "Codex"}, {"kind", "codex"}, {"builtIn", true}});
+#endif
     initializeVoices();
     proxyPool.setMaxThreadCount(1);
     proxyPool.setThreadPriority(QThread::LowPriority);
@@ -672,8 +680,13 @@ void Studio::showFile(const QString &p) {
     auto path = localPath(p);
     if (QFileInfo(path).isDir())
         QDesktopServices::openUrl(QUrl::fromLocalFile(path));
-    else if (QFileInfo::exists(path))
+    else if (QFileInfo::exists(path)) {
+#ifdef Q_OS_WIN
+        QProcess::startDetached("explorer.exe", {"/select,", QDir::toNativeSeparators(path)});
+#else
         QProcess::startDetached("/usr/bin/open", {"-R", path});
+#endif
+    }
 }
 void Studio::recordMessage(const QString &s, QJsonObject msg) {
     if (!msg.contains("id"))

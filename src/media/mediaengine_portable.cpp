@@ -22,18 +22,23 @@
 #include <QQuickWindow>
 #include <QSaveFile>
 #include <QSGSimpleTextureNode>
+#include <QSet>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTextLayout>
 #include <QTimer>
 #include <QUuid>
+#include <QVideoFrame>
 #include <QVideoSink>
 #include <QtConcurrent>
 #include <QtEndian>
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <map>
 #include <qqml.h>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 QString executable(const QString &name) {
@@ -397,7 +402,7 @@ struct ExportInputs {
         return count++;
     }
     int concat(const QString &path) {
-        args << "-f" << "concat" << "-safe" << "1" << "-i" << path;
+        args << "-f" << "concat" << "-safe" << "0" << "-i" << path;
         return count++;
     }
 };
@@ -690,7 +695,7 @@ QJsonObject MediaEngine::timelineArtwork(const QString &path, const QString &cac
         }
     }
     if (media["kind"] == "video") {
-        const auto count = qBound<qint64>(2, (duration + 999) / 1000, 8);
+        const auto count = std::clamp<qint64>((duration + 999) / 1000, 2, 8);
         for (int i = 0; i < count; ++i) {
             const auto image = readFrame(path, (2 * i + 1) * duration / (2 * count), 192);
             const auto file = folder.filePath(QString("frame-%1.jpg").arg(i));

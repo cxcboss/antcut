@@ -6,6 +6,7 @@
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -436,7 +437,7 @@ QJsonObject analyze(const QJsonObject &r, const QJsonObject &connection) {
             segments.append(QJsonObject{{"startMs", start}, {"endMs", end}});
             continue;
         }
-        const auto count = qBound<qint64>(1, (end - start + 3999) / 4000, 8);
+        const auto count = std::clamp<qint64>((end - start + 3999) / 4000, 1, 8);
         QList<QByteArray> images;
         QJsonArray times;
         for (int i = 0; i < count; ++i) {
