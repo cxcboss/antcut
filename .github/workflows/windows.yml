@@ -35,6 +35,7 @@ jobs:
           arch: x64
       - name: Build, test and package
         shell: pwsh
+        timeout-minutes: 18
         run: ./scripts/build-windows.ps1 -Test -Package
       - name: Upload portable ZIP
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

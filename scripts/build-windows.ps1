@@ -31,6 +31,7 @@ function Get-VerifiedDownload([string]$Url, [string]$Path, [string]$Sha256) {
     if ((Get-FileHash -LiteralPath $Path).Hash -ne $Sha256) {
         throw "SHA-256 mismatch for $Url"
     }
+    Write-Host "Verified $(Split-Path -Leaf $Path)"
 }
 
 function Add-SpeechRuntime([string]$Stage) {
@@ -73,7 +74,14 @@ function Add-SpeechRuntime([string]$Stage) {
     Get-VerifiedDownload $stemUrl $stemArchive '88adaac47d3b3fe5b341634fd17f8287340d1b99e23ba1b5a57ffc0a2a38d0bc'
     $stemRoot = Join-Path $build $stemName
     if (!(Test-Path "$stemRoot/bin/sherpa-onnx-offline-source-separation.exe")) {
-        Invoke-Checked tar.exe @('-xjf', $stemArchive, '-C', $build)
+        Write-Host 'Extracting the Sherpa speech runtime'
+        Push-Location $build
+        try {
+            # Use Windows bsdtar and a relative name so a drive letter cannot be read as a remote archive.
+            Invoke-Checked "$env:SystemRoot/System32/tar.exe" @('-xf', (Split-Path -Leaf $stemArchive))
+        } finally {
+            Pop-Location
+        }
     }
     $stemBin = (New-Item -ItemType Directory "$Stage/Helpers/StemSeparation").FullName
     Copy-Item "$stemRoot/bin/sherpa-onnx-offline-source-separation.exe" $stemBin
@@ -183,10 +191,7 @@ $ffmpegName = 'ffmpeg-n8.1.3-39-g660b5aa7db-win64-lgpl-shared-8.1'
 $ffmpegSha256 = 'fd6d485f1ed515b1ca30c99f934dbb4a9c18de2949d5f5c2a03b069a8420ce38'
 $ffmpegUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$ffmpegTag/$ffmpegName.zip"
 $ffmpegArchive = Join-Path $build "$ffmpegName.zip"
-if (!(Test-Path $ffmpegArchive) -or (Get-FileHash $ffmpegArchive).Hash -ne $ffmpegSha256) {
-    Invoke-WebRequest -Uri $ffmpegUrl -OutFile $ffmpegArchive
-}
-if ((Get-FileHash $ffmpegArchive).Hash -ne $ffmpegSha256) { throw 'FFmpeg archive SHA-256 mismatch.' }
+Get-VerifiedDownload $ffmpegUrl $ffmpegArchive $ffmpegSha256
 $ffmpeg = Join-Path $build $ffmpegName
 if (!(Test-Path "$ffmpeg\bin\ffmpeg.exe")) {
     Expand-Archive -LiteralPath $ffmpegArchive -DestinationPath $build -Force
