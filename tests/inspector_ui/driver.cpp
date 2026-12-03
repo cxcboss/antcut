@@ -130,6 +130,14 @@ class InspectorTest final : public QObject {
     }
     Q_INVOKABLE bool previewHasTopCaption() const { return yellowOnTop(media->previewFrame()); }
     Q_INVOKABLE QVariantMap learnedPreviewStats() const { return portraitCaptionStats(media->previewFrame()); }
+    Q_INVOKABLE QUrl learnedPortraitOutput() const { return QUrl::fromLocalFile(sandbox.filePath("竖屏风格验收.mp4")); }
+    Q_INVOKABLE QVariantMap learnedExportStats() const {
+        QProcess decoder;
+        decoder.start("ffmpeg", {"-v","error","-ss","0.5","-i",learnedPortraitOutput().toLocalFile(),
+                                 "-frames:v","1","-f","image2pipe","-vcodec","png","-"});
+        if (!decoder.waitForFinished(10000) || decoder.exitCode() != 0) return {};
+        return portraitCaptionStats(QImage::fromData(decoder.readAllStandardOutput(), "PNG"));
+    }
     Q_INVOKABLE QUrl outputFile() const { return QUrl::fromLocalFile(sandbox.filePath("字幕验收.mp4")); }
     Q_INVOKABLE bool exportHasTopCaption() const {
         QProcess decoder;

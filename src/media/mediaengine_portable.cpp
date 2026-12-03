@@ -42,7 +42,7 @@
 
 namespace {
 QString executable(const QString &name) {
-    const QString bin = QCoreApplication::applicationDirPath();
+    static const QString bin = QCoreApplication::applicationDirPath();
 #if defined(Q_OS_WIN)
     const QString suffix = ".exe";
 #else
@@ -112,10 +112,11 @@ QString scaledFilter(int edge) {
     return QString("scale='min(iw,%1)':'min(ih,%1)':force_original_aspect_ratio=decrease:force_divisible_by=2").arg(edge);
 }
 
-QImage readFrame(const QString &path, qint64 time, int edge) {
+QImage readFrame(const QString &path, qint64 time, int edge,
+                 const std::shared_ptr<std::atomic_bool> &cancel = {}) {
     const auto result = run("ffmpeg", {"-nostdin", "-v", "error", "-ss", seconds(time), "-i", path,
                                        "-map", "0:v:0", "-vf", scaledFilter(edge), "-frames:v", "1", "-threads", "1",
-                                       "-c:v", "png", "-f", "image2pipe", "pipe:1"}, 20000);
+                                       "-c:v", "png", "-f", "image2pipe", "pipe:1"}, 20000, cancel);
     return QImage::fromData(result.output, "PNG");
 }
 
@@ -315,8 +316,8 @@ QImage compose(QImage frame, const Timeline &timeline, QSize size, qint64 positi
         applyColor(frame, adjustment(clip));
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         painter.save();
-        painter.translate((.5 + clip["positionX"].toDouble() / 100.) * size.width(),
-                          (.5 + clip["positionY"].toDouble() / 100.) * size.height());
+        painter.translate((.5 + clip["positionX"].toDouble() / timeline.size.width()) * size.width(),
+                          (.5 + clip["positionY"].toDouble() / timeline.size.height()) * size.height());
         painter.rotate(clip["rotation"].toDouble());
         painter.scale(clip["scaleX"].toDouble(1) * (clip["flipX"].toBool() ? -1 : 1), clip["scaleY"].toDouble(1));
         painter.setOpacity(std::clamp(clip["opacity"].toDouble(1) * fadeMultiplier(clip, position, false), 0., 1.));
@@ -332,19 +333,24 @@ QString imagePath(const QJsonObject &asset, bool allowProxy) {
     if (allowProxy && QFileInfo(proxy).isFile()) return proxy;
     return asset["path"].toString();
 }
-QImage decode(const Timeline &timeline, QSize size, qint64 position) {
+QImage decode(const Timeline &timeline, QSize size, qint64 position,
+              const std::shared_ptr<std::atomic_bool> &cancel) {
     const auto clip = timeline.imageAt(position);
     const auto asset = timeline.asset(clip);
     QImage source;
-    if (asset["kind"] == "image") source = readImage(asset["path"].toString());
-    else if (!clip.isEmpty()) {
+    if (asset["kind"] == "image") {
+        const auto path = asset["path"].toString();
+        source = readImage(path);
+        if (source.isNull()) source = readFrame(path, 0, qMax(size.width(), size.height()), cancel);
+    } else if (!clip.isEmpty()) {
         const auto path = imagePath(asset, true);
         const auto time = qMin(sourceTime(clip, position), qMax<qint64>(0, asset["durationMs"].toInteger(LLONG_MAX) - 1));
-        source = readFrame(path, time, qMax(size.width(), size.height()));
+        source = readFrame(path, time, qMax(size.width(), size.height()), cancel);
         // Containers with variable frame times can end before their advertised duration.
-        if (source.isNull() && time > 0)
-            source = readFrame(path, qMax<qint64>(0, time - 100), qMax(size.width(), size.height()));
+        if (source.isNull() && time > 0 && !cancel->load())
+            source = readFrame(path, qMax<qint64>(0, time - 100), qMax(size.width(), size.height()), cancel);
     }
+    if (cancel->load()) return {};
     return compose(source, timeline, size, position);
 }
 
@@ -457,8 +463,8 @@ void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, con
                        .arg(decimal(look.saturation), decimal(look.brightness), decimal(look.contrast));
     filters << QString("scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2")
                    .arg(canvas.width()).arg(canvas.height()) << "setsar=1";
-    const double sx = std::clamp(clip["scaleX"].toDouble(1), .02, 8.);
-    const double sy = std::clamp(clip["scaleY"].toDouble(1), .02, 8.);
+    const double sx = std::clamp(clip["scaleX"].toDouble(1), .01, 10.);
+    const double sy = std::clamp(clip["scaleY"].toDouble(1), .01, 10.);
     if (sx != 1 || sy != 1) filters << QString("scale='max(2,trunc(iw*%1/2)*2)':'max(2,trunc(ih*%2/2)*2)'")
                                          .arg(decimal(sx), decimal(sy));
     if (clip["flipX"].toBool()) filters << "hflip";
@@ -475,8 +481,8 @@ void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, con
     const auto overlay = "video" + QString::number(graph.size());
     graph << QString("[%1:v:0]%2[%3]").arg(input).arg(filters.join(','), overlay);
     const auto next = "picture" + QString::number(graph.size());
-    const auto x = decimal(clip["positionX"].toDouble() / 100. * canvas.width());
-    const auto y = decimal(clip["positionY"].toDouble() / 100. * canvas.height());
+    const auto x = decimal(clip["positionX"].toDouble());
+    const auto y = decimal(clip["positionY"].toDouble());
     graph << QString("[%1][%2]overlay=x='(W-w)/2+(%3)':y='(H-h)/2+(%4)':eof_action=pass:"
                      "enable='%5'[%6]").arg(picture, overlay, x, y, rangeExpression(start, start + length), next);
     picture = next;
@@ -737,6 +743,7 @@ struct MediaEngine::Impl {
     QImage playingFrame, frame, hover;
     QFutureWatcher<QImage> decoder;
     QFutureWatcher<QString> encoder;
+    const std::shared_ptr<std::atomic_bool> stopDecode = std::make_shared<std::atomic_bool>(false);
     std::shared_ptr<std::atomic_bool> cancel;
     std::map<QString, std::unique_ptr<Audio>> audio;
     double progress = 0;
@@ -767,9 +774,11 @@ MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<
 }
 
 MediaEngine::~MediaEngine() {
+    d->stopDecode->store(true);
     if (d->cancel) d->cancel->store(true);
     // The render worker can still enqueue progress until its subprocess has stopped.
     if (d->encoder.isRunning()) d->encoder.waitForFinished();
+    if (d->decoder.isRunning()) d->decoder.waitForFinished();
 }
 
 qint64 MediaEngine::positionMs() const { return d->position; }
@@ -850,8 +859,8 @@ void MediaEngine::decodeHover() {
         }
         if (std::exchange(d->pending, false)) decodeHover();
     }, Qt::SingleShotConnection);
-    d->decoder.setFuture(QtConcurrent::run([timeline = d->timeline, size, position] {
-        return decode(timeline, size, position);
+    d->decoder.setFuture(QtConcurrent::run([timeline = d->timeline, size, position, cancel = d->stopDecode] {
+        return decode(timeline, size, position, cancel);
     }));
 }
 

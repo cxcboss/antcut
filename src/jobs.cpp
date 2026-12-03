@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <QtConcurrent>
 #include <algorithm>
+#include <optional>
 
 namespace {
 bool live(const QJsonObject &j) {
@@ -20,6 +21,24 @@ bool ended(const QJsonObject &j) {
 bool batchRequest(const QString &p) {
     return containsAny(p, {"批量", "每条", "每一条", "逐个", "逐条", "分别", "每个视频", "每一个", "所有视频",
                            "所有的视频", "全部视频", "整批", "分别剪", "各自", "batch", "each video"});
+}
+std::optional<QString> projectStyleRequest(const QString &prompt) {
+    const QString subject = QStringLiteral(
+        R"((?:这[个条部份段](?:项目|视频|时间线|成片|片子)?|当前(?:项目|时间线|成片|草稿|这[个条版])?|本项目|我这[个条]项目)(?:的)?)");
+    const QString learn = QStringLiteral(R"((?:学(?:习)?|提炼|提取|总结|保存|另存)(?:一下|下来)?)");
+    const QString suffix = QStringLiteral(
+        R"re((?:\s*[，,]?\s*(?:并|然后)?\s*(?:保存为|存为|另存为|命名为|取名为|叫作?|名称为)\s*([^。！？!]+?))?\s*[。！？!]*$)re");
+    static const QRegularExpression request(
+        QStringLiteral(R"(^(?:请帮我|请|麻烦|帮我|给我)*\s*(?:%1\s*%2\s*(?:剪辑)?风格|(?:把|将)?\s*%2\s*(?:剪辑)?风格\s*%1|(?:从|根据)\s*%2\s*%1\s*(?:这[个套])?(?:剪辑)?风格)%3)")
+            .arg(learn, subject, suffix));
+    const auto result = request.match(prompt);
+    if (!result.hasMatch())
+        return std::nullopt;
+    const auto quotes = QStringLiteral("「」『』“”《》\"'");
+    auto name = result.captured(1).trimmed();
+    if (!name.isEmpty() && quotes.contains(name.front())) name.remove(0, 1);
+    if (!name.isEmpty() && quotes.contains(name.back())) name.chop(1);
+    return name.trimmed();
 }
 bool needsVision(const QString &p) {
     return containsAny(p, {"画面", "内容", "解说", "旁白", "字幕", "朗读", "配音", "分析", "按风格", "风格",
@@ -177,13 +196,10 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
     emit jobsChanged();
     const auto p = m["text"].toString();
     auto att = m["attachments"].toArray();
-    static const QRegularExpression learnCurrent(QStringLiteral(
-        R"re(^(?:请|麻烦|帮我|给我|请帮我|把|将)*\s*(?:(?:学(?:习)?(?:一下)?|提炼|提取|总结|保存)\s*(?:一下)?\s*(?:这[个条部份段]|当前(?:项目|成片|时间线)?(?:的)?|本项目(?:的)?|这(?:个|条|部|份)视频(?:的)?|这[个条]项目(?:的)?)(?:的)?\s*(?:剪辑)?风格|(?:把|将)?\s*(?:这个|当前|本)\s*(?:项目|成片|时间线|剪辑)(?:的)?\s*(?:剪辑)?风格\s*(?:学(?:习)?(?:一下)?|提取(?:一下)?|保存(?:下来)?|存下来))(?:\s*(?:[，,]\s*)?(?:(?:并|然后)?(?:保存为|存为|另存为|命名为|取名为|叫作?|名称为)\s*([「『“"'《]?[^。！？!]+?)[」』”"'》]?|(?:保存|存下来|记录下来)))?\s*[。！？!]*$)re"));
-    const auto learning = learnCurrent.match(p);
-    if (s != "home" && att.isEmpty() && learning.hasMatch()) {
+    if (const auto learning = projectStyleRequest(p); s != "home" && att.isEmpty() && learning) {
         const auto mid = m["id"].toString();
         try {
-            const auto style = learnProjectStyle(s, learning.captured(1).trimmed());
+            const auto style = learnProjectStyle(s, *learning);
             if (scope() == s)
                 setActiveStyleId(style["id"].toString());
             setMessageStatus(s, mid, "done");

@@ -45,6 +45,7 @@ function Test-Package([string]$Archive, [string]$Work) {
     try {
         $until = [DateTime]::UtcNow.AddSeconds(35)
         while ([DateTime]::UtcNow -lt $until -and !$process.HasExited) {
+            $process.Refresh()
             $cover = Get-ChildItem "$library\covers" -Filter '*.png' -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($cover -and (Test-Path "$library\library.sqlite3") -and $process.MainWindowHandle -ne 0) {
                 Write-Output 'Unpacked app opened a real Windows window and imported Unicode media.'
@@ -112,6 +113,13 @@ $bin = Join-Path $build 'Release'
 New-Item -ItemType Directory -Path $stage, "$stage\Helpers", "$stage\ThirdParty\Qt", "$stage\ThirdParty\FFmpeg", $output -Force | Out-Null
 try {
     Copy-Item "$bin\AntCut.exe", "$bin\AntAssistant.exe" -Destination $stage
+    foreach ($exe in @('AntCut.exe', 'AntAssistant.exe')) {
+        $importLibraries = & dumpbin /nologo /dependents "$stage\$exe" | Out-String
+        if ($LASTEXITCODE -ne 0) { throw "Could not inspect $exe dependencies" }
+        if ($importLibraries -match '(?i)\b(?:msvcp[\d_]+d|vcruntime[\d_]+d|msvcrtd|ucrtbased)\.dll\b') {
+            throw "$exe depends on the Debug Microsoft C++ runtime"
+        }
+    }
     Copy-Item "$repo\mac\Voices\catalog.json" -Destination (New-Item -ItemType Directory -Path "$stage\Voices").FullName
     Copy-Item "$ffmpeg\bin\ffmpeg.exe", "$ffmpeg\bin\ffprobe.exe", "$ffmpeg\bin\*.dll" -Destination "$stage\Helpers"
     Copy-Item "$repo\mac\ThirdParty\Qt\*.txt" -Destination "$stage\ThirdParty\Qt"

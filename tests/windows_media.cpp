@@ -11,6 +11,8 @@
 #include <QJsonDocument>
 #include <QProcess>
 #include <QStandardPaths>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
 #include <cmath>
@@ -41,6 +43,100 @@ void waitFor(const QString &label, const std::function<bool()> &ready) {
     }
     check(ready(), "等待超时：" + label);
 }
+
+#ifdef Q_OS_WIN
+class SampleEndpoint {
+public:
+    QTcpServer server;
+    int requests = 0;
+    QJsonObject payload;
+
+    SampleEndpoint() {
+        check(server.listen(QHostAddress::LocalHost), server.errorString());
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [this] {
+            auto *socket = server.nextPendingConnection();
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket, bytes = QByteArray()]() mutable {
+                bytes += socket->readAll();
+                const auto end = bytes.indexOf("\r\n\r\n");
+                if (end < 0) return;
+                int length = 0;
+                for (const auto &line : bytes.left(end).split('\n'))
+                    if (line.toLower().startsWith("content-length:")) length = line.mid(15).trimmed().toInt();
+                if (bytes.size() < end + 4 + length || length <= 0) return;
+                payload = QJsonDocument::fromJson(bytes.mid(end + 4, length)).object();
+                ++requests;
+                QJsonArray captions;
+                for (int i = 0; i < 3; ++i) {
+                    captions.append(QJsonObject{
+                        {"frame", i}, {"text", QStringLiteral("小纸船出发 %1").arg(i + 1)}, {"lineCount", 1},
+                        {"box", QJsonObject{{"left", .47}, {"right", .85}, {"top", .73}, {"bottom", .81}}},
+                        {"color", "#ffe063"}, {"outlineColor", "#783566"}, {"outlineEnabled", true},
+                        {"outlineWidthRatio", .012}});
+                }
+                const auto content = QString::fromUtf8(QJsonDocument(QJsonObject{{"captions", captions}})
+                                                           .toJson(QJsonDocument::Compact));
+                const auto response = QJsonDocument(QJsonObject{
+                    {"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", content}}}}}},
+                    {"usage", QJsonObject{{"prompt_tokens", 29}, {"completion_tokens", 10}}}})
+                                          .toJson(QJsonDocument::Compact);
+                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                              QByteArray::number(response.size()) + "\r\n\r\n" + response);
+                socket->disconnectFromHost();
+            });
+        });
+    }
+};
+
+void verifyReference(Studio &studio, const QString &sample) {
+    run("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=25:d=3",
+                   "-vf", "drawbox=x=150:y=131:w=124:h=16:color=0x783566:t=fill,"
+                          "drawbox=x=155:y=134:w=114:h=10:color=0xffe063:t=fill", "-c:v", "mpeg4", sample});
+    SampleEndpoint endpoint;
+    QVariantMap config{{"id", "fixture-model"}, {"name", "本地测试服务"}, {"kind", "api"},
+                       {"model", "plan-model"}, {"visionModel", "caption-model"}, {"vision", false},
+                       {"endpoint", QString("http://127.0.0.1:%1/v1").arg(endpoint.server.serverPort())}};
+    check(studio.saveConnection(config), studio.error());
+    studio.setActiveConnectionId("fixture-model");
+    const auto url = QUrl::fromLocalFile(sample);
+    const auto status = [&studio](const auto &id) {
+        return studio.referenceTasks().value(id).toMap();
+    };
+    const auto skipped = studio.learnNewStyle("无授权", url, {"caption"});
+    check(!skipped.isEmpty(), "无法创建参考风格");
+    waitFor("未同意发送抽帧时报告限制", [&] { return status(skipped).value("status") == "failed"; });
+    check(endpoint.requests == 0, "未勾选发送抽样画面时发出了网络请求");
+    studio.clearError();
+    config["vision"] = true;
+    check(studio.saveConnection(config), studio.error());
+    const auto learned = studio.learnNewStyle("参考字幕", url, {"caption", "writing"});
+    check(!learned.isEmpty(), "无法创建参考风格");
+    waitFor("完成模型识别参考字幕", [&] {
+        const auto state = status(learned).value("status");
+        return state == "saved" || state == "failed";
+    });
+    check(status(learned).value("status") == "saved", status(learned).value("phase").toString());
+    check(endpoint.requests == 1 && endpoint.payload["model"] == "caption-model", "发送抽帧的模型路由错误");
+    const auto messages = endpoint.payload["messages"].toArray();
+    const auto parts = messages.last().toObject()["content"].toArray();
+    check(parts.size() >= 4 && parts[1].toObject()["image_url"].toObject()["url"].toString().startsWith("data:image/jpeg;"),
+          "未发送足够的参考抽帧");
+    for (const auto &entry : studio.styles()) {
+        const auto found = entry.toMap();
+        if (found.value("id") != learned) continue;
+        const auto style = found.value("captionStyle").toMap();
+        check(std::abs(style.value("captionX").toDouble() - .66) < .01 &&
+                  std::abs(style.value("captionY").toDouble() - .77) < .01 &&
+                  std::abs(style.value("fontSizeRatio").toDouble() - .096) < .01 &&
+                  std::abs(style.value("outlineWidthRatio").toDouble() - .012) < .002 &&
+                  style.value("outlineEnabled").toBool() && QColor(style.value("color").toString()).isValid() &&
+                  QColor(style.value("outlineColor").toString()).isValid() &&
+                  found.value("learnedWritingExample").toString().contains("小纸船出发"),
+              "模型返回的数据未生成可用的字幕外观和文案");
+        return;
+    }
+    check(false, "找不到保存的参考风格");
+}
+#endif
 }
 
 int main(int argc, char **argv) {
@@ -112,6 +208,9 @@ int main(int argc, char **argv) {
                     overlaid += qGray(captioned.pixel(x, y)) > 230 && qGray(original.pixel(x, y)) < 190;
             check(overlaid > 10, "成片中没有找到叠加的字幕字形");
             check(QFileInfo(fixture).isFile(), "原片被移除");
+#ifdef Q_OS_WIN
+            verifyReference(studio, directory + "/字幕参考.mp4");
+#endif
         }
         {
             MediaEngine media;

@@ -53,6 +53,50 @@ QJsonObject timelineCaptionLook(const QJsonObject &clip, int shortEdge) {
     }
     return look;
 }
+
+QString projectStyleTitle(const QJsonObject &project, const QJsonObject &document, const QVector<QJsonObject> &clips) {
+    auto title = project["name"].toString(document["name"].toString()).trimmed();
+    static const QRegularExpression generic(QStringLiteral("^(?:未命名|新建)(?:(?:项目|草稿)|(?:\\s*\\d+)?$)"));
+    static const QRegularExpression meaningful(QStringLiteral("[\\p{L}\\p{N}]"));
+    if (meaningful.match(title).hasMatch() && !generic.match(title).hasMatch())
+        return title + "风格";
+
+    QHash<QString, qint64> videoDuration;
+    for (const auto &clip : clips)
+        if (clip["track"] == "video")
+            videoDuration[clip["assetId"].toString()] += clip["durationMs"].toInteger();
+    qint64 longest = 0;
+    for (const auto &entry : document["assets"].toArray()) {
+        const auto asset = entry.toObject();
+        const auto duration = videoDuration.value(asset["id"].toString());
+        if (duration <= longest)
+            continue;
+        const QFileInfo file(asset["path"].toString());
+        auto candidate = asset["name"].toString().trimmed();
+        if (candidate == file.fileName() || candidate.isEmpty())
+            candidate = file.completeBaseName();
+        if (meaningful.match(candidate).hasMatch() && !generic.match(candidate).hasMatch()) {
+            title = candidate.left(40).trimmed();
+            longest = duration;
+        }
+    }
+    if (longest > 0)
+        return title + "风格";
+
+    static const QRegularExpression clause(QStringLiteral("^[^，。！？、,.!?\\n]{1,18}"));
+    for (const auto &clip : clips) {
+        if (clip["track"] != "subtitle")
+            continue;
+        const auto text = clip["text"].toString().trimmed();
+        const auto start = meaningful.match(text);
+        if (!start.hasMatch())
+            continue;
+        const auto excerpt = clause.match(text.mid(start.capturedStart())).captured().trimmed();
+        if (!excerpt.isEmpty())
+            return excerpt + "风格";
+    }
+    return "当前项目风格";
+}
 }
 
 QString Studio::outputDirectory() const {
@@ -114,18 +158,6 @@ QJsonObject Studio::learnProjectStyle(const QString &projectId, const QString &r
     require(!document.isEmpty(), "找不到要学习的项目");
     const auto metadata = db.get("projects", projectId);
     auto name = requestedName.trimmed();
-    if (name.startsWith(u'「') || name.startsWith(u'『') || name.startsWith(u'“') ||
-        name.startsWith(u'《') || name.startsWith(u'"') || name.startsWith(u'\''))
-        name.remove(0, 1);
-    if (name.isEmpty())
-        name = metadata["name"].toString(document["name"].toString("当前项目")) + "风格";
-    const QString baseName = name;
-    QSet<QString> usedNames;
-    for (const auto &entry : db.list("styles"))
-        usedNames.insert(entry.toObject()["name"].toString());
-    for (int suffix = 2; usedNames.contains(name); ++suffix)
-        name = QStringLiteral("%1 %2").arg(baseName).arg(suffix);
-
     QVector<QJsonObject> clips;
     for (const auto &entry : document["clips"].toArray()) {
         const auto clip = entry.toObject();
@@ -137,6 +169,15 @@ QJsonObject Studio::learnProjectStyle(const QString &projectId, const QString &r
     std::stable_sort(clips.begin(), clips.end(), [](const QJsonObject &a, const QJsonObject &b) {
         return a["startMs"].toInteger() < b["startMs"].toInteger();
     });
+    if (name.isEmpty())
+        name = projectStyleTitle(metadata, document, clips);
+    const QString baseName = name;
+    QSet<QString> usedNames;
+    for (const auto &entry : db.list("styles"))
+        usedNames.insert(entry.toObject()["name"].toString());
+    for (int suffix = 2; usedNames.contains(name); ++suffix)
+        name = QStringLiteral("%1 %2").arg(baseName).arg(suffix);
+
     const int shortEdge = qMin(document["width"].toInt(1920), document["height"].toInt(1080));
     QVector<double> shotLengths, shotSpeeds, captionLengths, captionGaps, videoGaps;
     QHash<QString, QVector<double>> levels;
@@ -727,12 +768,33 @@ void Studio::learnReference(const QString &id, const QUrl &url, const QVariantLi
         const auto path = url.toLocalFile();
         require(QFileInfo(path).isFile(), "参考文件不存在");
         require(!dimensions.isEmpty(), "请选择学习维度");
-        launchWorker(key,
-                     {{"op", "learn"}, {"progressToken", taskId}, {"path", path}, {"style", style},
-                      {"dimensions", QJsonArray::fromVariantList(dimensions)}, {"cacheDir", directory + "/analysis"}},
-                     [this, id, taskId, style, useForCloning, update, fail](QJsonObject res, QString err) {
+        QJsonObject request{{"op", "learn"}, {"progressToken", taskId}, {"path", path}, {"style", style},
+                            {"dimensions", QJsonArray::fromVariantList(dimensions)}, {"cacheDir", directory + "/analysis"}};
+        QJsonObject route;
+#ifdef Q_OS_WIN
+        const bool visualLearning = !useForCloning &&
+            (dimensions.contains(QStringLiteral("caption")) || dimensions.contains(QStringLiteral("writing")) ||
+             dimensions.contains(QStringLiteral("pace")));
+        const auto selected = db.get("connections", activeConnectionId());
+        if (visualLearning && selected["vision"].toBool() &&
+            (selected["kind"] == "api" || selected["kind"] == "gemini")) {
+            auto connection = connectionConfig(selected["id"].toString());
+            if (!connection["visionModel"].toString().isEmpty())
+                connection["model"] = connection["visionModel"];
+            if (!connection["model"].toString().isEmpty() &&
+                (connection["kind"] == "api" || !connection["apiKey"].toString().isEmpty())) {
+                request["connection"] = connection;
+                route = {{"id", taskId}, {"connectionId", connection["id"]}, {"connectionName", connection["name"]},
+                         {"model", connection["model"]}};
+            }
+        }
+#endif
+        launchWorker(key, request,
+                     [this, id, taskId, style, useForCloning, update, fail, route](QJsonObject res, QString err) {
                          if (referenceStates.value(id).toMap().value("taskId") != taskId)
                              return; // The style was removed while the worker was running.
+                         if (!route.isEmpty())
+                             logUsage(res, route, "reference");
                          if (!err.isEmpty()) {
                              fail(err);
                              return;
