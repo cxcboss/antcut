@@ -1,0 +1,65 @@
+#pragma once
+#include <functional>
+
+#include <QObject>
+#include <QJsonObject>
+#include <QImage>
+#include <atomic>
+#include <memory>
+
+class MediaEngine final : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(qint64 positionMs READ positionMs NOTIFY positionChanged)
+    Q_PROPERTY(qint64 hoverPositionMs READ hoverPositionMs NOTIFY hoverPositionChanged)
+    Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
+    Q_PROPERTY(qint64 durationMs READ durationMs NOTIFY durationChanged)
+    Q_PROPERTY(bool exporting READ exporting NOTIFY exportChanged)
+    Q_PROPERTY(double exportProgress READ exportProgress NOTIFY exportChanged)
+  public:
+    explicit MediaEngine(QObject *parent = nullptr);
+    ~MediaEngine() override;
+    qint64 positionMs() const;
+    qint64 hoverPositionMs() const;
+    bool playing() const;
+    qint64 durationMs() const;
+    bool exporting() const;
+    double exportProgress() const;
+    Q_INVOKABLE void seek(qint64);
+    Q_INVOKABLE void hoverPreview(qint64 timeMs);
+    Q_INVOKABLE void clearHoverPreview();
+    Q_INVOKABLE void playPause();
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void cancelExport();
+    void setPreviewLimit(int longEdge);
+    void setTimeline(const QJsonObject &, bool preservePreviewFrame = false);
+    static QJsonObject probe(const QString &path);
+    static QString proxyFilePath(const QString &path, const QString &cacheDir);
+    static QString makeProxy(const QString &path, const QString &cacheDir,
+                             const std::shared_ptr<std::atomic_bool> &cancel = {}, bool *sourceHasAudio = nullptr,
+                             const std::function<void(int)> &progress = {});
+    static QJsonObject timelineArtwork(const QString &path, const QString &cacheDir);
+    static bool thumbnail(const QString &path, const QString &destination);
+    void exportProject(const QJsonObject &, const QString &outputPath);
+    // CPU access is lazy. The Qt Quick Metal surface samples the native buffer directly.
+    const QImage &previewFrame() const;
+    void *nativePreviewBuffer() const;
+    QSize previewSize() const;
+  signals:
+    void positionChanged();
+    void hoverPositionChanged();
+    void playingChanged();
+    void durationChanged();
+    void exportChanged();
+    void exportFinished(QString path, QString error);
+    void mediaError(QString message);
+    void frameChanged();
+    void hoverFrameReady(qint64 timeMs);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> d;
+    void tick();
+    void decodeHover();
+};
+
+void registerMediaTypes();

@@ -1,0 +1,247 @@
+import Foundation
+
+let editorTools: [String: [String]] = [
+  "rename": ["name"], "subtitle": [],
+  "readClip": ["clipId"], "narrate": ["startMs", "durationMs", "text"], "split": ["clipId", "atMs"],
+  "trim": ["clipId", "inMs", "durationMs"], "move": ["clipId", "startMs"], "remove": ["clipId"],
+  "setTransform": ["clipId"], "setSpeed": ["clipId", "speed"], "setAdjustments": ["clipId"],
+  "setAudioEffects": ["clipId"], "setAudioFade": ["clipId"], "splitAll": ["atMs"], "trimLeft": ["clipId", "atMs"],
+  "trimRight": ["clipId", "atMs"], "addMarker": ["atMs"],
+  "detachAudio": ["clipId"], "separateVocals": ["clipId"],
+  "setClipEnabled": ["clipId", "enabled"],
+  "selectStyle": ["styleId"], "selectConnection": ["connectionId"], "addSource": ["path"],
+  "removeSource": ["path"], "setAutoMemory": ["enabled"], "setOutputDirectory": ["path"],
+  "setAppearance": ["mode"],
+  "saveStyle": [], "deleteMemory": ["memoryId"], "listSources": [],
+  "setLook": ["clipId"], "setFade": ["clipId"], "newProject": ["name"], "addFolder": ["name"],
+  "makeProxy": ["assetId"], "relinkAsset": ["assetId", "path"], "trashProject": ["projectId"],
+  "restoreProject": ["projectId"],
+  "openProject": ["projectId"],
+  "moveProject": ["folderId"], "favorite": [], "setStyleDimensions": [],
+  "resize": ["width", "height", "fps"], "addClip": ["assetId", "track"], "undo": [], "redo": [],
+  "undoRound": [], "listProjects": [], "history": [], "listStyles": [], "listMemory": [],
+  "listConnections": [], "usage": [], "search": ["query"],
+  "volume": ["clipId"], "import": ["path"], "export": [], "remember": ["text", "scope"],
+]
+func extract(_ p: String, _ pattern: String) -> String? {
+  guard let re = try? NSRegularExpression(pattern: pattern),
+    let match = re.firstMatch(in: p, range: NSRange(p.startIndex..., in: p)),
+    match.numberOfRanges > 1, let range = Range(match.range(at: 1), in: p)
+  else { return nil }
+  return String(p[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+func commandReply(_ commands: [Obj], _ reply: String) -> Obj {
+  [
+    "commands": commands, "reply": reply,
+    "usage": ["input": 0, "output": 0, "cached": 0, "provider": "local", "remoteRequests": 0],
+  ]
+}
+func plan(_ r: Obj) throws -> Obj {
+  let conn = r["connection"] as? Obj ?? [:]
+  let kind = str(conn, "kind")
+  if !kind.isEmpty && kind != "local" { return try remotePlan(r, conn) }
+  if let revised = revisedQueue(r) { return revised }
+  let p = str(r, "prompt")
+  let project = r["project"] as? Obj ?? [:]
+  let clips = project["clips"] as? [Obj] ?? []
+  var commands = workspaceCommands(p, r)
+  let clean = CharacterSet(charactersIn: " “『「《」』”》。！\n")
+  if let name = extract(p, #"(?:改名为?|改成项目名|重命名为?|命名为|项目名改成|项目名改为)\s*[为成叫]?\s*([^，,。\n]+)"#) {
+    commands.append([
+      "type": "rename", "name": String(name.trimmingCharacters(in: clean).prefix(100)),
+    ])
+  }
+  if let memory = extract(p, #"(?:记住|记一下)[：:，,\s]*(.+)"#) {
+    commands.append([
+      "type": "remember", "text": memory, "scope": p.contains("全局") ? "global" : "project",
+    ])
+  }
+  if p.contains("导入") {
+    for a in r["attachments"] as? [Any] ?? [] {
+      let path = (a as? String) ?? str(a as? Obj ?? [:], "path")
+      if fm.fileExists(atPath: path) { commands.append(["type": "import", "path": path]) }
+    }
+  }
+  if let edit = localEdit(p, r, clips) {
+    if str(edit, "type") == "readClip", let styleId = edit["styleId"] as? String {
+      commands.removeAll { str($0, "type") == "setStyleDimensions" && $0.values.contains { ($0 as? String) == styleId } }
+    }
+    commands.append(edit)
+    return commandReply(commands, "本地助手已生成片段编辑操作。")
+  }
+  let styleName = str(r["style"] as? Obj ?? [:], "name")
+  let makeFilm = p.range(of: "剪辑成片|剪成短片|剪成片|智能剪辑|按.{0,20}风格.{0,8}剪", options: .regularExpression) != nil
+    || (!styleName.isEmpty && p.contains(styleName) && p.range(of: "剪一|来剪|剪这|剪辑这|剪成", options: .regularExpression) != nil)
+  let narration = p.range(of: "旁白|解说|配音|讲解", options: .regularExpression) != nil || makeFilm
+  let voice = narration && p.range(of: "只.{0,4}字幕|仅.{0,4}字幕|(?:不要|不加|不做|无需).{0,4}(?:旁白|配音|解说)", options: .regularExpression) == nil
+  let captions = (p.contains("字幕") || narration) &&
+    p.range(of: "纯配音|只.{0,4}配音|(?:不要|不加|无需).{0,4}字幕", options: .regularExpression) == nil
+  if voice || captions {
+    commands += narrationCommands(r, clips, voice: voice, caption: captions)
+  }
+  if p.contains("导出") && !p.contains("不要导出") { commands.append(["type": "export"]) }
+  let explicit = exactScript(p) != nil
+  if !explicit { commands = localPreferences(commands, r, wrapping: false) }
+  var narrationUsage = Obj()
+  if (voice || captions) && !explicit {
+    (commands, narrationUsage) = polishNarration(commands, r)
+  }
+  if !explicit { commands = localPreferences(commands, r) }
+  let library = r["library"] as? Obj ?? [:]
+  if let option = (library["voices"] as? [Obj] ?? []).first(where: {
+    let name = str($0, "name")
+    return !name.isEmpty && p.contains(name)
+  }) {
+    for index in commands.indices where str(commands[index], "type") == "narrate" {
+      commands[index]["voicePreset"] = option["id"]
+    }
+  }
+  var answer = commandReply(
+    commands,
+    commands.isEmpty && (voice || captions)
+      ? "抽帧里没有足够明确、适合朗读的新内容，本次留白。可直接提供旁白文案。"
+      : commands.isEmpty
+        ? "本地助手未找到可执行的修改。请指定项目名、旁白、字幕或提供要导入的素材；生成画面解说需要时间线上已有视频和分析结果。"
+        : "本地助手已根据指令生成 " + String(commands.count) + " 项编辑操作。")
+  if !narrationUsage.isEmpty { answer["usage"] = narrationUsage }
+  return answer
+}
+func oversizedSceneNarration(_ reply: Obj, _ r: Obj) -> Bool {
+  guard r["sceneNarration"] as? Bool == true, r["isSteering"] as? Bool != true,
+    exactScript(str(r, "prompt")) == nil
+  else { return false }
+  let commands = reply["commands"] as? [Obj] ?? []
+  return commands.contains {
+    ["narrate", "subtitle"].contains(str($0, "type")) && str($0, "clipId").isEmpty &&
+      (num($0, "durationMs") > 12000 || str($0, "text").filter { !$0.isWhitespace }.count > 55)
+  }
+}
+func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
+  guard let message = reply["reply"] as? String, let raw = reply["commands"] as? [Obj],
+    raw.count <= 1000
+  else { throw Failure("模型没有返回有效剪辑指令") }
+  let project = r["project"] as? Obj ?? [:]
+  let clips = Set((project["clips"] as? [Obj] ?? []).map { str($0, "id") })
+  let attachments = (r["attachments"] as? [Any] ?? []).map {
+    ($0 as? String) ?? str($0 as? Obj ?? [:], "path")
+  }
+  let paths = Set(attachments + (project["assets"] as? [Obj] ?? []).map { str($0, "path") })
+  var commands = [Obj]()
+  for c in raw {
+    let type = str(c, "type")
+    guard let keys = editorTools[type] else { throw Failure("收到未知编辑操作 " + type) }
+    var cleaned: Obj = ["type": type]
+    for k in keys + (optionalEditorFields[type] ?? []).filter({ c[$0] != nil }) {
+      if k == "voicePreset" {
+        let library = r["library"] as? Obj ?? [:]
+        let options = library["voices"] as? [Obj] ?? []
+        guard options.contains(where: { str($0, "id") == str(c, k) }) else { throw Failure("找不到指定的配音音色") }
+      }
+      if let allowed = inspectorRange(type, k) ?? lookRanges[k] {
+        guard let n = c[k] as? NSNumber, n.doubleValue.isFinite, allowed.contains(n.doubleValue)
+        else { throw Failure("画面调节数值超出范围 " + k) }
+        cleaned[k] = n
+        continue
+      }
+      if k == "outlineJoin" {
+        let join = str(c, k)
+        guard ["round", "miter", "bevel"].contains(join) else { throw Failure("未知字幕描边样式") }
+        cleaned[k] = join
+        continue
+      }
+      if k == "audioTimbre" {
+        guard clipTimbres.contains(where: { $0.1 == str(c, k) }) else { throw Failure("未知变声音色") }
+        cleaned[k] = c[k]
+        continue
+      }
+      if k == "audioEffects" {
+        guard let values = c[k] as? [String], values.count <= clipAudioEffects.count,
+          values.allSatisfy({ id in clipAudioEffects.contains(where: { $0.1 == id }) }),
+          Set(values).count == values.count else { throw Failure("声音效果列表无效") }
+        cleaned[k] = values
+        continue
+      }
+      if k == "preset" {
+        let value = str(c, k)
+        guard ["original", "mono", "warm", "cool"].contains(value) else { throw Failure("未知滤镜预设") }
+        cleaned[k] = value
+        continue
+      }
+      if k == "caption" || k == "enabled" || k == "flipX" || k == "bold" || k == "backplate" || k == "italic" || k == "underline" || k == "outlineEnabled" {
+        guard let v = c[k] as? Bool else { throw Failure("字幕开关格式无效") }
+        cleaned[k] = v
+        continue
+      }
+      if [
+        "volume", "startMs", "durationMs", "inMs", "atMs", "width", "height", "fps", "rateWPM",
+        "fadeInMs", "fadeOutMs", "audioFadeInMs", "audioFadeOutMs",
+      ]
+      .contains(k) {
+        guard let n = c[k] as? NSNumber, n.doubleValue.isFinite, n.doubleValue >= 0,
+          n.doubleValue <= Double(Int32.max), k != "durationMs" || n.intValue > 0
+        else { throw Failure("剪辑指令时间或数值无效") }
+        cleaned[k] = n
+      } else {
+        let v = str(c, k)
+        guard !v.isEmpty || (type == "setOutputDirectory" && k == "path" && c[k] is String),
+          v.count <= 8192
+        else { throw Failure("剪辑指令缺少 " + k) }
+        cleaned[k] = v
+      }
+    }
+    if ["setLook", "setFade", "setAdjustments", "setAudioFade", "setAudioEffects", "setTransform", "volume"].contains(type), cleaned.count < 3 {
+      throw Failure("缺少具体片段参数")
+    }
+    if let keep = cleaned["keep"] as? String, !["both", "vocals", "backing"].contains(keep) {
+      throw Failure("请选择要保留的人声或背景声")
+    }
+    if ["setAudioEffects", "separateVocals", "detachAudio"].contains(type) {
+      let clip = (project["clips"] as? [Obj] ?? []).first { str($0, "id") == str(c, "clipId") }
+      guard let clip, ["video", "voice", "audio"].contains(str(clip, "track")) else { throw Failure("请选择带声音的片段") }
+      if clip["audioDetached"] as? Bool == true || (type == "detachAudio" && str(clip, "track") != "video") ||
+         (type == "separateVocals" && !str(clip, "audioStem").isEmpty) { throw Failure("该片段没有可处理的原声") }
+      let asset = (project["assets"] as? [Obj] ?? []).first { str($0, "id") == str(clip, "assetId") }
+      if let asset, str(asset, "kind") == "image" || asset["hasAudio"] as? Bool == false {
+        throw Failure("请选择带声音的片段")
+      }
+    }
+    if type == "subtitle" {
+      if let id = cleaned["clipId"] as? String {
+        guard (project["clips"] as? [Obj] ?? []).contains(where: { str($0, "id") == id && str($0, "track") == "subtitle" }),
+              cleaned.count > 2 else { throw Failure("字幕修改需要已有的字幕片段和具体修改") }
+      } else if str(cleaned, "text").isEmpty || cleaned["startMs"] == nil || cleaned["durationMs"] == nil {
+        throw Failure("新字幕需要文字、开始时间和时长")
+      }
+    }
+    if type == "subtitle" || type == "narrate" {
+      for key in ["color", "outlineColor", "backplateColor"] {
+        if let color = cleaned[key] as? String, color.range(of: #"^#[0-9a-fA-F]{6}$"#, options: .regularExpression) == nil {
+          throw Failure("字幕颜色格式无效")
+        }
+      }
+      if let align = cleaned["horizontalAlign"] as? String, !["left", "center", "right"].contains(align) { throw Failure("字幕水平对齐无效") }
+      if let anchor = cleaned["verticalAlign"] as? String, !["top", "center", "bottom"].contains(anchor) {
+        throw Failure("字幕位置无效")
+      }
+    }
+    if type == "readClip" {
+      guard let clip = (project["clips"] as? [Obj] ?? []).first(where: { str($0, "id") == str(cleaned, "clipId") }),
+        ["subtitle","voice"].contains(str(clip, "track")), cleaned["voicePreset"] == nil || cleaned["styleId"] == nil
+      else { throw Failure("朗读需要已有字幕或配音，音色和风格只能指定一种") }
+      if let styleId = cleaned["styleId"] as? String {
+        let library = r["library"] as? Obj ?? [:]
+        guard (library["styles"] as? [Obj] ?? []).contains(where: { str($0, "id") == styleId })
+        else { throw Failure("未找到朗读风格") }
+      }
+    }
+    if type == "setAppearance", !["system", "light", "dark"].contains(str(cleaned, "mode")) {
+      throw Failure("显示模式需要 system、light 或 dark")
+    }
+    if keys.contains("clipId"), !clips.contains(str(c, "clipId")) { throw Failure("模型指定了不存在的片段") }
+    if type == "import", !paths.contains(str(c, "path")) { throw Failure("仅可导入本次提供的素材") }
+    if type == "narrate", let caption = c["caption"] as? Bool { cleaned["caption"] = caption }
+    try checkProtectedAction(cleaned, r)
+    commands.append(cleaned)
+  }
+  return ["reply": message, "commands": commands]
+}

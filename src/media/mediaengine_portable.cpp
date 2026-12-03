@@ -1,0 +1,1088 @@
+#include "mediaengine.h"
+#include "audioeffects.h"
+
+#include <QAudioOutput>
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLockFile>
+#include <QMediaPlayer>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPointer>
+#include <QProcess>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QSaveFile>
+#include <QSGSimpleTextureNode>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTextLayout>
+#include <QTimer>
+#include <QUuid>
+#include <QVideoSink>
+#include <QtConcurrent>
+#include <QtEndian>
+#include <algorithm>
+#include <cmath>
+#include <qqml.h>
+#include <stdexcept>
+
+namespace {
+QString executable(const QString &name) {
+    const QString bin = QCoreApplication::applicationDirPath();
+#if defined(Q_OS_WIN)
+    const QString suffix = ".exe";
+#else
+    const QString suffix;
+#endif
+    for (const auto &file : {bin + "/Helpers/" + name + suffix, bin + "/" + name + suffix})
+        if (QFileInfo(file).isFile()) return file;
+    return QStandardPaths::findExecutable(name);
+}
+
+struct Result {
+    QByteArray output;
+    QString error;
+};
+
+Result run(const QString &tool, const QStringList &args, int timeoutMs = 45000,
+           const std::shared_ptr<std::atomic_bool> &cancel = {},
+           const std::function<void(qint64)> &progress = {}) {
+    const auto binary = executable(tool);
+    if (binary.isEmpty()) return {{}, "找不到随应用提供的媒体工具 " + tool};
+    QProcess p;
+    p.start(binary, args);
+    if (!p.waitForStarted())
+        return {{}, p.errorString()};
+    QElapsedTimer wait;
+    wait.start();
+    QByteArray pending;
+    auto drainProgress = [&] {
+        if (!progress) return;
+        pending += p.readAllStandardOutput();
+        qsizetype lineEnd;
+        while ((lineEnd = pending.indexOf('\n')) >= 0) {
+            const auto line = pending.left(lineEnd).trimmed();
+            pending.remove(0, lineEnd + 1);
+            if (line.startsWith("out_time_us="))
+                progress(line.mid(12).toLongLong() / 1000);
+        }
+    };
+    while (p.state() != QProcess::NotRunning) {
+        p.waitForFinished(60);
+        drainProgress();
+        if ((cancel && cancel->load()) || (timeoutMs > 0 && wait.elapsed() >= timeoutMs)) {
+            p.kill();
+            p.waitForFinished();
+            return {{}, cancel && cancel->load() ? QStringLiteral("操作已取消") : QStringLiteral("媒体工具处理超时")};
+        }
+    }
+    drainProgress();
+    if (p.exitStatus() != QProcess::NormalExit || p.exitCode()) {
+        const auto detail = QString::fromUtf8(p.readAllStandardError()).trimmed().right(550);
+        return {{}, detail.isEmpty() ? QStringLiteral("媒体工具处理失败") : detail};
+    }
+    return {p.readAllStandardOutput(), {}};
+}
+
+QString seconds(qint64 ms) { return QString::number(ms / 1000., 'f', 6); }
+QString decimal(double value) { return QString::number(value, 'f', 6); }
+QString uniqueName() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+
+QImage readImage(const QString &path) {
+    QImageReader reader(path);
+    reader.setAutoTransform(true);
+    return reader.read();
+}
+
+QString scaledFilter(int edge) {
+    return QString("scale='min(iw,%1)':'min(ih,%1)':force_original_aspect_ratio=decrease:force_divisible_by=2").arg(edge);
+}
+
+QImage readFrame(const QString &path, qint64 time, int edge) {
+    const auto result = run("ffmpeg", {"-nostdin", "-v", "error", "-ss", seconds(time), "-i", path,
+                                       "-map", "0:v:0", "-vf", scaledFilter(edge), "-frames:v", "1", "-threads", "1",
+                                       "-c:v", "png", "-f", "image2pipe", "pipe:1"}, 20000);
+    return QImage::fromData(result.output, "PNG");
+}
+
+QString identity(const QString &path) {
+    const QFileInfo file(path);
+    auto key = file.canonicalFilePath().toUtf8() + '\0' + QByteArray::number(file.size()) + '\0' +
+               QByteArray::number(file.lastModified().toMSecsSinceEpoch());
+    return QString::fromLatin1(QCryptographicHash::hash(key, QCryptographicHash::Sha256).toHex());
+}
+
+qint64 startOf(const QJsonObject &clip) { return qMax<qint64>(0, clip["startMs"].toInteger()); }
+qint64 lengthOf(const QJsonObject &clip) { return qMax<qint64>(0, clip["durationMs"].toInteger()); }
+qint64 endOf(const QJsonObject &clip) { return startOf(clip) + lengthOf(clip); }
+bool active(const QJsonObject &clip, qint64 position) {
+    return !clip["disabled"].toBool() && startOf(clip) <= position && position < endOf(clip);
+}
+double rateOf(const QJsonObject &clip) {
+    return std::clamp(clip["sourceDurationMs"].toInteger(qRound64(lengthOf(clip) * clip["speed"].toDouble(1))) /
+                          double(qMax<qint64>(1, lengthOf(clip))), .01, 100.);
+}
+qint64 sourceTime(const QJsonObject &clip, qint64 position) {
+    return qMax<qint64>(0, clip["inMs"].toInteger()) + qRound64((position - startOf(clip)) * rateOf(clip));
+}
+
+struct Timeline {
+    QSize size;
+    int fps = 30;
+    qint64 duration = 0;
+    QHash<QString, QJsonObject> assets;
+    QList<QJsonObject> clips;
+
+    explicit Timeline(const QJsonObject &doc = {}) {
+        size = QSize(std::clamp(doc["width"].toInt(1920), 2, 8192) & ~1,
+                     std::clamp(doc["height"].toInt(1080), 2, 8192) & ~1);
+        fps = std::clamp(doc["fps"].toInt(30), 1, 120);
+        for (const auto &entry : doc["assets"].toArray()) {
+            const auto asset = entry.toObject();
+            assets.insert(asset["id"].toString(), asset);
+        }
+        for (const auto &entry : doc["clips"].toArray()) {
+            const auto clip = entry.toObject();
+            duration = qMax(duration, endOf(clip));
+            if (lengthOf(clip) && !clip["disabled"].toBool())
+                clips.append(clip);
+        }
+    }
+
+    QJsonObject asset(const QJsonObject &clip) const { return assets.value(clip["assetId"].toString()); }
+    QJsonObject imageAt(qint64 position) const {
+        QJsonObject picture;
+        for (const auto &clip : clips)
+            if (clip["track"] == "video" && active(clip, position))
+                picture = clip;
+        return picture;
+    }
+    QList<QJsonObject> captionsAt(qint64 position) const {
+        QList<QJsonObject> captions;
+        for (const auto &clip : clips)
+            if (clip["track"] == "subtitle" && active(clip, position) && !clip["text"].toString().isEmpty())
+                captions.append(clip);
+        return captions;
+    }
+};
+
+double fadeMultiplier(const QJsonObject &clip, qint64 position, bool audio) {
+    const auto length = lengthOf(clip);
+    const auto at = position - startOf(clip);
+    const auto fadeIn = qBound<qint64>(0, audio ? clip["audioFadeInMs"].toInteger(clip["fadeInMs"].toInteger()) :
+                                                  clip["fadeInMs"].toInteger(), length);
+    const auto fadeOut = qBound<qint64>(0, audio ? clip["audioFadeOutMs"].toInteger(clip["fadeOutMs"].toInteger()) :
+                                                   clip["fadeOutMs"].toInteger(), length - fadeIn);
+    if (fadeIn && at < fadeIn) return std::clamp(at / double(fadeIn), 0., 1.);
+    if (fadeOut && at > length - fadeOut) return std::clamp((length - at) / double(fadeOut), 0., 1.);
+    return 1.;
+}
+
+struct ColorAdjustment {
+    double saturation, contrast, brightness;
+};
+ColorAdjustment adjustment(const QJsonObject &clip) {
+    const auto look = clip["look"].toObject();
+    return {std::clamp((look["preset"] == "mono" ? 0. : look["saturation"].toDouble(1)) *
+                           (1 + clip["saturation"].toDouble() / 100.), 0., 3.),
+            std::clamp(look["contrast"].toDouble(1) * (1 + .008 * clip["contrast"].toDouble()), .1, 3.),
+            std::clamp(look["brightness"].toDouble() + .003 * clip["brightness"].toDouble(), -.9, .9)};
+}
+void applyColor(QImage &image, const ColorAdjustment &look) {
+    if (look.saturation == 1 && look.contrast == 1 && look.brightness == 0) return;
+    image = image.convertToFormat(QImage::Format_ARGB32);
+    auto channel = [&](int value, double gray) {
+        return qBound(0, qRound((gray + (value - gray) * look.saturation - 128.) * look.contrast +
+                                128. + look.brightness * 255), 255);
+    };
+    for (int y = 0; y < image.height(); ++y) {
+        auto *row = reinterpret_cast<QRgb *>(image.scanLine(y));
+        for (int x = 0; x < image.width(); ++x) {
+            const auto rgb = row[x];
+            const double gray = .299 * qRed(rgb) + .587 * qGreen(rgb) + .114 * qBlue(rgb);
+            row[x] = qRgba(channel(qRed(rgb), gray), channel(qGreen(rgb), gray), channel(qBlue(rgb), gray), qAlpha(rgb));
+        }
+    }
+}
+
+void drawCaptions(QPainter &painter, const QList<QJsonObject> &captions, QSize canvas, QSize project) {
+    const QRectF safe(canvas.width() / 12., canvas.height() / 12., canvas.width() * 5 / 6., canvas.height() * 5 / 6.);
+    const int shortEdge = qMin(canvas.width(), canvas.height());
+    const double previewScale = shortEdge / double(qMin(project.width(), project.height()));
+    double bottom = safe.bottom(), top = safe.top();
+    painter.setRenderHint(QPainter::TextAntialiasing);
+    painter.setRenderHint(QPainter::Antialiasing);
+    for (const auto &caption : captions) {
+        const auto text = caption["text"].toString();
+        QFont font;
+        const auto family = caption["fontFamily"].toString();
+        if (!family.isEmpty() && family != "system") font.setFamily(family);
+        const auto sizeRatio = caption["fontSizeRatio"].toDouble();
+        const double pixels = sizeRatio > 0 ? shortEdge * sizeRatio :
+            caption["fontSize"].toDouble(qMax(14., qMin(project.width(), project.height()) * .048)) * previewScale;
+        font.setPixelSize(qMax(1, qRound(pixels)));
+        font.setWeight(caption["bold"].toBool(true) ? QFont::DemiBold : QFont::Normal);
+        font.setItalic(caption["italic"].toBool());
+        font.setUnderline(caption["underline"].toBool());
+        font.setLetterSpacing(QFont::AbsoluteSpacing, caption["letterSpacing"].toDouble() * previewScale);
+        QString paragraph = text;
+        paragraph.replace(QChar(u'\n'), QChar(QChar::LineSeparator));
+        QTextLayout layout(paragraph, font);
+        QTextOption option;
+        option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        layout.setTextOption(option);
+        layout.beginLayout();
+        QRectF ink;
+        double height = 0;
+        const auto align = caption["horizontalAlign"].toString();
+        while (true) {
+            auto line = layout.createLine();
+            if (!line.isValid()) break;
+            line.setLineWidth(safe.width());
+            const double width = line.naturalTextWidth();
+            const double spare = safe.width() - width;
+            const double x = safe.x() + (align == "left" ? 0 : align == "right" ? spare : spare / 2);
+            line.setPosition(QPointF(x, height));
+            ink = ink.united(QRectF(x, height, qMax(1., width), line.height()));
+            height += line.height() + caption["lineSpacing"].toDouble() * previewScale;
+        }
+        layout.endLayout();
+        const auto anchor = caption["verticalAlign"].toString();
+        QPointF offset(0, anchor == "top" ? top :
+                           anchor == "center" ? safe.center().y() - ink.center().y() : bottom - ink.height());
+        if (caption["captionX"].isDouble()) offset.setX(caption["captionX"].toDouble() * canvas.width() - ink.center().x());
+        if (caption["captionY"].isDouble()) offset.setY(caption["captionY"].toDouble() * canvas.height() - ink.center().y());
+        if (anchor == "top") top += ink.height();
+        else bottom -= ink.height();
+
+        const double strokeRatio = caption["outlineWidthRatio"].toDouble();
+        const double stroke = caption["outlineEnabled"].toBool() ?
+            (strokeRatio > 0 ? shortEdge * strokeRatio : caption["outlineWidth"].toDouble(3) * previewScale) : 0;
+        const double padding = std::max({2., pixels / 5, stroke + 1});
+        if (caption["backplate"].toBool(true)) {
+            QColor background(caption["backplateColor"].toString("#000000"));
+            background.setAlphaF(std::clamp(caption["backplateOpacity"].toDouble(160. / 255), 0., 1.));
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(background);
+            painter.drawRoundedRect(ink.translated(offset).adjusted(-padding, -padding, padding, padding), padding, padding);
+        }
+        if (stroke > 0) {
+            QPainterPath path;
+            for (const auto &run : layout.glyphRuns()) {
+                const auto glyphs = run.glyphIndexes();
+                const auto positions = run.positions();
+                const auto face = run.rawFont();
+                for (qsizetype i = 0; i < qMin(glyphs.size(), positions.size()); ++i) {
+                    auto shape = face.pathForGlyph(glyphs[i]);
+                    shape.translate(positions[i] + offset);
+                    path.addPath(shape);
+                }
+            }
+            QPen outline(QColor(caption["outlineColor"].toString("#000000")), stroke * 2);
+            const auto join = caption["outlineJoin"].toString();
+            outline.setJoinStyle(join == "miter" ? Qt::MiterJoin : join == "bevel" ? Qt::BevelJoin : Qt::RoundJoin);
+            painter.setPen(outline);
+            painter.setBrush(Qt::NoBrush);
+            painter.drawPath(path);
+        }
+        painter.setPen(QColor(caption["color"].toString("#ffffff")));
+        layout.draw(&painter, offset);
+    }
+}
+
+QImage compose(QImage frame, const Timeline &timeline, QSize size, qint64 position) {
+    QImage canvas(size, QImage::Format_RGB32);
+    canvas.fill(Qt::black);
+    QPainter painter(&canvas);
+    const auto clip = timeline.imageAt(position);
+    if (!clip.isEmpty() && !frame.isNull()) {
+        const auto fit = frame.size().scaled(size, Qt::KeepAspectRatio);
+        if (fit != frame.size()) frame = frame.scaled(fit, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        applyColor(frame, adjustment(clip));
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.save();
+        painter.translate((.5 + clip["positionX"].toDouble() / 100.) * size.width(),
+                          (.5 + clip["positionY"].toDouble() / 100.) * size.height());
+        painter.rotate(clip["rotation"].toDouble());
+        painter.scale(clip["scaleX"].toDouble(1) * (clip["flipX"].toBool() ? -1 : 1), clip["scaleY"].toDouble(1));
+        painter.setOpacity(std::clamp(clip["opacity"].toDouble(1) * fadeMultiplier(clip, position, false), 0., 1.));
+        painter.drawImage(QPointF(-fit.width() / 2., -fit.height() / 2.), frame);
+        painter.restore();
+    }
+    drawCaptions(painter, timeline.captionsAt(position), size, timeline.size);
+    return canvas;
+}
+
+QString imagePath(const QJsonObject &asset, bool allowProxy) {
+    const auto proxy = asset["proxyPath"].toString();
+    if (allowProxy && QFileInfo(proxy).isFile()) return proxy;
+    return asset["path"].toString();
+}
+QImage decode(const Timeline &timeline, QSize size, qint64 position) {
+    const auto clip = timeline.imageAt(position);
+    const auto asset = timeline.asset(clip);
+    QImage source;
+    if (asset["kind"] == "image") source = readImage(asset["path"].toString());
+    else if (!clip.isEmpty()) {
+        const auto path = imagePath(asset, true);
+        const auto time = qMin(sourceTime(clip, position), qMax<qint64>(0, asset["durationMs"].toInteger(LLONG_MAX) - 1));
+        source = readFrame(path, time, qMax(size.width(), size.height()));
+        // Containers with variable frame times can end before their advertised duration.
+        if (source.isNull() && time > 0)
+            source = readFrame(path, qMax<qint64>(0, time - 100), qMax(size.width(), size.height()));
+    }
+    return compose(source, timeline, size, position);
+}
+
+QStringList videoEncoder(QSize size, int fps, bool proxy = false) {
+    const int bitrate = qBound(650, qRound(size.width() * double(size.height()) * fps / 5500.), 40000);
+#if defined(Q_OS_WIN)
+    return {"-c:v", "libopenh264", "-b:v", QString::number(bitrate) + "k", "-g", proxy ? "1" : QString::number(fps * 2)};
+#else
+    if (proxy) return {"-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-g", "1"};
+    return {"-c:v", "libx264", "-preset", "veryfast", "-crf", "16"};
+#endif
+}
+
+QString rangeExpression(qint64 start, qint64 end) {
+    return QString("gte(t,%1)*lt(t,%2)").arg(seconds(start), seconds(end));
+}
+
+QString tempo(double rate) {
+    QStringList parts;
+    while (rate > 2) { parts << "atempo=2"; rate /= 2; }
+    while (rate < .5) { parts << "atempo=0.5"; rate *= 2; }
+    parts << "atempo=" + decimal(rate);
+    return parts.join(',');
+}
+
+void audioEffects(QStringList &filters, const QJsonObject &clip) {
+    const auto timbre = clip["audioTimbre"].toString();
+    if (timbre == "deep" || timbre == "chipmunk") {
+        const double shift = timbre == "deep" ? std::exp2(-4. / 12) : std::exp2(6. / 12);
+        filters << "aresample=48000" << "asetrate=" + QString::number(qRound(48000 * shift))
+                << "aresample=48000" << tempo(1 / shift);
+    } else if (timbre == "robot") {
+        filters << "tremolo=f=42:d=0.8";
+    }
+    for (const auto &entry : clip["audioEffects"].toArray()) {
+        const auto effect = entry.toString();
+        if (effect == "echo") filters << "aecho=0.8:0.9:215:0.34";
+        else if (effect == "room") filters << "aecho=0.8:0.9:30|37|41|44:0.12|0.12|0.12|0.12";
+        else if (effect == "phone") filters << "highpass=f=420" << "lowpass=f=2550";
+        else if (effect == "tremolo") filters << "tremolo=f=5.5:d=0.36";
+        else if (effect == "underwater") filters << "lowpass=f=550:p=2";
+    }
+}
+
+struct ExportInputs {
+    QStringList args{"-nostdin", "-hide_banner", "-v", "error", "-y", "-progress", "pipe:1",
+                     "-filter_complex_threads", "2"};
+    QHash<QString, int> files;
+    int count = 0;
+
+    int input(const QString &path) {
+        if (files.contains(path)) return files.value(path);
+        args << "-i" << path;
+        files.insert(path, count);
+        return count++;
+    }
+    int concat(const QString &path) {
+        args << "-f" << "concat" << "-safe" << "1" << "-i" << path;
+        return count++;
+    }
+};
+
+QString buildCaptionSequence(const Timeline &timeline, const QTemporaryDir &work) {
+    QList<qint64> boundaries{0, timeline.duration};
+    for (const auto &clip : timeline.clips) {
+        if (clip["track"] != "subtitle" || clip["text"].toString().isEmpty()) continue;
+        boundaries << startOf(clip) << endOf(clip);
+    }
+    if (boundaries.size() == 2) return {};
+    std::sort(boundaries.begin(), boundaries.end());
+    boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
+    QByteArray manifest("ffconcat version 1.0\n");
+    QString frame;
+    for (qsizetype i = 1; i < boundaries.size(); ++i) {
+        QImage image(timeline.size, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        drawCaptions(painter, timeline.captionsAt(boundaries[i - 1]), timeline.size, timeline.size);
+        painter.end();
+        frame = QString("caption-%1.png").arg(i);
+        if (!image.save(work.filePath(frame), "PNG")) throw std::runtime_error("无法保存字幕缓存");
+        manifest += "file " + frame.toUtf8() + "\noption framerate 1000\nduration " +
+                    seconds(boundaries[i] - boundaries[i - 1]).toUtf8() + '\n';
+    }
+    manifest += "file " + frame.toUtf8() + "\noption framerate 1000\n";
+    const auto path = work.filePath("caption.ffconcat");
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(manifest) != manifest.size())
+        throw std::runtime_error("无法写入字幕缓存");
+    return path;
+}
+
+void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, const QJsonObject &asset,
+              QSize canvas, int fps, int input) {
+    const auto start = startOf(clip), length = lengthOf(clip);
+    const bool still = asset["kind"] == "image";
+    const auto rate = rateOf(clip);
+    const auto source = qMax<qint64>(0, clip["inMs"].toInteger());
+    QStringList filters;
+    if (still) {
+        filters << QString("fps=%1").arg(fps) << "tpad=stop_mode=clone:stop_duration=" + seconds(length)
+                << "trim=duration=" + seconds(length) << "setpts=PTS-STARTPTS";
+    } else {
+        filters << QString("trim=start=%1:duration=%2").arg(seconds(source), seconds(qRound64(length * rate)))
+                << "setpts=(PTS-STARTPTS)/" + decimal(rate) << QString("fps=%1").arg(fps);
+    }
+    const auto look = adjustment(clip);
+    if (look.saturation != 1 || look.brightness != 0 || look.contrast != 1)
+        filters << QString("eq=saturation=%1:brightness=%2:contrast=%3")
+                       .arg(decimal(look.saturation), decimal(look.brightness), decimal(look.contrast));
+    filters << QString("scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2")
+                   .arg(canvas.width()).arg(canvas.height()) << "setsar=1";
+    const double sx = std::clamp(clip["scaleX"].toDouble(1), .02, 8.);
+    const double sy = std::clamp(clip["scaleY"].toDouble(1), .02, 8.);
+    if (sx != 1 || sy != 1) filters << QString("scale='max(2,trunc(iw*%1/2)*2)':'max(2,trunc(ih*%2/2)*2)'")
+                                         .arg(decimal(sx), decimal(sy));
+    if (clip["flipX"].toBool()) filters << "hflip";
+    filters << "format=rgba";
+    const double angle = clip["rotation"].toDouble();
+    if (angle) filters << QString("rotate=%1*PI/180:ow=rotw(%1*PI/180):oh=roth(%1*PI/180):c=none").arg(decimal(angle));
+    const double opacity = std::clamp(clip["opacity"].toDouble(1), 0., 1.);
+    if (opacity < 1.) filters << "colorchannelmixer=aa=" + decimal(opacity);
+    const auto fadeIn = qBound<qint64>(0, clip["fadeInMs"].toInteger(), length);
+    const auto fadeOut = qBound<qint64>(0, clip["fadeOutMs"].toInteger(), length - fadeIn);
+    if (fadeIn) filters << "fade=in:st=0:d=" + seconds(fadeIn) + ":alpha=1";
+    if (fadeOut) filters << "fade=out:st=" + seconds(length - fadeOut) + ":d=" + seconds(fadeOut) + ":alpha=1";
+    filters << "settb=AVTB" << "setpts=PTS+" + seconds(start) + "/TB";
+    const auto overlay = "video" + QString::number(graph.size());
+    graph << QString("[%1:v:0]%2[%3]").arg(input).arg(filters.join(','), overlay);
+    const auto next = "picture" + QString::number(graph.size());
+    const auto x = decimal(clip["positionX"].toDouble() / 100. * canvas.width());
+    const auto y = decimal(clip["positionY"].toDouble() / 100. * canvas.height());
+    graph << QString("[%1][%2]overlay=x='(W-w)/2+(%3)':y='(H-h)/2+(%4)':eof_action=pass:"
+                     "enable='%5'[%6]").arg(picture, overlay, x, y, rangeExpression(start, start + length), next);
+    picture = next;
+}
+
+QString addAudio(QStringList &graph, const QJsonObject &clip, int input) {
+    const auto start = startOf(clip), length = lengthOf(clip);
+    const auto source = qMax<qint64>(0, clip["inMs"].toInteger());
+    const auto rate = rateOf(clip);
+    QStringList filters{
+        QString("atrim=start=%1:duration=%2").arg(seconds(source), seconds(qRound64(length * rate))),
+        "asetpts=PTS-STARTPTS"};
+    if (rate != 1) filters << tempo(rate);
+    audioEffects(filters, clip);
+    filters << "volume=" + decimal(std::clamp(clip["volume"].toDouble(1), 0., 4.))
+            << "atrim=duration=" + seconds(length);
+    const auto fadeIn = qBound<qint64>(0, clip["audioFadeInMs"].toInteger(clip["fadeInMs"].toInteger()), length);
+    const auto fadeOut = qBound<qint64>(0, clip["audioFadeOutMs"].toInteger(clip["fadeOutMs"].toInteger()), length - fadeIn);
+    if (fadeIn) filters << "afade=in:st=0:d=" + seconds(fadeIn);
+    if (fadeOut) filters << "afade=out:st=" + seconds(length - fadeOut) + ":d=" + seconds(fadeOut);
+    filters << "adelay=" + QString::number(start) + ":all=1" << "aresample=48000";
+    const auto output = "audio" + QString::number(graph.size());
+    graph << QString("[%1:a:0]%2[%3]").arg(input).arg(filters.join(','), output);
+    return "[" + output + "]";
+}
+
+QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &destination,
+               const std::shared_ptr<std::atomic_bool> &cancel, const std::function<void(qint64)> &progress) {
+    const auto range = doc["exportRange"].toObject();
+    const auto first = qBound<qint64>(0, range["inMs"].toInteger(), timeline.duration);
+    const auto last = qBound<qint64>(0, range["outMs"].toInteger(timeline.duration), timeline.duration);
+    if (last <= first) return QStringLiteral("时间线选区为空，请调整入点或出点");
+    QTemporaryDir work;
+    if (!work.isValid()) return QStringLiteral("无法创建媒体导出缓存");
+    ExportInputs inputs;
+    QStringList graph;
+    graph << QString("color=c=black:s=%1x%2:r=%3:d=%4[base]")
+                 .arg(timeline.size.width()).arg(timeline.size.height()).arg(timeline.fps).arg(seconds(timeline.duration));
+    QString picture = "base";
+    QStringList audio;
+    QHash<QString, bool> audioStreams;
+    for (const auto &clip : timeline.clips) {
+        if (cancel->load()) return QStringLiteral("导出已取消");
+        const auto track = clip["track"].toString();
+        if (track != "video" && track != "audio" && track != "voice") continue;
+        const auto asset = timeline.asset(clip);
+        const auto path = asset["path"].toString();
+        if (!QFileInfo(path).isFile()) return "找不到素材文件：" + path;
+        const int input = inputs.input(path);
+        if (track == "video") addVideo(graph, picture, clip, asset, timeline.size, timeline.fps, input);
+        if (asset["kind"] != "image" && (track != "video" || !clip["audioDetached"].toBool())) {
+            if (asset["hasAudio"].isBool()) audioStreams.insert(path, asset["hasAudio"].toBool());
+            if (!audioStreams.contains(path)) audioStreams.insert(path, MediaEngine::probe(path)["hasAudio"].toBool());
+            if (audioStreams.value(path)) audio << addAudio(graph, clip, input);
+        }
+    }
+    const auto manifest = buildCaptionSequence(timeline, work);
+    if (!manifest.isEmpty()) {
+        const int input = inputs.concat(manifest);
+        graph << QString("[%1][%2:v:0]overlay=eof_action=pass[captioned]").arg(picture).arg(input);
+        picture = "captioned";
+    }
+    graph << QString("[%1]trim=start=%2:end=%3,setpts=PTS-STARTPTS,format=yuv420p[output]")
+                 .arg(picture, seconds(first), seconds(last));
+    if (!audio.isEmpty()) {
+        graph << QString("%1amix=inputs=%2:duration=longest:normalize=0,apad,atrim=start=%3:end=%4,"
+                         "asetpts=PTS-STARTPTS[sound]").arg(audio.join("")).arg(audio.size()).arg(seconds(first), seconds(last));
+    }
+    const auto filterFile = work.filePath("timeline.filter");
+    QFile filter(filterFile);
+    if (!filter.open(QIODevice::WriteOnly)) return QStringLiteral("无法创建媒体导出命令");
+    const auto bytes = graph.join(";\n").toUtf8();
+    if (filter.write(bytes) != bytes.size()) return QStringLiteral("无法保存媒体导出命令");
+    filter.close();
+    inputs.args << "-/filter_complex" << filterFile << "-map" << "[output]";
+    if (!audio.isEmpty()) inputs.args << "-map" << "[sound]" << "-c:a" << "aac" << "-b:a" << "192k";
+    inputs.args += videoEncoder(timeline.size, timeline.fps);
+    inputs.args << "-movflags" << "+faststart" << "-f" << "mp4" << destination;
+    return run("ffmpeg", inputs.args, 0, cancel, progress).error;
+}
+}
+
+bool AudioEffects::validTimbre(const QString &id) {
+    return QStringList{"original", "deep", "chipmunk", "robot"}.contains(id);
+}
+bool AudioEffects::validEffect(const QString &id) {
+    return QStringList{"echo", "room", "phone", "tremolo", "underwater"}.contains(id);
+}
+
+QJsonObject MediaEngine::probe(const QString &path) {
+    const QFileInfo file(path);
+    QString kind = "other";
+    QSize size;
+    qint64 duration = 0;
+    double fps = 0;
+    bool hasAudio = false;
+    const auto suffix = file.suffix().toLower();
+    const QStringList stillTypes{"jpg", "jpeg", "png", "webp", "bmp", "tiff", "tif", "heic", "heif", "avif", "gif"};
+    if (QStringList{"srt", "vtt", "ass", "ssa"}.contains(suffix)) kind = "subtitle";
+    else if (QStringList{"txt", "md"}.contains(suffix)) kind = "text";
+    else if (file.isFile()) {
+        if (stillTypes.contains(suffix)) {
+            const auto image = readImage(path);
+            if (!image.isNull()) { kind = "image"; size = image.size(); }
+        }
+        if (kind != "image") {
+            const auto result = run("ffprobe", {"-v", "error", "-show_streams", "-show_format", "-of", "json", path}, 15000);
+            const auto info = QJsonDocument::fromJson(result.output).object();
+            QJsonObject video;
+            for (const auto &item : info["streams"].toArray()) {
+                const auto stream = item.toObject();
+                if (stream["codec_type"] == "audio") hasAudio = true;
+                if (stream["codec_type"] == "video" && video.isEmpty() &&
+                    stream["disposition"].toObject()["attached_pic"].toInt() == 0)
+                    video = stream;
+                duration = qMax(duration, qRound64(stream["duration"].toString().toDouble() * 1000));
+            }
+            duration = qMax(duration, qRound64(info["format"].toObject()["duration"].toString().toDouble() * 1000));
+            if (!video.isEmpty()) {
+                kind = stillTypes.contains(suffix) ? "image" : "video";
+                size = QSize(video["width"].toInt(), video["height"].toInt());
+                const auto ratio = video["avg_frame_rate"].toString().split('/');
+                if (ratio.size() == 2 && ratio[1].toDouble() > 0) fps = ratio[0].toDouble() / ratio[1].toDouble();
+                for (const auto &data : video["side_data_list"].toArray()) {
+                    const auto angle = std::abs(data.toObject()["rotation"].toInt()) % 180;
+                    if (angle > 45 && angle < 135) { size.transpose(); break; }
+                }
+            } else if (hasAudio) {
+                kind = "audio";
+            }
+        }
+    }
+    return {{"name", file.fileName()}, {"path", file.absoluteFilePath()}, {"kind", kind}, {"hasAudio", hasAudio},
+            {"durationMs", duration}, {"fps", fps}, {"width", qMax(0, size.width())}, {"height", qMax(0, size.height())}};
+}
+
+bool MediaEngine::thumbnail(const QString &path, const QString &destination) {
+    auto image = readImage(path);
+    if (image.isNull()) image = readFrame(path, 0, 480);
+    else if (qMax(image.width(), image.height()) > 480)
+        image = image.scaled(480, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    if (image.isNull()) return false;
+    QSaveFile output(destination);
+    return output.open(QIODevice::WriteOnly) && image.save(&output, "PNG") && output.commit();
+}
+
+QString MediaEngine::proxyFilePath(const QString &path, const QString &cacheDir) {
+    return QDir(cacheDir).filePath("proxy-windows-v1/" + identity(path) + ".mp4");
+}
+
+QString MediaEngine::makeProxy(const QString &path, const QString &cacheDir,
+                               const std::shared_ptr<std::atomic_bool> &cancel, bool *sourceHasAudio,
+                               const std::function<void(int)> &progress) {
+    const auto target = proxyFilePath(path, cacheDir);
+    if (!QFileInfo(path).isFile() || cacheDir.isEmpty() || !QDir().mkpath(QFileInfo(target).absolutePath()))
+        throw std::runtime_error("无法创建预览代理目录");
+    QLockFile lock(target + ".lock");
+    lock.setStaleLockTime(0);
+    while (!lock.tryLock(100)) {
+        if (cancel && cancel->load()) throw std::runtime_error("代理任务已暂停");
+        if (lock.error() != QLockFile::LockFailedError) throw std::runtime_error("无法锁定预览代理文件");
+    }
+    const auto source = probe(path);
+    if (sourceHasAudio) *sourceHasAudio = source["hasAudio"].toBool();
+    if (source["kind"] != "video") throw std::runtime_error("找不到素材画面");
+    if (QFileInfo(target).size() > 0) return target;
+    const auto staging = target + "." + uniqueName() + ".mp4";
+    QStringList args{"-nostdin", "-v", "error", "-y", "-progress", "pipe:1", "-i", path, "-map", "0:v:0",
+                     "-vf", scaledFilter(1280), "-fps_mode", "passthrough", "-an", "-pix_fmt", "yuv420p"};
+    QSize bounds(source["width"].toInt(), source["height"].toInt());
+    bounds.scale(1280, 1280, Qt::KeepAspectRatio);
+    args += videoEncoder(bounds, qMax(1, source["fps"].toInt(30)), true);
+    args << "-movflags" << "+faststart" << staging;
+    const auto length = qMax<qint64>(1, source["durationMs"].toInteger());
+    const auto result = run("ffmpeg", args, 0, cancel, [&](qint64 done) {
+        if (progress) progress(qBound(0, int(done * 100 / length), 100));
+    });
+    if (!result.error.isEmpty() || (cancel && cancel->load()) || !QFile::rename(staging, target)) {
+        QFile::remove(staging);
+        throw std::runtime_error(result.error.isEmpty() ? "无法保存预览代理" : result.error.toUtf8().toStdString());
+    }
+    if (progress) progress(100);
+    return target;
+}
+
+QJsonObject MediaEngine::timelineArtwork(const QString &path, const QString &cacheDir) {
+    if (cacheDir.isEmpty() || !QFileInfo(path).isFile()) return {};
+    QDir folder(QDir(cacheDir).filePath("timeline-windows-v1/" + identity(path)));
+    if (!folder.mkpath(".")) return {};
+    const auto manifest = folder.filePath("art.json");
+    QFile stored(manifest);
+    if (stored.open(QIODevice::ReadOnly)) {
+        const auto cached = QJsonDocument::fromJson(stored.readAll()).object();
+        bool valid = cached["waveform"].isArray() && cached["filmstrip"].isArray();
+        for (const auto &entry : cached["filmstrip"].toArray())
+            valid &= QFileInfo::exists(QUrl(entry.toString()).toLocalFile());
+        if (valid) return cached;
+    }
+    const auto media = probe(path);
+    const auto duration = media["durationMs"].toInteger();
+    if (duration <= 0) return {};
+    QJsonArray wave, strip;
+    if (media["hasAudio"].toBool()) {
+        const int rate = duration <= 30000 ? 4000 : 1200;
+        const auto sound = run("ffmpeg", {"-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
+                        "-t", "600", "-ac", "1", "-ar", QString::number(rate), "-f", "s16le", "pipe:1"}, 25000);
+        const int count = duration <= 30000 ? qBound(12, int((duration + 62) / 63), 200) : 64;
+        const auto samples = sound.output.size() / 2;
+        for (int i = 0; i < count && samples > 0; ++i) {
+            const auto begin = samples * i / count;
+            const auto end = samples * (i + 1) / count;
+            int peak = 0;
+            for (auto s = begin; s < end; ++s)
+                peak = qMax(peak, std::abs(int(qFromLittleEndian<qint16>(sound.output.constData() + s * 2))));
+            wave.append(peak / 32768.);
+        }
+    }
+    if (media["kind"] == "video") {
+        const auto count = qBound<qint64>(2, (duration + 999) / 1000, 8);
+        for (int i = 0; i < count; ++i) {
+            const auto image = readFrame(path, (2 * i + 1) * duration / (2 * count), 192);
+            const auto file = folder.filePath(QString("frame-%1.jpg").arg(i));
+            QSaveFile output(file);
+            if (!image.isNull() && output.open(QIODevice::WriteOnly) && image.save(&output, "JPEG", 78) && output.commit())
+                strip.append(QUrl::fromLocalFile(file).toString(QUrl::FullyEncoded));
+        }
+    }
+    QJsonObject result{{"waveform", wave}, {"filmstrip", strip}};
+    QSaveFile output(manifest);
+    if (output.open(QIODevice::WriteOnly)) {
+        const auto bytes = QJsonDocument(result).toJson(QJsonDocument::Compact);
+        if (output.write(bytes) == bytes.size()) output.commit();
+    }
+    return result;
+}
+
+struct MediaEngine::Impl {
+    struct Audio {
+        QAudioOutput output;
+        QMediaPlayer player;
+        Audio() { player.setAudioOutput(&output); }
+    };
+
+    QJsonObject document;
+    Timeline timeline;
+    int limit = 1280;
+    qint64 position = 0, hovered = -1;
+    qint64 anchor = 0, previousDecode = -1;
+    bool playing = false, exporting = false;
+    bool pending = false, decoderBusy = false;
+    quint64 frameRequest = 0;
+    qint64 requestedPosition = 0;
+    QElapsedTimer clock;
+    QTimer timer;
+    QMediaPlayer video;
+    QVideoSink videoSink;
+    QString videoClip;
+    QImage playingFrame, frame, hover;
+    QFutureWatcher<QImage> decoder;
+    QFutureWatcher<QString> encoder;
+    std::shared_ptr<std::atomic_bool> cancel;
+    std::map<QString, std::unique_ptr<Audio>> audio;
+    double progress = 0;
+
+    QSize size() const {
+        auto available = timeline.size;
+        if (limit > 0 && qMax(available.width(), available.height()) > limit)
+            available.scale(limit, limit, Qt::KeepAspectRatio);
+        return available;
+    }
+};
+
+MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<Impl>()) {
+    d->timer.setTimerType(Qt::PreciseTimer);
+    d->timer.setInterval(33);
+    connect(&d->timer, &QTimer::timeout, this, &MediaEngine::tick);
+    d->video.setVideoSink(&d->videoSink);
+    connect(&d->videoSink, &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame &frame) {
+        if (d->playing && frame.isValid() && !d->videoClip.isEmpty())
+            d->playingFrame = frame.toImage();
+    });
+    connect(&d->video, &QMediaPlayer::mediaStatusChanged, this, [this](auto status) {
+        if (status == QMediaPlayer::LoadedMedia && d->playing) {
+            const auto clip = d->timeline.imageAt(d->position);
+            if (!clip.isEmpty()) d->video.setPosition(sourceTime(clip, d->position));
+        }
+    });
+}
+
+MediaEngine::~MediaEngine() {
+    if (d->cancel) d->cancel->store(true);
+    // The render worker can still enqueue progress until its subprocess has stopped.
+    if (d->encoder.isRunning()) d->encoder.waitForFinished();
+}
+
+qint64 MediaEngine::positionMs() const { return d->position; }
+qint64 MediaEngine::hoverPositionMs() const { return d->hovered; }
+qint64 MediaEngine::durationMs() const { return d->timeline.duration; }
+bool MediaEngine::playing() const { return d->playing; }
+bool MediaEngine::exporting() const { return d->exporting; }
+double MediaEngine::exportProgress() const { return d->progress; }
+const QImage &MediaEngine::previewFrame() const { return d->hover.isNull() ? d->frame : d->hover; }
+QSize MediaEngine::previewSize() const { return previewFrame().size(); }
+void *MediaEngine::nativePreviewBuffer() const { return nullptr; }
+
+void MediaEngine::setPreviewLimit(int longEdge) {
+    if (d->limit == longEdge) return;
+    d->limit = longEdge;
+    if (!d->playing && d->timeline.duration) decodeHover();
+}
+
+void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame) {
+    QJsonArray sources;
+    for (const auto &entry : doc["assets"].toArray()) {
+        const auto asset = entry.toObject();
+        sources.append(QJsonObject{{"id", asset["id"]}, {"path", asset["path"]}, {"proxyPath", asset["proxyPath"]},
+                                   {"hasAudio", asset["hasAudio"]}, {"kind", asset["kind"]},
+                                   {"durationMs", asset["durationMs"]}});
+    }
+    const QJsonObject signature{{"id", doc["id"]}, {"width", doc["width"]}, {"height", doc["height"]},
+                                {"fps", doc["fps"]}, {"assets", sources}, {"clips", doc["clips"]}};
+    if (signature == d->document) return;
+    const bool newProject = d->document["id"] != signature["id"];
+    const auto oldLength = d->timeline.duration;
+    const auto oldPosition = d->position;
+    const bool resume = d->playing && !newProject;
+    if (d->playing) playPause();
+    d->document = signature;
+    d->timeline = Timeline(doc);
+    d->position = newProject ? 0 : qMin(d->position, d->timeline.duration);
+    d->video.stop();
+    d->video.setSource({});
+    d->videoClip.clear();
+    d->audio.clear();
+    d->playingFrame = {};
+    if (!preservePreviewFrame || !d->timeline.duration || newProject) d->frame = {};
+    if (d->hovered >= 0) {
+        d->hovered = -1;
+        d->hover = {};
+        emit hoverPositionChanged();
+    }
+    if (oldPosition != d->position) emit positionChanged();
+    if (oldLength != d->timeline.duration) emit durationChanged();
+    emit frameChanged();
+    if (resume && d->timeline.duration) playPause();
+    else decodeHover();
+}
+
+void MediaEngine::decodeHover() {
+    ++d->frameRequest;
+    d->requestedPosition = qBound<qint64>(0, d->hovered >= 0 ? d->hovered : d->position,
+                                         qMax<qint64>(0, d->timeline.duration - 1));
+    if (d->decoderBusy) { d->pending = true; return; }
+    if (!d->timeline.duration) return;
+    const auto position = d->requestedPosition;
+    const auto revision = d->frameRequest;
+    const auto size = d->size();
+    d->decoderBusy = true;
+    connect(&d->decoder, &QFutureWatcher<QImage>::finished, this, [this, position, revision] {
+        d->decoder.disconnect(this);
+        d->decoderBusy = false;
+        if (d->frameRequest == revision) {
+            auto image = d->decoder.result();
+            if (d->hovered >= 0) {
+                d->hover = std::move(image);
+                emit hoverFrameReady(d->hovered);
+            } else if (!d->playing || d->playingFrame.isNull()) {
+                d->frame = std::move(image);
+            }
+            emit frameChanged();
+        }
+        if (std::exchange(d->pending, false)) decodeHover();
+    }, Qt::SingleShotConnection);
+    d->decoder.setFuture(QtConcurrent::run([timeline = d->timeline, size, position] {
+        return decode(timeline, size, position);
+    }));
+}
+
+void MediaEngine::seek(qint64 position) {
+    const auto next = qBound<qint64>(0, position, d->timeline.duration);
+    if (d->hovered >= 0) {
+        d->hovered = -1;
+        d->hover = {};
+        emit hoverPositionChanged();
+    }
+    if (d->position != next) {
+        d->position = next;
+        emit positionChanged();
+    }
+    if (d->playing) {
+        d->anchor = next;
+        d->clock.restart();
+        d->videoClip.clear();
+        d->audio.clear();
+        tick();
+    } else decodeHover();
+}
+
+void MediaEngine::hoverPreview(qint64 time) {
+    if (!d->timeline.duration || d->playing) return;
+    time = qBound<qint64>(0, time, d->timeline.duration);
+    if (time == d->hovered) return;
+    d->hovered = time;
+    emit hoverPositionChanged();
+    decodeHover();
+}
+
+void MediaEngine::clearHoverPreview() {
+    if (d->hovered < 0) return;
+    d->hovered = -1;
+    d->hover = {};
+    emit hoverPositionChanged();
+    emit frameChanged();
+    if (!d->playing) decodeHover();
+}
+
+void MediaEngine::playPause() {
+    if (d->playing) {
+        d->playing = false;
+        d->timer.stop();
+        d->video.pause();
+        d->audio.clear();
+        emit playingChanged();
+        decodeHover();
+        return;
+    }
+    if (!d->timeline.duration) return;
+    clearHoverPreview();
+    if (d->position == d->timeline.duration) seek(0);
+    d->playing = true;
+    d->anchor = d->position;
+    d->clock.start();
+    d->videoClip.clear();
+    d->playingFrame = {};
+    d->previousDecode = -1;
+    emit playingChanged();
+    d->timer.start();
+    tick();
+}
+
+void MediaEngine::stop() {
+    if (d->playing) playPause();
+    d->video.stop();
+    seek(0);
+}
+
+void MediaEngine::tick() {
+    const auto position = qMin(d->timeline.duration, d->anchor + d->clock.elapsed());
+    if (position != d->position) {
+        d->position = position;
+        emit positionChanged();
+    }
+    if (position >= d->timeline.duration) { playPause(); return; }
+
+    const auto clip = d->timeline.imageAt(position);
+    const auto asset = d->timeline.asset(clip);
+    const auto video = clip["id"].toString();
+    if (video != d->videoClip) {
+        d->videoClip = video;
+        d->playingFrame = {};
+        if (asset["kind"] == "image") {
+            d->video.stop();
+            d->playingFrame = readImage(asset["path"].toString());
+        } else if (!clip.isEmpty()) {
+            d->video.setSource(QUrl::fromLocalFile(imagePath(asset, true)));
+            d->video.setPlaybackRate(rateOf(clip));
+            d->video.setPosition(sourceTime(clip, position));
+            d->video.play();
+        } else {
+            d->video.stop();
+            d->video.setSource({});
+        }
+    }
+    if (!d->playingFrame.isNull() || clip.isEmpty()) {
+        d->frame = compose(d->playingFrame, d->timeline, d->size(), position);
+        emit frameChanged();
+    } else if (!d->decoderBusy && (d->previousDecode < 0 || position - d->previousDecode >= 220)) {
+        d->previousDecode = position;
+        decodeHover();
+    }
+
+    QSet<QString> activeAudio;
+    for (const auto &sound : d->timeline.clips) {
+        const auto lane = sound["track"].toString();
+        if (!active(sound, position) || (lane != "video" && lane != "audio" && lane != "voice")) continue;
+        if (lane == "video" && sound["audioDetached"].toBool()) continue;
+        const auto source = d->timeline.asset(sound);
+        if (source["kind"] == "image" || (source["hasAudio"].isBool() && !source["hasAudio"].toBool())) continue;
+        const auto id = sound["id"].toString();
+        activeAudio.insert(id);
+        auto &stream = d->audio[id];
+        if (!stream) {
+            stream = std::make_unique<Impl::Audio>();
+            auto *player = &stream->player;
+            connect(player, &QMediaPlayer::mediaStatusChanged, this, [this, player, sound](auto status) {
+                if (status == QMediaPlayer::LoadedMedia && d->playing && active(sound, d->position))
+                    player->setPosition(sourceTime(sound, d->position));
+            });
+            player->setSource(QUrl::fromLocalFile(source["path"].toString()));
+            player->setPlaybackRate(rateOf(sound));
+            player->setPosition(sourceTime(sound, position));
+            player->play();
+        }
+        stream->output.setVolume(float(std::clamp(sound["volume"].toDouble(1) * fadeMultiplier(sound, position, true), 0., 1.)));
+    }
+    std::erase_if(d->audio, [&](const auto &entry) { return !activeAudio.contains(entry.first); });
+}
+
+void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
+    if (d->exporting) { emit mediaError("已有视频正在导出"); return; }
+    const QFileInfo target(path);
+    if (path.isEmpty() || target.exists() || !target.dir().exists()) {
+        emit exportFinished({}, "请选择有效的空闲输出文件名");
+        return;
+    }
+    const Timeline timeline(doc);
+    if (timeline.duration <= 0) { emit exportFinished({}, "请先添加时间线片段"); return; }
+    const auto range = doc["exportRange"].toObject();
+    const auto first = qBound<qint64>(0, range["inMs"].toInteger(), timeline.duration);
+    const auto last = qBound<qint64>(0, range["outMs"].toInteger(timeline.duration), timeline.duration);
+    d->cancel = std::make_shared<std::atomic_bool>(false);
+    d->progress = 0;
+    d->exporting = true;
+    emit exportChanged();
+    const auto stage = target.dir().filePath(".ant-" + uniqueName() + ".mp4");
+    const auto destination = target.absoluteFilePath();
+    connect(&d->encoder, &QFutureWatcher<QString>::finished, this, [this, destination] {
+        const auto error = d->encoder.result();
+        d->cancel.reset();
+        d->progress = error.isEmpty() ? 1 : 0;
+        d->exporting = false;
+        emit exportChanged();
+        emit exportFinished(error.isEmpty() ? destination : QString{}, error);
+    }, Qt::SingleShotConnection);
+    d->encoder.setFuture(QtConcurrent::run([this, timeline, doc, stage, destination, cancel = d->cancel, first, last] {
+        QString error;
+        try {
+            error = encode(timeline, doc, stage, cancel, [this, cancel, first, last](qint64 at) {
+                const double value = std::clamp(at / double(qMax<qint64>(1, last - first)), 0., .99);
+                QMetaObject::invokeMethod(this, [this, cancel, value] {
+                    if (d->cancel != cancel) return;
+                    d->progress = value;
+                    emit exportChanged();
+                }, Qt::QueuedConnection);
+            });
+        } catch (const std::exception &problem) {
+            error = QString::fromUtf8(problem.what());
+        }
+        if (cancel->load()) error = QStringLiteral("导出已取消");
+        if (error.isEmpty() && !QFile::rename(stage, destination))
+            error = QStringLiteral("保存导出文件失败，请检查目标位置");
+        QFile::remove(stage);
+        return error;
+    }));
+}
+
+void MediaEngine::cancelExport() {
+    if (d->cancel) d->cancel->store(true);
+}
+
+class PortablePreviewSurface : public QQuickItem {
+    Q_OBJECT
+    Q_PROPERTY(MediaEngine *engine READ engine WRITE setEngine NOTIFY engineChanged)
+    Q_PROPERTY(bool nativeTextureActive READ nativeTextureActive CONSTANT)
+public:
+    explicit PortablePreviewSurface(QQuickItem *parent = nullptr) : QQuickItem(parent) { setFlag(ItemHasContents); }
+    MediaEngine *engine() const { return source; }
+    bool nativeTextureActive() const { return false; }
+    void setEngine(MediaEngine *engine) {
+        if (source == engine) return;
+        if (source) disconnect(source, nullptr, this, nullptr);
+        source = engine;
+        if (source) connect(source, &MediaEngine::frameChanged, this, [this] { update(); });
+        update();
+        emit engineChanged();
+    }
+signals:
+    void engineChanged();
+protected:
+    QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override {
+        auto *node = static_cast<ImageNode *>(old);
+        if (!source || source->previewFrame().isNull()) { delete node; return nullptr; }
+        const auto &image = source->previewFrame();
+        if (!node || node->key != image.cacheKey()) {
+            delete node;
+            node = new ImageNode;
+            auto *texture = window()->createTextureFromImage(image);
+            if (!texture) { delete node; return nullptr; }
+            node->setTexture(texture);
+            node->setOwnsTexture(true);
+            node->setFiltering(QSGTexture::Linear);
+            node->key = image.cacheKey();
+        }
+        const QSizeF fitted = QSizeF(image.size()).scaled(boundingRect().size(), Qt::KeepAspectRatio);
+        QRectF rect(QPointF{}, fitted);
+        rect.moveCenter(boundingRect().center());
+        node->setRect(rect);
+        return node;
+    }
+    void geometryChange(const QRectF &next, const QRectF &old) override {
+        QQuickItem::geometryChange(next, old);
+        if (next.size() != old.size()) update();
+    }
+private:
+    struct ImageNode : QSGSimpleTextureNode { qint64 key = 0; };
+    QPointer<MediaEngine> source;
+};
+
+void registerMediaTypes() {
+    qmlRegisterAnonymousType<MediaEngine>("Ant.Media", 1);
+    qmlRegisterType<PortablePreviewSurface>("Ant.Media", 1, 0, "PreviewSurface");
+}
+
+#include "mediaengine_portable.moc"

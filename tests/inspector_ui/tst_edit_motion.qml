@@ -1,0 +1,297 @@
+import QtQuick
+import QtTest
+import "../../ui" as Ant
+
+Item {
+    Ant.Main { id: app; width: 1370; height: 850; visible: true }
+    TestCase {
+        name: "CommittedEditMotion"
+        when: windowShown
+        SignalSpy { id: edits; target: studio; signalName: "timelineEditCommitted" }
+        function item(name) {
+            const found = findChild(app.contentItem, name)
+            verify(!!found, name)
+            return found
+        }
+        function clip(id) { return (studio.project.clips || []).find(c => c.id === id) }
+        function capture(name) {
+            if (captureDirectory) grabImage(app.contentItem).save(captureDirectory + "/" + name + ".png")
+        }
+        function init() {
+            studio.newProject("动作回归")
+            studio.saveStyle({id:"plain", voicePreset:"system"})
+            studio.importUrls([fixtureFiles[0]])
+            tryVerify(() => studio.project.clips.length === 1, 15000)
+            edits.clear()
+            app.requestActivate()
+            waitForPolish(app.contentItem)
+        }
+        function cleanup() { studio.goHome() }
+        function verifyLanding(flight, block) {
+            compare(flight.destination, block)
+            const target = flight.bounds(block)
+            verify(!!target)
+            verify(Math.abs(flight.landing.x - target.x - target.width / 2) < 2)
+            verify(Math.abs(flight.landing.y - target.y - target.height / 2) < 2)
+        }
+        function test_addReadReplaceUndo() {
+            studio.panel = "字幕"
+            const input = item("addCaptionText"), insert = item("insertCaption")
+            input.text = "现在开始测试配音。"
+            mouseClick(insert)
+            const caption = clip(studio.selectedClipId)
+            const captionFlight = item("captionResultFlight")
+            verifyLanding(captionFlight, item("timelineClip-" + caption.id))
+            compare(captionFlight.caption, "添加字幕")
+            mouseClick(item("inspectorTab-朗读"))
+            const generate = item("captionSpeechGenerate"), voiceFlight = item("voiceResultFlight")
+            mouseClick(generate)
+            compare(voiceFlight.destination, null)
+            tryVerify(() => studio.project.clips.some(c => c.track === "voice"), 18000)
+            const voice = studio.project.clips.find(c => c.track === "voice")
+            const voiceId = String(voice.id), firstAsset = String(voice.assetId)
+            const block = item("timelineClip-" + voice.id)
+            verifyLanding(voiceFlight, block)
+            compare(voiceFlight.caption, "生成配音")
+            if (!Ant.Theme.reduceMotion) {
+                const source = voiceFlight.bounds(generate)
+                verify(!!source)
+                verify(Math.abs(voiceFlight.origin.x - source.x - source.width / 2) < 2)
+                verify(Math.abs(voiceFlight.origin.y - source.y - source.height / 2) < 2)
+            }
+            mouseClick(generate)
+            tryVerify(() => clip(voiceId).assetId !== firstAsset, 18000, studio.error)
+            verifyLanding(voiceFlight, block)
+            compare(voiceFlight.caption, "替换配音")
+            verify(item("timelineResultText").text.includes("配音已替换"))
+            studio.undo()
+            compare(clip(voiceId).assetId, firstAsset)
+            compare(voiceFlight.destination, null)
+            compare(item("timelineResultText").text, "")
+        }
+        function test_propertyMoveDelete() {
+            const video = studio.project.clips[0]
+            const block = item("timelineClip-" + video.id), timeline = item("timelinePane")
+            mouseClick(block)
+            const flight = item("clipPropertyFlight"), notice = item("timelineResultText")
+            item("scaleX").edited(125)
+            compare(clip(video.id).scaleX, 1.25)
+            compare(item("scaleXNumber").amount, 125)
+            verifyLanding(flight, block)
+            verify(notice.text.includes("缩放 100% → 125%"), notice.text)
+            studio.undo()
+            compare(flight.destination, null)
+            compare(notice.text, "")
+            mouseClick(item("inspectorTab-音频"))
+            item("volumeDb").edited(-6)
+            verify(notice.text.includes("音量 0 dB → -6 dB"), notice.text)
+            verify(Math.abs(item("volumeDbNumber").amount + 6) < .001)
+            compare(flight.destination, block)
+            const time = media.positionMs
+            studio.perform("move", {clipId:video.id, startMs:500})
+            compare(media.positionMs, time)
+            compare(clip(video.id).startMs, 500)
+            verify(notice.text.includes("视频片段已移动"), notice.text)
+            tryCompare(block, "displayedStart", 500)
+            timeline.remove()
+            verify(!clip(video.id))
+            verify(notice.text.includes("视频片段已移除"), notice.text)
+            studio.undo()
+            verify(!!clip(video.id))
+            compare(notice.text, "")
+            studio.addCaption("字幕属性", 480)
+            const caption = clip(studio.selectedClipId)
+            item("captionFontSize").edited(24)
+            verify(notice.text.includes("字号") && notice.text.includes("24px"), notice.text)
+            compare(clip(caption.id).fontSize, 24)
+            const count = edits.count
+            item("captionFontSize").edited(24)
+            compare(edits.count, count)
+            studio.perform("subtitle", {clipId:caption.id, fontSize:801})
+            compare(edits.count, count)
+            compare(clip(caption.id).fontSize, 24)
+            studio.clearError()
+            item("captionLayout").clicked()
+            item("captionItalic").clicked()
+            verify(clip(caption.id).italic && notice.text.includes("斜体 关 → 开"), notice.text)
+            item("caption-letterSpacing").edited(3)
+            compare(clip(caption.id).letterSpacing, 3)
+            verify(notice.text.includes("字间距 0px → 3px"), notice.text)
+            const original = "这是一条很长的字幕，需要看见具体改变的是最后几个字。"
+            studio.perform("subtitle", {clipId:caption.id, text:original})
+            studio.perform("subtitle", {clipId:caption.id, text:original.slice(0, -3) + "词。"})
+            verify(notice.text.includes("字幕文字") && notice.text.includes("词"), notice.text)
+        }
+        function test_offscreenAndDialog() {
+            studio.addCaption("屏外字幕", 10000)
+            const caption = clip(studio.selectedClipId), timeline = item("timelinePane")
+            timeline.changeZoom(16)
+            item("timelineTrackScroll").contentX = 0
+            studio.perform("subtitle", {clipId:caption.id, fontSize:19})
+            const flight = item("clipPropertyFlight")
+            compare(flight.destination, timeline.trackHeading("subtitle"))
+            compare(flight.travelling, false)
+            app.showManager("编辑历史")
+            tryCompare(flight, "destination", null)
+            studio.perform("subtitle", {clipId:caption.id, fontSize:20})
+            compare(flight.destination, null)
+            app.closeManager()
+        }
+        function test_speechCompletesInAnotherProject() {
+            const firstProject = String(studio.project.id)
+            studio.addCaption("切换项目后将声音保存在原草稿。", 200)
+            mouseClick(item("inspectorTab-朗读"))
+            mouseClick(item("captionSpeechGenerate"))
+            verify(studio.speakingClipIds.length > 0)
+            studio.goHome()
+            studio.newProject("另一个草稿")
+            tryVerify(() => !studio.speakingClipIds.length, 18000)
+            compare((studio.project.clips || []).length, 0)
+            compare(item("voiceResultFlight").destination, null)
+            compare(item("timelineResultText").text, "")
+            studio.openProject(firstProject)
+            tryVerify(() => studio.project.clips.some(c => c.track === "voice"))
+            compare(item("voiceResultFlight").destination, null)
+        }
+        function test_assistantStructureAndShield() {
+            const shield = item("assistantEditShield"), timeline = item("timelinePane")
+            const original = studio.project.clips[0].id
+            studio.selectedClipId = original
+            studio.send("在第1秒分割选中的视频")
+            tryCompare(shield, "blocksInput", true)
+            mouseClick(shield, 170, 150, Qt.RightButton)
+            verify(item("assistantEditReminder").visible)
+            const timelineBefore = media.positionMs
+            const block = item("timelineClip-" + original)
+            mouseClick(block, 12, 12)
+            compare(media.positionMs, timelineBefore)
+            tryVerify(() => edits.signalArguments.some(args => args[1] === "split" && args[3]), 5000)
+            verify(item("timelineEditMark-video").visible)
+            wait(75)
+            capture("AI-分割与遮罩")
+            compare(studio.project.clips.length, 2)
+            const latter = studio.project.clips.find(c => c.startMs === 1000).id
+            tryCompare(shield, "succeeded", true)
+            capture("AI-操作成功完成")
+            wait(640)
+            verify(shield.blocksInput)
+            tryCompare(shield, "blocksInput", false, 1600)
+            const restored = timeline.clipItem(original)
+            mouseClick(restored, 12, restored.height / 2)
+            compare(studio.selectedClipId, original)
+
+            studio.selectedClipId = latter
+            studio.send("将选中的视频移动到2秒")
+            tryVerify(() => clip(latter).startMs === 2000, 5000)
+            if (!Ant.Theme.reduceMotion) verify(item("timelineMoveOrigin-" + latter).visible)
+            tryCompare(shield, "blocksInput", false, 5000)
+            studio.send("删除选中的视频片段")
+            tryVerify(() => !clip(latter), 5000)
+            verify(item("timelineEditMark-video").visible)
+            tryCompare(shield, "blocksInput", false, 5000)
+            verify(!shield.succeeded)
+        }
+        function test_pinchPreviewAndMenu() {
+            const timeline = item("timelinePane")
+            const viewport = item("timelineTrackScroll")
+            timeline.changeZoom(2)
+            const zoom = timeline.zoom
+            const x = viewport.width * .6
+            const at = (viewport.contentX + x) / timeline.scale
+            inspectorFixture.pinch(viewport, .35)
+            tryVerify(() => timeline.zoom > zoom)
+            verify(Math.abs((viewport.contentX + x) / timeline.scale - at) < 5)
+            inspectorFixture.pinch(viewport, -.2)
+            verify(timeline.zoom < zoom * 1.35)
+
+            studio.perform("resize", {width:1920, height:1080, fps:25})
+            const quality = item("previewQuality")
+            quality.activated(0)
+            compare(studio.previewQuality, "480")
+            media.seek(480)
+            if (nativePlaybackAvailable)
+                tryVerify(() => inspectorFixture.previewWidth() === 854, 5000, studio.error)
+            quality.activated(1)
+            media.seek(480)
+            compare(studio.previewQuality, "720")
+            if (nativePlaybackAvailable)
+                tryVerify(() => inspectorFixture.previewWidth() === 1280, 5000, studio.error)
+            quality.activated(2)
+            media.seek(480)
+            compare(studio.previewQuality, "original")
+            if (nativePlaybackAvailable)
+                tryVerify(() => inspectorFixture.previewWidth() === 1920, 5000, studio.error)
+            quality.activated(1)
+            timeline.changeZoom(1)
+
+            const original = studio.project.clips[0]
+            const clipItem = item("timelineClip-" + original.id)
+            mouseClick(clipItem, 15, 10, Qt.RightButton)
+            const menu = findChild(app, "timelineClipMenu")
+            verify(!!menu)
+            tryCompare(menu, "visible", true)
+            const vocals = menu.itemAt(6)
+            compare(vocals.objectName, "keepVocalsItem")
+            verify(vocals.enabled)
+            mouseMove(vocals, 30, 13)
+            tryCompare(vocals, "hovered", true)
+            capture("轨道右键人声分离")
+            menu.close()
+        }
+        function test_captionStyleAll() {
+            studio.addCaption("甲字幕", 0)
+            const first = studio.selectedClipId
+            studio.addCaption("乙字幕", 900)
+            const second = studio.selectedClipId
+            const prior = clip(second)
+            studio.selectedClipId = first
+            compare(prior.outlineEnabled, true)
+            compare(prior.outlineColor, "#000000")
+            compare(prior.color, "#ffffff")
+            compare(prior.backplate, false)
+            item("captionOutlineWidth").edited(5)
+            item("captionOutlineJoin").activated(2)
+            item("captionBackplate").clicked()
+            item("captionBackplateOpacity").edited(34)
+            studio.perform("subtitle", {clipId:first, outlineColor:"#ff00ff", backplateColor:"#112244"})
+            item("captionApplyAll").clicked()
+            media.seek(420)
+            wait(180)
+            capture("字幕描边与底板")
+            compare(clip(second).outlineEnabled, true)
+            compare(clip(second).outlineWidth, 5)
+            compare(clip(second).outlineJoin, "bevel")
+            compare(clip(second).outlineColor, "#ff00ff")
+            compare(clip(second).backplateColor, "#112244")
+            compare(clip(second).backplateOpacity, .34)
+            compare(clip(second).text, prior.text)
+            compare(clip(second).startMs, prior.startMs)
+            compare(clip(second).durationMs, prior.durationMs)
+            studio.undo()
+            compare(clip(second).outlineWidth, prior.outlineWidth)
+            compare(clip(second).outlineJoin, prior.outlineJoin)
+            compare(clip(second).backplate, false)
+        }
+        function test_assistantNarrationAndCaption() {
+            const pid = String(studio.project.id)
+            studio.send("开头旁白说「请听这句话」，并添加对应字幕。")
+            tryVerify(() => edits.count > 0 || studio.jobs.some(j => j.projectId === pid &&
+                      ["failed", "completed", "paused"].includes(j.status)), 22000)
+            const action = edits.signalArguments.find(args => args[1] === "voiceClip")
+            verify(!!action, JSON.stringify(studio.jobs.map(j => [j.status, j.phase, j.error])) + " " + studio.error)
+            compare(action[0], pid)
+            compare(action[3], true)
+            const voice = action[4].find(c => c.track === "voice"), caption = action[4].find(c => c.track === "subtitle")
+            verify(!!voice && !!caption, "配音和同步字幕应来自同一次保存")
+            compare(clip(voice.id).pairId, clip(caption.id).pairId)
+            const timeline = item("timelinePane"), sound = item("voiceResultFlight"), text = item("captionResultFlight")
+            verifyLanding(sound, timeline.clipItem(voice.id))
+            tryCompare(text, "destination", timeline.clipItem(caption.id), 1300)
+            compare(text.caption, "同步字幕")
+            tryVerify(() => !studio.busy, 22000, studio.error)
+            studio.undoRound()
+            verify(!clip(voice.id) && !clip(caption.id))
+            compare(text.destination, null)
+        }
+    }
+}

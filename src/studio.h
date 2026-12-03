@@ -1,0 +1,324 @@
+#pragma once
+#include "core/store.h"
+#include <QObject>
+#include <QPointer>
+#include <QProcess>
+#include <QSet>
+#include <QQueue>
+#include <QThreadPool>
+#include <QTemporaryDir>
+#include <QVariant>
+#include <functional>
+#include <atomic>
+#include <memory>
+class MediaEngine;
+class VoicePlayer;
+
+class Studio : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QVariantList projects READ projects NOTIFY libraryChanged)
+    Q_PROPERTY(QVariantList folders READ folders NOTIFY libraryChanged)
+    Q_PROPERTY(QVariantMap proxyEncoding READ proxyEncoding NOTIFY proxyEncodingChanged)
+    Q_PROPERTY(QVariantList importActivity READ importActivity NOTIFY importActivityChanged)
+    Q_PROPERTY(QVariantList assets READ assets NOTIFY projectChanged)
+    Q_PROPERTY(QVariantMap project READ project NOTIFY projectChanged)
+    Q_PROPERTY(QVariantList messages READ messages NOTIFY conversationChanged)
+    Q_PROPERTY(QVariantList attachments READ attachments NOTIFY conversationChanged)
+    Q_PROPERTY(QVariantList jobs READ jobs NOTIFY jobsChanged)
+    Q_PROPERTY(QVariantList styles READ styles NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap referenceTasks READ referenceTasks NOTIFY referenceTasksChanged)
+    Q_PROPERTY(QVariantMap stemTasks READ stemTasks NOTIFY stemTasksChanged)
+    Q_PROPERTY(bool stemModelReady READ stemModelReady NOTIFY stemTasksChanged)
+    Q_PROPERTY(QVariantList connections READ connections NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList voiceOptions READ voiceOptions CONSTANT)
+    Q_PROPERTY(QStringList speakingClipIds READ speakingClipIds NOTIFY clipSpeechChanged)
+    Q_PROPERTY(QVariantMap voiceModel READ voiceModel NOTIFY voiceModelChanged)
+    Q_PROPERTY(QString previewVoiceId READ previewVoiceId NOTIFY voicePreviewChanged)
+    Q_PROPERTY(QString previewVoiceStatus READ previewVoiceStatus NOTIFY voicePreviewChanged)
+    Q_PROPERTY(QVariantList memories READ memories NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList usage READ usage NOTIFY usageChanged)
+    Q_PROPERTY(QVariantList history READ history NOTIFY projectChanged)
+    Q_PROPERTY(QString status READ status NOTIFY feedbackChanged)
+    Q_PROPERTY(QString error READ error NOTIFY feedbackChanged)
+    Q_PROPERTY(QString panel READ panel WRITE setPanel NOTIFY panelChanged)
+    Q_PROPERTY(QString selectedClipId READ selectedClipId WRITE setSelectedClipId NOTIFY selectionChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY jobsChanged)
+    Q_PROPERTY(bool reduceMotion READ reduceMotion NOTIFY reduceMotionChanged)
+    Q_PROPERTY(bool saved READ saved NOTIFY feedbackChanged)
+    Q_PROPERTY(QString previewQuality READ previewQuality WRITE setPreviewQuality NOTIFY settingsChanged)
+    Q_PROPERTY(QString speechMode READ speechMode WRITE setSpeechMode NOTIFY settingsChanged)
+    Q_PROPERTY(bool autoMemory READ autoMemory NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList sources READ sources NOTIFY settingsChanged)
+    Q_PROPERTY(QString outputDirectory READ outputDirectory WRITE setOutputDirectory NOTIFY settingsChanged)
+    Q_PROPERTY(QString activeStyleId READ activeStyleId WRITE setActiveStyleId NOTIFY settingsChanged)
+    Q_PROPERTY(
+        QString activeConnectionId READ activeConnectionId WRITE setActiveConnectionId NOTIFY settingsChanged)
+    Q_PROPERTY(QString dataPath READ dataPath CONSTANT)
+  public:
+    Studio(const QString &directory, MediaEngine *media, QObject *parent = nullptr);
+    ~Studio() override;
+    QVariantList projects() const;
+    QVariantList folders() const;
+    QVariantMap project() const {
+        return current.toVariantMap();
+    }
+    QString previewQuality() const { return prefs["previewQuality"].toString("720"); }
+    QString speechMode() const { return prefs["speechMode"].toString("performance"); }
+    void setPreviewQuality(const QString &value);
+    void setSpeechMode(const QString &value);
+    QVariantMap proxyEncoding() const { return encodingState; }
+    QVariantList importActivity() const { return importRows; }
+    QVariantList assets() const {
+        return current["assets"].toArray().toVariantList();
+    }
+    QVariantList messages() const;
+    QVariantList attachments() const;
+    QVariantList jobs() const;
+    QVariantList styles() const;
+    QVariantMap referenceTasks() const { return referenceStates; }
+    QVariantMap stemTasks() const { return stemStates; }
+    bool stemModelReady() const;
+    QVariantList connections() const;
+    QVariantList voiceOptions() const { return voices; }
+    QStringList speakingClipIds() const { return readingClips.values(); }
+    QVariantMap voiceModel() const { return modelState; }
+    QString previewVoiceId() const { return auditionId; }
+    QString previewVoiceStatus() const { return auditionStatus; }
+    QVariantList memories() const;
+    QVariantList usage() const;
+    Q_INVOKABLE int requestUsageReport(const QVariantMap &filters, int page, bool includeChoices);
+    QVariantList history() const;
+    QString status() const {
+        return statusText;
+    }
+    QString error() const {
+        return errorText;
+    }
+    QString dataPath() const {
+        return directory;
+    }
+    QString panel() const {
+        return activePanel;
+    }
+    bool reduceMotion() const { return reducedMotion; }
+    bool saved() const {
+        return persisted;
+    }
+    bool busy() const;
+    bool autoMemory() const;
+    QVariantList sources() const {
+        return db.list("sources").toVariantList();
+    }
+    QString outputDirectory() const;
+    void setOutputDirectory(const QString &value);
+    QString activeStyleId() const;
+    QString activeConnectionId() const;
+    void setActiveStyleId(const QString &);
+    void setActiveConnectionId(const QString &);
+    QString selectedClipId() const {
+        return selection;
+    }
+    void setSelectedClipId(const QString &id);
+    void setPanel(const QString &);
+    Q_INVOKABLE void newProject(const QString &name);
+    Q_INVOKABLE void openProject(const QString &id);
+    Q_INVOKABLE void goHome();
+    Q_INVOKABLE void perform(const QString &type, const QVariantMap &args);
+    Q_INVOKABLE void copyTimeline(bool cut, bool attributes, bool ripple = false);
+    Q_INVOKABLE void pasteTimeline(bool attributes);
+    Q_INVOKABLE void importUrls(const QVariantList &urls);
+    Q_INVOKABLE void importBinUrls(const QVariantList &urls);
+    Q_INVOKABLE void dropTimelineUrls(const QVariantList &urls, qint64 at);
+    Q_INVOKABLE void dropTimelineAsset(const QString &assetId, qint64 at);
+    Q_INVOKABLE void retryProxy(const QString &assetId);
+    Q_INVOKABLE void attachUrls(const QVariantList &urls);
+    Q_INVOKABLE void attachProject(const QString &id);
+    Q_INVOKABLE void attachFolder(const QString &id);
+    Q_INVOKABLE void setAttachmentRole(const QString &id, const QString &role);
+    Q_INVOKABLE void removeAttachment(const QString &id);
+    Q_INVOKABLE void send(const QString &text);
+    Q_INVOKABLE void steer(const QString &messageId);
+    Q_INVOKABLE void stopTask();
+    Q_INVOKABLE void resumeQueue();
+    Q_INVOKABLE void sendToBatch(const QString &batchId, const QString &text);
+    Q_INVOKABLE void pauseBatch(const QString &batchId);
+    Q_INVOKABLE void resumeBatch(const QString &batchId);
+    Q_INVOKABLE void undo();
+    Q_INVOKABLE void redo();
+    Q_INVOKABLE void undoRound();
+    Q_INVOKABLE void exportTo(const QUrl &url);
+    Q_PROPERTY(QStringList loadingModelConnections READ loadingModelConnections NOTIFY modelCatalogChanged)
+    Q_PROPERTY(QStringList testingConnections READ testingConnections NOTIFY modelCatalogChanged)
+    QStringList loadingModelConnections() const;
+    QStringList testingConnections() const;
+    Q_INVOKABLE void refreshChatModels(const QString &id);
+    Q_INVOKABLE bool chooseChatModel(const QString &id, const QString &model);
+    Q_INVOKABLE bool saveChatModels(const QString &id, const QStringList &models);
+    Q_INVOKABLE bool saveConnection(const QVariantMap &map);
+    Q_INVOKABLE QString connectionEndpointError(const QString &address) const;
+    Q_INVOKABLE void deleteConnection(const QString &id);
+    Q_INVOKABLE void testConnection(const QString &id);
+    Q_INVOKABLE void authorizeConnection(const QString &id);
+    Q_INVOKABLE void saveStyle(const QVariantMap &map);
+    Q_INVOKABLE void learnStyle(const QString &id, const QUrl &url, const QVariantList &dimensions);
+    Q_INVOKABLE QString learnNewStyle(const QString &name, const QUrl &url, const QVariantList &dimensions);
+    Q_INVOKABLE void importVoiceReference(const QString &styleId, const QUrl &url);
+    Q_INVOKABLE void separateVocals(const QString &clipId, const QString &keep = "both");
+    Q_INVOKABLE void cancelStemSeparation(const QString &clipId);
+    Q_INVOKABLE void previewVoice(const QString &presetId, const QString &styleId);
+    Q_INVOKABLE void stopVoicePreview();
+    Q_INVOKABLE bool addCaption(const QString &text, qint64 at);
+    Q_INVOKABLE void readClip(const QString &clipId, const QString &choice, bool audition = false);
+    Q_INVOKABLE void refreshVoiceModel();
+    Q_INVOKABLE void installLocalVision();
+    Q_INVOKABLE void installVoiceModel(const QString &styleId);
+    Q_INVOKABLE void deleteStyle(const QString &id);
+    Q_INVOKABLE void saveMemory(const QVariantMap &map);
+    Q_INVOKABLE void deleteMemory(const QString &id);
+    Q_INVOKABLE void retryJob(const QString &id);
+    Q_INVOKABLE void cancelJob(const QString &id);
+    Q_INVOKABLE void showFile(const QString &path);
+    Q_INVOKABLE void clearError();
+    Q_INVOKABLE void setDraft(const QString &text);
+    Q_INVOKABLE QString draft() const;
+    void resumeAfterOpen();
+  signals:
+    void proxyEncodingChanged();
+    void importActivityChanged();
+    void assetsArrived(QString projectId, QString assetId, int count);
+    void libraryChanged();
+    void projectChanged();
+    void connectionSaved(QString id);
+    void jobsChanged();
+    void conversationChanged();
+    void settingsChanged();
+    void usageChanged();
+    void usageReportReady(int requestId, QVariantMap report);
+    void modelCatalogChanged();
+    void appearanceRequested(QString mode);
+    void voicePreviewChanged();
+    void clipSpeechChanged();
+    void timelineEditCommitted(QString projectId, QString operation, QString sourceClipId,
+                               bool assistant, QVariantList clips);
+    void voiceModelChanged();
+    void referenceTasksChanged();
+    void referenceSaved(QString styleId, QString taskId, bool clonedVoice);
+    void audioSplitCommitted(QString projectId, QString sourceClipId, QString resultClipId, QString label);
+    void stemTasksChanged();
+    void stemsSeparated(QString projectId, QString clipId);
+    void feedbackChanged();
+    void reduceMotionChanged();
+    void panelChanged();
+    void selectionChanged();
+
+  private:
+    QVariantMap encodingState;
+    QVariantList importRows;
+    void updateImport(const QString &key, const QVariantMap &changes);
+    bool reducedMotion = false;
+    QString directory;
+    Store db;
+    MediaEngine *media;
+    QJsonObject current, prefs;
+    int usageRequestId = 0, usagePage = 0;
+    bool readingUsage = false, usageChoicesRequested = false;
+    QVariantMap usageFilters;
+    void readUsageReport();
+    QVariantList voices;
+    QSet<QString> readingClips;
+    QVariantMap modelState;
+    QVariantMap referenceStates;
+    QVariantMap stemStates;
+    QString auditionId, auditionStatus, auditionWorker;
+    VoicePlayer *auditionPlayer = nullptr;
+    std::shared_ptr<QTemporaryDir> auditionDir;
+    quint64 auditionRevision = 0;
+    QString selection;
+    QString statusText = QStringLiteral("已保存"), errorText, activePanel = QStringLiteral("素材");
+    bool persisted = true;
+    QHash<QString, QPointer<QProcess>> workers;
+    QSet<QString> activeJobs, dispatching, imports;
+    QHash<QString, quint64> epochs;
+    QHash<QString, QPointer<MediaEngine>> renderers;
+    struct ProxyTask {
+        QString source, state, error;
+        int hasAudio = -1;
+    };
+    QHash<QString, ProxyTask> previewProxies;
+    QQueue<QString> proxyQueue;
+    QThreadPool proxyPool;
+    std::shared_ptr<std::atomic_bool> stopProxy = std::make_shared<std::atomic_bool>(false);
+    bool proxyActive = false, proxyTimelinePending = false;
+    void scheduleProxy(const QString &source, const QString &target);
+    void pumpProxies();
+    void prepareProxies(QJsonObject &document);
+    void notifyProxyChange(const QString &source, bool ready);
+    void restoreProxyQueue();
+    bool pumping = false, shuttingDown = false;
+    QString scope() const;
+    void safe(const std::function<void()> &fn);
+    void feedback(const QString &text);
+    void failure(const QString &text);
+    void persistPrefs();
+    QString createDocument(const QString &name);
+    void refreshProject(const QString &id, bool mediaChanged = true);
+    void attach(QJsonObject value);
+    QJsonObject connectionConfig(QString id) const;
+    QJsonObject speechConnection(const QJsonObject &style) const;
+    QJsonObject styleConfig(QString id) const;
+    QJsonObject learnProjectStyle(const QString &projectId, const QString &requestedName);
+    QString mentionedStyleId(const QString &prompt) const;
+    QVariantMap voiceOption(const QString &id) const;
+    void initializeVoices();
+    void reportTimelineEdit(const QString &projectId, const QString &operation, const QString &clipId,
+                            bool assistant, const QJsonArray &patch);
+    void synthesizeClip(const QString &pid, const QString &clipId, QString choice, bool audition,
+                        const QString &round = {}, const QString &step = {}, std::function<void()> done = {});
+    void startVoicePreview(const QString &key, const QString &line, const QJsonObject &style,
+                          const QJsonObject &service);
+    void learnReference(const QString &id, const QUrl &url, const QVariantList &dimensions, bool useForCloning);
+    void runStemSeparation(const QString &pid, const QString &clipId, const QString &actor,
+                           const QString &round, const QString &step, std::function<void(QString)> done,
+                           const QString &keep = "both");
+    void remember(QString text, QString scope, QString source = QString(), QString id = QString());
+    void logUsage(const QJsonObject &result, const QJsonObject &job, const QString &operation);
+    void saveSource(const QString &path);
+    void recordMessage(const QString &scope, QJsonObject message);
+    void setMessageStatus(const QString &scope, const QString &id, const QString &status);
+    void say(const QString &scope, const QString &text);
+    void guardManual() const;
+    bool isLocked(const QString &projectId) const;
+    bool edit(const QString &id, const QString &type, QJsonObject args, const QString &actor = "用户",
+              const QString &round = {}, const QString &step = {});
+    void assetCommand(const QString &projectId, const QString &type, const QJsonObject &args,
+                      const QJsonObject &job = {}, const QString &step = {}, std::function<void()> done = {});
+    void recycleCommand(const QJsonObject &job, const QJsonObject &cmd, const QString &step);
+    void reverseEdit(bool redo, bool round);
+    enum class ImportDestination { Default, Bin, Timeline };
+    void importUrlsTo(const QVariantList &urls, ImportDestination destination, qint64 at = 0);
+    void handleUrls(const QString &id, QStringList paths, ImportDestination destination, qint64 at);
+    void dispatchNext(const QString &scope);
+    void dispatchMessage(const QString &scope, QJsonObject message);
+    void learnAttachedReferences(const QString &scope, QJsonObject message, const QStringList &files,
+                                 bool batch);
+    void createJobs(const QString &scope, QJsonObject message, const QStringList &sourceFiles, bool batch);
+    void pump();
+    void advance(const QString &id);
+    void queueAdvance(const QString &id, int ms = 0);
+    void updateJob(QJsonObject job);
+    void failJob(const QString &id, const QString &reason);
+    void finishJob(QJsonObject job);
+    void stopJob(const QString &id, bool pauseScope);
+    void runLocalVision(const QString &key, const QString &action, std::function<void(QString)> done);
+    void launchWorker(const QString &key, QJsonObject request,
+                      std::function<void(QJsonObject, QString)> onDone,
+                      std::function<void(const QString &)> onStage = {});
+    void planJob(QJsonObject job);
+    bool manageCommand(const QJsonObject &job, const QJsonObject &cmd, const QString &step);
+    void executeCommand(QJsonObject job, QJsonObject cmd);
+    void exportJob(QJsonObject job);
+    void applyGuides(QJsonObject job);
+    QString helperPath() const;
+    void acceptCommands(QJsonObject job, const QJsonObject &reply, bool guiding);
+    void beginAnalysis(QJsonObject job);
+};

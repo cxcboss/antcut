@@ -1,0 +1,22 @@
+#pragma once
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QString>
+
+namespace Edit {
+inline constexpr const char *captionAppearanceKeys[] = {
+    "fontSize", "color", "bold", "verticalAlign", "backplate", "backplateOpacity", "backplateColor",
+    "fontFamily", "italic", "underline", "letterSpacing", "lineSpacing", "horizontalAlign",
+    "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin",
+    "captionX", "captionY", "fontSizeRatio", "outlineWidthRatio"
+};
+QJsonObject newDocument(const QString &name);
+QJsonObject videoSourceRanges(const QJsonObject &doc);
+qint64 videoCueDuration(const QJsonObject &doc, qint64 start, qint64 duration);
+QJsonObject speechClips(const QJsonObject &doc, const QString &clipId);
+QString apply(QJsonObject &doc, const QString &type, const QJsonObject &args);
+QString applyTimelineAction(QJsonObject &doc, const QString &type, const QJsonObject &args);
+void insertCopiedClip(QJsonObject &doc, QJsonObject clip, qint64 at);
+QJsonArray diff(const QJsonObject &before, const QJsonObject &after);
+int replay(QJsonObject &doc, const QJsonArray &delta, bool reverse);
+} // namespace Edit

@@ -1,0 +1,233 @@
+#include "edits.h"
+#include <QDebug>
+#include <QTemporaryFile>
+#include <QTemporaryDir>
+#include <QDir>
+#include <stdexcept>
+#define CHECK(expression)                                                                                    \
+    do {                                                                                                     \
+        if (!(expression))                                                                                   \
+            throw std::runtime_error(#expression);                                                           \
+    } while (false)
+QJsonObject asset(QString id, QString kind, int n) {
+    return {{"id", id},       {"kind", kind}, {"path", "/tmp/" + id}, {"durationMs", n}, {"width", 720},
+            {"height", 1280}, {"fps", 24}};
+}
+int main() {
+    auto fresh = Edit::newDocument("草稿"), d = fresh;
+    auto v = asset("v", "video", 1000), w = asset("w", "video", 2000), a = asset("a", "audio", 3000);
+    Edit::apply(d, "importAssets", {{"assets", QJsonArray{v, w, a}}});
+    auto all = d;
+    CHECK(d["width"] == 720 && d["fps"] == 24 && d["clips"].toArray().size() == 3);
+    Edit::apply(d, "importAssets", {{"assets", QJsonArray{v, w, a}}});
+    CHECK(d == all);
+    auto clips = d["clips"].toArray();
+    auto one = clips[0].toObject();
+    auto two = clips[1].toObject();
+    CHECK(two["startMs"] == 1000 && clips[2].toObject()["startMs"] == 0);
+    Edit::apply(d, "move", {{"clipId", one["id"]}, {"startMs", 1000}});
+    CHECK(d["clips"].toArray()[0].toObject()["startMs"] == 2000);
+    CHECK(d["clips"].toArray()[1].toObject()["startMs"] == 0);
+    // A trimmed, retimed video's detached sound retains its exact source mapping and mixer values.
+    auto sourceDoc = all;
+    Edit::apply(sourceDoc, "trim", {{"clipId", one["id"]}, {"inMs", 200}, {"durationMs", 600}});
+    Edit::apply(sourceDoc, "setSpeed", {{"clipId", one["id"]}, {"speed", 1.5}});
+    Edit::apply(sourceDoc, "volume", {{"clipId", one["id"]}, {"volume", .3}});
+    Edit::apply(sourceDoc, "setAudioFade", {{"clipId", one["id"]}, {"audioFadeInMs", 50}});
+    auto detached = sourceDoc;
+    Edit::apply(detached, "detachAudio", {{"clipId", one["id"]}});
+    const auto loose = detached["clips"].toArray().last().toObject();
+    CHECK(detached["assets"] == sourceDoc["assets"] && loose["separatedFrom"] == one["id"]);
+    CHECK(loose["track"] == "audio" && loose["inMs"] == 200 && loose["durationMs"] == 400 &&
+          loose["sourceDurationMs"] == 600 && loose["speed"] == 1.5 && loose["volume"] == .3 && loose["audioFadeInMs"] == 50);
+    CHECK(detached["clips"].toArray().first().toObject()["audioDetached"].toBool());
+    auto detachedUndo = detached;
+    CHECK(Edit::replay(detachedUndo, Edit::diff(sourceDoc, detached), true) == 0 && detachedUndo == sourceDoc);
+    const auto vocal = asset("voc", "audio", 1000), backing = asset("back", "audio", 1000);
+    for (const QString keep : {QString("both"), QString("vocals"), QString("backing")}) {
+        auto splitSound = detached;
+        QJsonObject options{{"clipId", loose["id"]}, {"expectedClip", loose}, {"keep", keep},
+                            {"vocalsAsset", vocal}, {"backingAsset", backing}};
+        Edit::apply(splitSound, "separateVocals", options);
+        const auto separated = splitSound["clips"].toArray();
+        CHECK(separated.size() == detached["clips"].toArray().size() + (keep == "both"));
+        int stems = 0;
+        for (const auto &entry : separated) {
+            auto c = entry.toObject();
+            if (!c.contains("audioStem")) continue;
+            ++stems;
+            CHECK(c["durationMs"] == 400 && c["inMs"] == 200 && c["speed"] == 1.5 && c["volume"] == .3);
+            CHECK((c["audioStem"] == "vocals") == (c["track"] == "voice"));
+        }
+        CHECK(stems == (keep == "both" ? 2 : 1));
+        CHECK(Edit::replay(splitSound, Edit::diff(detached, splitSound), true) == 0 && splitSound == detached);
+    }
+    auto moved = d;
+    Edit::apply(d, "split", {{"clipId", two["id"]}, {"atMs", 800}});
+    auto split = d;
+    auto delta = Edit::diff(moved, split);
+    CHECK(Edit::replay(d, delta, true) == 0 && d == moved);
+    CHECK(Edit::replay(d, delta, false) == 0 && d == split);
+    Edit::apply(d, "subtitle", {{"text", "原字幕"}, {"durationMs", 1000}, {"startMs", 0}});
+    auto baseline = d;
+    auto s = d["clips"].toArray().last().toObject();
+    Edit::apply(d, "subtitle", {{"clipId", s["id"]}, {"text", "AI字幕"}, {"durationMs", 900}});
+    auto ai = Edit::diff(baseline, d);
+    Edit::apply(d, "subtitle", {{"clipId", s["id"]}, {"text", "人工修订"}});
+    CHECK(Edit::replay(d, ai, true) == 1);
+    auto final = d["clips"].toArray().last().toObject();
+    CHECK(final["text"] == "人工修订" && final["durationMs"] == 1000);
+    auto imports = Edit::diff(fresh, all);
+    auto changed = all;
+    Edit::apply(changed, "addClip", {{"assetId", "a"}});
+    CHECK(Edit::replay(changed, imports, true) == 1 && changed["assets"].toArray().size() == 1 &&
+          changed["clips"].toArray().size() == 1);
+    Edit::apply(d, "rename", {{"name", "用户名称"}});
+    Edit::apply(d, "rename", {{"name", "助手名称"}, {"manual", false}});
+    CHECK(d["name"] == "用户名称");
+    try {
+        Edit::apply(d, "trim", {{"clipId", one["id"]}, {"durationMs", 9000}});
+        return 1;
+    } catch (std::runtime_error &) {
+    }
+    auto manualTail = split;
+    auto tail = manualTail["clips"].toArray().at(2).toObject();
+    Edit::apply(manualTail, "volume", {{"clipId", tail["id"]}, {"volume", 0.5}});
+    CHECK(Edit::replay(manualTail, delta, true) >= 1);
+    CHECK(manualTail["clips"].toArray().at(1).toObject()["durationMs"] == 800);
+    CHECK(manualTail["clips"].toArray().at(2).toObject()["volume"] == 0.5);
+    Edit::apply(d, "setStyleDimensions", {{"writingStyleId", "w"}, {"voiceStyleId", "v"}});
+    CHECK(d["writingStyleId"] == "w" && d["voiceStyleId"] == "v");
+    Edit::apply(d, "trashProject", {});
+    CHECK(!d["trashedAt"].toString().isEmpty());
+    Edit::apply(d, "restoreProject", {});
+    CHECK(!d.contains("trashedAt"));
+    Edit::apply(d, "resize", {{"width", 1080}, {"height", 1920}, {"fps", 60}});
+    CHECK(d["width"] == 1080 && d["height"] == 1920 && d["fps"] == 60);
+    auto stable = d;
+    try {
+        Edit::apply(d, "resize", {{"width", 101}});
+        return 2;
+    } catch (std::runtime_error &) {
+    }
+    CHECK(d == stable);
+    auto imported = all;
+    auto wipe = Edit::diff(all, fresh);
+    CHECK(Edit::replay(imported, wipe, false) == 0 && imported == fresh);
+    CHECK(Edit::replay(imported, wipe, true) == 0 && imported == all);
+    auto next = d;
+    next["updatedAt"] = "a";
+    next["revision"] = 100;
+    CHECK(Edit::diff(d, next).isEmpty());
+    auto beforeFailed = d;
+    try {
+        Edit::apply(d, "importAssets", {{"assets", QJsonArray{asset("new", "video", 100), QJsonObject{}}}});
+        return 3;
+    } catch (std::runtime_error &) {
+    }
+    CHECK(d == beforeFailed);
+    auto captionBefore = d["clips"].toArray().last().toObject();
+    Edit::apply(d, "split", {{"clipId", one["id"]}, {"atMs", 2500}});
+    CHECK(d["clips"].toArray().last().toObject() == captionBefore);
+    auto voices = Edit::newDocument("配音");
+    auto firstVoice = asset("voice1", "audio", 1800), secondVoice = asset("voice2", "audio", 2200);
+    QJsonObject voiceArgs{
+        {"startMs", 120}, {"durationMs", 1400}, {"caption", true}, {"text", "第一版"}, {"asset", firstVoice}};
+    Edit::apply(voices, "voiceClip", voiceArgs);
+    auto vc = voices["clips"].toArray().at(0).toObject(), sc = voices["clips"].toArray().at(1).toObject();
+    CHECK(!vc["pairId"].toString().isEmpty() && vc["pairId"] == sc["pairId"]);
+    Edit::apply(voices, "volume", {{"clipId", vc["id"]}, {"volume", .4}});
+    Edit::apply(voices, "subtitle", {{"clipId", sc["id"]}, {"text", "保留手改"}});
+    voiceArgs["asset"] = secondVoice;
+    voiceArgs["text"] = "新配音";
+    voiceArgs["durationMs"] = 1700;
+    Edit::apply(voices, "voiceClip", voiceArgs);
+    CHECK(voices["clips"].toArray().size() == 2);
+    auto newVoice = voices["clips"].toArray().at(0).toObject(),
+         newSub = voices["clips"].toArray().at(1).toObject();
+    CHECK(newVoice["id"] == vc["id"] && newVoice["assetId"] == "voice2" && newVoice["volume"] == .4);
+    CHECK(newSub["id"] == sc["id"] && newSub["text"] == "保留手改" && newSub["durationMs"] == 1700);
+    Edit::apply(voices, "remove", {{"clipId", sc["id"]}});
+    Edit::apply(voices, "voiceClip", voiceArgs);
+    CHECK(voices["clips"].toArray().size() == 1);
+
+    QTemporaryDir legacyDir;
+    CHECK(legacyDir.isValid());
+    QDir root(legacyDir.path());
+    CHECK(root.mkpath("generated/run1") && root.mkpath("generated/run2"));
+    auto legacy = Edit::newDocument("旧配音工程");
+    auto oldAudio = asset("legacy1", "audio", 1400);
+    oldAudio["path"] = root.filePath("generated/run1/a.wav");
+    oldAudio["name"] = "旧句";
+    QJsonObject oldArgs{
+        {"startMs", 300}, {"durationMs", 1400}, {"text", "旧句"}, {"caption", true}, {"asset", oldAudio}};
+    Edit::apply(legacy, "voiceClip", oldArgs);
+    auto legacyClips = legacy["clips"].toArray();
+    for (int i = 0; i < legacyClips.size(); ++i) {
+        auto old = legacyClips.at(i).toObject();
+        old.remove("generatedState");
+        old.remove("generatedCaption");
+        old.remove("pairId");
+        if (old["track"] == "subtitle")
+            old["text"] = "旧项目中的手改字幕";
+        legacyClips[i] = old;
+    }
+    legacy["clips"] = legacyClips;
+    auto newAudio = asset("legacy2", "audio", 1700);
+    newAudio["path"] = root.filePath("generated/run2/b.wav");
+    newAudio["name"] = "再配";
+    oldArgs["asset"] = newAudio;
+    oldArgs["text"] = "再配";
+    oldArgs["durationMs"] = 1700;
+    Edit::apply(legacy, "voiceClip", oldArgs);
+    CHECK(legacy["clips"].toArray().size() == 2 &&
+          legacy["clips"].toArray().first().toObject()["assetId"] == "legacy2");
+    CHECK(legacy["clips"].toArray().last().toObject()["text"] == "旧项目中的手改字幕");
+    auto edits = all;
+    QTemporaryFile local;
+    CHECK(local.open());
+    Edit::apply(edits, "setProxy", {{"assetId", "v"}, {"proxyPath", local.fileName()}});
+    auto replacement = v;
+    replacement["path"] = local.fileName();
+    replacement["id"] = "ignored";
+    Edit::apply(edits, "relinkAsset", {{"assetId", "v"}, {"asset", replacement}});
+    CHECK(edits["assets"].toArray().first().toObject()["id"] == "v" && edits["clips"] == all["clips"]);
+    CHECK(!edits["assets"].toArray().first().toObject().contains("proxyPath"));
+    replacement["durationMs"] = 100;
+    try {
+        Edit::apply(edits, "relinkAsset", {{"assetId", "v"}, {"asset", replacement}});
+        return 4;
+    } catch (std::runtime_error &) {
+    }
+    auto beforeLook = edits;
+    Edit::apply(edits, "setLook", {{"clipId", one["id"]}, {"preset", "warm"}, {"saturation", 1.2}});
+    auto lookPatch = Edit::diff(beforeLook, edits);
+    Edit::apply(edits, "setLook", {{"clipId", one["id"]}, {"contrast", 1.2}});
+    CHECK(Edit::replay(edits, lookPatch, true) == 0);
+    CHECK(edits["clips"].toArray().first().toObject()["look"].toObject() == QJsonObject({{"contrast", 1.2}}));
+    Edit::apply(edits, "setFade", {{"clipId", one["id"]}, {"fadeInMs", 300}, {"fadeOutMs", 300}});
+    try {
+        Edit::apply(edits, "setFade", {{"clipId", one["id"]}, {"fadeOutMs", 1000}});
+        return 5;
+    } catch (std::runtime_error &) {
+    }
+    auto migrationDoc = beforeLook;
+    Edit::apply(migrationDoc,"setLook",{{"clipId",one["id"]},{"preset","warm"},{"brightness",.2},{"contrast",1.2}});
+    Edit::apply(migrationDoc,"setAdjustments",{{"clipId",one["id"]},{"brightness",0}});
+    auto migrated = migrationDoc["clips"].toArray().first().toObject();
+    CHECK(migrated["brightness"]==0 && !migrated["look"].toObject().contains("brightness") &&
+          migrated["look"].toObject()["preset"]=="warm" && migrated["look"].toObject()["contrast"]==1.2);
+    auto speedDoc = all;
+    auto originals = speedDoc;
+    Edit::apply(speedDoc, "setSpeed", {{"clipId", one["id"]}, {"speed", 2}});
+    auto fast = speedDoc["clips"].toArray().first().toObject();
+    CHECK(fast["durationMs"].toInteger() * 2 == one["durationMs"].toInteger());
+    auto speedPatch = Edit::diff(originals, speedDoc);
+    CHECK(Edit::replay(speedDoc, speedPatch, true) == 0 && speedDoc["clips"] == originals["clips"]);
+    CHECK(Edit::replay(speedDoc, speedPatch, false) == 0);
+    Edit::apply(speedDoc, "split", {{"clipId", one["id"]}, {"atMs", 100}});
+    auto right = speedDoc["clips"].toArray().at(1).toObject();
+    CHECK(right["inMs"].toInteger() == 200 &&
+          right["sourceDurationMs"].toInteger() == one["durationMs"].toInteger() - 200);
+    qInfo() << "编辑：去重、纵向尺寸、重排、分割、撤销与重复、字段冲突、素材引用和手动名称保护均通过";
+}

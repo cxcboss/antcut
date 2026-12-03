@@ -1,0 +1,888 @@
+#include "common.h"
+#include "core/edits.h"
+#include "core/files.h"
+#include "media/mediaengine.h"
+#include "studio.h"
+#include <QCryptographicHash>
+#include <QFile>
+#include <QFutureWatcher>
+#include <QTimer>
+#include <QtConcurrent>
+#include <algorithm>
+
+namespace {
+bool live(const QJsonObject &j) {
+    return j["status"] == "queued" || j["status"] == "running";
+}
+bool ended(const QJsonObject &j) {
+    return j["status"] == "completed" || j["status"] == "failed" || j["status"] == "cancelled";
+}
+bool batchRequest(const QString &p) {
+    return containsAny(p, {"批量", "每条", "每一条", "逐个", "逐条", "分别", "每个视频", "每一个", "所有视频",
+                           "所有的视频", "全部视频", "整批", "分别剪", "各自", "batch", "each video"});
+}
+bool needsVision(const QString &p) {
+    return containsAny(p, {"画面", "内容", "解说", "旁白", "字幕", "朗读", "配音", "分析", "按风格", "风格",
+                           "剪辑成片", "narrat", "caption", "describe", "智能命名"});
+}
+bool needsSceneDescriptions(const QString &prompt) {
+    if (!containsAny(prompt, {"旁白", "解说", "配音", "成片", "风格", "按画面", "根据画面", "视频内容", "讲解", "智能剪辑"}))
+        return false;
+    static const QRegularExpression explicitScript(
+        QStringLiteral(R"re((?:字幕|旁白|配音|解说)(?:写成|内容为|改为|为|说)?[：:\s]*[「“『"]|(?:字幕|旁白|配音|解说)(?:内容为|[：:]))re"));
+    return !explicitScript.match(prompt).hasMatch() &&
+           !containsAny(prompt, {"朗读现有", "朗读已有", "只换音色", "列出风格", "查看风格", "新建风格", "创建风格"});
+}
+QString scopeMessageId(const QJsonObject &j) {
+    return j["messageId"].toString();
+}
+QString readReference(const QString &p, int limit = 20000) {
+    QFile f(p);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    return QString::fromUtf8(f.read(limit)).trimmed();
+}
+QStringList explicitPaths(const QString &s) {
+    QStringList paths;
+    static const QRegularExpression quoted(QStringLiteral(R"re(["“「『]((?:/|~/)[^"”」』\n]+)["”」』])re"));
+    auto it = quoted.globalMatch(s);
+    while (it.hasNext())
+        paths << it.next().captured(1);
+    static const QRegularExpression bare(QStringLiteral(R"re(((?:/|~/)[^\s，。！？、"”「」]+))re"));
+    it = bare.globalMatch(s);
+    while (it.hasNext())
+        paths << it.next().captured(1);
+    QStringList good;
+    for (const auto &p : paths) {
+        auto path = localPath(p);
+        if (QFileInfo::exists(path) && !good.contains(path))
+            good << path;
+    }
+    return good;
+}
+QStringList findSource(const QString &q, const QStringList &roots, const QJsonArray &facts) {
+    struct Candidate {
+        int score;
+        QString path;
+    };
+    QVector<Candidate> found;
+    QHash<QString, QString> desc;
+    for (auto v : facts) {
+        auto f = v.toObject();
+        desc.insert(f["path"].toString(), f["text"].toString().left(500));
+    }
+    auto terms = q.toLower();
+    for (const QString &w : {"帮我", "视频", "录的", "素材", "那段", "文件", "目录", "上周", "最近", "上次",
+                             "导入", "一下", "找一下", "找出", "搜索", "今天", "昨天", "剪辑", "给我"})
+        terms.replace(w, " ");
+    const auto files = collectFiles(roots, true);
+    const auto now = QDateTime::currentDateTime();
+    for (const auto &p : files) {
+        QFileInfo f(p);
+        int score = 0;
+        QString title = f.completeBaseName().toLower(), body = (p + " " + desc[p]).toLower();
+        for (const auto &word : terms.split(QRegularExpression("[[:space:]，。!?、]+"), Qt::SkipEmptyParts)) {
+            if (word.size() < 2)
+                continue;
+            if (title.contains(word))
+                score += 10;
+            for (int i = 0; i + 1 < word.size(); ++i) {
+                auto bit = word.mid(i, 2);
+                if (title.contains(bit))
+                    score += 3;
+                else if (body.contains(bit))
+                    ++score;
+            }
+        }
+        auto age = f.lastModified().daysTo(now);
+        if (q.contains("上周") && age >= 5 && age <= 14)
+            score += 2;
+        if (q.contains("昨天") && age == 1)
+            score += 2;
+        if (score > 0)
+            found.push_back({score, p});
+    }
+    std::stable_sort(found.begin(), found.end(),
+                     [](const Candidate &a, const Candidate &b) { return a.score > b.score; });
+    QStringList r;
+    for (const auto &c : found) {
+        if (r.size() >= 5 || c.score < found.first().score)
+            break;
+        r << c.path;
+    }
+    return r;
+}
+} // namespace
+void Studio::send(const QString &input) {
+    safe([&] {
+        auto prompt = input.trimmed();
+        require(!prompt.isEmpty(), "请输入剪辑要求");
+        const QString s = scope(), id = newId();
+        bool outstanding = dispatching.contains(s);
+        for (auto v : db.list("jobHeads")) {
+            auto j = v.toObject();
+            if ((j["scope"] == s || j["projectId"] == s) && live(j))
+                outstanding = true;
+        }
+        if (!outstanding)
+            for (auto entry : db.list("chat/" + s)) {
+                auto msg = entry.toObject();
+                if (msg["role"] == "user" &&
+                    (msg["status"] == "pending" || msg["status"] == "queued" || msg["status"] == "running")) {
+                    outstanding = true;
+                    break;
+                }
+            }
+        const auto linked = db.list("attachment/" + s);
+        QJsonObject msg{{"id", id},
+                        {"role", "user"},
+                        {"text", prompt},
+                        {"status", outstanding ? "queued" : "pending"},
+                        {"attachments", linked},
+                        {"styleId", activeStyleId()},
+                        {"connectionId", activeConnectionId()},
+                        {"createdAt", nowISO()},
+                        {"playheadMs", media->positionMs()},
+                        {"selectedClipId", selection}};
+        db.transaction([&] {
+            recordMessage(s, msg);
+            for (auto v : linked)
+                db.erase("attachment/" + s, v.toObject()["id"].toString());
+            db.erase("draftText", s);
+        });
+        emit conversationChanged();
+        QTimer::singleShot(0, this, [this, s] { safe([&] { dispatchNext(s); }); });
+    });
+}
+void Studio::dispatchNext(const QString &s) {
+    if (shuttingDown || dispatching.contains(s) || db.get("paused", s)["value"].toBool())
+        return;
+    for (auto v : db.list("jobHeads")) {
+        auto j = v.toObject();
+        if ((j["scope"] == s || j["projectId"] == s) && live(j))
+            return;
+    }
+    for (auto v : db.list("chat/" + s)) {
+        auto m = v.toObject();
+        if (m["role"] == "user" && (m["status"] == "queued" || m["status"] == "pending")) {
+            dispatchMessage(s, m);
+            return;
+        }
+    }
+}
+void Studio::dispatchMessage(const QString &s, QJsonObject m) {
+    dispatching.insert(s);
+    setMessageStatus(s, m["id"].toString(), "running");
+    emit conversationChanged();
+    emit jobsChanged();
+    const auto p = m["text"].toString();
+    auto att = m["attachments"].toArray();
+    static const QRegularExpression learnCurrent(QStringLiteral(
+        R"re(^(?:请|麻烦|帮我|给我|请帮我|把|将)*\s*(?:(?:学(?:习)?(?:一下)?|提炼|提取|总结|保存)\s*(?:一下)?\s*(?:这[个条部份段]|当前(?:项目|成片|时间线)?(?:的)?|本项目(?:的)?|这(?:个|条|部|份)视频(?:的)?|这[个条]项目(?:的)?)(?:的)?\s*(?:剪辑)?风格|(?:把|将)?\s*(?:这个|当前|本)\s*(?:项目|成片|时间线|剪辑)(?:的)?\s*(?:剪辑)?风格\s*(?:学(?:习)?(?:一下)?|提取(?:一下)?|保存(?:下来)?|存下来))(?:\s*(?:[，,]\s*)?(?:(?:并|然后)?(?:保存为|存为|另存为|命名为|取名为|叫作?|名称为)\s*([「『“"'《]?[^。！？!]+?)[」』”"'》]?|(?:保存|存下来|记录下来)))?\s*[。！？!]*$)re"));
+    const auto learning = learnCurrent.match(p);
+    if (s != "home" && att.isEmpty() && learning.hasMatch()) {
+        const auto mid = m["id"].toString();
+        try {
+            const auto style = learnProjectStyle(s, learning.captured(1).trimmed());
+            if (scope() == s)
+                setActiveStyleId(style["id"].toString());
+            setMessageStatus(s, mid, "done");
+            say(s, QStringLiteral("已从当前时间线保存「%1」。%2可在「剪辑风格」查看和编辑。")
+                       .arg(style["name"].toString(), style["learnedSummary"].toString()));
+        } catch (const std::exception &e) {
+            setMessageStatus(s, mid, "error");
+            say(s, QString::fromUtf8(e.what()));
+        }
+        dispatching.remove(s);
+        emit jobsChanged();
+        QTimer::singleShot(0, this, [this, s] { safe([&] { dispatchNext(s); }); });
+        return;
+    }
+    QStringList sources, roots;
+    for (auto v : att) {
+        auto a = v.toObject();
+        if (a["role"] == "reference")
+            continue;
+        auto kind = a["kind"].toString();
+        auto path = a["path"].toString();
+        if ((kind == "directory" || kind == "video" || a["role"] == "source") && !path.isEmpty())
+            sources << path;
+    }
+    for (auto path : explicitPaths(p)) {
+        sources << path;
+        bool added = false;
+        for (auto v : att)
+            if (v.toObject()["path"] == path)
+                added = true;
+        if (!added)
+            att.append(QJsonObject{{"path", path},
+                                   {"name", QFileInfo(path).fileName()},
+                                   {"kind", pathKind(path)},
+                                   {"role", "source"}});
+    }
+    m["attachments"] = att;
+    for (auto v : db.list("sources"))
+        roots << v.toObject()["path"].toString();
+    auto facts = db.list("facts");
+    QSet<QString> priorOutputs, directFiles;
+    for (auto v : db.list("jobHeads")) {
+        auto path = v.toObject()["outputPath"].toString();
+        if (!path.isEmpty())
+            priorOutputs.insert(QFileInfo(path).canonicalFilePath());
+    }
+    for (const auto &p : sources)
+        if (QFileInfo(p).isFile())
+            directFiles.insert(QFileInfo(p).canonicalFilePath());
+    bool search = sources.isEmpty() && att.isEmpty() && containsAny(p, {"找", "搜索", "导入"}) &&
+                  containsAny(p, {"录", "视频", "素材", "片段", "文件"});
+    auto w = new QFutureWatcher<QPair<QStringList, bool>>(this);
+    connect(w, &QFutureWatcherBase::finished, this, [this, s, m, w] {
+        auto [files, ambiguous] = w->result();
+        w->deleteLater();
+        dispatching.remove(s);
+        if (db.get("chat/" + s, m["id"].toString())["status"] == "stopped") {
+            emit jobsChanged();
+            return;
+        }
+        safe([&] {
+            if (ambiguous) {
+                QStringList names;
+                for (auto &f : files)
+                    names << f;
+                say(s, files.isEmpty() ? "已添加的素材目录中没有匹配项。可以把目标目录拖进对话扩大查找范围。"
+                                       : "找到几个同样可能的文件，请把要用的文件拖入，或给出更准确的名称。\n" +
+                                             names.join('\n'));
+                setMessageStatus(s, m["id"].toString(), "done");
+                emit conversationChanged();
+                emit jobsChanged();
+                dispatchNext(s);
+                return;
+            }
+            learnAttachedReferences(s, m, files, batchRequest(m["text"].toString()));
+        });
+    });
+    w->setFuture(QtConcurrent::run([sources, roots, p, search, facts, priorOutputs, directFiles] {
+        if (search) {
+            auto found = findSource(p, roots, facts);
+            return qMakePair(found, found.size() != 1);
+        }
+        auto paths = collectFiles(sources, true);
+        paths.removeIf([&](const QString &p) { return priorOutputs.contains(p) && !directFiles.contains(p); });
+        return qMakePair(paths, false);
+    }));
+}
+void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStringList &files, bool batch) {
+    const QString mid = m["id"].toString(), prompt = m["text"].toString();
+    auto list = m["attachments"].toArray();
+    QStringList references;
+    for (auto v : list) {
+        auto a = v.toObject();
+        if (a["role"] == "reference" &&
+            containsAny(a["kind"].toString(), {"audio", "video", "text", "subtitle"}) &&
+            !a["path"].toString().isEmpty())
+            references << a["path"].toString();
+    }
+    const int index = m["referenceIndex"].toInt();
+    if (index >= references.size()) {
+        createJobs(s, m, files, batch);
+        return;
+    }
+    QJsonObject style = m["referenceStyle"].toObject();
+    if (style.isEmpty()) {
+        style = styleConfig(m["styleId"].toString());
+        if (containsAny(prompt, {"追加", "继续学习", "补充学习"})) {
+            for (auto v : db.list("styles")) {
+                auto st = v.toObject();
+                if (prompt.contains(st["name"].toString()) && !st["name"].toString().isEmpty())
+                    style = st;
+            }
+        } else {
+            style.remove("features");
+            style.remove("referenceAudio");
+            style["id"] = "reference-" + mid;
+            style["version"] = 0;
+            style["name"] = QFileInfo(references.first()).completeBaseName() + " · 参考风格";
+        }
+    }
+    QJsonArray dimensions;
+    if (containsAny(prompt, {"写法", "文风", "措辞", "文案风格"}))
+        dimensions << "writing";
+    if (containsAny(prompt, {"节奏", "语速", "停顿"}))
+        dimensions << "pace";
+    if (containsAny(prompt, {"音色", "声音", "说话人"}))
+        dimensions << "voice";
+    if (containsAny(prompt, {"字幕样式", "字幕位置", "字幕字号", "字幕颜色"}))
+        dimensions << "caption";
+    if (dimensions.isEmpty()) {
+        const auto kind = pathKind(references[index]);
+        dimensions = kind == "video" ? QJsonArray{"writing", "pace", "voice", "caption"}
+                   : kind == "audio" ? QJsonArray{"writing", "pace", "voice"}
+                   : QJsonArray{"writing"};
+    }
+    const auto styleId = style["id"].toString();
+    int previousVersion = style["version"].toInt();
+    dispatching.insert(s);
+    emit jobsChanged();
+    launchWorker("reference/" + mid,
+                 {{"op", "learn"},
+                  {"path", references[index]},
+                  {"style", style},
+                  {"dimensions", dimensions},
+                  {"cacheDir", directory + "/analysis"},
+                  {"connection", connectionConfig(activeConnectionId())}},
+                 [this, s, m, files, batch, mid, index, styleId, previousVersion](QJsonObject result,
+                                                                                  QString error) mutable {
+                     dispatching.remove(s);
+                     const auto latest = db.get("chat/" + s, mid);
+                     if (latest["status"] == "stopped") {
+                         emit jobsChanged();
+                         dispatchNext(s);
+                         return;
+                     }
+                     auto learned = result["style"].toObject();
+                     if (error.isEmpty() && db.get("styles", styleId)["version"].toInt() != previousVersion)
+                         error = "学习期间风格已有修改，请重新追加参考";
+                     if (!error.isEmpty() || learned.isEmpty()) {
+                         say(s, error.isEmpty() ? "参考资料没有产生可用风格" : error);
+                         setMessageStatus(s, mid, "error");
+                         emit conversationChanged();
+                         emit jobsChanged();
+                         dispatchNext(s);
+                         return;
+                     }
+                     learned["id"] = styleId;
+                     learned["version"] = previousVersion + 1;
+                     learned["updatedAt"] = nowISO();
+                     m["referenceStyle"] = learned;
+                     m["referenceIndex"] = index + 1;
+                     m["earlyGuides"] = latest["earlyGuides"];
+                     db.transaction([&] {
+                         db.put("styles", styleId, learned);
+                         db.put("chat/" + s, mid, m);
+                     });
+                     emit settingsChanged();
+                     if (!result["notice"].toString().isEmpty())
+                         say(s, result["notice"].toString());
+                     learnAttachedReferences(s, m, files, batch);
+                 });
+}
+void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &files, bool batch) {
+    const auto prompt = m["text"].toString();
+    auto att = m["attachments"].toArray();
+    bool hasExternalDir = false;
+    QStringList targets;
+    for (auto v : att) {
+        auto a = v.toObject();
+        if (a["kind"] == "directory" && a["role"] != "reference")
+            hasExternalDir = true;
+        if (a["role"] == "reference")
+            continue;
+        if (a["kind"] == "project") {
+            auto id = a["projectId"].toString();
+            if (!id.isEmpty())
+                targets << id;
+        }
+        if (a["kind"] == "folder") {
+            for (auto p : db.list("projects")) {
+                auto d = p.toObject();
+                if (d["folderId"] == a["folderId"] && d["trashedAt"].toString().isEmpty())
+                    targets << d["id"].toString();
+            }
+        }
+    }
+    batch = batch || (hasExternalDir && files.size() > 1 &&
+                      containsAny(prompt, {"都", "全部", "整批", "整个文件夹", "每段"}));
+    if (hasExternalDir && files.isEmpty() && targets.isEmpty()) {
+        say(s, "这个目录里没有找到可剪辑的视频。");
+        setMessageStatus(s, m["id"].toString(), "error");
+        emit conversationChanged();
+        emit jobsChanged();
+        dispatchNext(s);
+        return;
+    }
+    if (s != "home") {
+        targets = {s};
+        batch = false;
+    }
+    if (s == "home" && !files.isEmpty() &&
+        (!containsAny(prompt, {"修改已有项目", "导入这个项目", "加入这个项目"}) || batch))
+        targets.clear();
+    if (s == "home" && targets.isEmpty() && files.isEmpty()) {
+        for (auto p : db.list("projects")) {
+            auto d = p.toObject();
+            if (!d["trashedAt"].toString().isEmpty())
+                continue;
+            auto name = d["name"].toString();
+            if (name.size() >= 2 && prompt.contains(name)) {
+                targets << d["id"].toString();
+                break;
+            }
+        }
+    }
+    const QString bid = (batch || targets.size() > 1) ? newId() : QString();
+    const QString mid = m["id"].toString();
+    const QString cid = m["connectionId"].toString("local");
+    const QString matchedStyle = mentionedStyleId(prompt);
+    auto style = styleConfig(matchedStyle.isEmpty() ? m["styleId"].toString() : matchedStyle);
+    const bool requestedStyle = !matchedStyle.isEmpty() || m["referenceStyle"].isObject();
+    if (m["referenceStyle"].isObject())
+        style = m["referenceStyle"].toObject();
+    QString looseName;
+    for (auto v : att) {
+        auto a = v.toObject();
+        if (a["role"] != "reference" &&
+            (a["kind"] == "audio" || a["kind"] == "image" || a["kind"] == "subtitle")) {
+            looseName = QFileInfo(a["path"].toString()).completeBaseName();
+            break;
+        }
+    }
+    QStringList spawn;
+    db.transaction([&] {
+        auto add = [&](QString pid, QStringList reads, QString name, bool automatic) {
+            if (pid.isEmpty() && (!reads.isEmpty() || !looseName.isEmpty()))
+                pid = createDocument(reads.isEmpty() ? looseName : name);
+            QString id = newId();
+            auto st = style;
+            auto doc = db.get("documents", pid);
+            for (const QString &dim : {"writing", "pace", "voice"}) {
+                const auto link = doc[dim + "StyleId"].toString();
+                if (requestedStyle || link.isEmpty())
+                    continue;
+                copyStyleDimension(st, styleConfig(link), dim);
+            }
+            QJsonObject j{
+                {"id", id},
+                {"scope", s},
+                {"projectId", pid},
+                {"messageId", mid},
+                {"name", name},
+                {"batchId", bid},
+                {"batch", !bid.isEmpty()},
+                {"sourcePaths", QJsonArray::fromStringList(reads)},
+                {"sourcePath", reads.value(0)},
+                {"guides", db.get("chat/" + s, mid)["earlyGuides"]},
+                {"attachments", att},
+                {"prompt", prompt},
+                {"sceneNarration", needsSceneDescriptions(prompt)},
+                {"connectionId", cid},
+                {"style", st},
+                {"playheadMs", m["playheadMs"]},
+                {"selectedClipId", m["selectedClipId"]},
+                {"status", "queued"},
+                {"phase", "等待处理"},
+                {"stage", "prepare"},
+                {"progress", 0.0},
+                {"autoName", automatic},
+                {"wantsExport", !suppressExport(prompt) && (batch || containsAny(prompt, {"导出", "export"}))},
+                {"createdAt", nowISO()}};
+            db.put("jobs", id, j);
+            db.put("jobHeads", id, jobSummary(j));
+            spawn << id;
+        };
+        if (!targets.isEmpty())
+            for (const auto &pid : targets)
+                add(pid, files, db.get("projects", pid)["name"].toString(), false);
+        else if (batch && !files.isEmpty()) {
+            for (const auto &file : files)
+                add({}, {file}, QFileInfo(file).completeBaseName(), true);
+        } else
+            add({}, files,
+                files.isEmpty() ? QStringLiteral("项目助手") : QFileInfo(files.first()).completeBaseName(),
+                !files.isEmpty());
+        if (autoMemory() && containsAny(prompt, {"以后", "一直记住", "从今以后", "每次都"}) &&
+            !containsAny(prompt, {"这批", "本批"}))
+            remember(prompt, "global", "来自用户在对话里明确提出的长期习惯");
+    });
+    for (auto a : att) {
+        auto path = a.toObject()["path"].toString();
+        if (!path.isEmpty())
+            saveSource(path);
+    }
+    emit libraryChanged();
+    emit conversationChanged();
+    emit jobsChanged();
+    pump();
+}
+void Studio::updateJob(QJsonObject j) {
+    j["updatedAt"] = nowISO();
+    const QString id = j["id"].toString();
+    db.transaction([&] {
+        db.put("jobs", id, j);
+        db.put("jobHeads", id, jobSummary(j));
+    });
+    emit jobsChanged();
+}
+void Studio::pump() {
+    if (pumping || shuttingDown)
+        return;
+    pumping = true;
+    try {
+        for (auto v : db.list("jobHeads")) {
+            if (activeJobs.size() >= 2)
+                break;
+            auto j = v.toObject();
+            if (j["status"] != "queued" || db.get("paused", j["scope"].toString())["value"].toBool())
+                continue;
+            const auto pid = j["projectId"].toString();
+            bool clash = false;
+            for (const auto &other : std::as_const(activeJobs))
+                if (!pid.isEmpty() && db.get("jobHeads", other)["projectId"] == pid)
+                    clash = true;
+            if (clash)
+                continue;
+            auto id = j["id"].toString();
+            activeJobs.insert(id);
+            j = db.get("jobs", id);
+            j["status"] = "running";
+            const auto selected = activeConnectionId();
+            j["connectionId"] = selected;
+            j["requestedModel"] = db.get("connections", selected)["model"].toString();
+            updateJob(j);
+            queueAdvance(id);
+        }
+    } catch (...) {
+        pumping = false;
+        throw;
+    }
+    pumping = false;
+}
+void Studio::queueAdvance(const QString &id, int ms) {
+    const auto epoch = epochs.value(id);
+    QTimer::singleShot(ms, this, [this, id, epoch] {
+        if (epochs.value(id) != epoch || !activeJobs.contains(id))
+            return;
+        try {
+            advance(id);
+        } catch (const std::exception &e) {
+            failJob(id, QString::fromUtf8(e.what()));
+        }
+    });
+}
+void Studio::advance(const QString &id) {
+    if (shuttingDown || !activeJobs.contains(id) || workers.contains(id))
+        return;
+    auto j = db.get("jobs", id);
+    if (j["status"] != "running")
+        return;
+    const QString stage = j["stage"].toString(), pid = j["projectId"].toString();
+    if (stage == "execute" && !j["guides"].toArray().isEmpty() && !j["handlingGuides"].toBool()) {
+        applyGuides(j);
+        return;
+    }
+    if (stage == "prepare") {
+        j["phase"] = "读取素材";
+        j["progress"] = 0.04;
+        updateJob(j);
+        auto paths = j["sourcePaths"].toArray().toVariantList();
+        QStringList mediaPaths;
+        for (auto v : paths)
+            mediaPaths << v.toString();
+        const auto prompt = j["prompt"].toString();
+        bool reuse =
+            containsAny(prompt, {"已有字幕", "原字幕", "配套字幕", "原有字幕", "同名字幕", "现有字幕"});
+        if (reuse) {
+            for (const auto &p : std::as_const(paths)) {
+                auto f = QFileInfo(p.toString());
+                for (auto ext : {"srt", "vtt"}) {
+                    auto candidate = f.dir().filePath(f.completeBaseName() + "." + ext);
+                    if (QFileInfo(candidate).isFile() && !mediaPaths.contains(candidate))
+                        mediaPaths << candidate;
+                }
+            }
+        }
+        auto attached = j["attachments"].toArray();
+        for (auto v : attached) {
+            auto a = v.toObject();
+            auto kind = a["kind"].toString(), path = a["path"].toString();
+            if (a["role"] == "reference" || kind == "directory" || kind == "video" || path.isEmpty())
+                continue;
+            if (kind == "subtitle" && j["batch"].toBool() && reuse && !paths.isEmpty() &&
+                QFileInfo(path).completeBaseName() != QFileInfo(paths.first().toString()).completeBaseName())
+                continue;
+            if (kind == "audio" || kind == "subtitle" || kind == "image" || kind == "text")
+                if (!mediaPaths.contains(path))
+                    mediaPaths << path;
+        }
+        if (mediaPaths.isEmpty()) {
+            j["stage"] = "analyze";
+            updateJob(j);
+            queueAdvance(id);
+            return;
+        }
+        const auto epoch = epochs.value(id);
+        auto w = new QFutureWatcher<QPair<QJsonArray, QStringList>>(this);
+        auto dir = directory;
+        connect(w, &QFutureWatcherBase::finished, this, [this, id, w, epoch, pid] {
+            auto [assets, errors] = w->result();
+            w->deleteLater();
+            if (epochs.value(id) != epoch || !activeJobs.contains(id))
+                return;
+            try {
+                auto job = db.get("jobs", id);
+                if (!errors.isEmpty())
+                    say(job["scope"].toString(), errors.join("、"));
+                require(!assets.isEmpty(), "没有可读取的素材");
+                if (!pid.isEmpty()) {
+                    QJsonArray prim, extra;
+                    auto paths = job["sourcePaths"].toArray();
+                    for (auto a : assets) {
+                        if (paths.contains(a.toObject()["path"]) || a.toObject()["kind"] == "video")
+                            prim.append(a);
+                        else
+                            extra.append(a);
+                    }
+                    if (!prim.isEmpty())
+                        edit(pid, "importAssets", {{"assets", prim}, {"append", true}}, "AI", id,
+                             id + "/source");
+                    if (!extra.isEmpty())
+                        edit(pid, "importAssets", {{"assets", extra}, {"append", false}}, "AI", id,
+                             id + "/extras");
+                    auto doc = db.get("documents", pid);
+                    auto inputs = doc["assets"].toArray();
+                    auto prompt = job["prompt"].toString();
+                    for (auto v : extra) {
+                        auto a = v.toObject();
+                        const QString path = a["path"].toString();
+                        QString role;
+                        for (auto av : job["attachments"].toArray())
+                            if (av.toObject()["path"] == path)
+                                role = av.toObject()["role"].toString();
+                        QString assetId;
+                        for (auto iv : inputs)
+                            if (iv.toObject()["path"] == path)
+                                assetId = iv.toObject()["id"].toString();
+                        if ((a["kind"] == "image" && paths.isEmpty()) ||
+                            (a["kind"] == "audio" &&
+                             (paths.isEmpty() || role == "music" ||
+                              containsAny(prompt, {"音乐", "配乐", "背景音", "片尾", "加上音频"})))) {
+                            const auto total = endOf(doc["clips"].toArray(), "video");
+                            const auto dur = qMin(a["durationMs"].toInteger(),
+                                                  total > 0 ? total : a["durationMs"].toInteger());
+                            const qint64 start = prompt.contains("片尾") ? qMax<qint64>(0, total - dur) : 0;
+                            edit(pid, "addClip",
+                                 {{"assetId", assetId},
+                                  {"track", a["kind"] == "image" ? "video" : "audio"},
+                                  {"startMs", start},
+                                  {"durationMs", a["kind"] == "image" ? 3000 : dur}},
+                                 "AI", id, id + "/music/" + assetId);
+                        } else if (a["kind"] == "subtitle" &&
+                                   (role == "subtitles" || containsAny(prompt, {"字幕", "导入"}))) {
+                            int i = 0;
+                            for (auto line : readSubtitles(path))
+                                edit(pid, "subtitle", line.toObject(), "AI", id,
+                                     id + "/srt/" + assetId + QString::number(i++));
+                        }
+                    }
+                }
+                job["stage"] = "analyze";
+                updateJob(job);
+                queueAdvance(id);
+            } catch (const std::exception &e) {
+                failJob(id, QString::fromUtf8(e.what()));
+            }
+        });
+        w->setFuture(QtConcurrent::run([mediaPaths, dir] {
+            QStringList errors;
+            auto arr = probeFiles(mediaPaths, dir, errors);
+            return qMakePair(arr, errors);
+        }));
+        return;
+    }
+    if (stage == "analyze") {
+        beginAnalysis(j);
+        return;
+    }
+    if (stage == "plan") {
+        planJob(j);
+        return;
+    }
+    if (stage == "execute") {
+        const auto index = j["index"].toInt();
+        const auto cmds = j["commands"].toArray();
+        if (index >= cmds.size()) {
+            if (j["wantsExport"].toBool() && !pid.isEmpty()) {
+                j["stage"] = "export";
+                updateJob(j);
+                queueAdvance(id);
+            } else
+                finishJob(j);
+            return;
+        }
+        executeCommand(j, cmds.at(index).toObject());
+        return;
+    }
+    if (stage == "export") {
+        exportJob(j);
+        return;
+    }
+    failJob(id, "无法识别任务进度");
+}
+void Studio::beginAnalysis(QJsonObject j) {
+    const auto id = j["id"].toString(), pid = j["projectId"].toString();
+    const auto doc = db.get("documents", pid);
+    const auto required = Edit::videoSourceRanges(doc);
+    const auto assets = doc["assets"].toArray();
+    QJsonArray records;
+    for (const auto &value : j["analysis"].toArray()) {
+        const auto record = value.toObject();
+        const auto aid = record["assetId"].toString();
+        const auto ranges = required[aid];
+        if (!ranges.isArray() || record["sourceRanges"] != ranges)
+            continue;
+        for (const auto &entry : assets) {
+            const auto asset = entry.toObject();
+            if (asset["id"] == aid && asset["path"] == record["path"])
+                records.append(record);
+        }
+    }
+    j["analysis"] = records;
+    if (!pid.isEmpty() && (j["autoName"].toBool() || needsVision(j["prompt"].toString()))) {
+        for (const auto &v : assets) {
+            const auto a = v.toObject();
+            const auto aid = a["id"].toString();
+            const auto ranges = required[aid].toArray();
+            if (ranges.isEmpty())
+                continue;
+            bool has = false;
+            for (const auto &r : records)
+                if (r.toObject()["assetId"] == aid)
+                    has = true;
+            if (has)
+                continue;
+            auto connection = connectionConfig(j["connectionId"].toString());
+            if (j.contains("requestedModel"))
+                connection["model"] = j["requestedModel"];
+            connection["sessionId"] = pid;
+            j["connectionId"] = connection["id"];
+            j["model"] = connection["model"];
+            j["connectionName"] = connection["name"];
+            bool automaticVision = false;
+            if (!connection["vision"].toBool() && connection["visionModel"].toString().isEmpty() &&
+                !j["automaticVisionUnavailable"].toBool() && needsSceneDescriptions(j["prompt"].toString())) {
+                const auto installed = db.get("connections", "local-vision");
+                if (!installed.isEmpty()) {
+                    connection = installed;
+                    automaticVision = true;
+                }
+            }
+            const auto configuredVision = connection["visionModel"].toString();
+            const bool vision = connection["vision"].toBool() || !configuredVision.isEmpty();
+            const auto model = configuredVision.isEmpty() ? connection["model"].toString() : configuredVision;
+            const auto endpoint = connection["kind"] == "local" ? connection["visionEndpoint"].toString()
+                                                                 : connection["endpoint"].toString();
+            QFileInfo original(a["path"].toString());
+            require(original.isFile(), "原素材已移动，请重新关联后继续");
+            const QString variant =
+                vision ? "visual-frames-v4/" + connection["id"].toString() + "/" + endpoint + "/" + model
+                       : QString("AppleVision-v5");
+            const auto scopeKey = QString::fromUtf8(QJsonDocument(ranges).toJson(QJsonDocument::Compact));
+            const auto identity = original.canonicalFilePath() + "|" + variant + "|" + scopeKey,
+                       signature = QString::number(original.size()) + "/" +
+                                   QString::number(original.lastModified().toMSecsSinceEpoch()) + "/" +
+                                   QString::number(original.metadataChangeTime().toMSecsSinceEpoch());
+            const auto known = db.get("analysisIndex", identity);
+            auto useResult = [this, id, epoch = epochs.value(id), a, aid, pid, identity, signature,
+                              variant, ranges, automaticVision, routeId=vision ? connection["id"].toString() : QStringLiteral("local"),
+                              routeName=vision ? connection["name"].toString() : db.get("connections", "local")["name"].toString(),
+                              routeModel=vision ? model : QStringLiteral("Apple Vision")](QJsonObject result, QString err) {
+                if (err.isEmpty() && variant == "AppleVision-v5") {
+                    auto usage = result["usage"].toObject();
+                    usage["remoteRequests"] = 0;
+                    result["usage"] = usage;
+                }
+                logUsage(result, {{"id", id}, {"connectionId", routeId}, {"connectionName", routeName},
+                                  {"model", routeModel}, {"projectId", pid}}, "analysis");
+                if (epochs.value(id) != epoch || !activeJobs.contains(id))
+                    return;
+                auto job = db.get("jobs", id);
+                if (!err.isEmpty()) {
+                    if (automaticVision) {
+                        job["automaticVisionUnavailable"] = true;
+                        job["visionNotice"] = err;
+                        updateJob(job);
+                        queueAdvance(id);
+                    } else {
+                        failJob(id, err);
+                    }
+                    return;
+                }
+                if (routeId == "local-vision")
+                    job["analysisConnection"] = routeId;
+                auto data = result["analysis"].toObject();
+                if (data.isEmpty()) {
+                    failJob(id, "没有生成可用的画面分析");
+                    return;
+                }
+                const QString reference = data["sha256"].toString(identity) + "|" + variant;
+                if (db.get("analysisData", reference).isEmpty())
+                    db.put("analysisData", reference, data);
+                db.put("analysisIndex", identity, {{"ref", reference}, {"signature", signature}});
+                auto rec = job["analysis"].toArray();
+                rec.append(QJsonObject{{"assetId", aid}, {"ref", reference}, {"cached", result["cached"]},
+                                       {"sourceRanges", ranges}, {"path", a["path"]}});
+                job["analysis"] = rec;
+                QString text = data["title"].toString();
+                for (auto seg : data["segments"].toArray())
+                    text += " " + seg.toObject()["description"].toString();
+                if (ranges.size() == 1 && ranges.first().toObject()["startMs"].toInteger() == 0 &&
+                    ranges.first().toObject()["endMs"].toInteger() >= a["durationMs"].toInteger())
+                    db.put("facts", a["path"].toString(), {{"path", a["path"]}, {"text", text.left(8000)}});
+                if (job["autoName"].toBool() && !data["title"].toString().trimmed().isEmpty() &&
+                    !data["title"].toString().endsWith("色画面")) {
+                    QString name = cleanFilename(data["title"].toString());
+                    const QString base = name;
+                    int suffix = 2;
+                    QSet<QString> used;
+                    for (auto v : db.list("projects")) {
+                        auto p = v.toObject();
+                        if (p["id"] != pid)
+                            used.insert(p["name"].toString());
+                    }
+                    while (used.contains(name))
+                        name = base + QString(" %1").arg(suffix++, 2, 10, QChar('0'));
+                    edit(pid, "rename", {{"name", name}, {"manual", false}}, "AI", id, id + "/name");
+                    job["name"] = db.get("documents", pid)["name"];
+                    job["autoName"] = false;
+                }
+                updateJob(job);
+                queueAdvance(id);
+            };
+            if (known["signature"] == signature) {
+                auto saved = db.get("analysisData", known["ref"].toString());
+                if (!saved.isEmpty()) {
+                    useResult({{"analysis", saved}, {"cached", true}}, {});
+                    return;
+                }
+            }
+            j["stage"] = "analyze";
+            j["analysisAssetId"] = aid;
+            j["phase"] = "分析画面 · " + a["name"].toString();
+            j["progress"] = 0.10 + 0.22 * records.size() / qMax(1, required.size());
+            updateJob(j);
+            QJsonObject request{{"op", "analyze"},
+                                {"path", a["path"]},
+                                {"sourceRanges", ranges},
+                                {"cacheDir", directory + "/analysis"},
+                                {"connection", connection}};
+            if (connection["id"] == "local-vision") {
+                const auto epoch = epochs.value(id);
+                runLocalVision(id, "start", [this, id, epoch, request, useResult](QString err) {
+                    if (epochs.value(id) != epoch || !activeJobs.contains(id))
+                        return;
+                    if (!err.isEmpty()) {
+                        useResult({}, err);
+                        return;
+                    }
+                    launchWorker(id, request, useResult);
+                });
+            } else
+                launchWorker(id, request, useResult);
+            return;
+        }
+    }
+    j["stage"] = "plan";
+    j.remove("analysisAssetId");
+    j["analysisRanges"] = required;
+    updateJob(j);
+    queueAdvance(id);
+}

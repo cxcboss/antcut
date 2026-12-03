@@ -1,0 +1,200 @@
+[
+  {
+    "id": "antbot:xiaojiejie",
+    "name": "小姐姐",
+    "detail": "搬运蚁 · 普通话女声",
+    "backend": "antbot",
+    "profileId": "2539715f-ca42-4981-83d1-7a57fbe198a7",
+    "archive": "xiaojiejie.zip",
+    "archiveSha256": "927b26025454d6ceefea2ce31e3aa8029b5f258a84f82d26e4d0dcec69c6751c",
+    "audioSha256": "8def0a1160674c5f765e82aa6b65b05aa3236a1f1893070bc4680f4e3c142886",
+    "excerptMs": 9850,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:narrator-shuai",
+    "name": "解说小帅",
+    "detail": "搬运蚁 · 普通话男声",
+    "backend": "antbot",
+    "profileId": "691d625f-c6b3-4f0e-85cf-01d153002dfb",
+    "archive": "narrator-shuai.zip",
+    "archiveSha256": "21b3c9f87f1e1db0e49e965b315ea5b923ba42b97200bb1a6665d846a877b21d",
+    "audioSha256": "83dc715ddd6fe56d85df08210047a224035f3a26e35577bb9fd0efbcd476b3c6",
+    "excerptMs": 7830,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:tvb-girl",
+    "name": "TVB女生",
+    "detail": "搬运蚁 · 普通话女声",
+    "backend": "antbot",
+    "profileId": "d7c2a5bc-1994-419b-b26d-ea92803293ef",
+    "archive": "tvb-girl.zip",
+    "archiveSha256": "39a7d73ba4613f1094ce2cfb90a14ad22eac6c37a80036035a1088e635055480",
+    "audioSha256": "6911a9b14207fb161dc1600143ad0460abd454d931b6b0aaf91bae5ba5ad65a1",
+    "excerptMs": 9910,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:crayon-shin",
+    "name": "蜡笔小新",
+    "detail": "搬运蚁 · 本地参考音色",
+    "backend": "antbot",
+    "profileId": "5f63208d-0030-4f7d-b2c4-ccc396310f4b",
+    "archive": "crayon-shin.zip",
+    "archiveSha256": "060271f4bd15b847058b5a35d1a7b617b4eff5cef60bd2995ac008e0be3e9a72",
+    "audioSha256": "b406f75a06da581ad5638b51f48d1b5085d42e89532c1ed5e90550528b49d531",
+    "excerptMs": 10280,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:lanyangyang",
+    "name": "懒羊羊",
+    "detail": "搬运蚁 · 本地参考音色",
+    "backend": "antbot",
+    "profileId": "663d5b81-bd00-4d28-a2ff-0fae6d48d0a2",
+    "archive": "lanyangyang.zip",
+    "archiveSha256": "ef4ddbe8b10237d3b2d82bdcfb50bfa76c7b577cedf19bec416eb70b3a0001ab",
+    "audioSha256": "63b0c277bf31e2e9e34e0b81234f86daa2b3cc1d67accd11ae5ac7931d381d46",
+    "excerptMs": 9900,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:manbo",
+    "name": "曼波",
+    "detail": "搬运蚁 · 本地参考音色",
+    "backend": "antbot",
+    "profileId": "fbba9bb7-8c3f-457b-a65b-19c7c44db91b",
+    "archive": "manbo.zip",
+    "archiveSha256": "0be4566b124bc38ed71cd84fc46755b2d0e07e663a4e2a2350cdf2f674c9fcd8",
+    "audioSha256": "ccbbbe3c80abf715f97015da2610ce7115211487cd38fd5988a6073cbcfccc72",
+    "excerptMs": 7920,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:nailong",
+    "name": "奶龙",
+    "detail": "搬运蚁 · 本地参考音色",
+    "backend": "antbot",
+    "profileId": "9e995fff-8146-425a-80cd-6138e5f03a73",
+    "archive": "nailong.zip",
+    "archiveSha256": "8a8d894af924b59660eef58cf4deac2a97a0443537d014cbf29128d0a0e37a32",
+    "audioSha256": "a6dd64db14c2d47169684b85f757f7eed2cb773cf4ac4bdbc00193d4bf358cfb",
+    "excerptMs": 10300,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:usachi",
+    "name": "乌萨奇",
+    "detail": "搬运蚁 · 本地参考音色",
+    "backend": "antbot",
+    "profileId": "d300bf09-889f-4b51-b001-a5dc6222374e",
+    "archive": "usachi.zip",
+    "archiveSha256": "856f81c7cc90dd36bbb93f37970f05c7807380c76948893aa6d1e28a55058b86",
+    "audioSha256": "bf6e269db6fc0a1486fd1fde0cb3322b5356ee03215b25fcfd4afdff6a3f3642",
+    "excerptMs": 10000,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:xionger",
+    "name": "熊二",
+    "detail": "搬运蚁 · 本地参考音色",
+    "backend": "antbot",
+    "profileId": "92cf4cb6-edda-461e-a9ff-86a162adaff2",
+    "archive": "xionger.zip",
+    "archiveSha256": "3a6b59495ad5c5b14f2d2f88318c59081251e3544b0bcde9d5679bbe286a8bbf",
+    "audioSha256": "f85132ce581226943a8e2b313d06536838c46c1acbe6c78d63a863d5934d0963",
+    "excerptMs": 8750,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "antbot:zhuniu",
+    "name": "猪妞",
+    "detail": "搬运蚁 · 本地参考音色",
+    "backend": "antbot",
+    "profileId": "3c3a3e88-133f-4622-a3f4-6809d99919b6",
+    "archive": "zhuniu.zip",
+    "archiveSha256": "af627772b058d6d0b94320c9659062e9e2d907ca58ccdfcdf1ca537d9a9bf7ca",
+    "audioSha256": "911d49cb3d32ac89940c6e4d7063d6d1a7376d2f4e8bc4ece9ed83e02ef99075",
+    "excerptMs": 9500,
+    "referenceText": "生活总在催促我们奔赴前路，我们步履匆匆，追赶时间、奔赴目标，常常在喧嚣里弄丢了平和的自己。"
+  },
+  {
+    "id": "azure:zh-CN-XiaoxiaoNeural",
+    "name": "晓晓（女·温柔）",
+    "detail": "微软神经语音 · 联网",
+    "backend": "edge"
+  },
+  {
+    "id": "azure:zh-CN-XiaoyiNeural",
+    "name": "晓伊（女·活泼）",
+    "detail": "微软神经语音 · 联网",
+    "backend": "edge"
+  },
+  {
+    "id": "azure:zh-CN-XiaohanNeural",
+    "name": "晓涵（女·甜美）",
+    "detail": "Azure Speech · 需连接资源",
+    "backend": "azure"
+  },
+  {
+    "id": "azure:zh-CN-XiaochenNeural",
+    "name": "晓辰（女·清亮）",
+    "detail": "Azure Speech · 需连接资源",
+    "backend": "azure"
+  },
+  {
+    "id": "azure:zh-CN-YunxiNeural",
+    "name": "云希（男·阳光）",
+    "detail": "微软神经语音 · 联网",
+    "backend": "edge"
+  },
+  {
+    "id": "azure:zh-CN-YunjianNeural",
+    "name": "云健（男·沉稳）",
+    "detail": "微软神经语音 · 联网",
+    "backend": "edge"
+  },
+  {
+    "id": "azure:zh-CN-YunyangNeural",
+    "name": "云扬（男·新闻播报）",
+    "detail": "微软神经语音 · 联网",
+    "backend": "edge"
+  },
+  {
+    "id": "azure:zh-CN-YunfengNeural",
+    "name": "云枫（男·磁性）",
+    "detail": "Azure Speech · 需连接资源",
+    "backend": "azure"
+  },
+  {
+    "id": "azure:zh-CN-YunxiaNeural",
+    "name": "云夏（男·清爽）",
+    "detail": "微软神经语音 · 联网",
+    "backend": "edge"
+  },
+  {
+    "id": "azure:zh-TW-HsiaoChenNeural",
+    "name": "曉臻（女·台湾）",
+    "detail": "微软神经语音 · 联网",
+    "backend": "edge"
+  },
+  {
+    "id": "azure:zh-HK-HiuMaanNeural",
+    "name": "曉曼（女·粤语）",
+    "detail": "微软神经语音 · 联网",
+    "backend": "edge"
+  },
+  {
+    "id": "reference",
+    "name": "我的参考音色",
+    "detail": "用参考录音克隆人声",
+    "backend": "reference"
+  },
+  {
+    "id": "system",
+    "name": "macOS 系统语音",
+    "detail": "使用系统已安装的声音",
+    "backend": "system"
+  }
+]

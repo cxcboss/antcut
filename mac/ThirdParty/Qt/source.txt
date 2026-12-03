@@ -1,0 +1,7 @@
+Qt 6.9.3
+This macOS build dynamically links Qt frameworks and loads Qt QML modules and plugins.
+https://download.qt.io/archive/qt/6.9/6.9.3/single/
+https://code.qt.io/cgit/qt/qtbase.git/tag/?h=v6.9.3
+https://code.qt.io/cgit/qt/qtdeclarative.git/tag/?h=v6.9.3
+https://code.qt.io/cgit/qt/qtsvg.git/tag/?h=v6.9.3
+https://doc.qt.io/qt-6/licenses-used-in-qt.html

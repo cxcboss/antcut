@@ -1,0 +1,532 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Dialogs
+import QtQuick.Layouts
+
+ApplicationWindow {
+    id: app
+    width: 1370
+    height: 850
+    minimumWidth: 950
+    minimumHeight: 640
+    visible: true
+    property bool macTitleBar: Qt.platform.os === "osx"
+    flags: Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint | (macTitleBar ? (Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint) : 0)
+    topPadding: 0
+    color: Theme.canvas
+    palette: Theme.controlsPalette
+    Connections {
+        target: studio
+        function onAppearanceRequested(mode) { Theme.mode = mode }
+    }
+    title: editing ? studio.project.name + " · 剪辑蚁" : "项目文件 · 剪辑蚁"
+    font.family: macTitleBar ? "PingFang SC" : "Microsoft YaHei UI"
+    font.pixelSize: 13
+    property var updateService: null
+    readonly property bool hasUpdate: !!updateService && !!updateService.latestVersion
+    property bool editing: !!studio.project.id
+    readonly property bool editorObscured: editorKeys.blocked
+    property string management: ""
+    property bool attaching: false
+    property string promptTitle: ""
+    property var applyPrompt
+    property string learnId: ""
+    property var learnDimensions: []
+    property string learnName: ""
+    function showSettings() { settingsDialog.open() }
+    Shortcut {
+        sequences: [StandardKey.Preferences]
+        context: Qt.ApplicationShortcut
+        enabled: !nameDialog.visible && !managementDialog.visible && !files.visible && !sample.visible &&
+                 !output.visible && !folderSource.visible && !folderOutput.visible && !replacementFile.visible
+        onActivated: app.showSettings()
+    }
+    function showShortcuts() { editorKeys.open() }
+    function prompt(title, value, cb) {
+        promptTitle = title
+        applyPrompt = cb
+        promptField.text = value
+        nameDialog.open()
+        promptField.forceActiveFocus()
+        promptField.selectAll()
+    }
+    function pick(attach) {
+        attaching = attach
+        files.open()
+    }
+    property string relinkId: ""
+    function fileUrl(path) {
+        const normalized = path.replace(/\\/g, "/")
+        const parts = normalized.split("/").map(encodeURIComponent)
+        if (/^[a-zA-Z]:\//.test(normalized))
+            return "file:///" + normalized[0] + ":/" + parts.slice(1).join("/")
+        if (Qt.platform.os === "windows" && normalized.startsWith("//"))
+            return "file:" + parts.join("/")
+        return "file://" + parts.join("/")
+    }
+    function relink(id) {
+        relinkId = id
+        const path = assetFor(id).path || ""
+        if (path.lastIndexOf("/") > 0)
+            replacementFile.currentFolder = fileUrl(path.substring(0, path.lastIndexOf("/")))
+        replacementFile.open()
+    }
+    FileDialog {
+        id: replacementFile
+        objectName: "relinkDialog"
+        title: "重新关联原片"
+        onAccepted: studio.perform("relinkAsset", {
+            assetId: app.relinkId,
+            path: selectedFile
+        })
+    }
+    function learn(id, dims, name) {
+        learnId = id
+        learnName = name || ""
+        learnDimensions = dims
+        sample.open()
+    }
+    function learnFromVideo() {
+        showManager("剪辑风格")
+        Qt.callLater(() => managerPanel.openLearning(""))
+    }
+    function showModels(id) { modelsDialog.show(id) }
+    ModelSelection { id: modelsDialog }
+    function closeManager() {
+        managementDialog.close()
+    }
+    function showManager(name) {
+        if (name === "用量统计" && !editing && workspaceLoader.item) {
+            managementDialog.close()
+            workspaceLoader.item.enter(name)
+            return
+        }
+        management = name
+        managementDialog.open()
+    }
+    function formatTime(ms) {
+        let s = Math.floor(Math.max(0, ms || 0) / 1000)
+        return Math.floor(s / 60).toString().padStart(2, "0") + ":" + (s % 60).toString().padStart(2, "0")
+    }
+    function formatTimecode(ms) {
+        const fps = Math.max(1, Number(studio.project.fps) || 30)
+        const nominal = Math.round(fps)
+        const frame = Math.floor((Math.max(0, ms || 0) + .5) * fps / 1000)
+        const seconds = Math.floor(frame / nominal)
+        return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60, frame % nominal]
+            .map(n => String(n).padStart(2, "0")).join(":")
+    }
+    function assetFor(id) {
+        return studio.assets.find(x => x.id === id) || {}
+    }
+    property bool onlyRegisterSource: false
+    function pickFolder(registerOnly = false) {
+        onlyRegisterSource = registerOnly
+        folderSource.open()
+    }
+    function selectOutputDirectory() {
+        folderOutput.open()
+    }
+    FolderDialog {
+        id: folderSource
+        title: "添加源文件夹"
+        onAccepted: if (app.onlyRegisterSource) {
+            studio.perform("addSource", {
+                path: selectedFolder
+            })
+        } else {
+            studio.attachUrls([selectedFolder])
+        }
+    }
+    FolderDialog {
+        id: folderOutput
+        title: "选择批量输出目录"
+        onAccepted: studio.outputDirectory = decodeURIComponent(selectedFolder.toString().replace(/^file:\/\//, ""))
+    }
+    function newProject() {
+        prompt("新建项目", "未命名项目", name => studio.newProject(name))
+    }
+    function exportFile() {
+        let filename = (studio.project.name || "未命名项目").replace(/[\/:*?"<>|]/g, " ").trim() || "未命名项目"
+        output.currentFile = fileUrl((studio.outputDirectory || studio.dataPath) + "/" + filename + ".mp4")
+        output.open()
+    }
+    FileDialog {
+        id: files
+        title: app.attaching ? "添加到对话" : "导入本地素材"
+        fileMode: FileDialog.OpenFiles
+        onAccepted: app.attaching ? studio.attachUrls(selectedFiles) : studio.importUrls(selectedFiles)
+    }
+    FileDialog {
+        id: sample
+        objectName: "styleSamplePicker"
+        title: "选择学习样片"
+        nameFilters: ["视频、音频和文案 (*.mp4 *.mov *.m4v *.mkv *.webm *.mp3 *.wav *.m4a *.aiff *.srt *.vtt *.txt *.md)", "所有文件 (*)"]
+        onAccepted: {
+            if (app.learnId) studio.learnStyle(app.learnId, selectedFile, app.learnDimensions)
+            else {
+                const style = studio.learnNewStyle(app.learnName, selectedFile, app.learnDimensions)
+                if (style) managerPanel.revealStyle(style)
+            }
+        }
+    }
+    FileDialog {
+        id: output
+        title: "导出视频"
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "mp4"
+        nameFilters: ["MP4 视频 (*.mp4)"]
+        onAccepted: studio.exportTo(selectedFile)
+    }
+    AntDialog {
+        id: nameDialog
+        anchors.centerIn: parent
+        modal: true
+        acceptEnabled: !!promptField.text.trim()
+        title: app.promptTitle
+        width: 320
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        AntField {
+            id: promptField
+            width: parent.width
+            maximumLength: 128
+            onAccepted: if (nameDialog.acceptEnabled) nameDialog.accept()
+        }
+        onAccepted: if (promptField.text.trim())
+            app.applyPrompt(promptField.text.trim())
+    }
+    AntDialog {
+        id: settingsDialog
+        objectName: "applicationSettings"
+        anchors.centerIn: parent
+        modal: true
+        width: 430
+        title: "设置"
+        standardButtons: Dialog.Close
+        contentItem: ColumnLayout {
+            spacing: 16
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 18
+                LabelText {
+                    text: "外观"
+                    font.weight: Font.Medium
+                    Layout.fillWidth: true
+                }
+                Rectangle {
+                    color: Theme.inset
+                    border.color: Theme.line
+                    radius: 7
+                    implicitWidth: appearanceChoices.implicitWidth + 6
+                    implicitHeight: appearanceChoices.implicitHeight + 6
+                    Row {
+                        id: appearanceChoices
+                        anchors.centerIn: parent
+                        spacing: 2
+                        Repeater {
+                            model: [{mode: "system", label: "跟随系统"}, {mode: "light", label: "浅色"}, {mode: "dark", label: "深色"}]
+                            RadioButton {
+                                id: choice
+                                required property var modelData
+                                objectName: "appearance-" + modelData.mode
+                                text: modelData.label
+                                Accessible.name: modelData.label
+                                checked: Theme.mode === modelData.mode
+                                onClicked: Theme.mode = modelData.mode
+                                hoverEnabled: true
+                                leftPadding: 10
+                                rightPadding: 10
+                                implicitHeight: 28
+                                indicator: null
+                                contentItem: LabelText {
+                                    text: choice.text
+                                    color: choice.checked ? Theme.text : Theme.secondary
+                                    font.weight: choice.checked ? Font.DemiBold : Font.Normal
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
+                                background: Rectangle {
+                                    radius: 5
+                                    color: choice.down ? Theme.pressed : choice.checked ? Theme.raised : choice.hovered ? Theme.hover : "transparent"
+                                    border.color: choice.visualFocus ? Theme.focus : choice.checked ? Theme.line : "transparent"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                LabelText { text: "语音处理"; font.weight: Font.Medium; Layout.fillWidth: true }
+                AntComboBox {
+                    objectName: "speechProcessingMode"
+                    Accessible.name: "语音处理模式"
+                    implicitWidth: 160
+                    textRole: "label"
+                    model: [{id: "performance", label: "性能模式"}, {id: "fast", label: "极速模式"}]
+                    currentIndex: studio.speechMode === "fast" ? 1 : 0
+                    onActivated: index => studio.speechMode = model[index].id
+                }
+            }
+            LabelText {
+                Layout.fillWidth: true
+                text: studio.speechMode === "fast" ? "加快本地语音处理，占用更多内存。" : "降低本地语音处理的内存占用。"
+                color: Theme.secondary
+                font.pixelSize: 11
+            }
+            Rectangle {
+                visible: !!app.updateService
+                Layout.fillWidth: true
+                implicitHeight: 1
+                color: Theme.line
+            }
+            ColumnLayout {
+                id: updatePane
+                visible: !!app.updateService
+                Layout.fillWidth: true
+                spacing: 9
+                readonly property var updater: app.updateService
+                readonly property string state: updater ? updater.state : "idle"
+                readonly property bool downloading: state === "downloading"
+                RowLayout {
+                    Layout.fillWidth: true
+                    LabelText { text: "版本更新"; font.weight: Font.Medium; Layout.fillWidth: true }
+                    LabelText { text: updatePane.updater ? "当前版本 " + updatePane.updater.version : ""; color: Theme.secondary }
+                }
+                LabelText {
+                    Layout.fillWidth: true
+                    visible: !!text
+                    wrapMode: Text.Wrap
+                    color: updatePane.state === "error" ? Theme.danger : Theme.secondary
+                    text: {
+                        if (!updatePane.updater) return ""
+                        switch (updatePane.state) {
+                        case "checking": return "正在检查更新…"
+                        case "available": return "可下载 " + updatePane.updater.latestVersion + " · " + updatePane.updater.packageSize
+                        case "downloading": return updatePane.updater.transferSize
+                        case "downloaded": return "已下载 剪辑蚁_" + updatePane.updater.latestVersion + ".zip"
+                        case "current": return "已是最新版本"
+                        case "unpublished": return "这个平台暂无可下载的版本"
+                        case "error": return updatePane.updater.error
+                        default: return ""
+                        }
+                    }
+                }
+                AntProgressBar {
+                    objectName: "updateProgress"
+                    visible: updatePane.downloading
+                    Layout.fillWidth: true
+                    value: updatePane.updater ? updatePane.updater.progress : 0
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    ActionButton {
+                        text: "检查更新"
+                        objectName: "checkForUpdates"
+                        enabled: updatePane.state !== "checking" && !updatePane.downloading
+                        onClicked: updatePane.updater.check()
+                    }
+                    ActionButton {
+                        text: updatePane.downloading ? "取消下载" : "下载更新"
+                        objectName: "downloadUpdate"
+                        visible: app.hasUpdate && updatePane.state !== "downloaded"
+                        enabled: updatePane.state !== "checking"
+                        primary: !updatePane.downloading
+                        onClicked: updatePane.downloading ? updatePane.updater.cancelDownload() : updatePane.updater.download()
+                    }
+                    Item { Layout.fillWidth: true }
+                    ActionButton {
+                        text: "打开下载目录"
+                        onClicked: updatePane.updater.openDownloads()
+                    }
+                }
+            }
+        }
+    }
+    AntDialog {
+        id: managementDialog
+        anchors.centerIn: parent
+        modal: true
+        width: Math.min(app.management === "用量统计" ? 970 : app.management === "模型连接" ? 720 : 800, app.width - 64)
+        height: Math.min(650, app.height - 64, app.management === "模型连接" ? 210 + studio.connections.length * 80 : 650)
+        objectName: "managementDialog"
+        title: app.management
+        standardButtons: Dialog.Close
+        Item {
+            anchors.fill: parent
+            Manager {
+                id: managerPanel
+                visible: managementDialog.visible && app.management !== "用量统计"
+                anchors.fill: parent
+                section: app.management
+                host: app
+            }
+            Loader {
+                active: managementDialog.visible && app.management === "用量统计"
+                anchors.fill: parent
+                sourceComponent: Component { UsagePage {} }
+            }
+        }
+    }
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 42
+            color: Theme.surface
+            MouseArea {
+                anchors.fill: parent
+                onPressed: app.startSystemMove()
+                onDoubleClicked: if (app.visibility === Window.Maximized)
+                    app.showNormal()
+                else
+                    app.showMaximized()
+            }
+            LabelText {
+                anchors.centerIn: parent
+                width: parent.width * .35
+                horizontalAlignment: Text.AlignHCenter
+                text: app.editing ? studio.project.name : "项目文件"
+                font.weight: Font.DemiBold
+            }
+            ActionButton {
+                anchors.left: parent.left
+                anchors.leftMargin: app.macTitleBar ? 82 : 12
+                anchors.verticalCenter: parent.verticalCenter
+                visible: app.editing
+                text: "项目文件"
+                glyph: "homeFolder"
+                onClicked: studio.goHome()
+            }
+            Row {
+                anchors.right: parent.right
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 8
+                ActionButton {
+                    objectName: "appSettingsButton"
+                    text: app.editing ? "" : app.hasUpdate ? "设置 · 有更新" : "设置"
+                    glyph: "editTune"
+                    plain: true
+                    hint: app.hasUpdate ? "有可用更新" : "设置"
+                    Accessible.name: app.hasUpdate ? "设置 · 有可用更新" : "设置"
+                    onClicked: app.showSettings()
+                    Rectangle {
+                        visible: app.hasUpdate
+                        width: 6; height: 6; radius: 3
+                        color: Theme.accent
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 4
+                    }
+                }
+                ActionButton {
+                    visible: app.editing
+                    objectName: "shortcutSheetButton"
+                    plain: true
+                    text: "快捷键"
+                    onClicked: app.showShortcuts()
+                }
+                ActionButton {
+                    objectName: "workspaceLayoutButton"
+                    visible: app.editing
+                    plain: true
+                    text: "布局"
+                    hint: "工作区布局"
+                    onClicked: workspaceMenu.popup()
+                    AntMenu {
+                        id: workspaceMenu
+                        title: "工作区布局"
+                        Repeater {
+                            model: app.editing && workspaceLoader.item ? workspaceLoader.item.layoutOptions || [] : []
+                            AntMenuItem {
+                                required property var modelData
+                                objectName: "layout-" + modelData.id
+                                text: modelData.name
+                                checkable: true
+                                checked: workspaceLoader.item && workspaceLoader.item.workspaceLayout === modelData.id
+                                onTriggered: workspaceLoader.item.selectLayout(modelData.id)
+                            }
+                        }
+                        MenuSeparator {}
+                        AntMenuItem {
+                            objectName: "workspaceReset"
+                            text: "重置当前布局"
+                            onTriggered: workspaceLoader.item.selectLayout(workspaceLoader.item.workspaceLayout, true)
+                        }
+                    }
+                }
+                ActionButton {
+                    visible: app.editing
+                    plain: true
+                    glyph: "editCheckCircle"
+                    text: studio.saved ? "已保存" : "保存中"
+                    onClicked: app.showManager("编辑历史")
+                }
+                ActionButton {
+                    objectName: "exportAction"
+                    visible: app.editing
+                    enabled: media.exporting || (!studio.busy && media.durationMs > 0)
+                    primary: enabled
+                    primaryColor: Theme.accent
+                    glyph: enabled ? "editExportActive" : "editExport"
+                    text: media.exporting ? "取消导出 " + Math.round(media.exportProgress * 100) + "%" : "导出"
+                    onClicked: media.exporting ? media.cancelExport() : app.exportFile()
+                }
+            }
+        }
+        Loader {
+            id: workspaceLoader
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.margins: 8
+            sourceComponent: app.editing ? editor : library
+        }
+    }
+    Component {
+        id: editor
+        Editor {
+            host: app
+        }
+    }
+    Component {
+        id: library
+        Library {
+            host: app
+        }
+    }
+    Rectangle {
+        visible: studio.error.length > 0
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 18
+        radius: 8
+        color: Theme.primary
+        width: Math.min(parent.width - 60, errorLine.implicitWidth + 70)
+        height: 52
+        z: 10
+        LabelText {
+            id: errorLine
+            anchors.fill: parent
+            anchors.leftMargin: 14
+            anchors.rightMargin: 40
+            color: Theme.inverseText
+            text: studio.error
+            wrapMode: Text.Wrap
+            maximumLineCount: 2
+        }
+        ActionButton {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: "×"
+            onClicked: studio.clearError()
+        }
+    }
+    EditorKeys {
+        id: editorKeys
+        host: app
+        editor: app.editing ? workspaceLoader.item : null
+        blocked: settingsDialog.visible || managementDialog.visible || modelsDialog.visible || nameDialog.visible || files.visible || sample.visible ||
+                 output.visible || folderSource.visible || folderOutput.visible || replacementFile.visible
+    }
+}

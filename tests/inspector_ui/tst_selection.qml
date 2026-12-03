@@ -1,0 +1,580 @@
+import QtQuick
+import QtTest
+import "../../ui" as Ant
+
+Item {
+    Ant.Main { id: app; width: 1370; height: 850; visible: true }
+
+    TestCase {
+        id: inspectorTests
+        SignalSpy { id: exported; target: media; signalName: "exportFinished" }
+        name: "TimelineInspector"
+        when: windowShown
+
+        function findVisible(item, name) {
+            if (!item || !item.visible) return null
+            if (item.objectName === name) return item
+            for (const child of item.children || []) {
+                const found = findVisible(child, name)
+                if (found) return found
+            }
+            return null
+        }
+        function item(name) {
+            const found = findVisible(app.contentItem, name)
+            verify(!!found, name)
+            return found
+        }
+        function clip(id) {
+            return studio.project.clips.find(c => c.id === id)
+        }
+        function pick(id, pages, first) {
+            const block = item("timelineClip-" + id)
+            waitForPolish(app.contentItem)
+            wait(40)
+            mouseClick(block)
+            tryCompare(studio, "selectedClipId", id)
+            const inspector = item("inspectorPane")
+            compare(inspector.tabs.join(","), pages.join(","))
+            compare(inspector.tab, first)
+            compare(inspector.activeTab, first)
+            for (const page of pages) verify(!!item("inspectorTab-" + page))
+            return inspector
+        }
+        function clickTab(title) {
+            const button = item("inspectorTab-" + title)
+            waitForPolish(app.contentItem)
+            wait(45)
+            mouseClick(button)
+            tryCompare(item("inspectorPane"), "activeTab", title, 1000, title + " (" + button.width + "," + button.height + ")")
+        }
+        function clickAudioChoice(name) {
+            const button = item(name)
+            waitForPolish(app.contentItem)
+            wait(45)
+            mouseClick(button)
+        }
+        function writeNumber(name, value) {
+            const field = item(name)
+            app.requestActivate()
+            waitForPolish(app.contentItem)
+            wait(55)
+            mouseClick(field.contentItem)
+            field.contentItem.forceActiveFocus()
+            field.contentItem.selectAll()
+            inspectorFixture.enterText(field.contentItem, String(value))
+            inspectorFixture.confirm(field.contentItem)
+            wait(40)
+        }
+        function capture(name) {
+            if (captureDirectory)
+                grabImage(app.contentItem).save(captureDirectory + "/" + name + ".png")
+        }
+        SignalSpy { id: referenceSaved; target: studio; signalName: "referenceSaved" }
+        property bool recordingStages: false
+        property var observedStages: []
+        Connections {
+            target: studio
+            function onReferenceTasksChanged() {
+                const task = studio.referenceTasks.plain
+                if (inspectorTests.recordingStages && task && task.clonedVoice && task.status === "running" &&
+                    !inspectorTests.observedStages.includes(task.progress))
+                    inspectorTests.observedStages.push(task.progress)
+            }
+        }
+        function test_referenceLearning() {
+            studio.goHome()
+            const voice = inspectorFixture.referenceFixture(true)
+            const script = inspectorFixture.referenceFixture(false)
+            studio.saveStyle({id:"parallel-style", name:"并行参考测试"})
+            app.showManager("剪辑风格")
+            const dialog = findChild(app, "managementDialog")
+            const control = name => findVisible(dialog.contentItem, name)
+            tryVerify(() => !!control("importVoice_plain"), 5000, "打开风格管理面板")
+            const style = () => studio.styles.find(s => s.id === "plain")
+            const task = () => studio.referenceTasks.plain
+            const flight = () => control("referenceFlight_plain")
+            observedStages = []
+            recordingStages = true
+            referenceSaved.clear()
+            const initialVersion = style().version
+            const selected = studio.activeStyleId
+            studio.importVoiceReference("plain", voice)
+            const taskId = task().taskId
+            compare(task().status, "running")
+            verify(!control("importVoice_plain").enabled && !control("learnStyle_plain").enabled)
+            studio.importVoiceReference("plain", voice)
+            compare(task().taskId, taskId)
+            studio.learnStyle("parallel-style", script, ["writing"])
+            tryVerify(() => task().status === "saved", 25000, studio.error)
+            recordingStages = false
+            compare(observedStages.join(","), "0,8,22,32,62,76,88,95")
+            compare(style().version, initialVersion + 1)
+            compare(style().voicePreset, "reference")
+            compare(studio.activeStyleId, selected)
+            tryCompare(referenceSaved, "count", 2, 10000)
+            tryVerify(() => flight() && (flight().travelling || flight().haloOpacity > 0))
+            if (!Ant.Theme.reduceMotion) {
+                const start = flight().bounds(control("importVoice_plain"))
+                compare(flight().origin.x, start.x + start.width / 2)
+            }
+            compare(flight().destination, control("styleVoice_plainChoice"))
+            if (captureDirectory && !Ant.Theme.reduceMotion) {
+                tryVerify(() => flight().progress > .25 && flight().progress < .85)
+                capture("clone-in-flight")
+            }
+            tryVerify(() => !flight().travelling)
+            compare(control("referenceStatus_plain").text, "已保存参考音色")
+            capture("clone-saved")
+            verify(control("importVoice_plain").enabled)
+            // A third style forces delegate reconstruction before another completion.
+            studio.learnStyle("plain", script, ["writing"])
+            studio.saveStyle({id:"new-style-during-learning", name:"新增风格"})
+            tryCompare(referenceSaved, "count", 3, 10000)
+            tryVerify(() => flight() && flight().destination === control("styleName_plain"))
+            tryVerify(() => !flight().travelling)
+
+            const committed = style().version
+            studio.importVoiceReference("plain", script)
+            tryVerify(() => task().status === "failed", 10000)
+            verify(control("referenceStatus_plain").text.includes("人声"))
+            compare(referenceSaved.count, 3)
+            compare(style().version, committed)
+            studio.clearError()
+            studio.learnStyle("plain", script, ["writing"])
+            studio.saveStyle({id:"plain", name:"学习期间改名"})
+            tryVerify(() => task().status === "failed", 10000)
+            verify(control("referenceStatus_plain").text.includes("修改"))
+            compare(style().name, "学习期间改名")
+            compare(referenceSaved.count, 3)
+            studio.clearError()
+
+            studio.learnStyle("plain", script, ["writing"])
+            app.closeManager()
+            tryVerify(() => !control("importVoice_plain"))
+            tryCompare(referenceSaved, "count", 4, 10000)
+            app.showManager("剪辑风格")
+            tryVerify(() => !!flight())
+            compare(control("referenceStatus_plain").text, "已保存参考风格")
+            verify(!flight().travelling && !flight().destination)
+            studio.learnStyle("plain", script, ["writing"])
+            app.showManager("本地记忆")
+            tryCompare(referenceSaved, "count", 5, 10000)
+            app.showManager("剪辑风格")
+            tryVerify(() => !!flight())
+            verify(!flight().travelling && !flight().destination)
+            compare(control("referenceStatus_plain").text, "已保存参考风格")
+            app.closeManager()
+            studio.deleteStyle("parallel-style")
+            studio.deleteStyle("new-style-during-learning")
+        }
+        function test_newStyleFromVideo() {
+            const dialog = findChild(app, "learnVideoStyleDialog")
+            verify(!!dialog)
+            let id = ""
+            try {
+                app.learnFromVideo()
+                tryCompare(dialog, "visible", true)
+                verify(!!findVisible(dialog.contentItem, "newStyleSampleName"))
+                waitForPolish(app.contentItem)
+                wait(120)
+                capture("从视频学习风格")
+                dialog.reject()
+                tryCompare(dialog, "visible", false)
+                const url = inspectorFixture.captionedVideo()
+                id = studio.learnNewStyle("样片新风格", url, ["writing", "caption"])
+                verify(!!id)
+                tryVerify(() => ["saved", "failed"].includes(studio.referenceTasks[id]?.status), 15000)
+                compare(studio.referenceTasks[id].status, "saved", studio.referenceTasks[id].phase)
+                const style = studio.styles.find(row => row.id === id)
+                compare(style.name, "样片新风格")
+                compare(style.captionStyle.verticalAlign, "bottom")
+                verify(Math.abs(style.captionStyle.captionX - .66) < .025, JSON.stringify(style.captionStyle))
+                verify(Math.abs(style.captionStyle.captionY - .77) < .025, JSON.stringify(style.captionStyle))
+                verify(Math.abs(style.captionStyle.fontSize - 51) <= 9, JSON.stringify(style.captionStyle))
+                verify(Math.abs(style.captionStyle.outlineWidth - 4) <= 2, JSON.stringify(style.captionStyle))
+                const near = (actual, expected) => actual && [1, 3, 5].every(i =>
+                    Math.abs(parseInt(actual.slice(i, i + 2), 16) - parseInt(expected.slice(i, i + 2), 16)) < 24)
+                verify(near(style.captionStyle.color, "#ffe063"), JSON.stringify(style.captionStyle))
+                verify(near(style.captionStyle.outlineColor, "#783566"), JSON.stringify(style.captionStyle))
+                verify(style.learnedWritingExample.includes("paint the leaf"))
+                studio.newProject("竖屏字幕验收")
+                studio.importUrls([fixtureFiles[2]])
+                tryVerify(() => studio.project.clips.length === 1)
+                studio.perform("resize", {width:360, height:640, fps:24})
+                studio.activeConnectionId = "local"
+                studio.activeStyleId = id
+                studio.send("在0秒添加字幕「PORTABLE」，持续2秒")
+                tryVerify(() => studio.project.clips.some(c => c.track === "subtitle"), 10000, studio.error)
+                const caption = studio.project.clips.find(c => c.track === "subtitle")
+                compare(caption.captionX, style.captionStyle.captionX)
+                compare(caption.fontSizeRatio, style.captionStyle.fontSizeRatio)
+                media.seek(500)
+                tryVerify(() => inspectorFixture.learnedPreviewStats().inkHeight > 0)
+                const pixels = inspectorFixture.learnedPreviewStats()
+                verify(pixels.width < pixels.height, JSON.stringify(pixels))
+                verify(Math.abs(pixels.x - .66) < .035 && Math.abs(pixels.y - .77) < .025, JSON.stringify(pixels))
+                verify(pixels.inkHeight > pixels.width * .045 && pixels.inkHeight < pixels.width * .10, JSON.stringify(pixels))
+                verify(pixels.outline > 25, JSON.stringify(pixels))
+                studio.perform("subtitle", {clipId:caption.id, text:"新字幕", fontSize:30, verticalAlign:"top"})
+                const edited = studio.project.clips.find(c => c.id === caption.id)
+                compare(edited.text, "新字幕")
+                compare(edited.fontSize, 30)
+                compare(edited.fontSizeRatio, undefined)
+                compare(edited.captionY, undefined)
+            } finally {
+                dialog.close()
+                app.closeManager()
+                if (id) studio.deleteStyle(id)
+                studio.clearError()
+                studio.goHome()
+            }
+        }
+        function test_learnCurrentTimelineStyle() {
+            studio.newProject("苔藓观察")
+            let id = ""
+            try {
+                studio.importUrls([inspectorFixture.captionedVideo()])
+                tryVerify(() => studio.project.clips.length === 1)
+                studio.perform("subtitle", {text:"应该已删去", startMs:0, durationMs:1500})
+                studio.perform("remove", {clipId:studio.project.clips.find(c => c.track === "subtitle").id})
+                studio.perform("subtitle", {text:"你看，苔藓冒出嫩芽了！", startMs:1500, durationMs:2000,
+                                           fontSize:46, color:"#ffe063", outlineWidth:4,
+                                           outlineEnabled:true, outlineColor:"#783566", verticalAlign:"top"})
+                const before = JSON.stringify(studio.project.clips)
+                studio.send("学习这个剪辑风格")
+                tryVerify(() => studio.styles.some(s => s.name === "苔藓观察风格"), 10000, studio.error)
+                const style = studio.styles.find(s => s.name === "苔藓观察风格")
+                id = style.id
+                compare(studio.activeStyleId, id)
+                compare(JSON.stringify(studio.project.clips), before)
+                compare(style.learnedWritingExample, "你看，苔藓冒出嫩芽了！")
+                compare(style.captionStyle.fontSize, 46)
+                compare(style.captionStyle.outlineColor, "#783566")
+                verify(style.editNotes.includes("镜头"))
+                studio.saveStyle({id, learnedWritingExample:"观察叶尖上的露水。", editNotes:"用停顿留出观察的时间。"})
+                const updated = studio.styles.find(s => s.id === id)
+                compare(updated.learnedWritingExample, "观察叶尖上的露水。")
+                compare(updated.editNotes, "用停顿留出观察的时间。")
+            } finally {
+                if (id) studio.deleteStyle(id)
+                studio.clearError()
+                studio.goHome()
+            }
+        }
+        function test_providerPresetsAndSavedModels() {
+            const manager = findChild(app, "managementDialog")
+            const editor = findChild(app, "connectionEditor")
+            const models = findChild(app, "connectionModelSelection")
+            verify(!!manager && !!editor && !!models)
+            try {
+                app.showManager("模型连接")
+                tryVerify(() => !!findVisible(manager.contentItem, "addConnection"))
+                mouseClick(findVisible(manager.contentItem, "addConnection"))
+                tryCompare(editor, "visible", true)
+                const kind = findVisible(editor.contentItem, "connectionKind")
+                const entries = kind.model.join(",")
+                verify(entries.includes("小米 MiMo · 按量 API") && entries.includes("小米 MiMo · Token 套餐") &&
+                       entries.includes("OpenCode Console / Zen") && entries.includes("OpenCode Go") && entries.includes("DeepSeek"))
+                kind.currentIndex = kind.model.indexOf("OpenCode Go")
+                kind.activated(kind.currentIndex)
+                compare(findVisible(editor.contentItem, "connectionEndpoint").text, "https://opencode.ai/inference/go/openai/v1")
+                waitForPolish(app.contentItem)
+                wait(120)
+                capture("OpenCode-Go-连接预设")
+                kind.currentIndex = kind.model.indexOf("小米 MiMo · 按量 API")
+                kind.activated(kind.currentIndex)
+                compare(findVisible(editor.contentItem, "connectionEndpoint").text, "https://api.xiaomimimo.com/v1")
+                kind.currentIndex = kind.model.indexOf("小米 MiMo · Token 套餐")
+                kind.activated(kind.currentIndex)
+                compare(findVisible(editor.contentItem, "connectionEndpoint").text, "https://token-plan-cn.xiaomimimo.com/v1")
+                compare(findVisible(editor.contentItem, "connectionModel").text, "mimo-v2.6-flash")
+                verify(findVisible(editor.contentItem, "connectionKey").visible)
+                verify(findVisible(editor.footer, "saveConnection").enabled)
+                waitForPolish(app.contentItem)
+                capture("MiMo-Token-套餐连接预设")
+                editor.reject()
+                tryCompare(editor, "visible", false)
+                verify(studio.saveConnection({id:"fixture-models", kind:"api", name:"模型选择验收",
+                    endpoint:"http://127.0.0.1:1/v1", model:"已有模型"}))
+                app.showModels("fixture-models")
+                tryCompare(models, "visible", true)
+                const field = findVisible(models.contentItem, "addManualModelId")
+                field.text = "manual-a"
+                findVisible(models.contentItem, "addManualModel").clicked()
+                field.text = "manual-b"
+                findVisible(models.footer, "saveSelectedModels").clicked()
+                tryCompare(models, "visible", false)
+                const connection = studio.connections.find(row => row.id === "fixture-models")
+                compare(connection.savedModels.join(","), "manual-a,manual-b")
+                compare(connection.model, "已有模型")
+            } finally {
+                models.close()
+                editor.close()
+                app.closeManager()
+                if (studio.connections.some(row => row.id === "fixture-models"))
+                    studio.deleteConnection("fixture-models")
+                studio.clearError()
+            }
+        }
+        function test_libraryChatAndSpeechSetting() {
+            studio.goHome()
+            const chat = findVisible(app.contentItem, "projectLibraryChat")
+            verify(!!chat)
+            const conversation = findVisible(chat, "assistantConversation")
+            verify(!!conversation && conversation.height > 100)
+            waitForPolish(app.contentItem)
+            capture("项目管理完整对话")
+            app.showSettings()
+            const settings = findChild(app, "applicationSettings")
+            tryCompare(settings, "visible", true)
+            const mode = findVisible(settings.contentItem, "speechProcessingMode")
+            verify(!!mode)
+            mode.activated(1)
+            compare(studio.speechMode, "fast")
+            mode.activated(0)
+            compare(studio.speechMode, "performance")
+            settings.close()
+        }
+        function test_inlineCaption() {
+            studio.newProject("面板内添加字幕")
+            studio.saveStyle({id:"plain", voicePreset:"system"})
+            studio.importUrls([fixtureFiles[0]])
+            tryVerify(() => studio.project.clips.length === 1, 12000)
+            mouseClick(item("binTab-字幕"))
+            const input = item("addCaptionText")
+            const insert = item("insertCaption")
+            verify(!insert.enabled)
+            media.seek(740)
+            tryVerify(() => media.positionMs === 740)
+            app.requestActivate()
+            waitForPolish(app.contentItem)
+            wait(55)
+            mouseClick(input)
+            input.forceActiveFocus()
+            verify(input.activeFocus)
+            inspectorFixture.enterText(input, "第一行")
+            inspectorFixture.confirm(input)
+            inspectorFixture.enterText(input, "第二行")
+            compare(input.text, "第一行\n第二行")
+            verify(insert.enabled)
+            mouseClick(insert)
+            tryCompare(input, "text", "")
+            verify(input.activeFocus)
+            const caption = clip(studio.selectedClipId)
+            compare(caption.text, "第一行\n第二行")
+            compare(caption.startMs, 740)
+            verify(caption.durationMs > 0)
+            compare(media.positionMs, 740)
+            clickTab("朗读")
+            compare(item("captionSpeechPickerChoice").displayText, "风格 · 自然解说")
+            const audition = item("captionSpeechPickerPreview")
+            verify(audition.enabled)
+            mouseClick(audition)
+            tryCompare(audition, "text", "停止")
+            verify(studio.previewVoiceId.startsWith(caption.id + "/"))
+            mouseClick(audition)
+            tryCompare(studio, "previewVoiceId", "")
+            compare(studio.project.clips.length, 2)
+            mouseClick(item("captionSpeechGenerate"))
+            tryVerify(() => studio.project.clips.some(c => c.track === "voice"), 18000)
+            const voice = studio.project.clips.find(c => c.track === "voice")
+            compare(voice.pairId, clip(caption.id).pairId)
+            compare(voice.text, caption.text)
+            compare(voice.startMs, caption.startMs)
+            compare(item("captionSpeechGenerate").text, "重新生成配音")
+            studio.saveStyle({id:"meijia-ui", name:"美佳", voicePreset:"system", systemVoice:"Meijia"})
+            pick(voice.id, ["音频", "变速"], "音频")
+            mouseClick(item("audioPage-换音色"))
+            const picker = item("voiceSpeechPickerChoice")
+            mouseClick(picker)
+            tryVerify(() => !!findVisible(picker.popup.contentItem, "voiceSpeechPicker-style:meijia-ui"))
+            mouseClick(findVisible(picker.popup.contentItem, "voiceSpeechPicker-style:meijia-ui"))
+            tryCompare(picker, "displayText", "风格 · 美佳")
+            tryCompare(picker.popup, "visible", false)
+            waitForPolish(app.contentItem)
+            const changeSpeaker = item("voiceSpeechGenerate")
+            verify(changeSpeaker.enabled)
+            const originalId = String(voice.assetId)
+            mouseClick(changeSpeaker)
+            tryVerify(() => studio.speakingClipIds.includes(voice.id) || clip(voice.id).assetId !== originalId, 2000, studio.error)
+            tryVerify(() => clip(voice.id).assetId !== originalId, 18000, studio.error)
+            compare(clip(voice.id).speechChoice, "style:meijia-ui")
+            compare(clip(caption.id).pairId, voice.pairId)
+            compare(studio.project.clips.length, 3)
+            input.forceActiveFocus()
+            inspectorFixture.enterText(input, "快捷添加")
+            inspectorFixture.confirm(input, Qt.ControlModifier)
+            tryCompare(input, "text", "")
+            compare(clip(studio.selectedClipId).text, "快捷添加")
+            compare(studio.project.clips.length, 4)
+            compare(studio.error, "")
+            studio.goHome()
+        }
+        function test_assistantAudioEffects() {
+            studio.newProject("助手编辑音频")
+            studio.importUrls([fixtureFiles[3]])
+            tryVerify(() => studio.project.clips.length === 1, 12000)
+            const id = studio.project.clips[0].id
+            studio.selectedClipId = id
+            studio.send("将选中音频换成机器人，加上水下和延迟回声")
+            tryVerify(() => clip(id)?.audioTimbre === "robot" && clip(id)?.audioEffects?.length === 2, 15000, studio.error)
+            tryVerify(() => !studio.busy)
+            const projectId = studio.project.id
+            studio.goHome()
+            studio.openProject(projectId)
+            tryVerify(() => clip(id)?.audioTimbre === "robot" && clip(id)?.audioEffects?.includes("underwater"))
+            studio.undoRound()
+            tryVerify(() => !clip(id)?.audioTimbre && !clip(id)?.audioEffects)
+            studio.goHome()
+        }
+        function test_selection_data() {
+            return [{tag:"light", mode:"light"}, {tag:"dark", mode:"dark"}]
+        }
+        function test_selection(data) {
+            Ant.Theme.mode = data.mode
+            compare(Ant.Theme.dark, data.mode === "dark")
+            studio.newProject(data.mode === "light" ? "时间线属性 · 浅色" : "时间线属性 · 深色")
+            studio.importUrls(fixtureFiles)
+            tryVerify(() => (studio.project.clips || []).length === 4, 16000)
+            function findAsset(name) { return studio.assets.find(a => a.name === name) }
+            function idFor(name) { return studio.project.clips.find(c => c.assetId === findAsset(name).id).id }
+            const video = idFor("有声.mp4"), silent = idFor("无声.mp4"), still = idFor("图片.png")
+            const audio = idFor("音频.wav")
+            compare(findAsset("有声.mp4").hasAudio, true)
+            compare(findAsset("无声.mp4").hasAudio, false)
+            studio.perform("voiceClip", {asset: findAsset("音频.wav"), startMs: 0, durationMs: 2200,
+                text: "第一条字幕", caption: true})
+            const voice = studio.project.clips.find(c => c.track === "voice").id
+            const caption = studio.project.clips.find(c => c.track === "subtitle").id
+            studio.perform("subtitle", {text: "第二条字幕", startMs: 2800, durationMs: 1600})
+            const second = studio.project.clips.find(c => c.text === "第二条字幕").id
+            tryVerify(() => !!findVisible(app.contentItem, "timelineClip-" + second))
+
+            pick(video, ["画面", "音频", "变速", "调节"], "画面")
+            clickTab("音频")
+            compare(item("audioSourceType").text, "视频原声")
+            writeNumber("volumeDbNumber", -6)
+            tryVerify(() => Math.abs(clip(video).volume - Math.pow(10, -6 / 20)) < .001)
+            clickTab("调节")
+            writeNumber("grade-temperatureNumber", 25)
+            tryVerify(() => clip(video).temperature === 25)
+            capture(data.mode + "-adjustments")
+            clickTab("音频")
+            pick(silent, ["画面", "变速", "调节"], "画面")
+            verify(!findVisible(app.contentItem, "inspectorTab-音频"))
+            clickTab("变速")
+            const inspector = pick(still, ["画面", "调节"], "画面")
+            compare(inspector.kind, "image")
+            compare(inspector.describe({track:"video"}, {kind:"video", waveform:[]}).kind, "silentVideo")
+            compare(inspector.describe({track:"video"}, {kind:"video", waveform:[0, 0]}).kind, "video")
+            item("editingWorkspace").inspectorTab = "变速"
+            compare(inspector.tab, "画面")
+            writeNumber("stillDuration", 2)
+            tryVerify(() => clip(still).durationMs === 2000)
+
+            pick(audio, ["音频", "变速"], "音频")
+            compare(item("audioSourceType").text, "音频片段")
+            verify(!findVisible(app.contentItem, "voiceToCaption"))
+            writeNumber("audioFadeInMsNumber", .30)
+            tryVerify(() => clip(audio).audioFadeInMs === 300)
+            clickAudioChoice("audioPage-换音色")
+            verify(!findVisible(app.contentItem, "voiceSpeech"))
+            clickAudioChoice("audioPreset-deep")
+            tryVerify(() => clip(audio).audioTimbre === "deep", 1500, studio.error || "未应用低沉音色")
+            compare(item("audioPreset-deep").active, true)
+            clickAudioChoice("audioFxPlayback")
+            tryCompare(media, "playing", true)
+            clickAudioChoice("audioFxPlayback")
+            tryCompare(media, "playing", false)
+            clickAudioChoice("audioPage-声音效果")
+            clickAudioChoice("audioPreset-echo")
+            clickAudioChoice("audioPreset-room")
+            tryVerify(() => clip(audio).audioEffects.join(",") === "echo,room")
+            studio.undo()
+            tryVerify(() => clip(audio).audioEffects.join(",") === "echo")
+            studio.redo()
+            tryVerify(() => clip(audio).audioEffects.join(",") === "echo,room")
+            clickTab("变速")
+            pick(voice, ["音频", "变速"], "音频")
+            compare(item("audioSourceType").text, "配音")
+            writeNumber("volumeDbNumber", -3)
+            tryVerify(() => Math.abs(clip(voice).volume - Math.pow(10, -3 / 20)) < .001)
+            verify(clip(audio).volume !== clip(voice).volume)
+            mouseClick(item("voiceToCaption"))
+            tryCompare(studio, "selectedClipId", caption)
+            pick(caption, ["文本", "朗读"], "文本")
+            const input = item("captionInlineText")
+            compare(input.text, "第一条字幕")
+            compare(input.color.toString(), Ant.Theme.text.toString())
+            mouseClick(input)
+            input.forceActiveFocus()
+            input.selectAll()
+            inspectorFixture.enterText(input, "新字幕")
+            compare(input.text, "新字幕")
+            // Select the next subtitle before the save timer fires.
+            pick(second, ["文本", "朗读"], "文本")
+            tryVerify(() => clip(caption).text === "新字幕")
+            compare(item("captionInlineText").text, "第二条字幕")
+            verify(!findVisible(app.contentItem, "captionToVoice"))
+            pick(caption, ["文本", "朗读"], "文本")
+            writeNumber("captionFontSize", 16)
+            mouseClick(item("captionBold"))
+            mouseClick(item("captionBackplate"))
+            mouseClick(item("captionColor-#ffe063"))
+            mouseClick(item("captionPosition-top"))
+            tryVerify(() => clip(caption).verticalAlign === "top")
+            compare(clip(caption).fontSize, 16)
+            compare(clip(caption).bold, false)
+            compare(clip(caption).backplate, true)
+            compare(clip(caption).color.toLowerCase(), "#ffe063")
+            compare(clip(caption).text, "新字幕")
+            compare(clip(second).text, "第二条字幕")
+            media.seek(600)
+            wait(250)
+            capture(data.mode + "-subtitle")
+            mouseClick(item("captionToVoice"))
+            tryCompare(studio, "selectedClipId", voice)
+            const lane = item("timelineClip-" + caption).parent
+            mouseClick(lane, lane.width - 12, lane.height / 2)
+            tryCompare(studio, "selectedClipId", "")
+            compare(item("inspectorPane").kind, "empty")
+            compare(item("inspectorPane").tabs.length, 0)
+            compare(item("inspectorPane").activeTab, "")
+            verify(!findVisible(app.contentItem, "captionInlineText"))
+            if (data.mode === "dark") {
+                // Put this edited caption over a known, solid-colour picture. Yellow
+                // pixels in the top half can then come only from the subtitle.
+                const start = clip(still).startMs
+                studio.perform("resize", {width:320, height:180, fps:25})
+                studio.perform("subtitle", {clipId:caption, startMs:start, durationMs:1800, fontSize:23,
+                                           outlineEnabled:true, outlineWidth:3, outlineColor:"#ff00ff"})
+                studio.perform("setWorkRange", {inMs:start, outMs:start + 1800})
+                pick(caption, ["文本", "朗读"], "文本")
+                media.seek(start + 500)
+                if (nativePlaybackAvailable)
+                    tryVerify(() => inspectorFixture.previewHasTopCaption(), 10000)
+                exported.clear()
+                studio.exportTo(inspectorFixture.outputFile())
+                tryCompare(exported, "count", 1, 18000)
+                compare(exported.signalArguments[0][1], "")
+                verify(inspectorFixture.exportHasTopCaption(), "导出 MP4 缺少顶部黄色字幕或紫色描边")
+                capture("dark-caption-over-solid")
+            }
+            pick(second, ["文本", "朗读"], "文本")
+            const pending = item("captionInlineText")
+            mouseClick(pending)
+            pending.forceActiveFocus()
+            pending.selectAll()
+            inspectorFixture.enterText(pending, "离开草稿前保存")
+            const projectId = studio.project.id
+            studio.goHome()
+            tryVerify(() => !app.editing)
+            wait(60)
+            studio.openProject(projectId)
+            tryVerify(() => clip(second).text === "离开草稿前保存")
+            compare(studio.error, "")
+            studio.goHome()
+        }
+    }
+}

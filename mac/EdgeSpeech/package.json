@@ -1,0 +1,8 @@
+{
+  "name": "antcut-edge-speech",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "msedge-tts": "2.1.1"
+  }
+}

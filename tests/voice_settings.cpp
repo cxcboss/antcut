@@ -1,0 +1,322 @@
+#include "common.h"
+#include "media/mediaengine.h"
+#include "studio.h"
+#include <QCryptographicHash>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QEventLoop>
+#include <QGuiApplication>
+#include <QTemporaryDir>
+#include <QTimer>
+
+namespace {
+QVariantMap find(const QVariantList &items, const QString &key, const QVariant &value) {
+    for (const auto &item : items)
+        if (item.toMap().value(key) == value)
+            return item.toMap();
+    return {};
+}
+void waitFor(Studio &studio, const std::function<bool()> &ready) {
+    QElapsedTimer timer;
+    timer.start();
+    while (!ready()) {
+        require(studio.error().isEmpty(), studio.error());
+        require(timer.elapsed() < 420000, "等待超时 · " + studio.status());
+        QEventLoop loop;
+        QTimer::singleShot(35, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+}
+void verifySettings(const QString &directory, MediaEngine &media) {
+    QJsonObject plain{{"id", "plain"}, {"name", "自然解说"}, {"systemVoice", "Tingting"},
+                      {"voice", "普通话 · 婷婷"}, {"version", 1}};
+    {
+        Store old(directory);
+        old.put("styles", "plain", plain);
+        old.put("app", "preferences", {{"activeConnectionId", "my-api"}});
+    }
+    {
+        Studio studio(directory, &media);
+        int localPresets = 0, edgePresets = 0;
+        for (const auto &entry : studio.voiceOptions()) {
+            const auto backend = entry.toMap()["backend"].toString();
+            if (backend == "antbot") ++localPresets;
+            if (backend == "edge" || backend == "azure") ++edgePresets;
+        }
+        require(localPresets == 10 && edgePresets == 11, "未部署完整搬运蚁音色清单");
+        const auto children = find(studio.styles(), "id", "kids-craft");
+        const auto shop = find(studio.styles(), "id", "shop-visit");
+        require(!children["writingExample"].toString().isEmpty() &&
+                    children["captionStyle"].toMap()["color"] == "#ffe063" &&
+                    shop["voicePreset"] == "antbot:narrator-shuai",
+                "缺少可用的儿童手工或探店风格");
+        studio.saveStyle({{"id", "kids-craft"}, {"name", "亲子手工"}, {"voicePreset", "azure:zh-CN-XiaoyiNeural"},
+                          {"writingExample", "跟我来，看看纸片怎么变。"},
+                          {"captionStyle", QVariantMap{{"color", "#efefff"}, {"fontSize", 62}, {"verticalAlign", "top"}}}});
+        require(studio.activeConnectionId() == "my-api", "升级改变了用户连接");
+        require(find(studio.connections(), "id", "codex-official")["kind"] == "codex", "缺少官方 Codex");
+        const auto defaultId = studio.voiceOptions().first().toMap().value("id").toString();
+        require(find(studio.styles(), "id", "plain")["voicePreset"] == defaultId, "出厂音色未升级");
+        studio.saveStyle({{"id", "plain"}, {"voicePreset", "system"}, {"voice", "我的系统声音"}});
+        studio.setActiveConnectionId("codex-official");
+    }
+    Studio reopened(directory, &media);
+    require(reopened.activeConnectionId() == "codex-official", "未保存选中的 Codex");
+    require(find(reopened.styles(), "id", "plain")["voicePreset"] == "system", "用户音色被重复迁移");
+    const auto edited = find(reopened.styles(), "id", "kids-craft");
+    require(edited["name"] == "亲子手工" && edited["voicePreset"] == "azure:zh-CN-XiaoyiNeural" &&
+                edited["captionStyle"].toMap()["fontSize"] == 62 && edited["captionStyle"].toMap()["verticalAlign"] == "top",
+            "重新打开覆盖了内置风格的编辑结果");
+}
+
+void verifyReferenceCommit(const QString &directory, MediaEngine &media) {
+    Studio studio(directory, &media);
+    const auto initial = find(studio.styles(), "id", "plain");
+    const auto script = QDir(directory).filePath("文案.txt");
+    QFile scriptFile(script);
+    require(scriptFile.open(QIODevice::WriteOnly) && scriptFile.write("今天去公园。") > 0, "无法创建参考文案");
+    scriptFile.close();
+    int saved = 0;
+    bool visibleAfterCommit = false;
+    QObject::connect(&studio, &Studio::referenceSaved, &studio, [&](QString id, QString, bool) {
+        ++saved;
+        Store reader(directory, Store::Access::ReadOnly);
+        visibleAfterCommit = reader.get("styles", id)["version"].toInt() == initial["version"].toInt() + 1;
+    });
+    const auto database = QDir(directory).filePath("library.sqlite3");
+    const QString inject = "CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+                           "CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);"
+                           "CREATE TRIGGER reject_reference AFTER UPDATE ON items WHEN NEW.space='styles' "
+                           "BEGIN INSERT INTO child VALUES(1); END;";
+    require(QProcess::execute("/usr/bin/sqlite3", {database, inject}) == 0, "无法模拟提交失败");
+    auto state = [&] { return studio.referenceTasks().value("plain").toMap().value("status").toString(); };
+    studio.learnStyle("plain", QUrl::fromLocalFile(script), {"writing"});
+    waitFor(studio, [&] { return state() == "failed"; });
+    require(saved == 0 && find(studio.styles(), "id", "plain") == initial &&
+            studio.error().contains("保存失败"), "提交失败后仍报告了成功或改变了风格");
+    require(QProcess::execute("/usr/bin/sqlite3", {database, "DROP TRIGGER reject_reference;"}) == 0,
+            "无法恢复验收数据库");
+    studio.clearError();
+    studio.learnStyle("plain", QUrl::fromLocalFile(script), {"writing"});
+    waitFor(studio, [&] { return state() == "saved"; });
+    require(saved == 1 && visibleAfterCommit, "成功通知到达时，其他数据库连接还看不到新风格");
+}
+
+void verifyManualSpeech(const QString &directory, MediaEngine &media, bool neural) {
+    QString pid, captionId, voiceId;
+    QVariant originalAsset, revisedAsset;
+    const QString line = "天气真好。";
+    {
+        Studio studio(directory, &media);
+        studio.newProject("手动配音验收");
+        pid = studio.project()["id"].toString();
+        studio.addCaption(line, 320);
+        captionId = studio.selectedClipId();
+        auto clip = [&](const QString &id) { return find(studio.project()["clips"].toList(), "id", id); };
+        const auto originalCaption = clip(captionId);
+        require(originalCaption["startMs"] == 320 && originalCaption["durationMs"].toInt() > 0, "字幕插入位置错误");
+        studio.addCaption("第二条较长的字幕，应该多留出一些阅读的时间。", 3400);
+        require(clip(studio.selectedClipId())["durationMs"].toInt() > originalCaption["durationMs"].toInt(),
+                "字幕时长没有随文字增长");
+        studio.setSelectedClipId(captionId);
+        studio.readClip(captionId, "system");
+        waitFor(studio, [&] { return studio.speakingClipIds().isEmpty(); });
+        auto voice = find(studio.project()["clips"].toList(), "track", "voice");
+        require(!voice.isEmpty() && !voice["pairId"].toString().isEmpty() && voice["pairId"] == clip(captionId)["pairId"],
+                "配音与已有字幕未正确关联");
+        require(voice["durationMs"] == clip(captionId)["durationMs"] && voice["startMs"] == 320,
+                QString("配音与字幕不同步 · 朗读 %1 / 字幕 %2 / 估算 %3 / 起点 %4").arg(voice["durationMs"].toInt())
+                    .arg(clip(captionId)["durationMs"].toInt()).arg(clip(captionId)["autoReadingMs"].toInt()).arg(voice["startMs"].toInt()));
+        voiceId = voice["id"].toString();
+        originalAsset = voice["assetId"];
+        studio.perform("volume", {{"clipId", voiceId}, {"volume", .55}});
+        studio.perform("subtitle", {{"clipId", captionId}, {"durationMs", 2000}, {"color", "#ffe063"}});
+        studio.saveStyle({{"id", "second-speaker"}, {"name", "美佳"}, {"voicePreset", "system"}, {"systemVoice", "Meijia"}});
+        const QString nextChoice = neural ? "antbot:narrator-shuai" : "style:second-speaker";
+        studio.readClip(voiceId, nextChoice);
+        waitFor(studio, [&] { return studio.speakingClipIds().isEmpty(); });
+        voice = clip(voiceId);
+        revisedAsset = voice["assetId"];
+        require(revisedAsset != originalAsset && voice["speechChoice"] == nextChoice &&
+                qAbs(voice["volume"].toDouble() - .55) < .0001 &&
+                studio.project()["clips"].toList().size() == 3 && clip(captionId)["durationMs"] == 2000 &&
+                clip(captionId)["color"] == "#ffe063", "换声后片段、人工时长或音量丢失");
+        auto audioHash = [&](const QVariant &assetId) {
+            const auto path = find(studio.assets(), "id", assetId)["path"].toString();
+            require(MediaEngine::probe(path)["durationMs"].toInt() > 0, "配音文件不能解码");
+            QFile file(path);
+            require(file.open(QIODevice::ReadOnly), "配音文件无法读取");
+            return QCryptographicHash::hash(file.readAll(), QCryptographicHash::Sha256);
+        };
+        require(audioHash(originalAsset) != audioHash(revisedAsset), "更换音色没有改变声音数据");
+        auto usage = find(studio.usage(), "operation", "speech");
+        require(usage["projectId"] == pid && usage["connectionId"] == "local" && !usage["model"].toString().isEmpty(),
+                "朗读用量未关联真实本机服务、模型和项目");
+        studio.undo();
+        require(clip(voiceId)["assetId"] == originalAsset && clip(captionId)["durationMs"] == 2000, "更换音色未能撤销");
+        studio.redo();
+        require(clip(voiceId)["assetId"] == revisedAsset, "更换音色未能重做");
+
+        studio.readClip(captionId, "system");
+        studio.perform("subtitle", {{"clipId", captionId}, {"text", "文字已更改。"}});
+        waitFor(studio, [&] { return studio.speakingClipIds().isEmpty(); });
+        require(studio.error().contains("片段在生成期间已更改") && clip(voiceId)["assetId"] == revisedAsset,
+                "生成期间修改字幕后写入了过期语音");
+        studio.clearError();
+        studio.readClip(voiceId, "system");
+        waitFor(studio, [&] { return studio.speakingClipIds().isEmpty(); });
+        require(clip(voiceId)["text"] == "文字已更改。", "从配音发起时没有朗读已修改的关联字幕");
+        revisedAsset = clip(voiceId)["assetId"];
+        studio.setSelectedClipId(voiceId);
+        const QString prompt = "把选中的配音换成美佳，重新朗读，只保存草稿，不导出";
+        bool stopping = false;
+        const auto stop = QObject::connect(&studio, &Studio::jobsChanged, &studio, [&] {
+            const auto job = find(studio.jobs(), "prompt", prompt);
+            if (!stopping && job["phase"] == "正在朗读已有片段") {
+                stopping = true;
+                QTimer::singleShot(0, &studio, &Studio::stopTask);
+            }
+        });
+        studio.send(prompt);
+        waitFor(studio, [&] {
+            const auto job = find(studio.jobs(), "prompt", prompt);
+            require(job["status"] != "failed" && job["status"] != "completed",
+                    "助手没有进入可停止的片段朗读步骤：" + job["error"].toString());
+            return job["status"] == "paused";
+        });
+        QObject::disconnect(stop);
+        require(clip(voiceId)["assetId"] == revisedAsset, "已停止的生成覆盖了原配音");
+        studio.retryJob(find(studio.jobs(), "prompt", prompt)["id"].toString());
+        waitFor(studio, [&] {
+            const auto job = find(studio.jobs(), "prompt", prompt);
+            require(job["status"] != "failed", job["error"].toString());
+            return job["status"] == "completed";
+        });
+        const auto job = find(studio.jobs(), "prompt", prompt);
+        require(clip(voiceId)["speechChoice"] == "style:second-speaker" && clip(voiceId)["assetId"] != revisedAsset &&
+                studio.project()["clips"].toList().size() == 3 && clip(captionId)["durationMs"] == 2000,
+                "助手没有原地更换配音");
+        const auto aiChange = find(studio.history(), "roundId", job["id"]);
+        require(aiChange["actor"] == "AI" && aiChange["label"] == "更换配音", "助手重配未记录到该轮");
+        studio.undoRound();
+        require(clip(voiceId)["assetId"] == revisedAsset && clip(captionId)["text"] == "文字已更改。" &&
+                studio.project()["clips"].toList().size() == 3, "整轮撤销未恢复原配音和字幕");
+        qInfo() << "本机 AI 按选中配音换声、保留片段数量和人工设置、撤销整轮通过";
+        qInfo().noquote() << "手动配音" << nextChoice << "更换后时长" << voice["durationMs"].toInt()
+                          << "ms，音频文件不同，撤销、重做、生成冲突及重试通过";
+    }
+    Studio reopened(directory, &media);
+    reopened.openProject(pid);
+    const auto saved = find(reopened.project()["clips"].toList(), "id", voiceId);
+    require(saved["assetId"] == revisedAsset && !saved["pairId"].toString().isEmpty() &&
+            !reopened.history().isEmpty(), "重新打开后配音或历史缺失");
+}
+
+// Opt-in integration coverage uses a real mixture and a locally installed, verified model.
+void verifySeparation(const QStringList &args, MediaEngine &media) {
+    require(args.size() == 4, "需要输入混音和已安装的分离模型目录");
+    QTemporaryDir tmp;
+    require(tmp.isValid() && QDir(tmp.path()).mkpath("models/stems"), "无法创建临时分离资料库");
+    require(QFile::link(QFileInfo(args[3]).canonicalFilePath(), tmp.filePath("models/stems/sherpa-v2.0.3-uvr-voc-ft")),
+            "无法使用现有分离模型缓存");
+    Studio studio(tmp.path(), &media);
+    require(studio.stemModelReady(), "验收使用已安装的模型");
+    studio.newProject("分离验收");
+    const QString pid = studio.project()["id"].toString();
+    studio.importUrls({QUrl::fromLocalFile(QFileInfo(args[2]).canonicalFilePath())});
+    auto clips = [&] { return studio.project()["clips"].toList(); };
+    waitFor(studio, [&] { return clips().size() == 1; });
+    const auto id = clips().first().toMap()["id"].toString();
+    auto state = [&] { return studio.stemTasks().value(id).toMap().value("status").toString(); };
+    studio.perform("trim", {{"clipId",id}, {"inMs",450}, {"durationMs",4200}});
+    studio.perform("setSpeed", {{"clipId",id}, {"speed",1.5}});
+    studio.perform("volume", {{"clipId",id}, {"volume",.66}});
+    const auto original = clips();
+    studio.separateVocals(id);
+    studio.cancelStemSeparation(id);
+    require(state() == "cancelled" && clips() == original, "取消分离后时间线已改变");
+    int commits = 0;
+    QObject::connect(&studio, &Studio::stemsSeparated, &studio, [&](QString project, QString clip) {
+        if (project == pid && clip == id) ++commits;
+    });
+    studio.separateVocals(id);
+    waitFor(studio, [&] { return state() == "saved"; });
+    require(commits == 1 && clips().size() == 2, "重复或缺失音轨写入");
+    for (const auto &item : clips()) {
+        const auto clip = item.toMap();
+        const auto asset = find(studio.assets(), "id", clip.value("assetId"));
+        require(clip["startMs"] == original.first().toMap()["startMs"] && clip["inMs"] == 450 &&
+                clip["durationMs"] == 2800 && clip["speed"] == 1.5 && clip["volume"] == .66 &&
+                asset["durationMs"].toInt() >= 4650 && !asset["waveform"].toList().isEmpty(),
+                "分离后的切点、原速时域、音量或波形异常");
+    }
+    const auto saved = clips();
+    studio.undo();
+    require(clips() == original && studio.assets().size() == 1, "撤销未还原分离前的数据");
+    studio.redo();
+    require(clips() == saved, "重做未恢复分离结果");
+    studio.goHome();
+    studio.openProject(pid);
+    require(clips() == saved, "重新打开后分离音轨缺失");
+    qInfo() << "两轨提交、采样时间域、源裁剪、速度、音量、波形、取消、撤销、重做和重开通过";
+}
+
+// This path is opt-in. A live request consumes the signed-in account's quota.
+void liveEdit(const QStringList &args, MediaEngine &media) {
+    require(args.size() == 5, "需要输入影片、空的验收目录和剪辑指令");
+    const auto input = QFileInfo(args[2]).canonicalFilePath();
+    require(QFileInfo(input).isFile(), "未找到原片");
+    QDir base(QFileInfo(args[3]).absoluteFilePath());
+    require(QDir().mkpath(base.path()) && base.isEmpty() && base.mkdir("exports"), "需要空的验收目录");
+    Studio studio(base.filePath("library"), &media);
+    studio.newProject("Codex 试剪");
+    studio.importUrls({QUrl::fromLocalFile(input)});
+    waitFor(studio, [&] { return !studio.project()["clips"].toList().isEmpty(); });
+    const auto video = studio.project()["clips"].toList().first().toMap();
+    const int split = video["durationMs"].toInt() / 2;
+    studio.perform("split", {{"clipId", video["id"]}, {"atMs", split}});
+    require(studio.project()["clips"].toList().size() == 2, "手剪未保存");
+    studio.setOutputDirectory(base.filePath("exports"));
+    studio.setActiveConnectionId("codex-official");
+    studio.send(args[4]);
+    waitFor(studio, [&] {
+        const auto job = find(studio.jobs(), "prompt", args[4]);
+        require(job["status"] != "failed", "剪辑失败 · " + job.value("error").toString());
+        return job["status"] == "completed";
+    });
+    auto job = find(studio.jobs(), "prompt", args[4]);
+    auto clips = studio.project()["clips"].toList();
+    auto tokenUsage = find(studio.usage(), "provider", "codex");
+    require(tokenUsage["output"].toInt() > 0, "未收到 Codex 实际用量");
+    require(job["voiceSource"].toString().contains("Qwen3-TTS"), "未使用本机神经音色");
+    require(!find(clips, "track", "voice").isEmpty() && !find(clips, "track", "subtitle").isEmpty(),
+            "缺少旁白或字幕");
+    require(QFileInfo(job["outputPath"].toString()).size() > 0, "没有导出影片");
+    qInfo().noquote() << "项目" << studio.project()["id"].toString() << "音色" << job["voiceSource"].toString()
+                      << "输入" << tokenUsage["input"].toInt() << "缓存" << tokenUsage["cached"].toInt()
+                      << "输出" << tokenUsage["output"].toInt() << "影片" << job["outputPath"].toString();
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    QGuiApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
+    try {
+        MediaEngine media;
+        if (app.arguments().value(1) == "--check-stems") {
+            verifySeparation(app.arguments(), media);
+        } else if (app.arguments().value(1) == "--live") {
+            liveEdit(app.arguments(), media);
+        } else {
+            QTemporaryDir tmp;
+            require(tmp.isValid(), "无法创建临时资料库");
+            verifySettings(tmp.path(), media);
+            verifyReferenceCommit(tmp.filePath("reference"), media);
+            verifyManualSpeech(tmp.filePath("speech"), media, app.arguments().contains("--local-neural"));
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        qCritical().noquote() << error.what();
+        return 1;
+    }
+}

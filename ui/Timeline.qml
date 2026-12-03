@@ -1,0 +1,986 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+import QtCore
+
+Panel {
+    id: root
+    required property var host
+    property bool interactionLocked: false
+    property string selection: studio.selectedClipId || ""
+    onSelectionChanged: if (studio.selectedClipId !== selection)
+        studio.selectedClipId = selection
+    Connections {
+        target: studio
+        function onSelectionChanged() {
+            if (root.selection !== studio.selectedClipId)
+                root.selection = studio.selectedClipId
+        }
+    }
+    property var selected: (studio.project.clips || []).find(c => c.id === selection) || ({})
+    property real zoom: 1
+    property bool blade: false
+    property alias magnetic: preferences.magnetic
+    property alias snapping: preferences.snapping
+    Settings {
+        id: preferences
+        category: "Timeline"
+        property bool magnetic: true
+        property bool snapping: true
+    }
+    property real rulerWidth: Math.max(200, trackScroll.width) * zoom
+    property real span: {
+        if (!media.durationMs)
+            return 30000
+        const rawStep = Math.max(100, media.durationMs / 6)
+        const unit = Math.pow(10, Math.floor(Math.log10(rawStep)))
+        const niceStep = ([1, 2, 5, 10].find(value => value * unit >= rawStep) || 10) * unit
+        return niceStep * 6
+    }
+    property real scale: rulerWidth / span
+    readonly property real hoverTimeMs: previewHover.hovered && !previewPress.active && !timelinePinch.active
+        && !interactionLocked && !studio.busy && media.durationMs > 0
+        ? Math.min(timeAt(previewHover.point.position.x), Math.max(0, media.durationMs - 2)) : -1
+    readonly property real previewTimeMs: media.playing ? -1 : hoverTimeMs
+    property bool ownsHoverFrame: false
+    onPreviewTimeMsChanged: {
+        if (previewTimeMs >= 0) {
+            ownsHoverFrame = true
+            media.hoverPreview(previewTimeMs)
+        } else if (ownsHoverFrame) {
+            ownsHoverFrame = false
+            media.clearHoverPreview()
+        }
+    }
+    Component.onDestruction: if (ownsHoverFrame && media) media.clearHoverPreview()
+
+    function timeAt(viewportX) {
+        return Math.max(0, Math.round((viewportX + trackScroll.contentX) / scale))
+    }
+    function playAtPointer() {
+        if (media.durationMs <= 0) return
+        if (!media.playing && hoverTimeMs >= 0) media.seek(hoverTimeMs)
+        media.playPause()
+    }
+    readonly property real tickMs: {
+        const minimumMs = 85 / scale
+        if (minimumMs < 1000) {
+            const fps = Math.max(1, Number(studio.project.fps) || 30)
+            const shortSteps = [1, 2, 5, 10, Math.round(fps / 2)]
+                .map(frames => frames * 1000 / fps).filter(ms => ms < 1000)
+                .sort((a, b) => a - b)
+            return shortSteps.find(ms => ms >= minimumMs) || 1000
+        }
+        const unit = Math.pow(10, Math.floor(Math.log10(minimumMs)))
+        return ([1, 2, 5, 10].find(n => n * unit >= minimumMs) || 10) * unit
+    }
+    property var lanes: [["subtitle", "字幕", "editCc"], ["video", "视频", "editVideo"], ["audio", "原声", "editWave"], ["voice", "配音", "editNote"]]
+    readonly property var selectedAsset: selected.assetId ? host.assetFor(selected.assetId) : ({})
+    readonly property bool canSeparate: !!selected.id && ["video", "audio", "voice"].includes(selected.track)
+        && !selected.audioDetached && selectedAsset.kind !== "image" && selectedAsset.hasAudio !== false
+    readonly property bool canRunStem: canSeparate && !selected.audioStem && !studio.busy
+        && studio.stemTasks[selection]?.status !== "running"
+    readonly property bool canDetach: canSeparate && selected.track === "video"
+    property string lastSplitResult: ""
+    property string lastSplitSource: ""
+    property string lastSplitAsset: ""
+    property string shownTask: ""
+    readonly property var taskRow: {
+        const tasks = studio.stemTasks || {}
+        const clips = studio.project.clips || []
+        const id = [root.shownTask, ...Object.keys(tasks)].find(k => k && clips.some(c => c.id === k)
+            && tasks[k] && ["running", "failed", "cancelled"].includes(tasks[k].status))
+        return id ? Object.assign({clipId:id}, tasks[id]) : ({})
+    }
+    function requestStem(keep) {
+        installStem.keep = keep
+        installStem.sourceClip = selection
+        shownTask = selection
+        if (studio.stemModelReady) studio.separateVocals(selection, keep)
+        else installStem.open()
+    }
+    Connections {
+        target: studio
+        function onAudioSplitCommitted(projectId, source, result, label) {
+            if (projectId !== studio.project.id) return
+            const info = (studio.project.clips || []).find(c => c.id === result)
+            if (!info) return
+            root.lastSplitResult = result
+            root.lastSplitSource = source
+            root.lastSplitAsset = info.assetId
+            const companion = label === "分离人声和背景声" ? (studio.project.clips || []).find(c =>
+                c.id !== result && c.separatedFrom === source && c.audioStem === "backing") : null
+            const companionId = companion?.id || ""
+            root.showResult(companionId ? "人声已到配音轨 · 背景声已到原声轨" :
+                            label + " · " + (info.track === "voice" ? "配音轨" : "原声轨"))
+            const follow = root.selection === source && !studio.busy
+            Qt.callLater(function() {
+                if (projectId !== studio.project.id || !(studio.project.clips || []).some(c => c.id === result)) return
+                const target = root.clipItem(result)
+                if (follow && root.selection === source) root.selection = result
+                splitFlight.startFrom(root.clipItem(source), target, companionId ? "人声" : label, "editWave")
+                if (companionId) backingFlight.startFrom(root.clipItem(source), root.clipItem(companionId), "背景声", "editWave")
+                else backingFlight.stop()
+            })
+        }
+        function onProjectChanged() {
+            if (root.resultMatches && !root.resultMatches()) root.clearResult()
+            if (root.lastSplitResult && !(studio.project.clips || []).some(c => c.id === root.lastSplitResult && c.separatedFrom === root.lastSplitSource && c.assetId === root.lastSplitAsset)) {
+                root.lastSplitResult = ""
+                root.clearResult()
+                splitFlight.stop()
+                backingFlight.stop()
+            }
+        }
+    }
+    ResultFlight { id: splitFlight }
+    ResultFlight { id: backingFlight }
+    AntMenu {
+        id: clipMenu
+        objectName: "timelineClipMenu"
+        parent: Overlay.overlay
+        implicitWidth: 205
+        AntMenuItem { text: "分割"; enabled: root.canSplit(); onTriggered: root.split() }
+        AntMenuItem { text: "复制"; onTriggered: studio.copyTimeline(false, false, false) }
+        AntMenuItem { text: "删除"; onTriggered: root.remove() }
+        MenuSeparator { visible: root.canSeparate }
+        AntMenuItem {
+            objectName: "detachAudioItem"
+            text: "分离音频"
+            shortcutText: "⌘⌥S"
+            visible: root.canDetach
+            enabled: !studio.busy
+            onTriggered: studio.perform("detachAudio", {clipId: root.selection})
+        }
+        MenuSeparator { visible: root.canDetach }
+        AntMenuItem {
+            objectName: "keepVocalsItem"
+            visible: root.canSeparate
+            enabled: root.canRunStem
+            text: "仅保留人声"
+            onTriggered: root.requestStem("vocals")
+        }
+        AntMenuItem {
+            objectName: "keepBackingItem"
+            visible: root.canSeparate
+            enabled: root.canRunStem
+            text: "仅保留背景声"
+            onTriggered: root.requestStem("backing")
+        }
+        AntMenuItem {
+            objectName: "splitVocalsItem"
+            visible: root.canSeparate
+            enabled: root.canRunStem
+            text: "分离为人声和背景声两轨"
+            onTriggered: root.requestStem("both")
+        }
+    }
+    AntDialog {
+        id: installStem
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        width: 355
+        title: "下载人声分离模型"
+        property string sourceClip: ""
+        property string keep: "both"
+        contentItem: ColumnLayout {
+            LabelText { Layout.fillWidth: true; wrapMode: Text.Wrap; text: "首次使用需下载约 87 MB。下载完成后，人声与背景声可在本机离线分离。" }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                ActionButton { text: "取消"; onClicked: installStem.close() }
+                ActionButton { text: "下载并分离"; primary: true; onClicked: {
+                    installStem.close()
+                    studio.separateVocals(installStem.sourceClip, installStem.keep)
+                } }
+            }
+        }
+    }
+    function clipItem(id) {
+        for (let i = 0; i < laneRows.count; ++i) {
+            const block = laneRows.itemAt(i)?.blocks.get(id)
+            if (block && !block.exiting) return block
+        }
+        return null
+    }
+    function revealEdit(track, at, operation, duration) {
+        const lane = laneRows.itemAt(lanes.findIndex(row => row[0] === track))
+        if (!lane) return
+        const x = at * scale
+        if (x < trackScroll.contentX || x > trackScroll.contentX + trackScroll.width - 16)
+            trackScroll.contentX = Math.max(0, Math.min(rulerWidth - trackScroll.width, x - trackScroll.width / 3))
+        lane.flashEdit(at, operation, duration)
+    }
+    function trackHeading(track) {
+        const index = lanes.findIndex(row => row[0] === track)
+        return index < 0 ? null : trackLabels.itemAt(index)
+    }
+    property var resultMatches: null
+    function showResult(text, stillApplies = null) {
+        resultMatches = stillApplies
+        resultLabel.text = text
+        readoutTime.restart()
+    }
+    function clearResult() {
+        resultMatches = null
+        readoutTime.stop()
+        resultLabel.text = ""
+    }
+    function canSplit() {
+        return !!selected.id && media.positionMs > selected.startMs && media.positionMs < selected.startMs + selected.durationMs
+    }
+    function split() {
+        let at = media.positionMs
+        let target = selected.id ? selected : (studio.project.clips || []).find(c => c.track === "video" && at > c.startMs && at < c.startMs + c.durationMs)
+        if (target && at > target.startMs && at < target.startMs + target.durationMs)
+            studio.perform("split", {clipId: target.id, atMs: at})
+    }
+    function remove() {
+        if (selection)
+            studio.perform("remove", {
+                clipId: selection, ripple: magnetic
+            })
+    }
+    function changeZoom(value, gestureX) {
+        const playheadX = media.positionMs * scale
+        const visibleX = playheadX - trackScroll.contentX
+        const anchor = gestureX === undefined
+            ? (visibleX >= 0 && visibleX <= trackScroll.width ? visibleX : trackScroll.width / 2)
+            : Math.max(0, Math.min(trackScroll.width, gestureX))
+        const time = (anchor + trackScroll.contentX) / scale
+        zoom = Math.max(1, Math.min(32, value))
+        trackScroll.contentX = Math.max(0, Math.min(rulerWidth - trackScroll.width, time * scale - anchor))
+    }
+    function seekFrame(frames) {
+        const fps = studio.project.fps || 30
+        const frame = Math.round(media.positionMs * fps / 1000) + frames
+        media.seek(Math.max(0, Math.min(media.durationMs, Math.round(frame * 1000 / fps))))
+    }
+    function jump(direction, markersOnly) {
+        let points = markersOnly ? (studio.project.markers || []).map(m => m.atMs) : []
+        if (!markersOnly)
+            for (const c of studio.project.clips || []) points.push(c.startMs, c.startMs + c.durationMs)
+        points = points.filter(ms => direction < 0 ? ms < media.positionMs : ms > media.positionMs)
+        if (points.length)
+            media.seek(points.reduce((p, n) => direction < 0 ? Math.max(p, n) : Math.min(p, n)))
+    }
+    function snapPosition(at, clip) {
+        if (!snapping || !scale) return Math.max(0, Math.round(at))
+        let targets = [0, media.positionMs, ...(studio.project.markers || []).map(m => m.atMs)]
+        for (const c of studio.project.clips || [])
+            if (c.id !== clip.id) targets.push(c.startMs, c.startMs + c.durationMs)
+        let delta = 8 / scale, offset = 0
+        for (const target of targets)
+            for (const edge of [at, at + clip.durationMs]) {
+                const d = target - edge
+                if (Math.abs(d) < delta) { delta = Math.abs(d); offset = d }
+            }
+        return Math.max(0, Math.round(at + offset))
+    }
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.margins: 5
+            spacing: 2
+            ActionButton {
+                glyph: root.blade ? "editSplit" : "editCursor"
+                active: root.blade
+                plain: true
+                hint: root.blade ? "分割模式 (B)，点击恢复选择 (A)" : "选择模式 (A)，点击切换分割 (B)"
+                onClicked: root.blade = !root.blade
+            }
+            ActionButton {
+                glyph: "editUndo"
+                plain: true
+                hint: "撤销"
+                onClicked: studio.undo()
+            }
+            ActionButton {
+                glyph: "editRedo"
+                plain: true
+                hint: "重做"
+                onClicked: studio.redo()
+            }
+            ActionButton {
+                glyph: "editSplit"
+                text: "分割"
+                plain: true
+                enabled: root.canSplit()
+                onClicked: root.split()
+            }
+            ActionButton {
+                glyph: "editTrash"
+                plain: true
+                hint: "移除片段"
+                enabled: !!root.selected.id
+                onClicked: root.remove()
+            }
+            Item {
+                Layout.fillWidth: true
+            }
+            ActionButton {
+                text: "磁吸"
+                hint: "主轨磁吸 (P)"
+                active: root.magnetic
+                onClicked: root.magnetic = !root.magnetic
+            }
+            ActionButton {
+                text: "吸附"
+                hint: "吸附到剪辑点 (N)"
+                active: root.snapping
+                onClicked: root.snapping = !root.snapping
+            }
+            ActionButton {
+                text: "标记"
+                hint: "在播放头添加标记 (M)"
+                enabled: !studio.busy && media.durationMs > 0
+                onClicked: studio.perform("addMarker", {atMs: media.positionMs})
+            }
+            ActionButton {
+                glyph: "editMinus"
+                plain: true
+                hint: "缩小时间线"
+                onClicked: root.changeZoom(root.zoom / 1.5)
+            }
+            AntSlider {
+                Layout.preferredWidth: 74
+                from: 1
+                to: 32
+                value: root.zoom
+                onMoved: root.changeZoom(value)
+            }
+            ActionButton {
+                glyph: "editPlus1"
+                plain: true
+                hint: "放大时间线"
+                onClicked: root.changeZoom(root.zoom * 1.5)
+            }
+            ActionButton {
+                glyph: "editFit"
+                plain: true
+                hint: "适应窗口"
+                onClicked: root.changeZoom(1)
+            }
+        }
+        Rectangle {
+            Layout.fillWidth: true
+            height: 1
+            color: Theme.line
+        }
+        RowLayout {
+            visible: !!root.taskRow.status
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            LabelText { text: root.taskRow.phase || ""; Layout.fillWidth: true; elide: Text.ElideRight }
+            AntProgressBar {
+                visible: root.taskRow.status === "running"
+                Layout.preferredWidth: 100
+                from: 0; to: 100; value: root.taskRow.progress || 0
+            }
+            LabelText { visible: root.taskRow.status === "running"; text: Math.round(root.taskRow.progress || 0) + "%" }
+            ActionButton {
+                visible: !studio.busy
+                text: root.taskRow.status === "running" ? "取消" : "重试"
+                onClicked: {
+                    const id = root.taskRow.clipId
+                    if (root.taskRow.status === "running") studio.cancelStemSeparation(id)
+                    else studio.separateVocals(id, root.taskRow.keep || "both")
+                }
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+            Column {
+                Layout.preferredWidth: 76
+                Layout.fillHeight: true
+                Rectangle {
+                    width: parent.width
+                    height: 24
+                    color: Theme.inset
+                    LabelText {
+                        anchors.centerIn: parent
+                        text: "轨道"
+                        font.pixelSize: 11
+                    }
+                }
+                Repeater {
+                    id: trackLabels
+                    model: root.lanes
+                    Rectangle {
+                        required property var modelData
+                        width: parent.width
+                        height: Math.max(24, (parent.height - 34) / 4)
+                        color: Theme.inset
+                        border.color: Theme.line
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 6
+                            ThemedIcon {
+                                source: "icons/" + modelData[2] + ".svg"
+                                width: 13
+                                height: 13
+                            }
+                            LabelText {
+                                text: modelData[1]
+                                font.pixelSize: 11
+                            }
+                        }
+                    }
+                }
+            }
+            Flickable {
+                id: trackScroll
+                objectName: "timelineTrackScroll"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: root.rulerWidth
+                contentHeight: height
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.horizontal: ScrollBar {}
+                PointHandler {
+                    id: previewPress
+                    parent: trackScroll
+                    acceptedButtons: Qt.AllButtons
+                }
+                HoverHandler {
+                    id: previewHover
+                    parent: trackScroll
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad | PointerDevice.Stylus
+                }
+                DropArea {
+                    id: timelineDrop
+                    objectName: "timelineMediaDrop"
+                    parent: trackScroll
+                    anchors.fill: parent
+                    z: 5
+                    enabled: !root.interactionLocked && !studio.busy
+                    onEntered: event => {
+                        if (!event.hasUrls && !event.source?.draggedAssetId) event.accepted = false
+                    }
+                    onDropped: event => {
+                        const at = root.timeAt(event.x)
+                        if (event.source?.draggedAssetId)
+                            studio.dropTimelineAsset(event.source.draggedAssetId, at)
+                        else if (event.hasUrls)
+                            studio.dropTimelineUrls(event.urls, at)
+                        else return
+                        event.accept(Qt.CopyAction)
+                    }
+                    Rectangle {
+                        visible: timelineDrop.containsDrag
+                        x: timelineDrop.drag.x
+                        width: 2
+                        height: parent.height
+                        color: Theme.focus
+                    }
+                }
+                PinchHandler {
+                    id: timelinePinch
+                    objectName: "timelinePinch"
+                    parent: trackScroll
+                    target: null
+                    acceptedDevices: PointerDevice.TouchPad | PointerDevice.TouchScreen
+                    onScaleChanged: delta => {
+                        if (active && delta > 0) {
+                            root.changeZoom(root.zoom * delta, centroid.position.x)
+                        }
+                    }
+                }
+                WheelHandler {
+                    parent: trackScroll
+                    acceptedModifiers: Qt.ControlModifier
+                    onWheel: event => {
+                        const delta = event.pixelDelta.y || event.angleDelta.y
+                        if (delta) root.changeZoom(root.zoom * Math.pow(1.2, delta / 120), event.x)
+                        event.accepted = true
+                    }
+                }
+                WheelHandler {
+                    parent: trackScroll
+                    acceptedModifiers: Qt.AltModifier
+                    onWheel: event => {
+                        trackScroll.contentX = Math.max(0, Math.min(trackScroll.contentWidth - trackScroll.width,
+                            trackScroll.contentX - (event.pixelDelta.y || event.angleDelta.y)))
+                        event.accepted = true
+                    }
+                }
+                Item {
+                    width: root.rulerWidth
+                    height: trackScroll.height
+                    Rectangle {
+                        property var range: studio.project.workRange || ({})
+                        visible: range.inMs !== undefined || range.outMs !== undefined
+                        x: (range.inMs || 0) * root.scale
+                        y: 0
+                        height: 3
+                        width: Math.max(0, ((range.outMs ?? media.durationMs) - (range.inMs || 0)) * root.scale)
+                        color: (Theme.dark ? "#e6bb80" : "#775528")
+                    }
+                    Item {
+                        id: ruler
+                        width: parent.width
+                        height: 24
+                        readonly property real tickWidth: root.tickMs * root.scale
+                        readonly property int first: Math.max(0, Math.floor(trackScroll.contentX / tickWidth))
+                        Repeater {
+                            model: Math.max(0, Math.min(Math.ceil(root.span / root.tickMs) - ruler.first,
+                                Math.ceil(trackScroll.width / ruler.tickWidth) + 1))
+                            Item {
+                                required property int index
+                                readonly property real atMs: (ruler.first + index) * root.tickMs
+                                x: atMs * root.scale
+                                width: ruler.tickWidth
+                                height: 24
+                                LabelText {
+                                    x: 4
+                                    text: root.tickMs < 1000 ? root.host.formatTimecode(parent.atMs) : root.host.formatTime(parent.atMs)
+                                    color: Theme.secondary
+                                    font.pixelSize: 10
+                                }
+                                Rectangle {
+                                    x: 4
+                                    y: 18
+                                    width: 1
+                                    height: 5
+                                    color: Theme.muted
+                                }
+                            }
+                        }
+                    }
+                    MouseArea {
+                        width: parent.width
+                        height: 24
+                        onPressed: m => media.seek(m.x / root.scale)
+                        onPositionChanged: m => {
+                            if (pressed)
+                                media.seek(m.x / root.scale)
+                        }
+                    }
+                    Column {
+                        y: 24
+                        width: parent.width
+                        Repeater {
+                            id: laneRows
+                            model: root.lanes
+                            Rectangle {
+                                id: lane
+                                required property var modelData
+                                width: root.rulerWidth
+                                height: Math.max(24, (trackScroll.height - 34) / 4)
+                                color: Theme.surface
+                                border.color: Theme.line
+                                clip: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: m => {
+                                        root.selection = ""
+                                        media.seek(m.x / root.scale)
+                                    }
+                                }
+                                property var blocks: new Map()
+                                property string shownProject: ""
+                                function flashEdit(start, operation, duration) {
+                                    flashMotion.stop()
+                                    editFlash.x = Math.max(0, start * root.scale - (operation === "cut" ? 2 : 0))
+                                    editFlash.width = operation === "cut" ? 4 : Math.max(6, duration * root.scale)
+                                    editFlash.border.color = operation === "remove" ? Theme.danger : Theme.focus
+                                    editFlash.color = operation === "cut" ? Theme.focus : "transparent"
+                                    editFlash.opacity = 1
+                                    flashMotion.restart()
+                                }
+                                Rectangle {
+                                    id: editFlash
+                                    objectName: "timelineEditMark-" + lane.modelData[0]
+                                    z: 6
+                                    y: 2
+                                    height: lane.height - 4
+                                    visible: opacity > 0
+                                    opacity: 0
+                                    radius: 4
+                                    border.width: 2
+                                }
+                                SequentialAnimation {
+                                    id: flashMotion
+                                    PauseAnimation { duration: Theme.reduceMotion ? 490 : 190 }
+                                    NumberAnimation { target: editFlash; property: "opacity"; to: 0; duration: Theme.reduceMotion ? 0 : 250 }
+                                }
+                                function syncClips() {
+                                    const project = studio.project
+                                    const projectId = project.id || ""
+                                    const switched = shownProject !== projectId
+                                    if (switched) {
+                                        flashMotion.stop()
+                                        editFlash.opacity = 0
+                                        for (const block of blocks.values()) {
+                                            block.visible = false
+                                            block.destroy()
+                                        }
+                                        blocks.clear()
+                                        shownProject = projectId
+                                    }
+                                    const animate = !switched && !Theme.reduceMotion
+                                    const animateNew = animate && studio.busy && !["subtitle", "voice"].includes(modelData[0])
+                                    const alive = new Set()
+                                    for (const clip of project.clips || []) {
+                                        if (clip.track !== modelData[0])
+                                            continue
+                                        alive.add(clip.id)
+                                        let block = blocks.get(clip.id)
+                                        if (!block) {
+                                            block = clipComponent.createObject(lane, {
+                                                modelData: clip,
+                                                displayedStart: clip.startMs,
+                                                displayedDuration: clip.durationMs,
+                                                reveal: animateNew ? 0 : 1
+                                            })
+                                            blocks.set(clip.id, block)
+                                            if (animateNew) block.showClip()
+                                        } else {
+                                            block.updateClip(clip, animate)
+                                        }
+                                    }
+                                    for (const [id, block] of blocks) {
+                                        if (alive.has(id) || block.exiting)
+                                            continue
+                                        if (animate)
+                                            block.hideClip()
+                                        else {
+                                            blocks.delete(id)
+                                            block.destroy()
+                                        }
+                                    }
+                                }
+                                Component.onCompleted: syncClips()
+                                Connections {
+                                    target: Theme
+                                    function onReduceMotionChanged() {
+                                        if (!Theme.reduceMotion) return
+                                        for (const [id, block] of lane.blocks) {
+                                            if (block.exiting) {
+                                                lane.blocks.delete(id)
+                                                block.visible = false
+                                                block.destroy()
+                                            } else block.settleNow()
+                                        }
+                                    }
+                                }
+                                Connections {
+                                    target: studio
+                                    function onProjectChanged() { lane.syncClips() }
+                                }
+                                Component {
+                                    id: clipComponent
+                                    Rectangle {
+                                        id: block
+                                        objectName: "timelineClip-" + modelData.id
+                                        Accessible.role: Accessible.ListItem
+                                        Accessible.name: modelData.text || asset.name || "片段"
+                                        required property var modelData
+                                        property real displayedStart
+                                        property real displayedDuration
+                                        property real reveal: 1
+                                        property bool exiting: false
+                                        property bool assistantMotion: false
+                                        property real moveOrigin: 0
+                                        property real replacementProgress: 1
+                                        function settleNow() {
+                                            startMotion.stop()
+                                            durationMotion.stop()
+                                            revealMotion.stop()
+                                            replacementMotion.stop()
+                                            displayedStart = modelData.startMs
+                                            displayedDuration = modelData.durationMs
+                                            reveal = 1
+                                            replacementProgress = 1
+                                        }
+                                        function markReplacement() {
+                                            if (!Theme.reduceMotion) replacementMotion.restart()
+                                        }
+                                        function updateClip(next, animate) {
+                                            if (exiting)
+                                                showClip()
+                                            if (next.assetId !== modelData.assetId) {
+                                                replacementMotion.stop()
+                                                replacementProgress = 1
+                                            }
+                                            if (next.startMs !== modelData.startMs) {
+                                                startMotion.stop()
+                                                if (animate) {
+                                                    assistantMotion = studio.busy
+                                                    moveOrigin = displayedStart
+                                                    startMotion.from = displayedStart
+                                                    startMotion.to = next.startMs
+                                                    startMotion.start()
+                                                } else
+                                                    displayedStart = next.startMs
+                                            }
+                                            if (next.durationMs !== modelData.durationMs) {
+                                                durationMotion.stop()
+                                                if (animate) {
+                                                    durationMotion.to = next.durationMs
+                                                    durationMotion.start()
+                                                } else
+                                                    displayedDuration = next.durationMs
+                                            }
+                                            modelData = next
+                                        }
+                                        function showClip() {
+                                            exiting = false
+                                            revealMotion.stop()
+                                            revealMotion.to = 1
+                                            revealMotion.duration = studio.busy ? 300 : 210
+                                            revealMotion.start()
+                                        }
+                                        function hideClip() {
+                                            exiting = true
+                                            revealMotion.stop()
+                                            revealMotion.to = 0
+                                            revealMotion.duration = studio.busy ? 290 : 155
+                                            revealMotion.start()
+                                        }
+                                        NumberAnimation {
+                                            id: startMotion; target: block; property: "displayedStart"
+                                            duration: block.assistantMotion ? 360 : 200
+                                            easing.type: Easing.InOutCubic
+                                        }
+                                        Rectangle {
+                                            parent: block.parent
+                                            objectName: "timelineMoveOrigin-" + block.modelData.id
+                                            visible: block.assistantMotion && startMotion.running
+                                            x: block.moveOrigin * root.scale
+                                            y: block.y
+                                            width: block.width
+                                            height: block.height
+                                            radius: block.radius
+                                            color: "transparent"
+                                            border.color: Theme.focus
+                                            border.width: 2
+                                            opacity: .72
+                                        }
+                                        NumberAnimation { id: durationMotion; target: block; property: "displayedDuration"; duration: 200; easing.type: Easing.InOutCubic }
+                                        NumberAnimation {
+                                            id: replacementMotion; target: block; property: "replacementProgress"
+                                            from: 0; to: 1; duration: 300; easing.type: Easing.OutCubic
+                                        }
+                                        NumberAnimation {
+                                            id: revealMotion
+                                            target: block
+                                            property: "reveal"
+                                            easing.type: Easing.InOutQuad
+                                            onFinished: {
+                                                if (block.exiting && lane.blocks.get(block.modelData.id) === block) {
+                                                    lane.blocks.delete(block.modelData.id)
+                                                    block.destroy()
+                                                }
+                                            }
+                                        }
+                                        enabled: !exiting
+                                        opacity: reveal * (modelData.disabled ? 0.38 : 1)
+                                        property var asset: root.host.assetFor(modelData.assetId)
+                                        property real shift: 0
+                                        x: displayedStart * root.scale + shift +
+                                           (exiting ? Math.max(6, displayedDuration * root.scale) * .44 * (1 - reveal) : 0)
+                                        y: 3
+                                        width: Math.max(6, displayedDuration * root.scale) * (0.12 + 0.88 * reveal)
+                                        height: lane.height - 6
+                                        radius: 4
+                                        clip: true
+                                        color: modelData.track === "subtitle" ? (Theme.dark ? "#594832" : "#fae9c9") : modelData.track === "video" ? (Theme.dark ? "#33574f" : "#c6ddd6") : (Theme.dark ? "#344b46" : "#dcece7")
+                                        property var frames: asset.filmstrip || []
+                                        property bool hasPictures: modelData.track === "video" && (frames.length > 0 || !!asset.thumbnail)
+                                        property bool hasWave: ["audio", "voice"].includes(modelData.track) && (asset.waveform || []).length > 0
+                                        readonly property real sourceSpanMs: modelData.sourceDurationMs ?? (modelData.durationMs * (modelData.speed || 1))
+                                        property real totalMs: Math.max(1, asset.durationMs || modelData.durationMs)
+                                        Row {
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.bottom: parent.bottom
+                                            height: Math.max(0, parent.height - 14)
+                                            visible: block.hasPictures
+                                            Repeater {
+                                                model: block.hasPictures ? Math.max(1, Math.min(96, Math.ceil(block.width / 55))) : 0
+                                                Image {
+                                                    required property int index
+                                                    width: block.width / Math.max(1, Math.min(96, Math.ceil(block.width / 55)))
+                                                    height: parent.height
+                                                    source: {
+                                                        if (!block.frames.length)
+                                                            return block.asset.thumbnail || ""
+                                                        const count = Math.max(1, Math.min(96, Math.ceil(block.width / 55)))
+                                                        const center = (block.modelData.inMs || 0) + (index + 0.5) * block.sourceSpanMs / count
+                                                        return block.frames[Math.min(block.frames.length - 1, Math.floor(center / block.totalMs * block.frames.length))]
+                                                    }
+                                                    fillMode: Image.PreserveAspectCrop
+                                                    clip: true
+                                                }
+                                            }
+                                        }
+                                        Waveform {
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.bottom: parent.bottom
+                                            anchors.margins: 2
+                                            height: Math.max(3, parent.height - 16)
+                                            peaks: block.hasWave ? block.asset.waveform : []
+                                            gain: block.modelData.volume ?? 1
+                                            Behavior on gain {
+                                                enabled: !Theme.reduceMotion
+                                                NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
+                                            }
+                                            startFraction: (block.modelData.inMs || 0) / block.totalMs
+                                            endFraction: ((block.modelData.inMs || 0) + block.sourceSpanMs) / block.totalMs
+                                        }
+                                        Rectangle {
+                                            visible: block.hasPictures
+                                            width: parent.width
+                                            height: 15
+                                            color: (Theme.dark ? "#31574f" : "#345c51")
+                                        }
+                                        LabelText {
+                                            x: 4
+                                            y: 0
+                                            width: Math.max(0, parent.width - 8)
+                                            height: block.hasPictures || block.hasWave ? 15 : parent.height
+                                            text: (block.modelData.separatedFrom && !block.modelData.audioStem ? "原声 · " : "")
+                                                + (block.modelData.audioStem ? block.asset.name : block.modelData.text || block.asset.name || "片段")
+                                            color: block.hasPictures ? (Theme.dark ? Theme.text : Theme.inverseText) : Theme.text
+                                            font.pixelSize: 11
+                                            font.weight: Font.DemiBold
+                                        }
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            radius: 4
+                                            color: "transparent"
+                                            border.width: root.selection === block.modelData.id ? 2 : 1
+                                            border.color: root.selection === block.modelData.id ? Theme.focus : (Theme.dark ? "#637871" : "#aabcb6")
+                                        }
+                                        Rectangle {
+                                            visible: block.replacementProgress < 1 && !Theme.reduceMotion
+                                            width: 3; height: parent.height - 4; y: 2
+                                            x: (parent.width - width) * block.replacementProgress
+                                            color: Theme.focus
+                                            opacity: 1 - block.replacementProgress
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: root.blade ? Qt.CrossCursor : pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                                            acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                            property bool contextual: false
+                                            property real initial
+                                            onPressed: m => {
+                                                initial = mapToItem(lane, m.x, m.y).x
+                                                root.selection = block.modelData.id
+                                                contextual = m.button === Qt.RightButton || (Qt.platform.os === "osx" && (m.modifiers & Qt.MetaModifier))
+                                                if (contextual && !studio.busy) {
+                                                    const pos = mapToItem(clipMenu.parent, m.x, m.y)
+                                                    clipMenu.popup(pos.x, pos.y)
+                                                }
+                                            }
+                                            onPositionChanged: m => {
+                                                if (pressed && !contextual && !root.blade)
+                                                    block.shift = Math.max(-block.modelData.startMs * root.scale, mapToItem(lane, m.x, m.y).x - initial)
+                                            }
+                                            onReleased: m => {
+                                                if (contextual) return
+                                                let d = block.shift
+                                                block.shift = 0
+                                                if (root.blade) {
+                                                    const step = (studio.project.fps || 30) / 1000
+                                                    const at = Math.round(Math.round((block.modelData.startMs + m.x / root.scale) * step) / step)
+                                                    if (at > block.modelData.startMs && at < block.modelData.startMs + block.modelData.durationMs) {
+                                                        media.seek(at)
+                                                        studio.perform("split", {clipId: block.modelData.id, atMs: at})
+                                                    }
+                                                } else if (Math.abs(d) > 3) {
+                                                    // Continue from the pointer on release, including when video placement snaps.
+                                                    startMotion.stop()
+                                                    block.displayedStart += d / root.scale
+                                                    studio.perform("move", {
+                                                        clipId: block.modelData.id,
+                                                        startMs: root.snapPosition(block.modelData.startMs + d / root.scale, block.modelData)
+                                                    })
+                                                    if (!startMotion.running) block.displayedStart = block.modelData.startMs
+                                                } else
+                                                    media.seek(Math.max(0, block.modelData.startMs + m.x / root.scale))
+                                            }
+                                            onCanceled: block.shift = 0
+                                            onDoubleClicked: {
+                                                if (block.modelData.track === "subtitle")
+                                                    studio.panel = "字幕"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Repeater {
+                        model: studio.project.markers || []
+                        Rectangle {
+                            required property var modelData
+                            objectName: "timelineMarker-" + modelData.id
+                            x: Math.max(0, modelData.atMs * root.scale - 3)
+                            y: 14
+                            width: 6
+                            height: 8
+                            radius: 2
+                            color: (Theme.dark ? "#f0bc78" : "#8a602d")
+                            TapHandler { onTapped: media.seek(parent.modelData.atMs) }
+                        }
+                    }
+                    Rectangle {
+                        visible: root.previewTimeMs >= 0 && root.previewTimeMs !== media.positionMs
+                        x: root.previewTimeMs * root.scale
+                        width: 1
+                        height: parent.height - 8
+                        color: Theme.secondary
+                    }
+                    Rectangle {
+                        x: media.positionMs * root.scale
+                        width: 1
+                        height: parent.height - 8
+                        color: Theme.primary
+                        Rectangle {
+                            width: 7
+                            height: 8
+                            x: -3
+                            color: Theme.primary
+                            radius: 2
+                        }
+
+                    }
+                }
+            }
+        }
+    }
+    Timer {
+        id: readoutTime
+        interval: 1950
+        onTriggered: root.clearResult()
+    }
+    Rectangle {
+        visible: !!resultLabel.text
+        anchors.right: parent.right
+        anchors.rightMargin: 6
+        y: trackScroll.parent.y + 2
+        width: Math.min(root.width - 16, resultLabel.implicitWidth + 16)
+        height: 20
+        radius: 5
+        color: Theme.raised
+        border.color: Theme.line
+        LabelText {
+            id: resultLabel
+            objectName: "timelineResultText"
+            anchors.centerIn: parent
+            width: parent.width - 16
+            font.pixelSize: 11
+            color: Theme.text
+        }
+    }
+}

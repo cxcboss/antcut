@@ -1,0 +1,696 @@
+#include "studio.h"
+#include "platform/motion.h"
+#include "common.h"
+#include "core/edits.h"
+#include "core/files.h"
+#include "media/mediaengine.h"
+#include "platform/keychain.h"
+#include <QCoreApplication>
+#include <QDesktopServices>
+#include <QFile>
+#include <QFutureWatcher>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QtConcurrent>
+#include <algorithm>
+
+namespace {
+QVariantList newest(QJsonArray arr, const QString &field) {
+    QVariantList v = arr.toVariantList();
+    std::stable_sort(v.begin(), v.end(), [&](const QVariant &a, const QVariant &b) {
+        return a.toMap().value(field).toString() > b.toMap().value(field).toString();
+    });
+    return v;
+}
+bool timelineAssetKind(const QString &kind) {
+    return kind == "video" || kind == "image" || kind == "audio" || kind == "subtitle";
+}
+QJsonArray dropSubtitleCues(const QString &path) {
+    const auto cues = readSubtitles(path);
+    require(!cues.isEmpty(), "字幕文件没有可用的时间码和文字");
+    return cues;
+}
+} // namespace
+Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
+    : QObject(parent), directory(path), db(path), media(m) {
+    observeReducedMotion(this, [this](bool value) {
+        if (value == reducedMotion) return;
+        reducedMotion = value;
+        emit reduceMotionChanged();
+    });
+    prefs = db.get("app", "preferences");
+    media->setPreviewLimit(previewQuality() == "480" ? 854 : previewQuality() == "original" ? 0 : 1280);
+    if (db.count("jobHeads") != db.count("jobs"))
+        for (auto value : db.list("jobs")) {
+            auto j = value.toObject();
+            db.put("jobHeads", j["id"].toString(), jobSummary(j));
+        }
+    if (!prefs.contains("activeConnectionId"))
+        prefs["activeConnectionId"] = "local";
+    if (!prefs.contains("activeStyleId"))
+        prefs["activeStyleId"] = "plain";
+    if (!prefs.contains("autoMemory"))
+        prefs["autoMemory"] = true;
+    if (db.get("connections", "local").isEmpty())
+        db.put("connections", "local",
+               {{"id", "local"},
+                {"name", "本机分析与配音"},
+                {"kind", "local"},
+                {"model", "Apple Vision · 本机配音"},
+                {"builtIn", true}});
+    else {
+        auto local = db.get("connections", "local");
+        if (local["model"] == "Apple Vision · 系统语音") {
+            local["model"] = "Apple Vision · 本机配音";
+            db.put("connections", "local", local);
+        }
+    }
+    if (db.get("connections", "codex-official").isEmpty())
+        db.put("connections", "codex-official",
+               {{"id", "codex-official"}, {"name", "Codex"}, {"kind", "codex"}, {"builtIn", true}});
+    initializeVoices();
+    proxyPool.setMaxThreadCount(1);
+    proxyPool.setThreadPriority(QThread::LowPriority);
+    proxyPool.setServiceLevel(QThread::QualityOfService::Eco);
+    connect(media, &MediaEngine::playingChanged, this, [this] {
+        if (!media->playing() && proxyTimelinePending) {
+            proxyTimelinePending = false;
+            media->setTimeline(current, true);
+        }
+    }, Qt::QueuedConnection);
+    connect(media, &MediaEngine::mediaError, this, [this](const QString &s) {
+        if (!s.isEmpty())
+            failure(s);
+    });
+    connect(media, &MediaEngine::exportFinished, this, [this](const QString &path, const QString &error) {
+        safe([&] {
+            db.erase("app", "manualExport");
+            if (error.isEmpty())
+                feedback("已导出 · " + path);
+            else
+                failure(error);
+        });
+    });
+    QDir().mkpath(directory + "/generated");
+    QDir().mkpath(directory + "/analysis");
+}
+Studio::~Studio() {
+    shuttingDown = true;
+    stopProxy->store(true);
+    for (auto p : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
+        p->disconnect(this);
+        if (p->state() != QProcess::NotRunning) {
+            p->terminate();
+            if (!p->waitForFinished(350)) {
+                p->kill();
+                p->waitForFinished(1500);
+            }
+        }
+    }
+    for (auto r : std::as_const(renderers))
+        if (r) {
+            r->disconnect(this);
+            r->cancelExport();
+        }
+}
+QString Studio::scope() const {
+    return current["id"].toString("home");
+}
+QVariantList Studio::projects() const {
+    return newest(db.list("projects"), "updatedAt");
+}
+QVariantList Studio::folders() const {
+    return db.list("folders").toVariantList();
+}
+QVariantList Studio::jobs() const {
+    return newest(db.list("jobHeads"), "createdAt");
+}
+QVariantList Studio::styles() const {
+    return db.list("styles").toVariantList();
+}
+QVariantList Studio::connections() const {
+    return db.list("connections").toVariantList();
+}
+QVariantList Studio::memories() const {
+    return newest(db.list("memory"), "updatedAt");
+}
+QVariantList Studio::usage() const {
+    return newest(db.list("usage"), "createdAt");
+}
+QVariantList Studio::messages() const {
+    return db.list("chat/" + scope()).toVariantList();
+}
+QVariantList Studio::attachments() const {
+    return db.list("attachment/" + scope()).toVariantList();
+}
+QVariantList Studio::history() const {
+    return current.isEmpty() ? QVariantList{} : db.history(scope()).toVariantList();
+}
+QString Studio::activeStyleId() const {
+    return prefs["activeStyleId"].toString();
+}
+QString Studio::activeConnectionId() const {
+    return prefs["activeConnectionId"].toString();
+}
+bool Studio::autoMemory() const {
+    return prefs["autoMemory"].toBool(true);
+}
+void Studio::persistPrefs() {
+    db.put("app", "preferences", prefs);
+    emit settingsChanged();
+}
+void Studio::setActiveStyleId(const QString &id) {
+    safe([&] {
+        require(!db.get("styles", id).isEmpty(), "找不到风格");
+        prefs["activeStyleId"] = id;
+        persistPrefs();
+    });
+}
+void Studio::setActiveConnectionId(const QString &id) {
+    safe([&] {
+        auto c = db.get("connections", id);
+        require(!c.isEmpty(), "找不到连接");
+        require(c["kind"] != "fish" && c["kind"] != "azure", "请选择剪辑规划连接，音色服务可在风格中设置");
+        prefs["activeConnectionId"] = id;
+        persistPrefs();
+    });
+}
+void Studio::setSelectedClipId(const QString &id) {
+    if (selection == id || (!id.isEmpty() && indexOfId(current["clips"].toArray(), id) < 0))
+        return;
+    selection = id;
+    emit selectionChanged();
+}
+void Studio::setPanel(const QString &p) {
+    if (activePanel != p) {
+        activePanel = p;
+        emit panelChanged();
+    }
+}
+void Studio::safe(const std::function<void()> &fn) {
+    try {
+        fn();
+    } catch (const StoreError &e) {
+        persisted = false;
+        failure("保存失败 · " + QString::fromUtf8(e.what()));
+    } catch (const std::exception &e) {
+        failure(QString::fromUtf8(e.what()));
+    }
+}
+void Studio::feedback(const QString &msg) {
+    statusText = msg;
+    emit feedbackChanged();
+}
+void Studio::failure(const QString &msg) {
+    errorText = msg;
+    statusText = msg;
+    emit feedbackChanged();
+}
+void Studio::clearError() {
+    errorText.clear();
+    emit feedbackChanged();
+}
+void Studio::setDraft(const QString &text) {
+    safe([&] { db.put("draftText", scope(), {{"text", text}}); });
+}
+QString Studio::draft() const {
+    return db.get("draftText", scope())["text"].toString();
+}
+QString Studio::createDocument(const QString &name) {
+    auto doc = Edit::newDocument(name.trimmed().isEmpty() ? "未命名项目" : name.trimmed());
+    doc["openedAt"] = nowISO();
+    db.saveDocument(doc);
+    return doc["id"].toString();
+}
+void Studio::newProject(const QString &name) {
+    safe([&] {
+        QString id;
+        db.transaction([&] { id = createDocument(name); });
+        openProject(id);
+        emit libraryChanged();
+    });
+}
+void Studio::openProject(const QString &id) {
+    safe([&] {
+        auto d = db.get("documents", id);
+        require(!d.isEmpty(), "找不到这个草稿");
+        d["openedAt"] = nowISO();
+        db.transaction([&] { db.saveDocument(d); });
+        if (current["id"] != id)
+            setSelectedClipId({});
+        current = d;
+        prepareProxies(current);
+        proxyTimelinePending = false;
+        media->setTimeline(current);
+        prefs["lastProject"] = id;
+        persistPrefs();
+        setPanel("素材");
+        emit projectChanged();
+        emit libraryChanged();
+        emit conversationChanged();
+        emit jobsChanged();
+    });
+}
+void Studio::goHome() {
+    safe([&] {
+        setSelectedClipId({});
+        current = {};
+        proxyTimelinePending = false;
+        media->setTimeline({});
+        prefs.remove("lastProject");
+        persistPrefs();
+        emit projectChanged();
+        emit conversationChanged();
+        emit jobsChanged();
+    });
+}
+void Studio::refreshProject(const QString &id, bool mediaChanged) {
+    if (!id.isEmpty() && current["id"] == id) {
+        current = db.get("documents", id);
+        prepareProxies(current);
+        if (indexOfId(current["clips"].toArray(), selection) < 0)
+            setSelectedClipId({});
+        if (mediaChanged)
+            media->setTimeline(current);
+        emit projectChanged();
+    }
+    emit libraryChanged();
+}
+bool Studio::isLocked(const QString &id) const {
+    for (const auto &j : db.list("jobHeads")) {
+        const auto v = j.toObject();
+        if (v["projectId"] == id && v["status"] == "running")
+            return true;
+    }
+    return false;
+}
+bool Studio::busy() const {
+    if (!current.isEmpty())
+        return isLocked(scope());
+    for (const auto &j : db.list("jobHeads")) {
+        auto v = j.toObject();
+        if (v["scope"] == "home" && (v["status"] == "running" || v["status"] == "queued"))
+            return true;
+    }
+    return dispatching.contains(scope());
+}
+void Studio::guardManual() const {
+    require(!current.isEmpty(), "请先打开草稿");
+    require(!isLocked(scope()), "AI 正在修改草稿，可以先停止本轮");
+}
+bool Studio::edit(const QString &id, const QString &type, QJsonObject args, const QString &actor,
+                  const QString &round, const QString &step) {
+    if (db.applied(step))
+        return false;
+    auto before = db.get("documents", id);
+    require(!before.isEmpty(), "草稿不存在");
+    auto after = before;
+    QString label = Edit::applyTimelineAction(after, type, args);
+    if (label.isEmpty())
+        label = Edit::apply(after, type, args);
+    auto patch = Edit::diff(before, after);
+    if (type == "rename" && patch.isEmpty())
+        feedback("项目名称已保留");
+    db.transaction([&] {
+        if (!patch.isEmpty()) {
+            after["updatedAt"] = nowISO();
+            after["revision"] = before["revision"].toInteger() + 1;
+            db.saveDocument(after);
+            db.record(id, actor, label, round, patch);
+        }
+        db.markApplied(step);
+    });
+    if (!patch.isEmpty()) {
+        persisted = true;
+        if (id != scope() && (type == "importAssets" || type == "dropAssets" || type == "relinkAsset" || type == "pasteClips"))
+            prepareProxies(after);
+        refreshProject(id, type != "rename" && type != "favorite" && type != "moveProject" &&
+                           type != "setWorkRange" && type != "addMarker");
+        feedback("已保存 · " + label);
+        if (id == scope() && (type == "detachAudio" || type == "separateVocals")) {
+            const auto source = args["clipId"].toString();
+            const auto keep = args["keep"].toString("both");
+            for (const auto &value : after["clips"].toArray()) {
+                const auto result = value.toObject();
+                if (result["separatedFrom"] != source) continue;
+                const auto stem = result["audioStem"].toString();
+                if (type == "detachAudio" ? !stem.isEmpty() : stem != (keep == "backing" ? "backing" : "vocals")) continue;
+                emit audioSplitCommitted(id, source, result["id"].toString(), label);
+                break;
+            }
+        }
+        if (id == scope())
+            reportTimelineEdit(id, type, args["clipId"].toString(), actor == "AI", patch);
+    }
+    return !patch.isEmpty();
+}
+void Studio::perform(const QString &type, const QVariantMap &input) {
+    safe([&] {
+        auto a = QJsonObject::fromVariantMap(input);
+        if (type == "addFolder") {
+            auto name = a["name"].toString().trimmed();
+            require(!name.isEmpty(), "请输入文件夹名称");
+            for (auto f : db.list("folders"))
+                require(f.toObject()["name"] != name, "同名文件夹已存在");
+            auto id = newId();
+            db.put("folders", id, {{"id", id}, {"name", name}});
+            emit libraryChanged();
+            return;
+        }
+        if (type == "setAutoMemory") {
+            prefs["autoMemory"] = a["enabled"].toBool();
+            persistPrefs();
+            return;
+        }
+        if (type == "setOutputDirectory") {
+            auto dir = localPath(input.value("path"));
+            require(dir.isEmpty() || QFileInfo(dir).isDir(), "导出目录不存在");
+            prefs["outputDirectory"] = dir;
+            persistPrefs();
+            return;
+        }
+        if (type == "addSource") {
+            auto path = localPath(input.value("path"));
+            require(QFileInfo(path).isDir(), "素材目录不存在");
+            saveSource(path);
+            feedback("已添加素材目录");
+            return;
+        }
+        if (type == "removeSource") {
+            db.erase("sources", localPath(input.value("path")));
+            emit settingsChanged();
+            return;
+        }
+        QString id = a["projectId"].toString(current["id"].toString());
+        require(!id.isEmpty(), "请先选择一个项目");
+        require(!isLocked(id), "AI 正在修改这个项目，可以先停止任务");
+        if (type == "makeProxy" || type == "relinkAsset") {
+            assetCommand(id, type, a);
+            return;
+        }
+        if (type == "moveProject" && !a["folderId"].toString().isEmpty())
+            require(!db.get("folders", a["folderId"].toString()).isEmpty(), "找不到目标文件夹");
+        if (type == "rename")
+            a["manual"] = true;
+        edit(id, type, a);
+    });
+}
+void Studio::reverseEdit(bool redoAction, bool round) {
+    safe([&] {
+        guardManual();
+        auto rows = db.undoEntries(scope(), redoAction, round);
+        require(!rows.isEmpty(), redoAction ? "没有可以重做的操作" : "没有可以撤销的操作");
+        auto doc = db.get("documents", scope());
+        int conflicts = 0;
+        db.transaction([&] {
+            for (auto v : rows) {
+                auto row = v.toObject();
+                conflicts += Edit::replay(doc, row["patch"].toArray(), !redoAction);
+                db.markUndo(row["seq"].toInteger(), !redoAction);
+            }
+            doc["updatedAt"] = nowISO();
+            doc["revision"] = doc["revision"].toInteger() + 1;
+            db.saveDocument(doc);
+        });
+        refreshProject(scope());
+        feedback((redoAction ? QString("已重做")
+                  : round    ? QString("已撤销这轮 AI 剪辑")
+                             : QString("已撤销")) +
+                 (conflicts ? QString("，保留 %1 处后续修改").arg(conflicts) : QString()));
+    });
+}
+void Studio::undo() {
+    reverseEdit(false, false);
+}
+void Studio::redo() {
+    reverseEdit(true, false);
+}
+void Studio::undoRound() {
+    reverseEdit(false, true);
+}
+void Studio::saveSource(const QString &path) {
+    QFileInfo fi(path);
+    auto dir = fi.isDir() ? fi.canonicalFilePath() : fi.dir().canonicalPath();
+    if (!dir.isEmpty()) {
+        auto row = db.get("sources", dir);
+        row["path"] = dir;
+        row["updatedAt"] = nowISO();
+        if (fi.isDir())
+            row["explicitDirectory"] = true;
+        db.put("sources", dir, row);
+        emit settingsChanged();
+    }
+}
+void Studio::updateImport(const QString &key, const QVariantMap &changes) {
+    for (auto &value : importRows) {
+        auto row = value.toMap();
+        if (row.value("id") != key) continue;
+        row.insert(changes);
+        if (value == row) return;
+        value = row;
+        emit importActivityChanged();
+        return;
+    }
+}
+void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination destination, qint64 at) {
+    struct Result {
+        QJsonArray assets;
+        QStringList errors;
+        QJsonObject subtitles;
+    };
+    const auto key = newId();
+    importRows.append(QVariantMap{{"id",key},{"projectId",id},{"stage","scan"},{"completed",0},{"total",0}});
+    emit importActivityChanged();
+    auto watcher = new QFutureWatcher<Result>(this);
+    const auto progress = [this, key, watcher] {
+        updateImport(key, {{"stage","read"}, {"completed",watcher->progressValue()},
+                           {"total",watcher->progressMaximum()}, {"name",watcher->progressText()}});
+    };
+    connect(watcher, &QFutureWatcherBase::progressTextChanged, this, progress);
+    connect(watcher, &QFutureWatcherBase::progressValueChanged, this, progress);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, id, paths, key, destination, at] {
+        watcher->deleteLater();
+        try {
+            auto [arr, errs, subtitles] = watcher->result();
+            require(!arr.isEmpty(), errs.isEmpty() ? "没有可导入的文件" : errs.join("、"));
+            require(!isLocked(id), "项目已由 AI 接手，请稍后重新导入");
+            if (destination == ImportDestination::Timeline) {
+                edit(id, "dropAssets", {{"assets", arr}, {"subtitles", subtitles}, {"startMs", at}});
+            } else {
+                const bool append = destination == ImportDestination::Default;
+                edit(id, "importAssets", {{"assets", arr}, {"append", append}});
+                if (append)
+                    for (auto v : arr) {
+                        auto a = v.toObject();
+                        if (a["kind"] == "subtitle")
+                            for (auto line : readSubtitles(a["path"].toString()))
+                                edit(id, "subtitle", line.toObject());
+                    }
+            }
+            for (const auto &p : paths)
+                saveSource(p);
+            const auto last = arr.last().toObject();
+            QString assetId;
+            const auto document = id == scope() ? current : db.get("documents", id);
+            for (const auto &entry : document["assets"].toArray()) {
+                const auto asset = entry.toObject();
+                if (asset["path"] == last["path"]) { assetId = asset["id"].toString(); break; }
+            }
+            updateImport(key, {{"stage","saved"},{"count",arr.size()},{"skipped",errs.size()},
+                               {"assetId",assetId},{"name",last["name"].toString()},{"detail",errs.join("、")}});
+            if (id == scope()) {
+                feedback(errs.isEmpty() ? (destination == ImportDestination::Timeline ? "已添加到时间线" : "素材已导入并保存")
+                                        : QString("已导入 %1 项，%2").arg(arr.size()).arg(errs.join("、")));
+                emit assetsArrived(id, assetId, int(arr.size()));
+            }
+        } catch (const std::exception &e) {
+            const auto error = QString::fromUtf8(e.what());
+            updateImport(key, {{"stage","failed"},{"detail",error}});
+            if (id == scope()) failure(error);
+        }
+        QTimer::singleShot(9500, this, [this, key] {
+            importRows.removeIf([&](const QVariant &v){ return v.toMap().value("id") == key; });
+            emit importActivityChanged();
+        });
+    });
+    watcher->setFuture(QtConcurrent::run([paths, dir=directory, destination](QPromise<Result> &promise) {
+        auto files = collectFiles(paths);
+        Result result;
+        if (destination == ImportDestination::Timeline)
+            files.removeIf([&](const auto &path) {
+                if (timelineAssetKind(pathKind(path))) return false;
+                result.errors << QFileInfo(path).fileName() + " 无法添加到时间线";
+                return true;
+            });
+        promise.setProgressRange(0, int(files.size()));
+        auto probed = probeFiles(files, dir, result.errors, [&](int completed, const QString &name) {
+            promise.setProgressValueAndText(completed, name);
+        });
+        for (const auto &entry : probed) {
+            const auto asset = entry.toObject();
+            if (destination == ImportDestination::Timeline && asset["kind"] == "subtitle") {
+                const auto path = asset["path"].toString();
+                try {
+                    result.subtitles[path] = dropSubtitleCues(path);
+                } catch (const std::exception &e) {
+                    result.errors << asset["name"].toString() + " " + QString::fromUtf8(e.what());
+                    continue;
+                }
+            }
+            result.assets.append(entry);
+        }
+        promise.setProgressValue(int(files.size()));
+        promise.addResult(std::move(result));
+    }));
+}
+void Studio::importUrls(const QVariantList &urls) {
+    importUrlsTo(urls, ImportDestination::Default);
+}
+void Studio::importBinUrls(const QVariantList &urls) {
+    importUrlsTo(urls, ImportDestination::Bin);
+}
+void Studio::dropTimelineUrls(const QVariantList &urls, qint64 at) {
+    importUrlsTo(urls, ImportDestination::Timeline, at);
+}
+void Studio::dropTimelineAsset(const QString &assetId, qint64 at) {
+    safe([&] {
+        guardManual();
+        const auto assets = current["assets"].toArray();
+        const int index = indexOfId(assets, assetId);
+        require(index >= 0, "找不到指定素材");
+        const auto asset = assets.at(index).toObject();
+        require(timelineAssetKind(asset["kind"].toString()), "该素材无法添加到时间线");
+        const auto path = asset["path"].toString();
+        require(QFileInfo(path).isFile(), "原素材已移动，请重新关联后继续");
+        QJsonObject subtitles;
+        if (asset["kind"] == "subtitle") subtitles[path] = dropSubtitleCues(path);
+        edit(scope(), "dropAssets", {{"assets", QJsonArray{asset}}, {"subtitles", subtitles}, {"startMs", at}});
+    });
+}
+void Studio::importUrlsTo(const QVariantList &urls, ImportDestination destination, qint64 at) {
+    safe([&] {
+        if (urls.isEmpty())
+            return;
+        if (current.isEmpty())
+            newProject("");
+        guardManual();
+        QStringList paths;
+        for (auto u : urls) {
+            const auto url = u.toUrl();
+            if (destination == ImportDestination::Default || url.isLocalFile())
+                paths << localPath(u);
+        }
+        require(!paths.isEmpty(), "请选择本地文件");
+        feedback("正在读取素材");
+        handleUrls(scope(), paths, destination, at);
+    });
+}
+void Studio::attach(QJsonObject a) {
+    auto space = "attachment/" + scope();
+    for (auto old : db.list(space)) {
+        auto v = old.toObject();
+        if (v["kind"] == a["kind"] && v["path"] == a["path"] && v["projectId"] == a["projectId"] &&
+            v["folderId"] == a["folderId"])
+            return;
+    }
+    auto id = newId();
+    a["id"] = id;
+    a["role"] = "auto";
+    db.put(space, id, a);
+}
+void Studio::attachUrls(const QVariantList &urls) {
+    safe([&] {
+        for (auto u : urls) {
+            auto path = localPath(u);
+            if (path.isEmpty())
+                continue;
+            QFileInfo f(path);
+            attach({{"name", f.fileName()}, {"path", path}, {"kind", pathKind(path)}});
+        }
+        emit conversationChanged();
+    });
+}
+void Studio::attachProject(const QString &id) {
+    safe([&] {
+        auto v = db.get("projects", id);
+        require(!v.isEmpty(), "项目不存在");
+        attach({{"projectId", id}, {"name", v["name"]}, {"kind", "project"}});
+        emit conversationChanged();
+    });
+}
+void Studio::attachFolder(const QString &id) {
+    safe([&] {
+        auto v = db.get("folders", id);
+        require(!v.isEmpty(), "文件夹不存在");
+        attach({{"folderId", id}, {"name", v["name"]}, {"kind", "folder"}});
+        emit conversationChanged();
+    });
+}
+void Studio::removeAttachment(const QString &id) {
+    safe([&] {
+        db.erase("attachment/" + scope(), id);
+        emit conversationChanged();
+    });
+}
+void Studio::setAttachmentRole(const QString &id, const QString &role) {
+    safe([&] {
+        if (!QStringList{"auto", "source", "reference", "music", "subtitles", "script"}.contains(role))
+            return;
+        auto s = "attachment/" + scope();
+        auto a = db.get(s, id);
+        if (a.isEmpty())
+            return;
+        a["role"] = role;
+        db.put(s, id, a);
+        emit conversationChanged();
+    });
+}
+void Studio::exportTo(const QUrl &url) {
+    safe([&] {
+        guardManual();
+        auto path = url.toLocalFile();
+        if (path.isEmpty())
+            return;
+        if (!path.endsWith(".mp4", Qt::CaseInsensitive))
+            path += ".mp4";
+        require(!QFileInfo::exists(path), "该文件名已存在，请选择新名称");
+        require(!current["clips"].toArray().isEmpty(), "时间线为空");
+        require(!media->exporting(), "已有导出进行中");
+        auto snapshot = db.get("documents", scope());
+        const auto range = snapshot.value("workRange").toObject();
+        if (!range.isEmpty())
+            snapshot.insert("exportRange", range);
+        db.put("app", "manualExport", {{"document", snapshot}, {"path", path}});
+        feedback("正在导出");
+        media->exportProject(snapshot, path);
+    });
+}
+void Studio::showFile(const QString &p) {
+    if (p.isEmpty())
+        return;
+    auto path = localPath(p);
+    if (QFileInfo(path).isDir())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    else if (QFileInfo::exists(path))
+        QProcess::startDetached("/usr/bin/open", {"-R", path});
+}
+void Studio::recordMessage(const QString &s, QJsonObject msg) {
+    if (!msg.contains("id"))
+        msg["id"] = newId();
+    if (!msg.contains("createdAt"))
+        msg["createdAt"] = nowISO();
+    db.put("chat/" + s, msg["id"].toString(), msg);
+}
+void Studio::setMessageStatus(const QString &s, const QString &id, const QString &state) {
+    auto m = db.get("chat/" + s, id);
+    if (!m.isEmpty()) {
+        m["status"] = state;
+        recordMessage(s, m);
+    }
+}
+void Studio::say(const QString &s, const QString &text) {
+    if (!text.isEmpty())
+        recordMessage(s, {{"role", "assistant"}, {"text", text}, {"status", "done"}});
+    emit conversationChanged();
+}
