@@ -13,7 +13,7 @@ Item {
     property var snapshots: ({})
     property string observedProject: ""
     property string highlightedAsset: ""
-    property bool effectTool: ["滤镜", "调节", "转场"].includes(studio.panel)
+    readonly property bool transitionBin: studio.panel === "转场"
     readonly property bool canShowEdit: visible && host.editing && !host.editorObscured && !playerFocused && !douyinPreview.visible &&
                                          !canvasDialog.visible && !trim.visible
     readonly property var readingSources: new Map()
@@ -92,7 +92,7 @@ Item {
             return
         }
         if (operation === "move" || operation === "remove") {
-            const track = timeline.lanes.find(row => row[0] === first.track)
+            const track = timeline.trackKinds.find(row => row[0] === first.track)
             const deleted = operation === "remove"
             const label = (track ? track[1] : "") + "片段已" + (deleted ? "移除" : "移动")
             if (assistant) timeline.revealEdit(first.track, first.startMs, deleted ? "remove" : "move", first.durationMs)
@@ -160,7 +160,7 @@ Item {
     Timer {
         id: initialLayout
         interval: 0
-        onTriggered: root.selectLayout(layoutSettings.value("selected", "default"))
+        onTriggered: root.selectLayout("default")
     }
     Connections {
         target: studio
@@ -187,23 +187,26 @@ Item {
         timeline.selection = activeJob.activeClipId
     }
     function addSubtitle(source = binAction) {
-        if (studio.busy || captionText.inputMethodComposing || !captionText.text.trim()) return
+        if (studio.busy) return
         const at = media.positionMs
         if (media.playing) media.playPause()
-        if (studio.addCaption(captionText.text, at)) {
+        if (studio.addCaption("默认字幕", at)) {
             const pid = studio.project.id, clip = clipById(studio.selectedClipId)
             if (canShowEdit && clip) {
                 deliver(captionFlight, source, clip, "添加字幕", false)
                 showNotice("字幕已写入", clip.startMs, () => sameWrite(pid, clip))
             }
-            captionText.clear()
-            captionText.forceActiveFocus()
+            inspector.tab = "文本"
+            if (clip) Qt.callLater(() => {
+                if (inspector.clipId === clip.id && inspector.activeTab === "文本") inspector.focusCaption()
+            })
         }
     }
     function editCanvas() {
         frameWidth.text = String(studio.project.width)
         frameHeight.text = String(studio.project.height)
         frameRate.text = String(studio.project.fps)
+        automaticFrameRate.checked = studio.project.fpsAutomatic ?? !studio.project.formatManual
         canvasDialog.open()
     }
     property alias timelineView: timeline
@@ -317,6 +320,16 @@ Item {
             id: workArea
             SplitView.fillWidth: true
             SplitView.minimumWidth: Math.min(590, outer.width * .70)
+            HoverHandler {
+                onHoveredChanged: {
+                    if (!hovered || root.interactionLocked) return
+                    for (let item = root.host.activeFocusItem; item; item = item.parent) {
+                        if (item !== assistantDock) continue
+                        workArea.forceActiveFocus(Qt.MouseFocusReason)
+                        break
+                    }
+                }
+            }
             SplitView {
                 id: docks
                 objectName: "workspaceSplit"
@@ -452,7 +465,7 @@ Item {
                 Layout.fillWidth: true
                 spacing: 2
                 Repeater {
-                    model: [["素材", "editFilm"], ["音频", "editNote"], ["字幕", "editCc"], ["贴纸", "editAssist"], ["滤镜", "editFx"], ["调节", "editTune1"], ["转场", "editTrans"]]
+                    model: [["素材", "editFilm"], ["音频", "editNote"], ["字幕", "editCc"], ["贴纸", "editAssist"], ["转场", "editTrans"]]
                     AbstractButton {
                         id: toolTab
                         objectName: "binTab-" + text
@@ -493,8 +506,6 @@ Item {
                         }
                         onClicked: {
                             studio.panel = text
-                            if (text === "调节") inspector.openAdjustment()
-                            if (text === "字幕" && !studio.busy) captionText.forceActiveFocus()
                         }
                     }
                 }
@@ -513,40 +524,40 @@ Item {
                 dragProxy: assetDrag
                 onInsert: templateId => root.insertSticker(templateId, media.positionMs)
             }
-            ClipEffects {
-                visible: root.effectTool
+            ColumnLayout {
+                visible: root.transitionBin
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                selectedClip: timeline.selected
-                host: root.host
-                onOpenAdjustment: inspector.openAdjustment()
-            }
-            AntTextArea {
-                id: captionText
-                objectName: "addCaptionText"
-                visible: studio.panel === "字幕"
-                enabled: !studio.busy
-                Layout.fillWidth: true
-                Layout.preferredHeight: 62
-                placeholderText: "输入字幕文字"
-                Accessible.name: "添加字幕文字"
-                Keys.onPressed: event => {
-                    if ((event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) &&
-                        (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
-                        root.addSubtitle(captionText)
-                        event.accepted = true
-                    } else event.accepted = false
+                Repeater {
+                    model: [["淡入", "In"], ["淡出", "Out"]]
+                    ActionButton {
+                        required property var modelData
+                        text: modelData[0]
+                        enabled: ["video", "audio", "voice"].includes(timeline.selected.track) && !studio.busy
+                        onClicked: {
+                            const clip = timeline.selected
+                            const audio = clip.track !== "video"
+                            const prefix = audio ? "audioFade" : "fade"
+                            const other = prefix + (modelData[1] === "In" ? "Out" : "In") + "Ms"
+                            const current = prefix + modelData[1] + "Ms"
+                            const args = {clipId: clip.id}
+                            args[current] = Math.max(0, Math.min(350, clip.durationMs - (clip[other] || 0)))
+                            studio.perform(audio ? "setAudioFade" : "setFade", args)
+                            inspector.tab = "转场"
+                        }
+                    }
                 }
+                Item { Layout.fillHeight: true }
             }
             RowLayout {
-                visible: !root.effectTool && studio.panel !== "贴纸"
+                visible: !root.transitionBin && studio.panel !== "贴纸"
                 Layout.fillWidth: true
                 ActionButton {
                     id: binAction
                     objectName: studio.panel === "字幕" ? "insertCaption" : "importAssets"
                     text: studio.panel === "字幕" ? "添加字幕" : "导入"
-                    enabled: studio.panel !== "字幕" || (!studio.busy && !!captionText.text.trim() && !captionText.inputMethodComposing)
-                    hint: studio.panel === "字幕" ? "在播放头处添加字幕（⌘↩）" : ""
+                    enabled: !studio.busy
+                    hint: studio.panel === "字幕" ? "在播放头处添加字幕" : ""
                     glyph: "editPlus1"
                     onClicked: studio.panel === "字幕" ? root.addSubtitle() : root.host.pick(false)
                 }
@@ -560,7 +571,7 @@ Item {
                 }
             }
             LabelText {
-                visible: !root.effectTool && studio.panel !== "贴纸"
+                visible: !root.transitionBin && studio.panel !== "贴纸"
                 text: studio.panel === "字幕" ? "时间线字幕" : studio.panel === "音频" ? "音频素材" : "全部素材  ·  " + studio.assets.length
                 font.pixelSize: 11
                 color: Theme.secondary
@@ -583,7 +594,7 @@ Item {
             GridView {
                 id: bin
                 objectName: "assetBin"
-                visible: !root.effectTool && !["字幕", "贴纸"].includes(studio.panel)
+                visible: !root.transitionBin && !["字幕", "贴纸"].includes(studio.panel)
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
@@ -743,6 +754,13 @@ Item {
                             })
                         }
                         AntMenuItem {
+                            text: "添加到新视频轨道"
+                            visible: ["video", "image"].includes(modelData.kind)
+                            onTriggered: studio.perform("addClip", {
+                                assetId: modelData.id, newVideoLane: true, startMs: media.positionMs
+                            })
+                        }
+                        AntMenuItem {
                             text: "重新关联原片…"
                             onTriggered: root.host.relink(modelData.id)
                         }
@@ -811,7 +829,11 @@ Item {
         }
     }
     Panel {
+        id: playerPane
         objectName: "playerPane"
+        HoverHandler {
+            onHoveredChanged: if (hovered && !root.interactionLocked) playerPane.forceActiveFocus(Qt.MouseFocusReason)
+        }
         parent: root.workspaceLayout === "portraitLeft" ? leftDock : root.workspaceLayout === "portraitRight" ? rightDock : playerDock
         anchors.fill: parent
         visible: !root.playerFocused
@@ -822,7 +844,7 @@ Item {
                 Layout.fillWidth: true
                 Layout.margins: 9
                 LabelText {
-                    text: "播放器"
+                    text: media.durationMs > 0 ? "播放器 · " + studio.project.fps + " fps" : "播放器"
                     font.weight: Font.DemiBold
                 }
                 Item { Layout.fillWidth: true }
@@ -949,6 +971,7 @@ Item {
         anchors.fill: parent
         host: root.host
         onStickerDropped: (templateId, at) => root.insertSticker(templateId, at)
+        onEditTransition: inspector.tab = "转场"
         interactionLocked: root.interactionLocked || !root.canShowEdit
     }
     component ClipFlight: ResultFlight {
@@ -980,7 +1003,8 @@ Item {
         id: canvasDialog
         anchors.centerIn: Overlay.overlay
         modal: true
-        acceptEnabled: frameWidth.acceptableInput && frameHeight.acceptableInput && frameRate.acceptableInput
+        acceptEnabled: frameWidth.acceptableInput && frameHeight.acceptableInput &&
+                       (automaticFrameRate.checked || frameRate.acceptableInput)
         title: "画布设置"
         width: 290
         standardButtons: Dialog.Ok | Dialog.Cancel
@@ -1011,21 +1035,29 @@ Item {
             LabelText {
                 text: "帧率（fps）"
             }
+            AntCheckBox {
+                id: automaticFrameRate
+                text: "跟随素材帧率"
+            }
             AntField {
                 id: frameRate
                 Layout.fillWidth: true
+                readOnly: automaticFrameRate.checked
                 validator: IntValidator {
                     bottom: 1
                     top: 120
                 }
             }
         }
-        onAccepted: if (frameWidth.acceptableInput && frameHeight.acceptableInput && frameRate.acceptableInput)
-            studio.perform("resize", {
+        onAccepted: {
+            const fields = {
                 width: Number(frameWidth.text),
                 height: Number(frameHeight.text),
-                fps: Number(frameRate.text)
-            })
+                fpsAutomatic: automaticFrameRate.checked
+            }
+            if (!fields.fpsAutomatic) fields.fps = Number(frameRate.text)
+            studio.perform("resize", fields)
+        }
     }
     AntDialog {
         id: trim

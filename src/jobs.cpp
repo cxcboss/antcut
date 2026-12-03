@@ -40,16 +40,20 @@ std::optional<QString> projectStyleRequest(const QString &prompt) {
     if (!name.isEmpty() && quotes.contains(name.back())) name.chop(1);
     return name.trimmed();
 }
-bool needsVision(const QString &p) {
-    return containsAny(p, {"画面", "内容", "解说", "旁白", "字幕", "朗读", "配音", "分析", "按风格", "风格",
-                           "剪辑成片", "narrat", "caption", "describe", "智能命名"});
+bool hasExplicitScript(const QString &prompt) {
+    static const QRegularExpression explicitScript(
+        QStringLiteral(R"re((?:字幕|旁白|配音|解说)(?:写成|内容为|改为|为|说)?[：:\s]*[「“『"]|(?:字幕|旁白|配音|解说)(?:内容为|[：:]))re"));
+    return explicitScript.match(prompt).hasMatch();
+}
+bool needsVision(const QString &prompt) {
+    if (containsAny(prompt, {"根据画面", "按画面", "分析画面", "视频内容", "智能命名", "describe"})) return true;
+    if (hasExplicitScript(prompt) || containsAny(prompt, {"朗读", "换音色", "字幕颜色", "字幕字号", "字幕字体"})) return false;
+    return containsAny(prompt, {"画面", "分析", "解说", "旁白", "字幕", "配音", "按风格", "剪辑成片", "智能剪辑", "narrat", "caption"});
 }
 bool needsSceneDescriptions(const QString &prompt) {
     if (!containsAny(prompt, {"旁白", "解说", "配音", "成片", "风格", "按画面", "根据画面", "视频内容", "讲解", "智能剪辑"}))
         return false;
-    static const QRegularExpression explicitScript(
-        QStringLiteral(R"re((?:字幕|旁白|配音|解说)(?:写成|内容为|改为|为|说)?[：:\s]*[「“『"]|(?:字幕|旁白|配音|解说)(?:内容为|[：:]))re"));
-    return !explicitScript.match(prompt).hasMatch() &&
+    return !hasExplicitScript(prompt) &&
            !containsAny(prompt, {"朗读现有", "朗读已有", "只换音色", "列出风格", "查看风格", "新建风格", "创建风格"});
 }
 QString scopeMessageId(const QJsonObject &j) {

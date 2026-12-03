@@ -52,6 +52,7 @@ SpinBox {
         validator: field.validator
         clip: true
         rightPadding: suffixLabel.visible ? suffixLabel.implicitWidth + 2 : 0
+        TextActions { target: input }
         LabelText {
             id: suffixLabel
             visible: !input.activeFocus && !!field.suffix

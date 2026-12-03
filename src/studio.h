@@ -170,6 +170,8 @@ class Studio : public QObject {
     Q_INVOKABLE void saveStyle(const QVariantMap &map);
     Q_INVOKABLE void learnStyle(const QString &id, const QUrl &url, const QVariantList &dimensions);
     Q_INVOKABLE QString learnNewStyle(const QString &name, const QUrl &url, const QVariantList &dimensions);
+    Q_INVOKABLE void learnStyleFiles(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions);
+    Q_INVOKABLE QString learnNewStyleFiles(const QString &name, const QList<QUrl> &urls, const QVariantList &dimensions);
     Q_INVOKABLE void importVoiceReference(const QString &styleId, const QUrl &url);
     Q_INVOKABLE void separateVocals(const QString &clipId, const QString &keep = "both");
     Q_INVOKABLE void cancelStemSeparation(const QString &clipId);
@@ -299,7 +301,7 @@ class Studio : public QObject {
                         const QString &round = {}, const QString &step = {}, std::function<void()> done = {});
     void startVoicePreview(const QString &key, const QString &line, const QJsonObject &style,
                           const QJsonObject &service);
-    void learnReference(const QString &id, const QUrl &url, const QVariantList &dimensions, bool useForCloning);
+    void learnReference(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions, bool useForCloning);
     void runStemSeparation(const QString &pid, const QString &clipId, const QString &actor,
                            const QString &round, const QString &step, std::function<void(QString)> done,
                            const QString &keep = "both");

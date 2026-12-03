@@ -8,7 +8,11 @@ Panel {
     id: root
     required property var host
     signal stickerDropped(string templateId, real at)
+    signal editTransition()
     property bool interactionLocked: false
+    HoverHandler {
+        onHoveredChanged: if (hovered && !root.interactionLocked) root.forceActiveFocus(Qt.MouseFocusReason)
+    }
     property string selection: studio.selectedClipId || ""
     onSelectionChanged: if (studio.selectedClipId !== selection)
         studio.selectedClipId = selection
@@ -76,10 +80,59 @@ Panel {
         const unit = Math.pow(10, Math.floor(Math.log10(minimumMs)))
         return ([1, 2, 5, 10].find(n => n * unit >= minimumMs) || 10) * unit
     }
-    readonly property var lanes: [["subtitle", "字幕", "editCc"], ["sticker", "贴纸", "editAssist"],
-                                  ["video", "视频", "editVideo"], ["audio", "原声", "editWave"], ["voice", "配音", "editNote"]]
-    readonly property bool showsStickerLane: studio.panel === "贴纸" || (studio.project.clips || []).some(clip => clip.track === "sticker")
-    readonly property int visibleLaneCount: showsStickerLane ? lanes.length : lanes.length - 1
+    readonly property var trackKinds: [["subtitle", "字幕"], ["sticker", "贴纸"], ["video", "视频"],
+                                       ["audio", "原声"], ["voice", "配音"]]
+    readonly property real laneHeight: Math.max(30, Math.min(54, (trackScroll.height - 34) / 4))
+    ListModel { id: lanes }
+    function updateLanes() {
+        const clips = studio.project.clips || []
+        const rows = []
+        for (const [track, title] of trackKinds) {
+            const matching = clips.filter(c => c.track === track)
+            if (!matching.length) continue
+            const ids = [...new Set(matching.map(c => c.videoLane || ""))]
+            ids.sort((a, b) => (matching.find(c => (c.videoLane || "") === a)?.videoLaneOrder || 0) -
+                              (matching.find(c => (c.videoLane || "") === b)?.videoLaneOrder || 0))
+            ids.reverse().forEach((id, i) => rows.push({
+                key: track + "/" + id, trackType: track, laneId: id,
+                title: title + (track === "video" && ids.length > 1 ? " " + (ids.length - i) : ""),
+                shown: matching.some(c => (c.videoLane || "") === id && !c.disabled)
+            }))
+        }
+        for (let i = lanes.count - 1; i >= 0; --i)
+            if (!rows.some(row => row.key === lanes.get(i).key)) lanes.remove(i)
+        rows.forEach((row, i) => {
+            let current = -1
+            for (let j = i; j < lanes.count; ++j)
+                if (lanes.get(j).key === row.key) { current = j; break }
+            if (current < 0) lanes.insert(i, row)
+            else {
+                if (current !== i) lanes.move(current, i, 1)
+                lanes.set(i, row)
+            }
+        })
+        if (laneColumn) laneColumn.forceLayout()
+    }
+    function laneIndex(track, id) {
+        let first = -1
+        for (let i = 0; i < lanes.count; ++i) {
+            const row = lanes.get(i)
+            if (row.trackType !== track) continue
+            if (first < 0) first = i
+            if (row.laneId === (id || "")) return i
+        }
+        return id ? -1 : first
+    }
+    function toggleTrack(track, id, shown) {
+        studio.perform("setTrackEnabled", {track: track, videoLane: id || "", enabled: !shown})
+    }
+    function toggleSelectedTrack() {
+        const index = laneIndex(selected.track, selected.videoLane)
+        if (index < 0) return
+        const row = lanes.get(index)
+        toggleTrack(row.trackType, row.laneId, row.shown)
+    }
+    Component.onCompleted: updateLanes()
     readonly property var selectedAsset: selected.assetId ? host.assetFor(selected.assetId) : ({})
     readonly property bool canSeparate: !!selected.id && ["video", "audio", "voice"].includes(selected.track)
         && !selected.audioDetached && selectedAsset.kind !== "image" && selectedAsset.hasAudio !== false
@@ -143,6 +196,7 @@ Panel {
             })
         }
         function onProjectChanged() {
+            root.updateLanes()
             if (root.resultMatches && !root.resultMatches()) root.clearResult()
             if (root.lastSplitResult && !(studio.project.clips || []).some(c => c.id === root.lastSplitResult && c.separatedFrom === root.lastSplitSource && c.assetId === root.lastSplitAsset)) {
                 root.lastSplitResult = ""
@@ -162,6 +216,11 @@ Panel {
         AntMenuItem { text: "分割"; enabled: root.canSplit(); onTriggered: root.split() }
         AntMenuItem { text: "复制"; onTriggered: studio.copyTimeline(false, false, false) }
         AntMenuItem { text: "删除"; onTriggered: root.remove() }
+        AntMenuItem {
+            text: "编辑转场"
+            visible: root.hasCaptionSource
+            onTriggered: root.editTransition()
+        }
         MenuSeparator { visible: root.hasCaptionSource }
         AntMenuItem {
             objectName: "generateCaptionsItem"
@@ -234,7 +293,7 @@ Panel {
         return null
     }
     function revealEdit(track, at, operation, duration) {
-        const lane = laneRows.itemAt(lanes.findIndex(row => row[0] === track))
+        const lane = laneRows.itemAt(laneIndex(track))
         if (!lane) return
         const x = at * scale
         if (x < trackScroll.contentX || x > trackScroll.contentX + trackScroll.width - 16)
@@ -242,7 +301,7 @@ Panel {
         lane.flashEdit(at, operation, duration)
     }
     function trackHeading(track) {
-        const index = lanes.findIndex(row => row[0] === track)
+        const index = laneIndex(track)
         return index < 0 ? null : trackLabels.itemAt(index)
     }
     property var resultMatches: null
@@ -454,9 +513,15 @@ Panel {
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 0
-            Column {
+            Flickable {
                 Layout.preferredWidth: 76
                 Layout.fillHeight: true
+                clip: true
+                interactive: false
+                contentY: trackScroll.contentY
+                contentHeight: trackScroll.contentHeight
+                Column {
+                width: parent.width
                 Rectangle {
                     width: parent.width
                     height: 24
@@ -469,28 +534,38 @@ Panel {
                 }
                 Repeater {
                     id: trackLabels
-                    model: root.lanes
+                    model: lanes
                     Rectangle {
-                        required property var modelData
+                        required property string trackType
+                        required property string laneId
+                        required property string title
+                        required property bool shown
                         width: parent.width
-                        visible: modelData[0] !== "sticker" || root.showsStickerLane
-                        height: Math.max(24, (parent.height - 34) / root.visibleLaneCount)
+                        height: root.laneHeight
                         color: Theme.inset
                         border.color: Theme.line
                         Row {
                             anchors.centerIn: parent
                             spacing: 6
-                            ThemedIcon {
-                                source: "icons/" + modelData[2] + ".svg"
-                                width: 13
-                                height: 13
+                            ActionButton {
+                                objectName: "timelineVisibility-" + trackType + (laneId ? "-" + laneId : "")
+                                glyph: shown ? "editEye" : "editEyeOff"
+                                hint: (shown ? "隐藏" : "显示") + title + "轨道"
+                                Accessible.name: hint
+                                plain: true
+                                implicitWidth: 27
+                                implicitHeight: 25
+                                enabled: !root.interactionLocked && !studio.busy
+                                onClicked: root.toggleTrack(trackType, laneId, shown)
                             }
                             LabelText {
-                                text: modelData[1]
+                                text: title
                                 font.pixelSize: 11
+                                anchors.verticalCenter: parent.verticalCenter
                             }
                         }
                     }
+                }
                 }
             }
             Flickable {
@@ -499,10 +574,11 @@ Panel {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 contentWidth: root.rulerWidth
-                contentHeight: height
+                contentHeight: Math.max(height, 24 + root.laneHeight * lanes.count + 10)
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.horizontal: ScrollBar {}
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 PointHandler {
                     id: previewPress
                     parent: trackScroll
@@ -521,7 +597,12 @@ Panel {
                     z: 5
                     enabled: !root.interactionLocked && !studio.busy
                     readonly property string targetTrack: drag.source?.draggedStickerId ? "sticker" : drag.source?.draggedAssetTrack || ""
-                    readonly property var targetLane: laneRows.itemAt(root.lanes.findIndex(entry => entry[0] === targetTrack))
+                    function atY(y) {
+                        const index = Math.floor((y + trackScroll.contentY - 24) / root.laneHeight)
+                        const row = index >= 0 && index < lanes.count ? lanes.get(index) : null
+                        return row?.trackType === targetTrack ? index : root.laneIndex(targetTrack)
+                    }
+                    readonly property var targetLane: laneRows.itemAt(atY(drag.y))
                     onEntered: event => {
                         if (!event.hasUrls && !event.source?.draggedAssetId && !event.source?.draggedStickerId) event.accepted = false
                     }
@@ -531,7 +612,12 @@ Panel {
                             root.stickerDropped(event.source.draggedStickerId, root.timeAt(cursor.x))
                         } else if (event.source?.draggedAssetId) {
                             const cursor = event.source.mapToItem(trackScroll, 0, 0)
-                            studio.dropTimelineAsset(event.source.draggedAssetId, root.timeAt(cursor.x))
+                            const index = atY(cursor.y)
+                            const row = index >= 0 ? lanes.get(index) : null
+                            if (row?.laneId && row.trackType === "video")
+                                studio.perform("addClip", {assetId: event.source.draggedAssetId, videoLane: row.laneId, startMs: root.timeAt(cursor.x)})
+                            else
+                                studio.dropTimelineAsset(event.source.draggedAssetId, root.timeAt(cursor.x))
                         } else if (event.hasUrls) {
                             // Qt rounds drop coordinates after mapping to the item's fractional origin.
                             const scene = mapToItem(null, event.x, event.y)
@@ -588,7 +674,7 @@ Panel {
                 }
                 Item {
                     width: root.rulerWidth
-                    height: trackScroll.height
+                    height: trackScroll.contentHeight
                     Rectangle {
                         property var range: studio.project.workRange || ({})
                         visible: range.inMs !== undefined || range.outMs !== undefined
@@ -639,17 +725,18 @@ Panel {
                         }
                     }
                     Column {
+                        id: laneColumn
                         y: 24
                         width: parent.width
                         Repeater {
                             id: laneRows
-                            model: root.lanes
+                            model: lanes
                             Rectangle {
                                 id: lane
-                                required property var modelData
+                                required property string trackType
+                                required property string laneId
                                 width: root.rulerWidth
-                                visible: modelData[0] !== "sticker" || root.showsStickerLane
-                                height: Math.max(24, (trackScroll.height - 34) / root.visibleLaneCount)
+                                height: root.laneHeight
                                 color: Theme.surface
                                 border.color: Theme.line
                                 clip: true
@@ -673,7 +760,7 @@ Panel {
                                 }
                                 Rectangle {
                                     id: editFlash
-                                    objectName: "timelineEditMark-" + lane.modelData[0]
+                                    objectName: "timelineEditMark-" + lane.trackType
                                     z: 6
                                     y: 2
                                     height: lane.height - 4
@@ -702,10 +789,10 @@ Panel {
                                         shownProject = projectId
                                     }
                                     const animate = !switched && !Theme.reduceMotion
-                                    const animateNew = animate && studio.busy && !["subtitle", "voice"].includes(modelData[0])
+                                    const animateNew = animate && studio.busy && !["subtitle", "voice"].includes(lane.trackType)
                                     const alive = new Set()
                                     for (const clip of project.clips || []) {
-                                        if (clip.track !== modelData[0])
+                                        if (clip.track !== lane.trackType || (clip.videoLane || "") !== lane.laneId)
                                             continue
                                         alive.add(clip.id)
                                         let block = blocks.get(clip.id)
@@ -970,7 +1057,8 @@ Panel {
                                             onPressed: m => {
                                                 initial = mapToItem(lane, m.x, m.y).x
                                                 root.selection = block.modelData.id
-                                                contextual = m.button === Qt.RightButton || (Qt.platform.os === "osx" && (m.modifiers & Qt.MetaModifier))
+                                                contextual = m.button === Qt.RightButton ||
+                                                    (Qt.platform.os === "osx" && !!(m.modifiers & Qt.MetaModifier))
                                                 if (contextual && !studio.busy) {
                                                     const pos = mapToItem(clipMenu.parent, m.x, m.y)
                                                     clipMenu.popup(pos.x, pos.y)

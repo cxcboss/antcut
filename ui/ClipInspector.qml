@@ -19,7 +19,7 @@ Panel {
     readonly property string activeTab: tabs.includes(tab) ? tab : (tabs[0] || "")
     readonly property alias audioPresets: effectPicker
     function showPropertyPage(command, key) {
-        const page = ({setTransform:"画面", setAdjustments:"调节", subtitle:"文本",
+        const page = ({setTransform:"画面", setAdjustments:"调节", setLook:"调节", setFade:"转场", subtitle:"文本",
                        volume:"音频", setAudioFade:"音频", setAudioEffects:"音频", setSpeed:"变速"})[command]
         if (!tabs.includes(page)) return
         tab = page
@@ -43,13 +43,13 @@ Panel {
     }
     function describe(item, source) {
         if (item.track === "video") {
-            if (source.kind === "image") return {kind:"image", pages:["画面", "调节"]}
+            if (source.kind === "image") return {kind:"image", pages:["画面", "调节", "转场"]}
             const hasAudio = source.hasAudio ?? source.audio
             const silent = item.audioDetached || hasAudio === false || (hasAudio === undefined && source.waveform?.length === 0)
-            if (silent) return {kind:"silentVideo", pages:["画面", "变速", "调节"]}
-            return {kind:"video", pages:["画面", "音频", "变速", "调节"]}
+            if (silent) return {kind:"silentVideo", pages:["画面", "变速", "调节", "转场"]}
+            return {kind:"video", pages:["画面", "音频", "变速", "调节", "转场"]}
         }
-        if (item.track === "audio" || item.track === "voice") return {kind:item.track, pages:["音频", "变速"]}
+        if (item.track === "audio" || item.track === "voice") return {kind:item.track, pages:["音频", "变速", "转场"]}
         if (item.track === "subtitle") return {kind:"subtitle", pages:["文本", "朗读"]}
         if (item.track === "sticker") return {kind:"sticker", pages:["贴纸"]}
         return {kind:"empty", pages:[]}
@@ -98,8 +98,8 @@ Panel {
             return Math.round(((legacy.saturation ?? 1) - 1) * 100)
         return 0
     }
-    function openAdjustment() {
-        if (picture) tab = "调节"
+    function focusCaption() {
+        if (activeTab === "文本") captionEditor.focusText()
     }
     function apply(command, changes) {
         if (clipId && !studio.busy)
@@ -538,6 +538,12 @@ Panel {
                         text:"重置变速"; plain:true; implicitHeight:25
                         onClicked:root.change("setSpeed","speed",1)
                     }
+                }
+                ClipEffects {
+                    visible: root.activeTab === "调节" || root.activeTab === "转场"
+                    Layout.fillWidth: true
+                    selectedClip: root.clip
+                    transition: root.activeTab === "转场"
                 }
                 Repeater {
                     model: root.activeTab === "调节" ? root.adjustmentGroups : []

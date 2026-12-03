@@ -16,6 +16,17 @@ QJsonObject asset(QString id, QString kind, int n) {
 int main() {
     auto fresh = Edit::newDocument("草稿"), d = fresh;
     auto v = asset("v", "video", 1000), w = asset("w", "video", 2000), a = asset("a", "audio", 3000);
+    auto mixed = fresh;
+    auto high = asset("high", "video", 2000);
+    high["fps"] = 60;
+    Edit::apply(mixed, "importAssets", {{"assets", QJsonArray{v, high}}, {"append", false}});
+    Edit::apply(mixed, "addClip", {{"assetId", "high"}});
+    CHECK(mixed["fps"] == 60);
+    Edit::apply(mixed, "resize", {{"fps", 30}});
+    Edit::apply(mixed, "addClip", {{"assetId", "v"}});
+    CHECK(mixed["fps"] == 30);
+    Edit::apply(mixed, "resize", {{"fpsAutomatic", true}});
+    CHECK(mixed["fps"] == 60);
     Edit::apply(d, "importAssets", {{"assets", QJsonArray{v, w, a}}});
     auto all = d;
     CHECK(d["width"] == 720 && d["fps"] == 24 && d["clips"].toArray().size() == 3);

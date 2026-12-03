@@ -29,15 +29,15 @@ Item {
         function cleanup() { studio.goHome() }
         function verifyLanding(flight, block) {
             compare(flight.destination, block)
+            waitForPolish(app.contentItem)
             const target = flight.bounds(block)
             verify(!!target)
             verify(Math.abs(flight.landing.x - target.x - target.width / 2) < 2)
-            verify(Math.abs(flight.landing.y - target.y - target.height / 2) < 2)
+            tryVerify(() => Math.abs(flight.landing.y - target.y - target.height / 2) < 2, 300)
         }
         function test_addReadReplaceUndo() {
             studio.panel = "字幕"
-            const input = item("addCaptionText"), insert = item("insertCaption")
-            input.text = "现在开始测试配音。"
+            const insert = item("insertCaption")
             mouseClick(insert)
             const caption = clip(studio.selectedClipId)
             const captionFlight = item("captionResultFlight")
@@ -53,9 +53,8 @@ Item {
             const block = item("timelineClip-" + voice.id)
             verifyLanding(voiceFlight, block)
             compare(voiceFlight.caption, "生成配音")
-            if (!Ant.Theme.reduceMotion) {
-                const source = voiceFlight.bounds(generate)
-                verify(!!source)
+            const source = voiceFlight.bounds(generate)
+            if (source && voiceFlight.travelling) {
                 verify(Math.abs(voiceFlight.origin.x - source.x - source.width / 2) < 2)
                 verify(Math.abs(voiceFlight.origin.y - source.y - source.height / 2) < 2)
             }

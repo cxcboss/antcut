@@ -398,6 +398,8 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
     QString label = Edit::applyTimelineAction(after, type, args);
     if (label.isEmpty())
         label = Edit::apply(after, type, args);
+    else
+        Edit::updateFrameRate(after);
     auto patch = Edit::diff(before, after);
     if (type == "rename" && patch.isEmpty())
         feedback("项目名称已保留");

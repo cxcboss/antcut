@@ -26,7 +26,7 @@ Item {
         ["时间线","向左裁剪",["Q"],"leftTrim"], ["时间线","向右裁剪",["W"],"rightTrim"],
         ["时间线","主轨磁吸",["P"],"magnetic"], ["时间线","吸附开关",["N"],"snap"],
         ["时间线","轨道放大",["Ctrl++","Ctrl+="],"zoomIn"], ["时间线","轨道缩小",["Ctrl+-"],"zoomOut"],
-        ["时间线","全局预览缩放",["Shift+Z"],"fit"], ["时间线","启用 / 停用片段",["V"],"enable"],
+        ["时间线","全局预览缩放",["Shift+Z"],"fit"], ["时间线","显示 / 隐藏轨道",["V"],"enable"],
         ["时间线","添加标记",["M"],"mark"], ["时间线","下一标记",["Shift+M"],"nextMark"],
         ["时间线","上一标记",["Alt+Shift+M"],"prevMark"], ["时间线","区域入点",["I"],"in"],
         ["时间线","区域出点",["O"],"out"], ["时间线","以片段选定区域",["Shift+X"],"clipRange"],
@@ -83,7 +83,7 @@ Item {
             if (at > clip.startMs && at < clip.startMs + clip.durationMs)
                 studio.perform(key === "leftTrim" ? "trimLeft" : "trimRight", {clipId: clip.id, atMs: at, ripple: t.magnetic})
             break
-        case "enable": studio.perform("setClipEnabled", {clipId: clip.id, enabled: !!clip.disabled}); break
+        case "enable": t.toggleSelectedTrack(); break
         case "select": case "blade": t.blade = key === "blade"; break
         case "magnetic": t.magnetic = !t.magnetic; break
         case "snap": t.snapping = !t.snapping; break

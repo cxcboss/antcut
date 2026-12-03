@@ -18,7 +18,7 @@ let editorTools: [String: [String]] = [
   "restoreProject": ["projectId"],
   "openProject": ["projectId"],
   "moveProject": ["folderId"], "favorite": [], "setStyleDimensions": [],
-  "resize": ["width", "height", "fps"], "addClip": ["assetId", "track"], "undo": [], "redo": [],
+  "resize": ["width", "height"], "addClip": ["assetId", "track"], "undo": [], "redo": [],
   "undoRound": [], "listProjects": [], "history": [], "listStyles": [], "listMemory": [],
   "listConnections": [], "usage": [], "search": ["query"],
   "volume": ["clipId"], "import": ["path"], "export": [], "remember": ["text", "scope"],
@@ -243,5 +243,9 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     try checkProtectedAction(cleaned, r)
     commands.append(cleaned)
   }
-  return ["reply": message, "commands": commands]
+  var result: Obj = ["reply": message, "commands": commands]
+  if let summary = reply["planSummary"] as? String, !summary.isEmpty {
+    result["planSummary"] = String(summary.prefix(360))
+  }
+  return result
 }

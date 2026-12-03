@@ -17,7 +17,7 @@ func cachedSpeech(_ r: Obj) throws -> Obj {
   let voice = try speechVoice(style, c)
   var relevant: Obj = [
     "text": str(r, "text"), "durationMs": num(r, "durationMs"), "rateWPM": num(r, "rateWPM"),
-    "format": url(output).pathExtension, "version": 4, "voicePreset": voice.id,
+    "format": url(output).pathExtension, "version": 5, "voicePreset": voice.id,
     "source": voice.source, "effectiveRate": styleRate(style),
   ]
   let reportedModel: String

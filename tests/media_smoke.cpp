@@ -275,10 +275,12 @@ int main(int argc, char **argv) {
                 }
             }
         check(white > 20, "subtitle missing inside video gap");
+        const auto framesBeforePlayback = updates;
         engine.playPause();
         qint64 playback = waitFor([&] { return engine.positionMs() >= 1300; });
         engine.playPause();
         check(!engine.playing(), "pause did not stop playback");
+        check(updates >= framesBeforePlayback + 2, "playback clock moved without delivering preview frames");
         qInfo() << "Native media benchmark, ms: setTimeline to first decoded frame" << firstFrameMs
                 << ", paused seek to same-source frame" << warmSeek << ", paused seek across source"
                 << otherSeek << ", play until timeline advanced 220 ms" << playback;

@@ -161,11 +161,12 @@ ApplicationWindow {
         id: sample
         objectName: "styleSamplePicker"
         title: "选择学习样片"
+        fileMode: FileDialog.OpenFiles
         nameFilters: ["视频、音频和文案 (*.mp4 *.mov *.m4v *.mkv *.webm *.mp3 *.wav *.m4a *.aiff *.srt *.vtt *.txt *.md)", "所有文件 (*)"]
         onAccepted: {
-            if (app.learnId) studio.learnStyle(app.learnId, selectedFile, app.learnDimensions)
+            if (app.learnId) studio.learnStyleFiles(app.learnId, selectedFiles, app.learnDimensions)
             else {
-                const style = studio.learnNewStyle(app.learnName, selectedFile, app.learnDimensions)
+                const style = studio.learnNewStyleFiles(app.learnName, selectedFiles, app.learnDimensions)
                 if (style) managerPanel.revealStyle(style)
             }
         }
@@ -426,35 +427,6 @@ ApplicationWindow {
                     plain: true
                     text: "快捷键"
                     onClicked: app.showShortcuts()
-                }
-                ActionButton {
-                    objectName: "workspaceLayoutButton"
-                    visible: app.editing
-                    plain: true
-                    text: "布局"
-                    hint: "工作区布局"
-                    onClicked: workspaceMenu.popup()
-                    AntMenu {
-                        id: workspaceMenu
-                        title: "工作区布局"
-                        Repeater {
-                            model: app.editing && workspaceLoader.item ? workspaceLoader.item.layoutOptions || [] : []
-                            AntMenuItem {
-                                required property var modelData
-                                objectName: "layout-" + modelData.id
-                                text: modelData.name
-                                checkable: true
-                                checked: workspaceLoader.item && workspaceLoader.item.workspaceLayout === modelData.id
-                                onTriggered: workspaceLoader.item.selectLayout(modelData.id)
-                            }
-                        }
-                        MenuSeparator {}
-                        AntMenuItem {
-                            objectName: "workspaceReset"
-                            text: "重置当前布局"
-                            onTriggered: workspaceLoader.item.selectLayout(workspaceLoader.item.workspaceLayout, true)
-                        }
-                    }
                 }
                 ActionButton {
                     visible: app.editing

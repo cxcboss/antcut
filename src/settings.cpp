@@ -132,7 +132,7 @@ QJsonObject Studio::connectionConfig(QString id) const {
         id = activeConnectionId();
     auto c = db.get("connections", id);
     require(!c.isEmpty(), "AI 连接已删除，请重新选择");
-    for (const auto &field : {"models", "savedModels", "recentModels", "catalogError", "lastTest", "lastReply", "lastError"})
+    for (const auto &field : {"models", "savedModels", "recentModels", "visionModels", "catalogError", "lastTest", "lastReply", "lastError"})
         c.remove(field);
     if (c["hasKey"].toBool())
         c["apiKey"] = Keys::read(id);
@@ -430,13 +430,24 @@ void Studio::refreshChatModels(const QString &id) {
         require(cfg["kind"] == "api" || cfg["kind"] == "codex", "此连接可手动填写模型 ID");
         const QString key = "models/" + id;
         if (workers.contains(key)) return;
-        launchWorker(key, {{"op","models"},{"connection",cfg}},
-            [this, id, endpoint = cfg["endpoint"].toString(), kind = cfg["kind"].toString()](QJsonObject result, QString error) {
+        launchWorker(key, {{"op","models"},{"connection",cfg},{"detectVision", cfg["kind"] == "api"}},
+            [this, id, cfg](QJsonObject result, QString error) {
                 emit modelCatalogChanged();
                 auto row = db.get("connections", id);
-                if (row.isEmpty() || row["endpoint"].toString() != endpoint || row["kind"].toString() != kind) return;
+                if (row.isEmpty() || row.value("endpoint") != cfg.value("endpoint") ||
+                    row.value("kind") != cfg.value("kind") || connectionConfig(id).value("apiKey") != cfg.value("apiKey"))
+                    return;
                 row["catalogError"] = error;
-                if (error.isEmpty()) row["models"] = result["models"];
+                if (error.isEmpty() && result["models"].isArray()) row["models"] = result["models"];
+                if (error.isEmpty() && result["visionModels"].isArray()) {
+                    const auto models = result["visionModels"].toArray();
+                    row["visionModels"] = models;
+                    if (!models.isEmpty() && row["visionModel"].toString().isEmpty() && row["visionAuto"].toBool(true)) {
+                        const auto preferred = row["model"].toString();
+                        row["visionModel"] = models.contains(preferred) ? QJsonValue(preferred) : models.first();
+                        row["vision"] = true;
+                    }
+                }
                 db.put("connections", id, row);
                 emit settingsChanged();
             });
@@ -481,12 +492,14 @@ bool Studio::saveConnection(const QVariantMap &map) {
                 c[k] = a[k].toString().trimmed();
         const auto previous = db.get("connections", id);
         if (previous["endpoint"] != c["endpoint"] || previous["kind"] != kind) {
-            for (const auto &field : {"models", "recentModels", "catalogError"}) c.remove(field);
+            for (const auto &field : {"models", "recentModels", "visionModels", "catalogError"}) c.remove(field);
         }
         if (kind == "fish" && c["endpoint"].toString().isEmpty())
             c["endpoint"] = "https://api.fish.audio";
         if (a.contains("vision"))
             c["vision"] = a["vision"].toBool();
+        if (a.contains("visionAuto"))
+            c["visionAuto"] = a["visionAuto"].toBool();
         if (kind == "api" || kind == "fish") {
             const auto error = connectionEndpointError(c["endpoint"].toString());
             require(error.isEmpty(), error);
@@ -523,6 +536,10 @@ bool Studio::saveConnection(const QVariantMap &map) {
         feedback("连接已保存");
         saved = true;
         emit connectionSaved(id);
+        if (kind == "api" && c["visionAuto"].toBool(true) &&
+            (!c["visionModels"].isArray() || previous["endpoint"] != c["endpoint"] ||
+             previous["model"] != c["model"] || !key.trimmed().isEmpty()))
+            QTimer::singleShot(0, this, [this, id] { if (!db.get("connections", id).isEmpty()) refreshChatModels(id); });
     });
     return saved;
 }
@@ -724,12 +741,19 @@ void Studio::installVoiceModel(const QString &) {
     });
 }
 void Studio::learnStyle(const QString &id, const QUrl &url, const QVariantList &dimensions) {
-    learnReference(id, url, dimensions, false);
+    learnStyleFiles(id, {url}, dimensions);
 }
 QString Studio::learnNewStyle(const QString &name, const QUrl &url, const QVariantList &dimensions) {
+    return learnNewStyleFiles(name, {url}, dimensions);
+}
+void Studio::learnStyleFiles(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions) {
+    learnReference(id, urls, dimensions, false);
+}
+QString Studio::learnNewStyleFiles(const QString &name, const QList<QUrl> &urls, const QVariantList &dimensions) {
     QString created;
     safe([&] {
-        const QFileInfo file(url.toLocalFile());
+        require(!urls.isEmpty(), "请选择参考视频");
+        const QFileInfo file(urls.first().toLocalFile());
         require(file.isFile(), "参考视频不存在");
         require(!dimensions.isEmpty(), "请选择学习维度");
         const QString id = newId();
@@ -737,14 +761,14 @@ QString Studio::learnNewStyle(const QString &name, const QUrl &url, const QVaria
         if (db.get("styles", id).isEmpty())
             return;
         created = id;
-        learnStyle(id, url, dimensions);
+        learnStyleFiles(id, urls, dimensions);
     });
     return created;
 }
 void Studio::importVoiceReference(const QString &id, const QUrl &url) {
-    learnReference(id, url, {QStringLiteral("voice")}, true);
+    learnReference(id, {url}, {QStringLiteral("voice")}, true);
 }
-void Studio::learnReference(const QString &id, const QUrl &url, const QVariantList &dimensions, bool useForCloning) {
+void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions, bool useForCloning) {
     const auto key = "learn/" + id;
     if (referenceStates.value(id).toMap().value("status") == "running" || workers.contains(key)) {
         feedback("这个风格正在学习，请等本次完成");
@@ -765,10 +789,19 @@ void Studio::learnReference(const QString &id, const QUrl &url, const QVariantLi
         const auto style = db.get("styles", id);
         require(!style.isEmpty(), "请先保存要追加学习的风格");
         update("running", "准备读取参考文件", 0);
-        const auto path = url.toLocalFile();
-        require(QFileInfo(path).isFile(), "参考文件不存在");
+        QJsonArray paths;
+        QSet<QString> seen;
+        for (const auto &url : urls) {
+            const QFileInfo file(url.toLocalFile());
+            require(file.isFile(), "参考文件不存在");
+            const auto path = file.canonicalFilePath();
+            if (!seen.contains(path)) paths.append(path);
+            seen.insert(path);
+        }
+        require(!paths.isEmpty(), "请选择参考文件");
         require(!dimensions.isEmpty(), "请选择学习维度");
-        QJsonObject request{{"op", "learn"}, {"progressToken", taskId}, {"path", path}, {"style", style},
+        QJsonObject request{{"op", "learn"}, {"progressToken", taskId}, {"path", paths.first()},
+                            {"paths", paths}, {"style", style},
                             {"dimensions", QJsonArray::fromVariantList(dimensions)}, {"cacheDir", directory + "/analysis"}};
         QJsonObject route;
 #ifdef Q_OS_WIN

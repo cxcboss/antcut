@@ -27,7 +27,9 @@ func speak(_ r: Obj, voice: SpeechVoice) throws -> (Obj, Data) {
   var raw = temp.appendingPathComponent("voice.wav")
   var source = voice.source
   let requestedRate = num(r, "rateWPM") > 0 ? num(r, "rateWPM") : styleRate(style)
-  var desired = max(0.65, min(1.8, Double(requestedRate) / 185))
+  let explicitRate = num(r, "rateWPM") > 0
+  let rate = explicitRate ? requestedRate : min(218, max(157, requestedRate))
+  var desired = max(0.65, min(1.8, Double(rate) / 185))
   switch voice {
   case .fish:
     try fishSpeech(conn, line, feat, raw)
@@ -57,7 +59,7 @@ func speak(_ r: Obj, voice: SpeechVoice) throws -> (Obj, Data) {
     _ = try run(
       "say",
       [
-        "-v", name, "-r", String(min(330, max(95, requestedRate))), "-o", raw.path, "-f",
+        "-v", name, "-r", String(min(330, max(95, rate))), "-o", raw.path, "-f",
         text.path,
       ])
   }
@@ -79,19 +81,13 @@ func speak(_ r: Obj, voice: SpeechVoice) throws -> (Obj, Data) {
     ])
   let original = try mediaMs(trim)
   let slot = num(r, "durationMs")
-  var factor = slot > 0 ? max(desired, Double(original) / Double(slot)) : desired
-  var filters = [String]()
-  while factor > 2 {
-    filters.append("atempo=2")
-    factor /= 2
-  }
-  filters.append("atempo=" + String(format: "%.6f", factor))
-  if slot > 0 { filters.append("atrim=end=" + String(format: "%.6f", Double(slot) / 1000)) }
+  let fitRate = slot > 0 ? min(1.16, Double(original) / Double(slot)) : desired
+  let factor = max(desired, fitRate)
   let finished = temp.appendingPathComponent("finished." + target.pathExtension)
   _ = try run(
     "ffmpeg",
     [
-      "-nostdin", "-loglevel", "error", "-i", trim.path, "-af", filters.joined(separator: ","),
+      "-nostdin", "-loglevel", "error", "-i", trim.path, "-af", "atempo=" + String(format: "%.6f", factor),
       "-ar", "48000", finished.path,
     ])
   let duration = try mediaMs(finished)
@@ -105,6 +101,30 @@ func speak(_ r: Obj, voice: SpeechVoice) throws -> (Obj, Data) {
                      "remoteRequests": isRemote ? 1 : 0]
   return (result, try Data(contentsOf: finished))
 }
+func learnSamples(_ r: Obj) throws -> Obj {
+  guard let paths = r["paths"] as? [String], paths.count > 1 else { return try learn(r) }
+  var style = r["style"] as? Obj ?? [:]
+  var errors = [String]()
+  var learned = 0
+  for path in paths {
+    var sample = r
+    sample["path"] = path
+    sample["style"] = style
+    do {
+      let result = try learn(sample)
+      style = result["style"] as? Obj ?? style
+      let notice = str(result, "notice")
+      if !notice.isEmpty { errors.append(url(path).lastPathComponent + " · " + notice) }
+      learned += 1
+    } catch {
+      errors.append(url(path).lastPathComponent + " · " + error.localizedDescription)
+    }
+  }
+  guard learned > 0 else { throw Failure(errors.joined(separator: "；")) }
+  let count = "已处理 \(learned)/\(paths.count) 个样片"
+  return ["style": style, "notice": ([count] + errors).joined(separator: "；")]
+}
+
 func learn(_ r: Obj) throws -> Obj {
   func report(_ stage: String) { reportWorkerStage(r, stage) }
   report("read")

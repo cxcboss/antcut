@@ -44,6 +44,10 @@ ColumnLayout {
         debounce.stop()
         CaptionWrites.write(editingProject, editingId, input.text)
     }
+    function focusText() {
+        input.forceActiveFocus(Qt.OtherFocusReason)
+        input.selectAll()
+    }
     function setField(key, value) {
         if (!caption.id || studio.busy) return
         let changes = { clipId: caption.id }
@@ -152,12 +156,23 @@ ColumnLayout {
                 onClicked: root.setField("color", modelData[1])
             }
         }
-        ActionButton {
+        AbstractButton {
             objectName: "captionCustomColor"
-            text: "自选"
-            active: !["#ffffff", "#000000", "#ffe063"].includes(root.textColor)
-            hint: "选择字幕颜色（" + root.textColor + "）"
+            Accessible.name: "自定义字幕颜色 " + root.textColor
+            implicitWidth: 32
             implicitHeight: 26
+            background: Rectangle {
+                radius: 4
+                color: Theme.control
+                border.color: parent.visualFocus ? Theme.focus : Theme.line
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 5
+                    radius: 3
+                    color: root.textColor
+                    border.color: Theme.strongLine
+                }
+            }
             onClicked: {
                 colorPicker.selectedColor = root.textColor
                 colorPicker.open()

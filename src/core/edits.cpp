@@ -87,19 +87,19 @@ void clampFades(QJsonObject &c, qint64 duration) {
         }
     }
 }
-qint64 laneEnd(const QJsonArray &clips, const QString &track) {
+qint64 laneEnd(const QJsonArray &clips, const QString &track, const QString &lane = {}) {
     qint64 last = 0;
     for (auto entry : clips) {
         auto c = entry.toObject();
-        if (c["track"] == track)
+        if (c["track"] == track && c["videoLane"].toString() == lane)
             last = std::max(last, end(c));
     }
     return last;
 }
-QList<QJsonObject> videos(const QJsonArray &clips) {
+QList<QJsonObject> videos(const QJsonArray &clips, const QJsonValue &lane = {}) {
     QList<QJsonObject> ordered;
     for (auto entry : clips)
-        if (entry.toObject()["track"] == "video")
+        if (entry.toObject()["track"] == "video" && entry.toObject().value("videoLane").toString() == lane.toString())
             ordered.append(entry.toObject());
     std::stable_sort(ordered.begin(), ordered.end(),
                      [](const auto &a, const auto &b) { return start(a) < start(b); });
@@ -110,7 +110,7 @@ QList<QJsonObject> videos(const QJsonArray &clips) {
 // actually collide move forward. Audio and subtitle tracks retain their absolute timing.
 void place(QJsonArray &clips, QJsonObject c, qint64 at) {
     if (c["track"] == "video") {
-        auto others = videos(clips);
+        auto others = videos(clips, c.value("videoLane"));
         for (const auto &other : others) {
             if (other["id"] == c["id"])
                 continue;
@@ -185,9 +185,6 @@ QJsonObject addAsset(QJsonObject &doc, QJsonObject asset, bool &added) {
             doc["width"] = std::clamp(w, 2, 8192) & ~1;
             doc["height"] = std::clamp(h, 2, 8192) & ~1;
         }
-        double fps = asset["fps"].toDouble();
-        if (std::isfinite(fps) && fps >= 1 && fps <= 120)
-            doc["fps"] = qRound(fps);
     }
     assets.append(asset);
     doc["assets"] = assets;
@@ -246,10 +243,32 @@ void addMedia(QJsonArray &clips, const QJsonObject &asset, const QString &track,
     if (kind != "image" && length > available)
         fail(QStringLiteral("片段超出素材时长"));
     auto c = clip(asset["id"].toString(), track, length);
+    if (track == "video") {
+        if (args["newVideoLane"].toBool()) {
+            int lastOrder = 0;
+            for (const auto &entry : clips)
+                lastOrder = qMax(lastOrder, entry.toObject()["videoLaneOrder"].toInt());
+            c["videoLane"] = c["id"];
+            c["videoLaneOrder"] = lastOrder + 1;
+        } else if (args.contains("videoLane")) {
+            const auto lane = requiredText(args, "videoLane");
+            int order = -1;
+            for (const auto &entry : clips) {
+                const auto item = entry.toObject();
+                if (item["track"] == "video" && item["videoLane"] == lane) {
+                    order = item["videoLaneOrder"].toInt(1);
+                    break;
+                }
+            }
+            if (order <= 0) fail(QStringLiteral("找不到指定视频轨道"));
+            c["videoLane"] = lane;
+            c["videoLaneOrder"] = order;
+        }
+    }
     c["inMs"] = sourceIn;
     if (args.contains("text"))
         c["text"] = args["text"];
-    place(clips, c, number(args, "startMs", laneEnd(clips, track)));
+    place(clips, c, number(args, "startMs", laneEnd(clips, track, c["videoLane"].toString())));
 }
 // The last generated values are stored separately so re-voicing can distinguish
 // fields edited by hand from values it is safe to replace.
@@ -391,7 +410,7 @@ void upsertVoice(QJsonArray &clips, const QJsonArray &assets, const QJsonObject 
     }
 }
 void moveVideo(QJsonArray &clips, const QJsonObject &c, const QJsonObject &args) {
-    auto ordered = videos(clips);
+    auto ordered = videos(clips, c.value("videoLane"));
     int from = 0;
     while (from < ordered.size() && ordered[from]["id"] != c["id"])
         ++from;
@@ -544,6 +563,8 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         doc["width"] = w;
         doc["height"] = h;
         doc["fps"] = fps;
+        const bool followsSource = doc.value("fpsAutomatic").toBool(!doc.value("formatManual").toBool());
+        doc["fpsAutomatic"] = args["fpsAutomatic"].toBool(followsSource && !args.contains("fps"));
         doc["formatManual"] = true;
         return QStringLiteral("调整画布");
     }
@@ -646,7 +667,8 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             if (track == "video") {
                 for (int i = 0; i < clips.size(); ++i) {
                     const auto existing = clips.at(i).toObject();
-                    if (existing["track"] == "video" && start(existing) < at && at < end(existing)) {
+                    if (existing["track"] == "video" && existing["videoLane"].toString().isEmpty() &&
+                        start(existing) < at && at < end(existing)) {
                         splitClip(clips, i, at, true);
                         break;
                     }
@@ -790,6 +812,14 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         }
         if (c["track"] != "subtitle")
             fail(QStringLiteral("所选片段并非字幕"));
+        if (args.contains("durationMs"))
+            c.remove("autoReadingMs");
+        else if (args.contains("text") && c["durationMs"] == c["autoReadingMs"] && c.contains("autoReadingMs")) {
+            const auto duration = readingDuration(requiredText(args, "text"));
+            c["durationMs"] = duration;
+            c["autoReadingMs"] = duration;
+            clampFades(c, duration);
+        }
         if (id.isEmpty() || args.contains("text"))
             c["text"] = requiredText(args, "text");
         if (args.contains("fontSize")) {
@@ -907,7 +937,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             if (c["track"] == "video" && duration < c["durationMs"].toInteger()) {
                 qint64 oldCut = end(c);
                 qint64 change = duration - c["durationMs"].toInteger();
-                for (auto next : videos(clips)) {
+                for (auto next : videos(clips, c.value("videoLane"))) {
                     if (start(next) < oldCut)
                         continue;
                     if (start(next) != oldCut)
@@ -1164,8 +1194,32 @@ QJsonObject Edit::newDocument(const QString &name) {
 QString Edit::apply(QJsonObject &doc, const QString &type, const QJsonObject &args) {
     QJsonObject updated = doc;
     QString label = change(updated, type, args);
+    updateFrameRate(updated);
     doc = updated;
     return label;
+}
+
+void Edit::updateFrameRate(QJsonObject &doc) {
+    if (!doc.value("fpsAutomatic").toBool(!doc.value("formatManual").toBool())) return;
+    QSet<QString> timelineAssets;
+    for (const auto &entry : doc["clips"].toArray()) {
+        const auto clip = entry.toObject();
+        if (clip["track"] == "video")
+            timelineAssets.insert(clip["assetId"].toString());
+    }
+    int firstRate = 0, timelineRate = 0;
+    for (const auto &entry : doc["assets"].toArray()) {
+        const auto asset = entry.toObject();
+        if (asset["kind"] != "video") continue;
+        const double rate = asset["fps"].toDouble();
+        if (!std::isfinite(rate) || rate < 1) continue;
+        const int fps = qRound(std::min(120., rate));
+        if (!firstRate) firstRate = fps;
+        if (timelineAssets.contains(asset["id"].toString()))
+            timelineRate = std::max(timelineRate, fps);
+    }
+    if (timelineRate || firstRate)
+        doc["fps"] = timelineRate ? timelineRate : firstRate;
 }
 
 namespace {
@@ -1241,13 +1295,20 @@ int preserveVideoRanges(QJsonObject &result, const QJsonObject &before) {
     QJsonArray clips = result["clips"].toArray();
     int skipped = 0;
     while (true) {
-        const auto ordered = videos(clips);
         QSet<QString> collisions;
-        for (int i = 1; i < ordered.size(); ++i) {
-            if (start(ordered[i]) >= end(ordered[i - 1]))
-                continue;
-            collisions.insert(ordered[i]["id"].toString());
-            collisions.insert(ordered[i - 1]["id"].toString());
+        QSet<QString> lanes;
+        for (const auto &value : clips) {
+            const auto c = value.toObject();
+            if (c["track"] == "video") lanes.insert(c["videoLane"].toString());
+        }
+        for (const auto &lane : lanes) {
+            const auto ordered = videos(clips, lane);
+            for (int i = 1; i < ordered.size(); ++i) {
+                if (start(ordered[i]) >= end(ordered[i - 1]))
+                    continue;
+                collisions.insert(ordered[i]["id"].toString());
+                collisions.insert(ordered[i - 1]["id"].toString());
+            }
         }
         bool changed = false;
         for (const auto &id : collisions) {
@@ -1406,7 +1467,9 @@ int Edit::replay(QJsonObject &doc, const QJsonArray &delta, bool reverse) {
         }
         doc[space] = list;
     }
-    return conflicts + preserveVideoRanges(doc, original);
+    conflicts += preserveVideoRanges(doc, original);
+    updateFrameRate(doc);
+    return conflicts;
 }
 
 void Edit::insertCopiedClip(QJsonObject &doc, QJsonObject clip, qint64 at) {

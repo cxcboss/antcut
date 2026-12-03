@@ -100,6 +100,7 @@ Panel {
                     font.pixelSize: 13
                     color: Theme.text
                     textFormat: TextEdit.PlainText
+                    TextActions { target: body; pointerArea: bubble; copyWhole: true }
                 }
                 AntProgressBar {
                     visible: row.live
@@ -163,11 +164,23 @@ Panel {
                                 required property var modelData
                                 width: parent.width
                                 spacing: 8
-                                LabelText {
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    text: modelData.label + (modelData.count > 1 ? " × " + modelData.count : "")
-                                    wrapMode: Text.Wrap
-                                    font.pixelSize: 11
+                                    spacing: 2
+                                    LabelText {
+                                        Layout.fillWidth: true
+                                        text: modelData.label + (modelData.count > 1 ? " × " + modelData.count : "")
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: 11
+                                    }
+                                    LabelText {
+                                        Layout.fillWidth: true
+                                        visible: !!modelData.detail
+                                        text: modelData.detail || ""
+                                        wrapMode: Text.Wrap
+                                        font.pixelSize: 11
+                                        color: Theme.secondary
+                                    }
                                 }
                                 LabelText {
                                     text: ({

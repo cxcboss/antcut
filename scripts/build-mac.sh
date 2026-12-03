@@ -1,7 +1,20 @@
 #!/bin/bash
 set -euo pipefail
 workspace="$(cd "$(dirname "$0")/.." && pwd)"
-build_dir="${ANT_BUILD_DIR:-$workspace/build}"
+staging=""
+previous=""
+cleanup() {
+    if [[ -n "$previous" && ! -e "$bundle" && ! -L "$bundle" ]]; then mv "$previous" "$bundle"; fi
+    if [[ -n "$staging" ]]; then rm -rf "$staging"; fi
+}
+trap cleanup EXIT
+mode="${1:-}"
+if [[ "$mode" == "--package" || "$mode" == "--release-zip" ]]; then
+    staging="$(mktemp -d "${TMPDIR:-/tmp}/ant-package.XXXXXX")"
+    build_dir="${ANT_BUILD_DIR:-$staging/build}"
+else
+    build_dir="${ANT_BUILD_DIR:-$workspace/build}"
+fi
 sdk="${ANT_QT_PREFIX:-}"
 if [[ -z "$sdk" && -d "$HOME/Library/Caches/AntCutSDK/6.9.3/macos" ]]; then
     sdk="$HOME/Library/Caches/AntCutSDK/6.9.3/macos"
@@ -21,29 +34,7 @@ cmake -S "$workspace" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     "-DCMAKE_PREFIX_PATH=$prefix" "-DQt6_DIR=$sdk/lib/cmake/Qt6" "-DCMAKE_OSX_DEPLOYMENT_TARGET=$target" \
     "-DCMAKE_OSX_ARCHITECTURES=$(uname -m)"
 cmake --build "$build_dir" --parallel 6
-if [[ "${1:-}" != "--package" ]]; then exit 0; fi
-
-version=$(sed -En 's/^project\(AntCut VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' "$workspace/CMakeLists.txt")
-[[ -n "$version" ]]
-archive_name="AntCut_${version}_macOS-arm64.zip"
-out="$workspace/dist"
-mkdir -p "$out"
-bundle_dir="${ANT_BUNDLE_DIR:-$out}"
-if [[ -z "${ANT_BUNDLE_DIR:-}" ]] && /usr/bin/xattr -p 'com.apple.fileprovider.fpfs#P' "$out" >/dev/null 2>&1; then
-    key="$(printf '%s' "$workspace" | /usr/bin/shasum -a 256 | cut -c1-16)"
-    bundle_dir="$HOME/Library/Caches/AntCutBuilds/$key"
-fi
-mkdir -p "$bundle_dir"
-bundle="$bundle_dir/剪辑蚁.app"
-staging="$(mktemp -d "${TMPDIR:-/tmp}/ant-package.XXXXXX")"
-previous=""
-previous_link=""
-cleanup() {
-    if [[ -n "$previous" && -d "$previous" && ! -e "$bundle" ]]; then mv "$previous" "$bundle"; fi
-    if [[ -n "$previous_link" && -e "$previous_link" && ! -e "$out/剪辑蚁.app" ]]; then mv "$previous_link" "$out/剪辑蚁.app"; fi
-    rm -rf "$staging"
-}
-trap cleanup EXIT
+if [[ -z "$staging" ]]; then exit 0; fi
 staged="$staging/剪辑蚁.app"
 ditto --norsrc --noextattr "$build_dir/剪辑蚁.app" "$staged"
 # Remove the obsolete helper location from incremental builds. Shell resources are
@@ -63,20 +54,31 @@ ditto --norsrc --noextattr "$workspace/mac/ThirdParty/Qt" "$staged/Contents/Reso
 /usr/bin/codesign --force --sign - --timestamp=none "$staged/Contents/Helpers/AntAssistant"
 /usr/bin/codesign --force --deep --sign - --timestamp=none "$staged"
 /usr/bin/codesign --verify --deep --strict "$staged"
-archive="$staging/$archive_name"
-/usr/bin/ditto -c -k --keepParent --norsrc --noextattr "$staged" "$archive"
-if [[ -e "$bundle" || -L "$bundle" ]]; then previous="$staging/previous.app"; mv "$bundle" "$previous"; fi
+if [[ "$mode" == "--release-zip" ]]; then
+    version=$(sed -En 's/^project\(AntCut VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' "$workspace/CMakeLists.txt")
+    [[ -n "$version" ]]
+    archive_name="AntCut_${version}_macOS-arm64.zip"
+    archive="$staging/$archive_name"
+    /usr/bin/ditto -c -k --keepParent --norsrc --noextattr "$staged" "$archive"
+    release_dir="${ANT_RELEASE_DIR:-$workspace/dist}"
+    mkdir -p "$release_dir"
+    mv -f "$archive" "$release_dir/$archive_name"
+    printf '%s\n' "$release_dir/$archive_name"
+    exit 0
+fi
+
+bundle="$workspace/剪辑蚁.app"
+if [[ -e "$bundle" || -L "$bundle" ]]; then
+    previous="$staging/previous.app"
+    mv "$bundle" "$previous"
+fi
 mv "$staged" "$bundle"
 if ! /usr/bin/codesign --verify --deep --strict "$bundle"; then
-    mv "$bundle" "$staging/incomplete.app"
-    exit 1
-fi
-if [[ "$bundle_dir" != "$out" ]]; then
-    if [[ -e "$out/剪辑蚁.app" || -L "$out/剪辑蚁.app" ]]; then
-        previous_link="$staging/old-workspace.app"
-        mv "$out/剪辑蚁.app" "$previous_link"
+    # File Provider may restore this root attribute after the strictly verified bundle is moved.
+    /usr/bin/xattr -d com.apple.FinderInfo "$bundle" 2>/dev/null || true
+    if ! /usr/bin/codesign --verify --deep "$bundle"; then
+        mv "$bundle" "$staging/incomplete.app"
+        exit 1
     fi
-    ln -s "$bundle" "$out/剪辑蚁.app"
 fi
-mv -f "$archive" "$out/$archive_name"
 printf '%s\n' "$bundle"

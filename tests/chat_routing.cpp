@@ -18,6 +18,7 @@ class Endpoint {
     QString lastTarget;
     QJsonObject lastPlan;
     QTcpSocket *pending = nullptr;
+    bool advertisesVision = false;
 
     Endpoint() {
         require(server.listen(QHostAddress::LocalHost), server.errorString());
@@ -35,7 +36,16 @@ class Endpoint {
                 if (buffer.size() < end + 4 + length) return;
                 lastTarget = QString::fromUtf8(headers.front().split(' ').value(1));
                 if (headers.front().startsWith("GET ")) {
-                    write(socket, {{"data", QJsonArray{QJsonObject{{"id","model-beta"}}, QJsonObject{{"id","model-beta-2"}}}}});
+                    const QJsonObject textOnly{{"input", QJsonArray{"text"}}};
+                    QJsonArray catalog{
+                        QJsonObject{{"id","model-beta"}, {"modalities", textOnly}},
+                        QJsonObject{{"id","model-beta-2"}, {"modalities", textOnly}},
+                        QJsonObject{{"id","model-alpha"}, {"modalities", textOnly}},
+                        QJsonObject{{"id","manual-first"}, {"modalities", textOnly}}};
+                    if (advertisesVision)
+                        catalog.append(QJsonObject{{"id","image-model"},
+                            {"modalities", QJsonObject{{"input", QJsonArray{"text","image"}}, {"output", QJsonArray{"text"}}}}});
+                    write(socket, {{"data", catalog}});
                     return;
                 }
                 const auto payload = QJsonDocument::fromJson(buffer.mid(end + 4, length)).object();
@@ -52,7 +62,10 @@ class Endpoint {
     }
     static void write(QTcpSocket *socket, const QJsonObject &value) {
         const auto data = QJsonDocument(value).toJson(QJsonDocument::Compact);
-        socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+        writeBytes(socket, "application/json", data);
+    }
+    static void writeBytes(QTcpSocket *socket, const QByteArray &type, const QByteArray &data) {
+        socket->write("HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\nConnection: close\r\nContent-Length: "
                       + QByteArray::number(data.size()) + "\r\n\r\n" + data);
         socket->disconnectFromHost();
     }
@@ -215,6 +228,30 @@ int main(int argc, char **argv) {
                     && c["savedModels"].toStringList() == QStringList{"model-beta-2", "model-manual"},
                     "模型选择或目录未保存");
         }
+        Endpoint visual;
+        visual.advertisesVision = true;
+        require(restored.saveConnection({{"id","vision-auto"},{"name","视觉自动检测"},
+            {"endpoint",visual.url()},{"kind","api"},{"model","model-alpha"}}), restored.error());
+        const auto visualRow = [&]() -> QVariantMap {
+            for (const auto &entry : restored.connections())
+                if (entry.toMap()["id"] == "vision-auto") return entry.toMap();
+            return {};
+        };
+        awaitCondition(restored, [&] { return visualRow()["visionModel"] == "image-model"; });
+        require(visualRow()["vision"].toBool() && visualRow()["visionModels"].toStringList().contains("image-model"),
+                "发现视觉模型后未打标并自动配置");
+        restored.newProject("流式响应测试");
+        restored.setActiveConnectionId("vision-auto");
+        restored.send("请将当前草稿更名");
+        awaitCondition(restored, [&] { return visual.pending; });
+        const auto chunk = [](const QString &text) {
+            return "data: " + QJsonDocument(QJsonObject{{"choices", QJsonArray{
+                QJsonObject{{"delta", QJsonObject{{"content", text}}}}}}}).toJson(QJsonDocument::Compact) + "\n\n";
+        };
+        Endpoint::writeBytes(visual.pending, "text/event-stream", chunk("处理计划如下：\n```json\n") +
+            chunk(R"({"reply":"已改名","commands":[{"type":"rename","name":"流式改名成功"}]})") +
+            chunk("\n```") + "data: [DONE]\n\n");
+        awaitCondition(restored, [&] { return restored.project()["name"] == "流式改名成功" && !restored.busy(); });
         return 0;
     } catch (const std::exception &e) {
         qCritical() << e.what();

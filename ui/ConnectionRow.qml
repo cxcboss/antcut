@@ -81,6 +81,15 @@ Rectangle {
             }
         }
         LabelText {
+            visible: row.modelData.kind === "api"
+            Layout.fillWidth: true
+            text: row.modelData.visionModel ? "视觉模型 · " + row.modelData.visionModel :
+                studio.loadingModelConnections.includes(row.modelData.id) ? "正在检测视觉模型…" :
+                row.modelData.visionAuto === false ? "视觉自动检测已关闭" : "暂无已确认的视觉模型"
+            color: Theme.secondary
+            font.pixelSize: 12
+        }
+        LabelText {
             visible: !!row.modelData.lastTest
             Layout.fillWidth: true
             text: row.modelData.lastError ? "上次测试失败 · " + row.modelData.lastError : "上次测试通过"

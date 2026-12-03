@@ -12,6 +12,7 @@ inline constexpr const char *captionAppearanceKeys[] = {
     "captionX", "captionY", "fontSizeRatio", "outlineWidthRatio"
 };
 QJsonObject newDocument(const QString &name);
+void updateFrameRate(QJsonObject &doc);
 QJsonObject videoSourceRanges(const QJsonObject &doc);
 qint64 videoCueDuration(const QJsonObject &doc, qint64 start, qint64 duration);
 QJsonObject speechClips(const QJsonObject &doc, const QString &clipId);

@@ -94,7 +94,7 @@ void verifyReference(Studio &studio, const QString &sample) {
                           "drawbox=x=155:y=134:w=114:h=10:color=0xffe063:t=fill", "-c:v", "mpeg4", sample});
     SampleEndpoint endpoint;
     QVariantMap config{{"id", "fixture-model"}, {"name", "本地测试服务"}, {"kind", "api"},
-                       {"model", "plan-model"}, {"visionModel", "caption-model"}, {"vision", false},
+                       {"model", "plan-model"}, {"visionModel", "caption-model"}, {"vision", false}, {"visionAuto", false},
                        {"endpoint", QString("http://127.0.0.1:%1/v1").arg(endpoint.server.serverPort())}};
     check(studio.saveConnection(config), studio.error());
     studio.setActiveConnectionId("fixture-model");

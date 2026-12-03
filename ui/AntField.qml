@@ -7,6 +7,7 @@ TextField {
     font.pixelSize: 12
     hoverEnabled: true
     selectByMouse: true
+    TextActions { target: field }
     leftPadding: glyph ? 30 : 10
     rightPadding: 9
     color: Theme.text

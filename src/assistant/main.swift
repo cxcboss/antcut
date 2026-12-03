@@ -119,7 +119,8 @@ func frameEvidence(_ image: CGImage) throws -> Obj {
   let ocr = VNRecognizeTextRequest()
   ocr.recognitionLevel = .accurate
   ocr.recognitionLanguages = ["zh-Hans", "en-US"]
-  try VNImageRequestHandler(cgImage: image).perform([labels, ocr])
+  try? VNImageRequestHandler(cgImage: image).perform([labels])
+  try? VNImageRequestHandler(cgImage: image).perform([ocr])
   let words = (ocr.results ?? []).compactMap { $0.topCandidates(1).first }.filter {
     $0.confidence > 0.55
   }.prefix(5).map { String($0.string.prefix(72)) }
@@ -278,9 +279,9 @@ func worker(_ r: Obj) throws -> Obj {
   case "analyze": return try analyzeWithProvider(r)
   case "plan": return try plan(r)
   case "speak": return try cachedSpeech(r)
-  case "learn": return try learn(r)
+  case "learn": return try learnSamples(r)
   case "separateVocals": return try separateStemAudio(r)
-  case "models": return try chatModels(r["connection"] as? Obj ?? [:])
+  case "models": return try chatModels(r["connection"] as? Obj ?? [:], detectVision: r["detectVision"] as? Bool == true)
   case "test": return try connectionTest(r)
   case "codexRuntime":
     let runtime = try CodexRuntime(r["connection"] as? Obj ?? [:])

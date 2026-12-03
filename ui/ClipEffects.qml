@@ -5,11 +5,9 @@ import QtQuick.Layouts
 Item {
     id: root
     required property var selectedClip
-    required property var host
-    signal openAdjustment()
+    implicitHeight: controls.implicitHeight
     property var look: selectedClip.look || ({})
-    property bool transition: studio.panel === "转场"
-    property bool applicable: !!selectedClip.id && (transition ? ["video", "audio", "voice"].includes(selectedClip.track) : selectedClip.track === "video")
+    required property bool transition
     readonly property bool audioOnly: selectedClip.track === "audio" || selectedClip.track === "voice"
     readonly property string fadeCommand: audioOnly ? "setAudioFade" : "setFade"
     readonly property string inKey: audioOnly ? "audioFadeInMs" : "fadeInMs"
@@ -17,7 +15,7 @@ Item {
     readonly property int fadeIn: selectedClip[inKey] ?? selectedClip.fadeInMs ?? 0
     readonly property int fadeOut: selectedClip[outKey] ?? selectedClip.fadeOutMs ?? 0
     function apply(key, value) {
-        if (!applicable)
+        if (!selectedClip.id || studio.busy)
             return
         let args = {
             clipId: selectedClip.id
@@ -25,26 +23,13 @@ Item {
         args[key] = value
         studio.perform(transition ? fadeCommand : "setLook", args)
     }
-    LabelText {
-        anchors.centerIn: parent
-        visible: !root.applicable
-        width: parent.width
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.Wrap
-        color: Theme.secondary
-        text: root.transition ? "选择画面或音频片段" : "选择视频或图片片段"
-    }
     ColumnLayout {
-        visible: root.applicable
+        id: controls
         anchors.fill: parent
-        spacing: 10
-        LabelText {
-            Layout.fillWidth: true
-            font.weight: Font.DemiBold
-            text: root.host.assetFor(root.selectedClip.assetId).name || "所选片段"
-        }
+        spacing: 7
+        LabelText { visible: !root.transition; text: "滤镜"; color: Theme.secondary }
         Flow {
-            visible: studio.panel === "滤镜"
+            visible: !root.transition
             Layout.fillWidth: true
             spacing: 5
             Repeater {
@@ -56,11 +41,6 @@ Item {
                     onClicked: root.apply("preset", modelData[1])
                 }
             }
-        }
-        ActionButton {
-            visible: studio.panel === "调节"
-            text: "基础调节"
-            onClicked: root.openAdjustment()
         }
         Repeater {
             model: root.transition ? [["淡入", root.inKey, root.fadeIn, root.fadeOut], ["淡出", root.outKey, root.fadeOut, root.fadeIn]] : []
@@ -86,9 +66,6 @@ Item {
                 fields[root.outKey] = 0
                 studio.perform(root.fadeCommand, fields)
             }
-        }
-        Item {
-            Layout.fillHeight: true
         }
     }
 }

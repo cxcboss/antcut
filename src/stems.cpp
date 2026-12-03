@@ -1,6 +1,7 @@
 #include "studio.h"
 #include "common.h"
 #include "media/mediaengine.h"
+#include <QCoreApplication>
 #include <QFile>
 
 namespace {
@@ -12,11 +13,17 @@ QJsonObject record(const QJsonArray &items, const QString &id) {
 }
 
 bool Studio::stemModelReady() const {
+#ifdef Q_OS_WIN
+    const QDir app(QCoreApplication::applicationDirPath());
+    return QFileInfo(app.filePath("Helpers/StemSeparation/sherpa-onnx-offline-source-separation.exe")).isFile() &&
+           QFileInfo(app.filePath("models/UVR-MDX-NET-Voc_FT.onnx")).size() == 66762795;
+#else
     QDir runtime(directory + engineVersion);
     return QFileInfo(runtime.filePath("ready")).isFile() &&
            QFileInfo(runtime.filePath("bin/sherpa-onnx-offline-source-separation")).isExecutable() &&
            QFileInfo(runtime.filePath("lib/libonnxruntime.dylib")).isFile() &&
            QFileInfo(runtime.filePath("UVR-MDX-NET-Voc_FT.onnx")).size() == 66762795;
+#endif
 }
 
 void Studio::separateVocals(const QString &clipId, const QString &keep) {
@@ -116,7 +123,8 @@ void Studio::runStemSeparation(const QString &pid, const QString &clipId, const 
                     value["size"] = QFileInfo(file).size();
                     value["name"] = info.completeBaseName() + (stem == "vocals" ? " · 人声" : " · 背景声");
                     value["stemModel"] = result["model"];
-                    value["waveform"] = result[stem + "Waveform"];
+                    value["waveform"] = result.contains(stem + "Waveform") ? result[stem + "Waveform"] :
+                        MediaEngine::timelineArtwork(file, directory + "/timeline")["waveform"];
                     value["generated"] = true;
                     args[stem == "vocals" ? "vocalsAsset" : "backingAsset"] = value;
                 }

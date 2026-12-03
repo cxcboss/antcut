@@ -50,6 +50,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 
 static CMTime ms(qint64 value) { return CMTimeMake(value, 1000); }
 static qint64 milliseconds(CMTime value) {
@@ -93,8 +94,7 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
 @end
 
 // All instruction data is immutable by the time AVFoundation hands it to the compositor.
-@interface AntFrameInstruction : NSObject <AVVideoCompositionInstruction>
-@property(nonatomic) CMTimeRange timeRange;
+@interface AntPictureLayer : NSObject
 @property(nonatomic) CGSize projectSize;
 @property(nonatomic) double clipStart, clipEnd, fadeIn, fadeOut;
 @property(nonatomic, strong) NSDictionary *controls;
@@ -103,6 +103,14 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
 @property(nonatomic) CMPersistentTrackID picture;
 @property(nonatomic) CGAffineTransform orientation;
 @property(nonatomic, strong) CIImage *still;
+@end
+@implementation AntPictureLayer
+@end
+
+@interface AntFrameInstruction : NSObject <AVVideoCompositionInstruction>
+@property(nonatomic) CMTimeRange timeRange;
+@property(nonatomic) CGSize projectSize;
+@property(nonatomic, copy) NSArray<AntPictureLayer *> *pictures;
 @property(nonatomic, copy) NSArray<AntStickerLayer *> *stickers;
 @property(nonatomic) BOOL animatedStickers;
 @property(nonatomic, strong) CIImage *caption;
@@ -113,8 +121,10 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
     return NO;
 }
 - (BOOL)containsTweening {
-    return self.picture == kCMPersistentTrackID_Invalid || self.fadeIn > 0 || self.fadeOut > 0 ||
-           self.animatedStickers;
+    if (self.animatedStickers || self.pictures.count == 0) return YES;
+    for (AntPictureLayer *layer in self.pictures)
+        if (layer.picture == kCMPersistentTrackID_Invalid || layer.fadeIn > 0 || layer.fadeOut > 0) return YES;
+    return NO;
 }
 - (CMPersistentTrackID)passthroughTrackID {
     return kCMPersistentTrackID_Invalid;
@@ -170,87 +180,90 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
         }
         CGRect canvas = CGRectMake(0, 0, CVPixelBufferGetWidth(output), CVPixelBufferGetHeight(output));
         CIImage *result = [[CIImage imageWithColor:CIColor.blackColor] imageByCroppingToRect:canvas];
-        CIImage *picture = instruction.still;
-        if (instruction.picture != kCMPersistentTrackID_Invalid) {
-            CVPixelBufferRef pixels = [request sourceFrameByTrackID:instruction.picture];
-            if (pixels) {
-                picture = [CIImage imageWithCVPixelBuffer:pixels];
-                // AV track matrices use downward Y. Core Image uses upward Y.
-                CGAffineTransform t = instruction.orientation;
-                t.b = -t.b;
-                t.c = -t.c;
-                t.tx = 0;
-                t.ty = 0;
-                picture = [picture imageByApplyingTransform:t];
+        for (AntPictureLayer *layer in instruction.pictures) {
+            CIImage *picture = layer.still;
+            if (layer.picture != kCMPersistentTrackID_Invalid) {
+                CVPixelBufferRef pixels = [request sourceFrameByTrackID:layer.picture];
+                if (pixels) {
+                    picture = [CIImage imageWithCVPixelBuffer:pixels];
+                    // AV track matrices use downward Y. Core Image uses upward Y.
+                    CGAffineTransform t = layer.orientation;
+                    t.b = -t.b;
+                    t.c = -t.c;
+                    t.tx = 0;
+                    t.ty = 0;
+                    picture = [picture imageByApplyingTransform:t];
+                }
             }
-        }
-        if (picture && !CGRectIsEmpty(picture.extent)) {
-            if (instruction.controls)
-                picture = [picture imageByApplyingFilter:@"CIColorControls"
-                                     withInputParameters:instruction.controls];
-            double warmth = instruction.temperature;
-            if (warmth != 0)
-                picture = [picture imageByApplyingFilter:@"CIColorMatrix"
-                                     withInputParameters:@{
-                                         @"inputRVector" : [CIVector vectorWithX:1 + warmth Y:0 Z:0 W:0],
-                                         @"inputBVector" : [CIVector vectorWithX:0 Y:0 Z:1 - warmth W:0],
-                                         @"inputBiasVector" : [CIVector vectorWithX:warmth * 0.014
-                                                                                  Y:0
-                                                                                  Z:-warmth * 0.014
-                                                                                  W:0]
-                                     }];
-            if (instruction.tint) {
-                double t = instruction.tint;
-                picture = [picture imageByApplyingFilter:@"CIColorMatrix"
-                                     withInputParameters:@{
-                                         @"inputGVector" : [CIVector vectorWithX:0 Y:1 - t * .20 Z:0 W:0],
-                                         @"inputBiasVector" : [CIVector vectorWithX:t * .018
-                                                                                  Y:0
-                                                                                  Z:t * .018
-                                                                                  W:0]
-                                     }];
+            if (picture && !CGRectIsEmpty(picture.extent)) {
+                if (layer.controls)
+                    picture = [picture imageByApplyingFilter:@"CIColorControls"
+                                         withInputParameters:layer.controls];
+                double warmth = layer.temperature;
+                if (warmth != 0)
+                    picture = [picture imageByApplyingFilter:@"CIColorMatrix"
+                                         withInputParameters:@{
+                                             @"inputRVector" : [CIVector vectorWithX:1 + warmth Y:0 Z:0 W:0],
+                                             @"inputBVector" : [CIVector vectorWithX:0 Y:0 Z:1 - warmth W:0],
+                                             @"inputBiasVector" : [CIVector vectorWithX:warmth * 0.014
+                                                                                      Y:0
+                                                                                      Z:-warmth * 0.014
+                                                                                      W:0]
+                                         }];
+                if (layer.tint) {
+                    double t = layer.tint;
+                    picture = [picture imageByApplyingFilter:@"CIColorMatrix"
+                                         withInputParameters:@{
+                                             @"inputGVector" : [CIVector vectorWithX:0 Y:1 - t * .20 Z:0 W:0],
+                                             @"inputBiasVector" : [CIVector vectorWithX:t * .018
+                                                                                      Y:0
+                                                                                      Z:t * .018
+                                                                                      W:0]
+                                         }];
+                }
+                if (layer.curve)
+                    picture = [picture imageByApplyingFilter:@"CIToneCurve"
+                                         withInputParameters:layer.curve];
+                if (layer.sharpness)
+                    picture = [picture imageByApplyingFilter:@"CISharpenLuminance"
+                                         withInputParameters:@{@"inputSharpness" : @(layer.sharpness)}];
+                if (layer.vignette)
+                    picture = [picture imageByApplyingFilter:@"CIVignette"
+                                         withInputParameters:@{
+                                             @"inputIntensity" : @(layer.vignette * 2),
+                                             @"inputRadius" : @1
+                                         }];
+                double opacity = 1;
+                double now = CMTimeGetSeconds(request.compositionTime) * 1000;
+                if (layer.fadeIn > 0)
+                    opacity = std::min(opacity, (now - layer.clipStart) / layer.fadeIn);
+                if (layer.fadeOut > 0)
+                    opacity = std::min(opacity, (layer.clipEnd - now) / layer.fadeOut);
+                opacity *= layer.opacity;
+                if (opacity < 1) {
+                    double gain = std::clamp(opacity, 0.0, 1.0);
+                    picture = [picture imageByApplyingFilter:@"CIColorMatrix"
+                                         withInputParameters:@{
+                                             @"inputRVector" : [CIVector vectorWithX:gain Y:0 Z:0 W:0],
+                                             @"inputGVector" : [CIVector vectorWithX:0 Y:gain Z:0 W:0],
+                                             @"inputBVector" : [CIVector vectorWithX:0 Y:0 Z:gain W:0],
+                                             @"inputAVector" : [CIVector vectorWithX:0 Y:0 Z:0 W:gain]
+                                         }];
+                }
+                CGRect rect = picture.extent;
+                CGFloat scale = MIN(canvas.size.width / rect.size.width, canvas.size.height / rect.size.height);
+                CGAffineTransform fit = CGAffineTransformMake(
+                    scale, 0, 0, scale, (canvas.size.width - rect.size.width * scale) / 2 - rect.origin.x * scale,
+                    (canvas.size.height - rect.size.height * scale) / 2 - rect.origin.y * scale);
+                CIImage *fitted = [picture imageByApplyingTransform:fit];
+                CGAffineTransform transform = CGAffineTransformMakeTranslation(
+                    CGRectGetMidX(canvas) + layer.x * canvas.size.width / layer.projectSize.width,
+                    CGRectGetMidY(canvas) - layer.y * canvas.size.height / layer.projectSize.height);
+                transform = CGAffineTransformRotate(transform, -layer.angle * M_PI / 180.0);
+                transform = CGAffineTransformScale(transform, layer.scaleX, layer.scaleY);
+                transform = CGAffineTransformTranslate(transform, -CGRectGetMidX(canvas), -CGRectGetMidY(canvas));
+                result = [[fitted imageByApplyingTransform:transform] imageByCompositingOverImage:result];
             }
-            if (instruction.curve)
-                picture = [picture imageByApplyingFilter:@"CIToneCurve"
-                                     withInputParameters:instruction.curve];
-            if (instruction.sharpness)
-                picture = [picture imageByApplyingFilter:@"CISharpenLuminance"
-                                     withInputParameters:@{@"inputSharpness" : @(instruction.sharpness)}];
-            if (instruction.vignette)
-                picture = [picture imageByApplyingFilter:@"CIVignette"
-                                     withInputParameters:@{
-                                         @"inputIntensity" : @(instruction.vignette * 2),
-                                         @"inputRadius" : @1
-                                     }];
-            double opacity = 1;
-            double now = CMTimeGetSeconds(request.compositionTime) * 1000;
-            if (instruction.fadeIn > 0)
-                opacity = std::min(opacity, (now - instruction.clipStart) / instruction.fadeIn);
-            if (instruction.fadeOut > 0)
-                opacity = std::min(opacity, (instruction.clipEnd - now) / instruction.fadeOut);
-            opacity *= instruction.opacity;
-            if (opacity < 1) {
-                double gain = std::clamp(opacity, 0.0, 1.0);
-                picture = [picture imageByApplyingFilter:@"CIColorMatrix"
-                                     withInputParameters:@{
-                                         @"inputRVector" : [CIVector vectorWithX:gain Y:0 Z:0 W:0],
-                                         @"inputGVector" : [CIVector vectorWithX:0 Y:gain Z:0 W:0],
-                                         @"inputBVector" : [CIVector vectorWithX:0 Y:0 Z:gain W:0]
-                                     }];
-            }
-            CGRect rect = picture.extent;
-            CGFloat scale = MIN(canvas.size.width / rect.size.width, canvas.size.height / rect.size.height);
-            CGAffineTransform fit = CGAffineTransformMake(
-                scale, 0, 0, scale, (canvas.size.width - rect.size.width * scale) / 2 - rect.origin.x * scale,
-                (canvas.size.height - rect.size.height * scale) / 2 - rect.origin.y * scale);
-            CIImage *fitted = [picture imageByApplyingTransform:fit];
-            CGAffineTransform transform = CGAffineTransformMakeTranslation(
-                CGRectGetMidX(canvas) + instruction.x * canvas.size.width / instruction.projectSize.width,
-                CGRectGetMidY(canvas) - instruction.y * canvas.size.height / instruction.projectSize.height);
-            transform = CGAffineTransformRotate(transform, -instruction.angle * M_PI / 180.0);
-            transform = CGAffineTransformScale(transform, instruction.scaleX, instruction.scaleY);
-            transform = CGAffineTransformTranslate(transform, -CGRectGetMidX(canvas), -CGRectGetMidY(canvas));
-            result = [[fitted imageByApplyingTransform:transform] imageByCompositingOverImage:result];
         }
         if (instruction.stickers.count) {
             const QSize size(int(canvas.size.width), int(canvas.size.height));
@@ -756,6 +769,9 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
             segments.push_back(std::move(seg));
         }
     }
+    std::stable_sort(segments.begin(), segments.end(), [](const Segment &a, const Segment &b) {
+        return a.clip["videoLaneOrder"].toInt() < b.clip["videoLaneOrder"].toInt();
+    });
     std::sort(boundaries.begin(), boundaries.end());
     boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
     NSMutableArray *instructions = [NSMutableArray array];
@@ -765,7 +781,8 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
         auto instruction = [AntFrameInstruction new];
         instruction.projectSize = CGSizeMake(width, height);
         instruction.timeRange = CMTimeRangeFromTimeToTime(ms(at), ms(boundaries[i]));
-        instruction.picture = kCMPersistentTrackID_Invalid;
+        NSMutableArray<AntPictureLayer *> *pictures = [NSMutableArray array];
+        NSMutableArray<NSValue *> *sources = [NSMutableArray array];
         QJsonArray activeCaptions;
         NSMutableArray<AntStickerLayer *> *activeStickers = [NSMutableArray array];
         for (const auto &seg : segments) {
@@ -782,37 +799,39 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
                 instruction.animatedStickers |= seg.sticker.animated;
             }
             if (seg.track != kCMPersistentTrackID_Invalid || seg.still) {
-                instruction.picture = seg.track;
-                instruction.orientation = seg.orientation;
-                instruction.still = seg.still;
-                instruction.clipStart = seg.start;
-                instruction.clipEnd = seg.end;
-                instruction.fadeIn = seg.fadeIn;
-                instruction.fadeOut = seg.fadeOut;
+                auto layer = [AntPictureLayer new];
+                layer.projectSize = instruction.projectSize;
+                layer.picture = seg.track;
+                layer.orientation = seg.orientation;
+                layer.still = seg.still;
+                layer.clipStart = seg.start;
+                layer.clipEnd = seg.end;
+                layer.fadeIn = seg.fadeIn;
+                layer.fadeOut = seg.fadeOut;
                 auto preset = seg.look["preset"].toString();
-                instruction.temperature = preset == "warm" ? .22 : preset == "cool" ? -.22 : 0;
+                layer.temperature = preset == "warm" ? .22 : preset == "cool" ? -.22 : 0;
                 double saturation = preset == "mono" ? 0 : seg.look["saturation"].toDouble(1);
                 double contrast = seg.look["contrast"].toDouble(1),
                        brightness = seg.look["brightness"].toDouble();
                 const auto &c = seg.clip;
                 auto pct = [&](const QString &key) { return c[key].toDouble() / 100.; };
-                instruction.scaleX = c["scaleX"].toDouble(1) * (c["flipX"].toBool() ? -1 : 1);
-                instruction.scaleY = c["scaleY"].toDouble(1);
-                instruction.opacity = c["opacity"].toDouble(1);
-                instruction.x = c["positionX"].toDouble();
-                instruction.y = c["positionY"].toDouble();
-                instruction.angle = c["rotation"].toDouble();
-                instruction.temperature += .45 * pct("temperature");
-                instruction.tint = pct("tint");
-                instruction.sharpness = pct("sharpness");
-                instruction.vignette = pct("vignette");
+                layer.scaleX = c["scaleX"].toDouble(1) * (c["flipX"].toBool() ? -1 : 1);
+                layer.scaleY = c["scaleY"].toDouble(1);
+                layer.opacity = c["opacity"].toDouble(1);
+                layer.x = c["positionX"].toDouble();
+                layer.y = c["positionY"].toDouble();
+                layer.angle = c["rotation"].toDouble();
+                layer.temperature += .45 * pct("temperature");
+                layer.tint = pct("tint");
+                layer.sharpness = pct("sharpness");
+                layer.vignette = pct("vignette");
                 saturation *= 1 + pct("saturation");
                 brightness += .3 * pct("brightness");
                 contrast *= 1 + .8 * pct("contrast");
                 double blacks = pct("blacks"), whites = pct("whites"), shadows = pct("shadows"),
                        highlights = pct("highlights");
                 if (blacks || whites || shadows || highlights) {
-                    instruction.curve = @{
+                    layer.curve = @{
                         @"inputPoint0" : [CIVector vectorWithX:0 Y:std::max(0., blacks * .12)],
                         @"inputPoint1" : [CIVector vectorWithX:.25 Y:.25 + .13 * shadows + .06 * blacks],
                         @"inputPoint2" : [CIVector vectorWithX:.5 Y:.5 + .035 * (shadows + highlights)],
@@ -821,20 +840,23 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
                     };
                 }
                 if (saturation != 1 || contrast != 1 || brightness != 0)
-                    instruction.controls = @{
+                    layer.controls = @{
                         kCIInputSaturationKey : @(saturation),
                         kCIInputContrastKey : @(contrast),
                         kCIInputBrightnessKey : @(brightness)
                     };
                 else
-                    instruction.controls = nil;
+                    layer.controls = nil;
+                [pictures addObject:layer];
+                if (layer.picture != kCMPersistentTrackID_Invalid) [sources addObject:@(layer.picture)];
             }
         }
-        if (instruction.picture == kCMPersistentTrackID_Invalid && !ensureClock())
-            return timeline;
-        instruction.requiredSourceTrackIDs = instruction.picture == kCMPersistentTrackID_Invalid
-                                                 ? @[ @(clockTrack.trackID) ]
-                                                 : @[ @(instruction.picture) ];
+        if (!sources.count) {
+            if (!ensureClock()) return timeline;
+            [sources addObject:@(clockTrack.trackID)];
+        }
+        instruction.pictures = pictures;
+        instruction.requiredSourceTrackIDs = sources;
         instruction.stickers = activeStickers;
         if (!activeCaptions.isEmpty()) {
             const QByteArray signature = QJsonDocument(activeCaptions).toJson(QJsonDocument::Compact);
@@ -1029,6 +1051,7 @@ struct MediaEngine::Impl {
     AVPlayerItemVideoOutput *output = nil;
     AVAssetImageGenerator *stills = nil;
     AVAssetImageGenerator *hoverGenerator = nil;
+    AVAssetImageGenerator *playbackStills = nil;
     QTimer hoverTimer;
     QElapsedTimer lastHoverDecode;
     QCache<qint64, QImage> recentHoverFrames{6144}; // KiB; evicts least recently used frames.
@@ -1037,6 +1060,9 @@ struct MediaEngine::Impl {
     quint64 hoverGeneration = 0;
     bool hoverInFlight = false;
     QElapsedTimer pendingFrame;
+    QElapsedTimer lastPlaybackFrame;
+    bool playbackRecoveryPending = false;
+    quint64 playbackRecovery = 0;
     int fps = 30;
     bool requestedStill = false;
     bool strictStartupSeek = false;
@@ -1076,6 +1102,7 @@ MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<
 
 MediaEngine::~MediaEngine() {
     [d->hoverGenerator cancelAllCGImageGeneration];
+    [d->playbackStills cancelAllCGImageGeneration];
     [d->stills cancelAllCGImageGeneration];
     [d->player pause];
     [d->session cancelExport];
@@ -1129,7 +1156,7 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
     for (const auto value : doc["clips"].toArray()) {
         const auto clip = value.toObject();
         QJsonObject entry;
-        for (const auto key : {"track", "assetId", "startMs", "inMs", "durationMs", "volume", "text", "look",
+        for (const auto key : {"track", "videoLaneOrder", "assetId", "startMs", "inMs", "durationMs", "volume", "text", "look",
                                "audioTimbre","audioEffects",
                                "disabled","audioDetached","fadeInMs","fadeOutMs","audioFadeInMs","audioFadeOutMs","scaleX","scaleY","positionX","positionY","rotation","flipX","opacity","speed","sourceDurationMs","temperature","tint","saturation","brightness","contrast","highlights","shadows","whites","blacks","sharpness","vignette"})
             entry.insert(key, clip.value(key));
@@ -1168,6 +1195,8 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
     d->recentHoverFrames.clear();
     d->lastHoverDecode.invalidate();
     d->hoverGenerator = nil;
+    [d->playbackStills cancelAllCGImageGeneration];
+    d->playbackStills = nil;
     const Timeline t = build(doc, d->previewLimit > 0);
     if (!t.error.isEmpty())
         emit mediaError(t.error);
@@ -1193,6 +1222,7 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
         item.videoComposition = t.video;
         item.audioMix = t.audio;
         d->fps = int(t.video.frameDuration.timescale);
+        d->timer.setInterval(std::clamp(900 / d->fps, 4, 16));
         d->stills = [AVAssetImageGenerator assetImageGeneratorWithAsset:t.composition];
         d->stills.videoComposition = t.video;
         d->hoverGenerator = [AVAssetImageGenerator assetImageGeneratorWithAsset:t.composition];
@@ -1204,6 +1234,10 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
         d->hoverGenerator.videoComposition = small;
         d->hoverGenerator.requestedTimeToleranceBefore = kCMTimeZero;
         d->hoverGenerator.requestedTimeToleranceAfter = kCMTimeZero;
+        d->playbackStills = [AVAssetImageGenerator assetImageGeneratorWithAsset:t.composition];
+        d->playbackStills.videoComposition = small;
+        d->playbackStills.requestedTimeToleranceBefore = kCMTimeZero;
+        d->playbackStills.requestedTimeToleranceAfter = kCMTimeZero;
         d->stills.requestedTimeToleranceBefore = kCMTimeZero;
         d->stills.requestedTimeToleranceAfter = kCMTimeZero;
         d->output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
@@ -1314,6 +1348,10 @@ void MediaEngine::seek(qint64 pos) {
         return;
     d->timer.start();
     d->seeking = true;
+    ++d->playbackRecovery;
+    d->playbackRecoveryPending = false;
+    [d->playbackStills cancelAllCGImageGeneration];
+    d->lastPlaybackFrame.start();
     d->strictStartupSeek =
         pos > 0 && (d->player.currentItem.status != AVPlayerItemStatusReadyToPlay || previewSize().isEmpty());
     if (d->requestedStill)
@@ -1347,8 +1385,14 @@ void MediaEngine::playPause() {
         if (d->position >= d->duration - 1)
             seek(0);
         [d->player play];
+        d->lastPlaybackFrame.start();
     }
     d->playing = !d->playing;
+    if (!d->playing && d->playbackRecoveryPending) {
+        ++d->playbackRecovery;
+        d->playbackRecoveryPending = false;
+        [d->playbackStills cancelAllCGImageGeneration];
+    }
     emit playingChanged();
 }
 void MediaEngine::stop() {
@@ -1408,10 +1452,16 @@ void MediaEngine::tick() {
             }
         }
         CVPixelBufferRef buffer = nullptr;
+        CMTime outputTime = time;
+        if (d->playing && d->player.rate > 0) {
+            const CMTime display = [d->output itemTimeForHostTime:CACurrentMediaTime()];
+            if (CMTIME_IS_NUMERIC(display) && std::abs(CMTimeGetSeconds(CMTimeSubtract(display, time))) < .25)
+                outputTime = display;
+        }
         if (!d->seeking && item.status == AVPlayerItemStatusReadyToPlay &&
-            !(pendingSeek && d->strictStartupSeek) && [d->output hasNewPixelBufferForItemTime:time]) {
+            !(pendingSeek && d->strictStartupSeek) && [d->output hasNewPixelBufferForItemTime:outputTime]) {
             CMTime displayTime = kCMTimeInvalid;
-            buffer = [d->output copyPixelBufferForItemTime:time itemTimeForDisplay:&displayTime];
+            buffer = [d->output copyPixelBufferForItemTime:outputTime itemTimeForDisplay:&displayTime];
             if (pendingSeek && buffer) {
                 // Do not mistake a delayed initial frame for the most recent scrub.
                 double age = CMTimeGetSeconds(CMTimeSubtract(time, displayTime));
@@ -1422,6 +1472,29 @@ void MediaEngine::tick() {
             }
         }
         if (!buffer) {
+            if (d->playing && !d->seeking && d->playbackStills && !d->playbackRecoveryPending &&
+                d->lastPlaybackFrame.elapsed() >= 180) {
+                d->playbackRecoveryPending = true;
+                const auto serial = d->playbackRecovery;
+                const CMTime exact = CMTimeConvertScale(time, d->fps, kCMTimeRoundingMethod_RoundTowardZero);
+                QPointer<MediaEngine> guard(this);
+                [d->playbackStills generateCGImagesAsynchronouslyForTimes:@[[NSValue valueWithCMTime:exact]]
+                    completionHandler:^(CMTime, CGImageRef image, CMTime, AVAssetImageGeneratorResult status, NSError *) {
+                        const QImage frame = status == AVAssetImageGeneratorSucceeded ? qtImage(image) : QImage{};
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (!guard || guard->d->playbackRecovery != serial) return;
+                            guard->d->playbackRecoveryPending = false;
+                            if (!guard->d->playing || guard->d->lastPlaybackFrame.elapsed() < 180) return;
+                            if (!frame.isNull()) {
+                                guard->d->adoptFrame(nullptr);
+                                guard->d->frame = frame;
+                                emit guard->frameChanged();
+                            } else {
+                                guard->d->lastPlaybackFrame.restart();
+                            }
+                        });
+                    }];
+            }
             // A paused AVPlayerItemVideoOutput can omit a notification when seeking into
             // a constant-frame gap. Decode that exact composition frame independently.
             if (!d->playing && d->pendingFrame.isValid() &&
@@ -1460,6 +1533,7 @@ void MediaEngine::tick() {
             return;
         }
         d->adoptFrame(buffer);
+        d->lastPlaybackFrame.restart();
         d->pendingFrame.invalidate();
         emit frameChanged();
         if (!d->playing && !d->session)

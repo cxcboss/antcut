@@ -9,6 +9,7 @@ TextArea {
     selectedTextColor: Theme.accentText
     font.pixelSize: 13
     selectByMouse: true
+    TextActions { target: field }
     wrapMode: TextEdit.Wrap
     padding: 9
     hoverEnabled: true

@@ -49,6 +49,7 @@ AntDialog {
         secret.clear()
         cli.text = record.cliPath || ""
         sendImages.checked = !!(record.vision || record.visionModel)
+        visionAutomatic.checked = record.visionAuto !== false
         visionModel.text = record.visionModel || ""
         advanced.checked = !!(sendImages.checked || record.cliPath)
         saveError = ""
@@ -60,6 +61,7 @@ AntDialog {
         chooseAfterSave = kind === "api" && (!record.id || !modelInput.text.trim())
         savedId = ""
         const value = {kind: kind, provider: provider.id, name: nameInput.text.trim(), model: modelInput.text.trim(),
+                       visionAuto: kind === "api" && visionAutomatic.checked,
                        vision: !voiceService && sendImages.checked,
                        visionModel: !voiceService && sendImages.checked ? visionModel.text.trim() : "",
                        cliPath: usesAddress ? "" : cli.text.trim(), endpoint: usesAddress ? endpoint.text.trim() : ""}
@@ -119,6 +121,7 @@ AntDialog {
                         modelInput.text = provider.model || ""
                         secret.clear()
                         sendImages.checked = false
+                        visionAutomatic.checked = true
                         visionModel.clear()
                         saveError = ""
                         if (provider.endpoint) secret.forceActiveFocus()
@@ -189,10 +192,24 @@ AntDialog {
                 Layout.fillWidth: true
                 Caption { visible: !sheet.usesAddress; text: "CLI 路径" }
                 AntField { id: cli; visible: !sheet.usesAddress; Layout.fillWidth: true; Accessible.name: "CLI 路径"; placeholderText: "自动查找官方工具" }
+                Caption { visible: sheet.kind === "api"; text: "视觉检测" }
+                AntCheckBox { id: visionAutomatic; visible: sheet.kind === "api"; text: "自动检测并选用"; checked: true }
                 Caption { text: "画面分析" }
-                AntCheckBox { id: sendImages; objectName: "connectionVision"; text: "发送抽样画面给模型" }
-                Caption { visible: sendImages.checked; text: "视觉模型" }
-                AntField { id: visionModel; visible: sendImages.checked; Layout.fillWidth: true; Accessible.name: "视觉模型"; placeholderText: "可选" }
+                AntCheckBox {
+                    id: sendImages
+                    objectName: "connectionVision"
+                    text: "发送抽样画面给模型"
+                    onToggled: if (!checked && sheet.record.vision) visionAutomatic.checked = false
+                }
+                Caption { visible: sendImages.checked || sheet.kind === "api"; text: "视觉模型" }
+                AntField {
+                    id: visionModel
+                    visible: sendImages.checked || sheet.kind === "api"
+                    Layout.fillWidth: true
+                    Accessible.name: "视觉模型"
+                    placeholderText: visionAutomatic.checked ? "自动选择，也可填写模型 ID" : "可选"
+                    onTextEdited: if (text.trim()) sendImages.checked = true
+                }
             }
             LabelText { visible: !!sheet.saveError; text: sheet.saveError; color: Theme.danger; wrapMode: Text.Wrap; Layout.fillWidth: true }
         }

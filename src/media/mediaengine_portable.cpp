@@ -163,15 +163,17 @@ struct Timeline {
             if (lengthOf(clip) && !clip["disabled"].toBool())
                 clips.append(clip);
         }
+        std::stable_sort(clips.begin(), clips.end(), [](const auto &a, const auto &b) {
+            return a["videoLaneOrder"].toInt() < b["videoLaneOrder"].toInt();
+        });
     }
 
     QJsonObject asset(const QJsonObject &clip) const { return assets.value(clip["assetId"].toString()); }
-    QJsonObject imageAt(qint64 position) const {
-        QJsonObject picture;
+    QList<QJsonObject> picturesAt(qint64 position) const {
+        QList<QJsonObject> pictures;
         for (const auto &clip : clips)
-            if (clip["track"] == "video" && active(clip, position))
-                picture = clip;
-        return picture;
+            if (clip["track"] == "video" && active(clip, position)) pictures.append(clip);
+        return pictures;
     }
     QList<QJsonObject> captionsAt(qint64 position) const {
         QList<QJsonObject> captions;
@@ -306,12 +308,13 @@ void drawCaptions(QPainter &painter, const QList<QJsonObject> &captions, QSize c
     }
 }
 
-QImage compose(QImage frame, const Timeline &timeline, QSize size, qint64 position) {
+QImage compose(const QHash<QString, QImage> &frames, const Timeline &timeline, QSize size, qint64 position) {
     QImage canvas(size, QImage::Format_RGB32);
     canvas.fill(Qt::black);
     QPainter painter(&canvas);
-    const auto clip = timeline.imageAt(position);
-    if (!clip.isEmpty() && !frame.isNull()) {
+    for (const auto &clip : timeline.picturesAt(position)) {
+        auto frame = frames.value(clip["id"].toString());
+        if (frame.isNull()) continue;
         const auto fit = frame.size().scaled(size, Qt::KeepAspectRatio);
         if (fit != frame.size()) frame = frame.scaled(fit, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
         applyColor(frame, adjustment(clip));
@@ -339,23 +342,26 @@ QString imagePath(const QJsonObject &asset, bool allowProxy) {
 }
 QImage decode(const Timeline &timeline, QSize size, qint64 position,
               const std::shared_ptr<std::atomic_bool> &cancel) {
-    const auto clip = timeline.imageAt(position);
-    const auto asset = timeline.asset(clip);
-    QImage source;
-    if (asset["kind"] == "image") {
-        const auto path = asset["path"].toString();
-        source = readImage(path);
-        if (source.isNull()) source = readFrame(path, 0, qMax(size.width(), size.height()), cancel);
-    } else if (!clip.isEmpty()) {
-        const auto path = imagePath(asset, true);
-        const auto time = qMin(sourceTime(clip, position), qMax<qint64>(0, asset["durationMs"].toInteger(LLONG_MAX) - 1));
-        source = readFrame(path, time, qMax(size.width(), size.height()), cancel);
-        // Containers with variable frame times can end before their advertised duration.
-        if (source.isNull() && time > 0 && !cancel->load())
-            source = readFrame(path, qMax<qint64>(0, time - 100), qMax(size.width(), size.height()), cancel);
+    QHash<QString, QImage> frames;
+    for (const auto &clip : timeline.picturesAt(position)) {
+        const auto asset = timeline.asset(clip);
+        QImage source;
+        if (asset["kind"] == "image") {
+            const auto path = asset["path"].toString();
+            source = readImage(path);
+            if (source.isNull()) source = readFrame(path, 0, qMax(size.width(), size.height()), cancel);
+        } else {
+            const auto path = imagePath(asset, true);
+            const auto time = qMin(sourceTime(clip, position), qMax<qint64>(0, asset["durationMs"].toInteger(LLONG_MAX) - 1));
+            source = readFrame(path, time, qMax(size.width(), size.height()), cancel);
+            // Containers with variable frame times can end before their advertised duration.
+            if (source.isNull() && time > 0 && !cancel->load())
+                source = readFrame(path, qMax<qint64>(0, time - 100), qMax(size.width(), size.height()), cancel);
+        }
+        if (cancel->load()) return {};
+        frames.insert(clip["id"].toString(), source);
     }
-    if (cancel->load()) return {};
-    return compose(source, timeline, size, position);
+    return compose(frames, timeline, size, position);
 }
 
 QStringList videoEncoder(QSize size, int fps, bool proxy = false) {
@@ -784,6 +790,13 @@ struct MediaEngine::Impl {
         Audio() { player.setAudioOutput(&output); }
     };
 
+    struct Picture {
+        QVideoSink sink;
+        QMediaPlayer player;
+        QImage frame;
+        Picture() { player.setVideoSink(&sink); }
+    };
+
     QJsonObject document;
     Timeline timeline;
     int limit = 1280;
@@ -795,10 +808,8 @@ struct MediaEngine::Impl {
     qint64 requestedPosition = 0;
     QElapsedTimer clock;
     QTimer timer;
-    QMediaPlayer video;
-    QVideoSink videoSink;
-    QString videoClip;
-    QImage playingFrame, frame, hover;
+    QImage frame, hover;
+    std::map<QString, std::unique_ptr<Picture>> pictures;
     QFutureWatcher<QImage> decoder;
     QFutureWatcher<QString> encoder;
     const std::shared_ptr<std::atomic_bool> stopDecode = std::make_shared<std::atomic_bool>(false);
@@ -818,17 +829,7 @@ MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<
     d->timer.setTimerType(Qt::PreciseTimer);
     d->timer.setInterval(33);
     connect(&d->timer, &QTimer::timeout, this, &MediaEngine::tick);
-    d->video.setVideoSink(&d->videoSink);
-    connect(&d->videoSink, &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame &frame) {
-        if (d->playing && frame.isValid() && !d->videoClip.isEmpty())
-            d->playingFrame = frame.toImage();
-    });
-    connect(&d->video, &QMediaPlayer::mediaStatusChanged, this, [this](auto status) {
-        if (status == QMediaPlayer::LoadedMedia && d->playing) {
-            const auto clip = d->timeline.imageAt(d->position);
-            if (!clip.isEmpty()) d->video.setPosition(sourceTime(clip, d->position));
-        }
-    });
+
 }
 
 MediaEngine::~MediaEngine() {
@@ -872,13 +873,12 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
     const bool resume = d->playing && !newProject;
     if (d->playing) playPause();
     d->document = signature;
+    ++d->frameRequest;
     d->timeline = Timeline(doc);
+    d->timer.setInterval(std::clamp(1000 / d->timeline.fps, 8, 33));
     d->position = newProject ? 0 : qMin(d->position, d->timeline.duration);
-    d->video.stop();
-    d->video.setSource({});
-    d->videoClip.clear();
+    d->pictures.clear();
     d->audio.clear();
-    d->playingFrame = {};
     if (!preservePreviewFrame || !d->timeline.duration || newProject) d->frame = {};
     if (d->hovered >= 0) {
         d->hovered = -1;
@@ -910,7 +910,7 @@ void MediaEngine::decodeHover() {
             if (d->hovered >= 0) {
                 d->hover = std::move(image);
                 emit hoverFrameReady(d->hovered);
-            } else if (!d->playing || d->playingFrame.isNull()) {
+            } else if (!d->playing || d->position - position < 500) {
                 d->frame = std::move(image);
             }
             emit frameChanged();
@@ -936,8 +936,10 @@ void MediaEngine::seek(qint64 position) {
     if (d->playing) {
         d->anchor = next;
         d->clock.restart();
-        d->videoClip.clear();
+        d->pictures.clear();
         d->audio.clear();
+        ++d->frameRequest;
+        d->previousDecode = -1;
         tick();
     } else decodeHover();
 }
@@ -964,7 +966,7 @@ void MediaEngine::playPause() {
     if (d->playing) {
         d->playing = false;
         d->timer.stop();
-        d->video.pause();
+        d->pictures.clear();
         d->audio.clear();
         emit playingChanged();
         decodeHover();
@@ -976,8 +978,7 @@ void MediaEngine::playPause() {
     d->playing = true;
     d->anchor = d->position;
     d->clock.start();
-    d->videoClip.clear();
-    d->playingFrame = {};
+    d->pictures.clear();
     d->previousDecode = -1;
     emit playingChanged();
     d->timer.start();
@@ -986,7 +987,6 @@ void MediaEngine::playPause() {
 
 void MediaEngine::stop() {
     if (d->playing) playPause();
-    d->video.stop();
     seek(0);
 }
 
@@ -998,27 +998,40 @@ void MediaEngine::tick() {
     }
     if (position >= d->timeline.duration) { playPause(); return; }
 
-    const auto clip = d->timeline.imageAt(position);
-    const auto asset = d->timeline.asset(clip);
-    const auto video = clip["id"].toString();
-    if (video != d->videoClip) {
-        d->videoClip = video;
-        d->playingFrame = {};
-        if (asset["kind"] == "image") {
-            d->video.stop();
-            d->playingFrame = readImage(asset["path"].toString());
-        } else if (!clip.isEmpty()) {
-            d->video.setSource(QUrl::fromLocalFile(imagePath(asset, true)));
-            d->video.setPlaybackRate(rateOf(clip));
-            d->video.setPosition(sourceTime(clip, position));
-            d->video.play();
-        } else {
-            d->video.stop();
-            d->video.setSource({});
+    QHash<QString, QImage> frames;
+    QSet<QString> activePictures;
+    bool waiting = false;
+    for (const auto &clip : d->timeline.picturesAt(position)) {
+        const auto id = clip["id"].toString();
+        const auto asset = d->timeline.asset(clip);
+        activePictures.insert(id);
+        auto &picture = d->pictures[id];
+        if (!picture) {
+            picture = std::make_unique<Impl::Picture>();
+            auto *stream = picture.get();
+            if (asset["kind"] == "image") {
+                stream->frame = readImage(asset["path"].toString());
+            } else {
+                connect(&stream->sink, &QVideoSink::videoFrameChanged, &stream->player, [stream](const QVideoFrame &frame) {
+                    if (frame.isValid()) stream->frame = frame.toImage();
+                });
+                connect(&stream->player, &QMediaPlayer::mediaStatusChanged, &stream->player,
+                        [this, stream, clip](auto status) {
+                    if (status == QMediaPlayer::LoadedMedia && d->playing && active(clip, d->position))
+                        stream->player.setPosition(sourceTime(clip, d->position));
+                });
+                stream->player.setSource(QUrl::fromLocalFile(imagePath(asset, true)));
+                stream->player.setPlaybackRate(rateOf(clip));
+                stream->player.setPosition(sourceTime(clip, position));
+                stream->player.play();
+            }
         }
+        if (picture->frame.isNull()) waiting = true;
+        else frames.insert(id, picture->frame);
     }
-    if (!d->playingFrame.isNull() || clip.isEmpty()) {
-        d->frame = compose(d->playingFrame, d->timeline, d->size(), position);
+    std::erase_if(d->pictures, [&](const auto &entry) { return !activePictures.contains(entry.first); });
+    if (!waiting) {
+        d->frame = compose(frames, d->timeline, d->size(), position);
         emit frameChanged();
     } else if (!d->decoderBusy && (d->previousDecode < 0 || position - d->previousDecode >= 220)) {
         d->previousDecode = position;

@@ -16,14 +16,16 @@ printf '%s\n' "$remote" | cut -f1 | grep -Fxq "$(git rev-parse HEAD)"
 prefix="AntCut_$version"
 mac="${prefix}_macOS-arm64.zip"
 win="${prefix}_Windows-x64.zip"
-checks="$root/dist/SHA256SUMS.txt"
+release_dir="${ANT_RELEASE_DIR:-$root/dist}"
+release_dir="$(cd "$release_dir" && pwd)"
+checks="$release_dir/SHA256SUMS.txt"
 (
-    cd dist
+    cd "$release_dir"
     unzip -tq "$mac"
     unzip -tq "$win"
     shasum -a 256 "$mac" "$win" > "$checks"
 )
-gh release create "$tag" "dist/$mac" "dist/$win" "$checks" --repo "$repo" \
+gh release create "$tag" "$release_dir/$mac" "$release_dir/$win" "$checks" --repo "$repo" \
     --verify-tag --draft --title "剪辑蚁 $version" --notes-file "$1"
 release_id=$(gh api "repos/$repo/releases" --jq ".[] | select(.tag_name == \"$tag\" and .draft) | .id")
 [[ "$release_id" =~ ^[0-9]+$ ]]

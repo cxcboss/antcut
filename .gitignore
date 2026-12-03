@@ -1,5 +1,6 @@
 /build*/
 /dist/
+/剪辑蚁.app/
 .DS_Store
 .omx/
 .superpowers/

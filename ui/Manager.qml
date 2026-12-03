@@ -370,7 +370,7 @@ Item {
         }
         ModelInstall {
             objectName: "voiceModelInstall"
-            visible: root.section === "剪辑风格" && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
+            visible: Qt.platform.os !== "windows" && root.section === "剪辑风格" && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
             Layout.fillWidth: true
         }
         RowLayout {
@@ -1001,7 +1001,7 @@ Item {
                 }
                 ModelInstall {
                     objectName: "editModelInstall"
-                    visible: fieldVoice.visible && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
+                    visible: Qt.platform.os !== "windows" && fieldVoice.visible && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
                     Layout.fillWidth: true
                 }
                 AntCheckBox {
@@ -1037,7 +1037,7 @@ Item {
                     }
                 }
                 RowLayout {
-                    visible: ttsConnection.visible && ttsConnection.currentIndex === 0
+                    visible: Qt.platform.os !== "windows" && ttsConnection.visible && ttsConnection.currentIndex === 0
                     Layout.fillWidth: true
                     AntField {
                         id: cloneModel

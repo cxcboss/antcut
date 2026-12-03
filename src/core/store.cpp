@@ -1,4 +1,5 @@
 #include "store.h"
+#include "edits.h"
 #include <QDateTime>
 #include <QDir>
 #include <QJsonDocument>
@@ -113,7 +114,9 @@ QJsonObject Store::get(const QString &space, const QString &id) const {
     Query q(db, "SELECT body FROM items WHERE space=? AND id=?");
     q.bind(1, space);
     q.bind(2, id);
-    return q.next() ? q.data(0).object() : QJsonObject{};
+    auto value = q.next() ? q.data(0).object() : QJsonObject{};
+    if (space == "documents" && !value.isEmpty()) Edit::updateFrameRate(value);
+    return value;
 }
 int Store::count(const QString &space) const {
     Query q(db, "SELECT COUNT(*) FROM items WHERE space=?");

@@ -52,6 +52,20 @@ QString assistantStageLabel(const QJsonObject &job) {
     if (stage == "export") return QStringLiteral("导出成片");
     return QStringLiteral("执行剪辑操作");
 }
+QString commandDetail(const QJsonObject &command) {
+    QStringList parts;
+    const auto time = [](qint64 ms) {
+        return QString::number(ms / 1000., 'f', 2) + QStringLiteral(" 秒");
+    };
+    const auto point = command.contains("startMs") ? command["startMs"] : command["atMs"];
+    if (point.isDouble()) parts << QStringLiteral("时间线 ") + time(point.toInteger());
+    if (command["durationMs"].isDouble()) parts << QStringLiteral("时长 ") + time(command["durationMs"].toInteger());
+    if (command["speed"].isDouble()) parts << QString::number(command["speed"].toDouble()) + QStringLiteral(" 倍速");
+    const auto type = command["type"].toString();
+    if (type == "narrate" || type == "subtitle")
+        parts << command["text"].toString().simplified().left(96);
+    return parts.join(QStringLiteral(" · "));
+}
 void mergeCaptionStyle(QJsonObject &target, const QJsonObject &defaults, const QJsonObject &overrides) {
     for (const auto key : Edit::captionAppearanceKeys) {
         if (overrides.contains(key))
@@ -117,10 +131,11 @@ QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
 
     QJsonArray steps;
     int omitted = 0;
-    auto append = [&](const QString &label, const QString &status) {
+    auto append = [&](const QString &label, const QString &status, const QString &detail = {}) {
         if (!steps.isEmpty() && omitted == 0) {
             auto previous = steps.last().toObject();
-            if (previous["label"] == label && previous["status"] == status) {
+            if (previous["label"] == label && previous["status"] == status &&
+                previous["detail"].toString() == detail) {
                 previous["count"] = previous["count"].toInt() + 1;
                 steps.replace(steps.size() - 1, previous);
                 return;
@@ -130,7 +145,9 @@ QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
             ++omitted;
             return;
         }
-        steps.append(QJsonObject{{"label", label}, {"status", status}, {"count", 1}});
+        auto item = QJsonObject{{"label", label}, {"status", status}, {"count", 1}};
+        if (!detail.isEmpty()) item["detail"] = detail;
+        steps.append(item);
     };
     if (imported)
         append("导入素材", "completed");
@@ -149,7 +166,7 @@ QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
         else if (position == index && stage == "execute" && job["activityStepId"].isString()
                  && job["activityStepId"] == step["stepId"])
             status = currentStatus;
-        append(commandLabel(step), status);
+        append(commandLabel(step), status, commandDetail(step));
     }
     if (exportPlanned)
         append("导出成片", exporting ? currentStatus : QStringLiteral("pending"));
@@ -157,7 +174,9 @@ QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
         append(assistantStageLabel(job), currentStatus);
 
     const int planned = int(commands.size()) + (exportPlanned ? 1 : 0);
-    const QString plan = planned > 0 ? QString("安排了 %1 项操作").arg(planned)
+    const QString summary = job["planSummary"].toString();
+    const QString plan = planned > 0 && !summary.isEmpty() ? summary :
+        planned > 0 ? QString("安排了 %1 项操作").arg(planned)
         : analyzed ? QStringLiteral("先核对时间线中的画面，再决定需要处理的内容")
                    : QString();
     return {{"plan", plan}, {"steps", steps}, {"omitted", omitted}};
@@ -399,6 +418,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     j["stage"] = "execute";
     j["phase"] = "准备执行";
     j["reply"] = reply["reply"];
+    j["planSummary"] = reply["planSummary"].toString().trimmed().left(360);
     if (guiding) {
         auto accepted = j["acceptedGuides"].toArray();
         for (auto v : j["handling"].toArray()) {
@@ -464,27 +484,13 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         cmd["durationMs"] = slot;
     }
     const bool onScreen = !pid.isEmpty() && current["id"] == pid;
-    QString panelName = "时间线";
-    if (type == "narrate" || type == "readClip" || type == "volume")
-        panelName = "音频";
-    if (type == "subtitle")
+    QString panelName;
+    if (type == "subtitle" && cmd["clipId"].toString().isEmpty())
         panelName = "字幕";
     if (type == "import" || type == "addClip" || type == "makeProxy" || type == "relinkAsset")
         panelName = "素材";
-    if (type == "setLook")
-        panelName = cmd.contains("preset") ? "滤镜" : "调节";
-    if (type == "setAdjustments")
-        panelName = "调节";
-    if (type == "setTransform")
-        panelName = "画面";
-    if (type == "setSpeed")
-        panelName = "变速";
-    if (type == "setAudioFade" || type == "setAudioEffects" || type == "separateVocals" || type == "detachAudio")
-        panelName = "音频";
-    if (type == "setFade")
-        panelName = "转场";
     if (onScreen) {
-        setPanel(panelName);
+        if (!panelName.isEmpty()) setPanel(panelName);
         if (cmd.contains("clipId"))
             setSelectedClipId(cmd["clipId"].toString());
         if (cmd.contains("startMs"))
@@ -520,7 +526,7 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         require(QDir().mkpath(subdir), "无法创建配音目录");
         const auto path = subdir + "/" + cmd["stepId"].toString() + ".wav";
         const auto epoch = epochs.value(id);
-        auto commitVoice = [this, id, pid, epoch, step, cmd, path, done](const QJsonObject &result,
+        auto commitVoice = [this, id, pid, epoch, step, cmd, subdir, path, done](const QJsonObject &result,
                                                                          QString err) {
             if (epochs.value(id) != epoch || !activeJobs.contains(id))
                 return;
@@ -538,11 +544,36 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
             a["kind"] = "audio";
             a["name"] = cmd["text"].toString().left(32);
             a["waveform"] = MediaEngine::timelineArtwork(path, directory + "/timeline")["waveform"];
-            const auto duration =
-                qMin(a["durationMs"].toInteger(), cmd["durationMs"].toInteger(a["durationMs"].toInteger()));
+            const auto duration = a["durationMs"].toInteger();
             auto args = cmd;
             args["asset"] = a;
-            const auto synthesisStyle = db.get("jobs", id)["style"].toObject();
+            auto currentJob = db.get("jobs", id);
+            const auto synthesisStyle = currentJob["style"].toObject();
+            if (args.contains("startMs")) {
+                const auto latest = db.get("documents", pid);
+                QSet<QString> earlierNarration;
+                for (const auto &entry : latest["assets"].toArray()) {
+                    const auto item = entry.toObject();
+                    const auto file = item["path"].toString();
+                    if (file != path && file.startsWith(subdir + "/"))
+                        earlierNarration.insert(item["id"].toString());
+                }
+                auto at = args["startMs"].toInteger();
+                for (const auto &entry : latest["clips"].toArray()) {
+                    const auto clip = entry.toObject();
+                    if (clip["track"] == "voice" && earlierNarration.contains(clip["assetId"].toString()))
+                        at = qMax(at, clip["startMs"].toInteger() + clip["durationMs"].toInteger());
+                }
+                if (currentJob["sceneNarration"].toBool() && Edit::videoCueDuration(latest, at, duration) < duration) {
+                    currentJob["narrationFitSkipped"] = currentJob["narrationFitSkipped"].toInt() + 1;
+                    updateJob(currentJob);
+                    db.markApplied(step);
+                    logUsage(result, currentJob, "speech");
+                    done();
+                    return;
+                }
+                args["startMs"] = at;
+            }
             const auto preset = result["voicePreset"].toString(cmd["voicePreset"].toString(synthesisStyle["voicePreset"].toString()));
             if (!preset.isEmpty()) {
                 const bool styled = !cmd.contains("voicePreset") && (preset == "system" || preset == "reference");
@@ -582,10 +613,9 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
                     usageRoute["style"] = serviceStyle;
                 }
                 logUsage(result, usageRoute, "speech");
-                if (!result["source"].toString().isEmpty()) {
+                if (!result["source"].toString().isEmpty())
                     job["voiceSource"] = result["source"];
-                    updateJob(job);
-                }
+                updateJob(job);
                 done();
             } catch (const std::exception &e) {
                 failJob(id, QString::fromUtf8(e.what()));
@@ -954,6 +984,8 @@ void Studio::finishJob(QJsonObject j) {
                               : j["reply"].toString();
         if (!grouped && !j["outputPath"].toString().isEmpty())
             msg += "\n成片已导出到 " + j["outputPath"].toString();
+        if (!grouped && j["narrationFitSkipped"].toInt() > 0)
+            msg += QString("\n有 %1 句旁白超出可用画面时长，已跳过。").arg(j["narrationFitSkipped"].toInt());
         say(s, msg.isEmpty() ? "剪辑已完成并保存。" : msg, grouped ? QJsonObject{} : j);
     }
     emit conversationChanged();

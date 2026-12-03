@@ -36,7 +36,7 @@ void Studio::initializeVoices() {
         for (const auto &item : QJsonDocument::fromJson(file.readAll()).array()) {
             auto v = item.toObject();
 #ifdef Q_OS_WIN
-            if (v["backend"] != "azure") continue;
+            if (v["backend"] != "azure" && v["backend"] != "edge") continue;
 #endif
             if (!v["id"].toString().isEmpty() && !v["name"].toString().isEmpty())
                 voices.append(QVariantMap{{"id", v["id"].toString()}, {"name", v["name"].toString()},

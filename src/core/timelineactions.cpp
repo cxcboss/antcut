@@ -5,10 +5,11 @@
 #include <limits>
 
 namespace {
-void shiftFollowing(QJsonArray &clips, qint64 from, qint64 delta, const QString &except) {
+void shiftFollowing(QJsonArray &clips, qint64 from, qint64 delta, const QJsonObject &clip) {
     for (int index = 0; index < clips.size(); ++index) {
         auto other = clips.at(index).toObject();
-        if (other["track"] == "video" && other["id"] != except && other["startMs"].toInteger() >= from) {
+        if (other["track"] == "video" && other["id"] != clip["id"] &&
+            other["videoLane"].toString() == clip["videoLane"].toString() && other["startMs"].toInteger() >= from) {
             other["startMs"] = other["startMs"].toInteger() + delta;
             clips[index] = other;
         }
@@ -105,6 +106,21 @@ QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const Q
     if (type == "transcribeCaptions") {
         insertTranscription(doc, args);
         return QStringLiteral("生成字幕");
+    }
+    if (type == "setTrackEnabled") {
+        auto clips = doc["clips"].toArray();
+        const auto track = args["track"].toString();
+        const auto lane = args["videoLane"].toString();
+        require(QStringList{"video", "audio", "voice", "subtitle", "sticker"}.contains(track) &&
+                args["enabled"].isBool(), "无效的轨道启用状态");
+        for (int index = 0; index < clips.size(); ++index) {
+            auto clip = clips.at(index).toObject();
+            if (clip["track"] != track || clip["videoLane"].toString() != lane) continue;
+            clip["disabled"] = !args["enabled"].toBool();
+            clips[index] = clip;
+        }
+        doc["clips"] = clips;
+        return args["enabled"].toBool() ? QStringLiteral("显示轨道") : QStringLiteral("隐藏轨道");
     }
     if (type == "setWorkRange") {
         if (args.isEmpty() || args["clear"].toBool()) {
@@ -231,7 +247,7 @@ QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const Q
         label = args["enabled"].toBool() ? "启用片段" : "停用片段";
     } else if (type == "remove") {
         clips.removeAt(index);
-        if (ripple) shiftFollowing(clips, end, -length, id);
+        if (ripple) shiftFollowing(clips, end, -length, clip);
         label = "删除片段";
     } else {
         const auto at = args["atMs"].toInteger(-1);
@@ -250,7 +266,7 @@ QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const Q
             trimmed["startMs"] = at;
             clips[i] = trimmed;
         }
-        if (ripple) shiftFollowing(clips, end, newLength - length, id);
+        if (ripple) shiftFollowing(clips, end, newLength - length, clip);
         label = left ? "向左裁剪" : "向右裁剪";
     }
     doc["clips"] = clips;

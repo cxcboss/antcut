@@ -1,6 +1,7 @@
 import Foundation
 
 let optionalEditorFields: [String: [String]] = [
+  "resize": ["fps"],
   "setAdjustments": ["temperature", "tint", "saturation", "brightness", "contrast", "highlights", "shadows",
                      "whites", "blacks", "sharpness", "vignette"],
   "setTransform": ["scaleX", "scaleY", "positionX", "positionY", "rotation", "flipX", "opacity"],
@@ -91,9 +92,9 @@ func workspaceCommands(_ text: String, _ r: Obj) -> [Obj] {
       let h = extract(p, #"\d{2,4}\s*[×xX*]\s*(\d{2,4})"#), let width = Int(w), let height = Int(h),
       width >= 2, height >= 2, width <= 8192, height <= 8192
     {
-      let fps =
-        extract(p, #"(\d{1,3})\s*(?:fps|FPS|帧)"#).flatMap(Int.init) ?? max(1, num(project, "fps"))
-      results.append(["type": "resize", "width": width, "height": height, "fps": fps])
+      var canvas: Obj = ["type": "resize", "width": width, "height": height]
+      if let fps = extract(p, #"(\d{1,3})\s*(?:fps|FPS|帧)"#).flatMap(Int.init) { canvas["fps"] = fps }
+      results.append(canvas)
       continue
     }
     if p.range(of: "用|切换|换成|选择|设为|设置", options: .regularExpression) != nil,

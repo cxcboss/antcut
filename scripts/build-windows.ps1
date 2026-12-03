@@ -21,6 +21,69 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     }
 }
 
+function Get-VerifiedDownload([string]$Url, [string]$Path, [string]$Sha256) {
+    if (!(Test-Path $Path) -or (Get-FileHash -LiteralPath $Path).Hash -ne $Sha256) {
+        Invoke-WebRequest -Uri $Url -OutFile $Path
+    }
+    if ((Get-FileHash -LiteralPath $Path).Hash -ne $Sha256) {
+        throw "SHA-256 mismatch for $Url"
+    }
+}
+
+function Add-SpeechRuntime([string]$Stage) {
+    $nodeName = 'node-v24.23.0-win-x64'
+    $nodeArchive = Join-Path $build "$nodeName.zip"
+    Get-VerifiedDownload "https://nodejs.org/dist/v24.23.0/$nodeName.zip" $nodeArchive '7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772'
+    $nodeRoot = Join-Path $build $nodeName
+    if (!(Test-Path "$nodeRoot/node.exe")) {
+        Expand-Archive -LiteralPath $nodeArchive -DestinationPath $build -Force
+    }
+    Copy-Item "$nodeRoot/node.exe" "$Stage/Helpers/"
+    $adapter = (New-Item -ItemType Directory "$Stage/EdgeSpeech").FullName
+    Copy-Item "$repo/mac/EdgeSpeech/package.json", "$repo/mac/EdgeSpeech/package-lock.json", "$repo/mac/EdgeSpeech/speak.cjs" $adapter
+    Copy-Item "$nodeRoot/LICENSE" "$adapter/node-license.txt"
+    Invoke-Checked "$nodeRoot/node.exe" @("$nodeRoot/node_modules/npm/bin/npm-cli.js", '--prefix', $adapter, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund')
+
+    $whisperUrl = 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/whisper-bin-x64.zip'
+    $whisperArchive = Join-Path $build 'whisper-v1.8.3-x64.zip'
+    $whisperRoot = Join-Path $build 'whisper-v1.8.3-x64'
+    Get-VerifiedDownload $whisperUrl $whisperArchive 'd824b1e37599f882b396e73f1ee0bfd5d0529f700314c48311dcbd00b803321d'
+    Expand-Archive -LiteralPath $whisperArchive -DestinationPath $whisperRoot -Force
+    $whisper = Get-ChildItem -LiteralPath $whisperRoot -Filter 'whisper-cli.exe' -File -Recurse | Select-Object -First 1
+    if (!$whisper) { throw 'Missing whisper-cli.exe in the official x64 archive' }
+    Copy-Item $whisper.FullName "$Stage/Helpers/"
+    Get-ChildItem -LiteralPath $whisper.DirectoryName -Filter '*.dll' -File | Copy-Item -Destination "$Stage/Helpers/"
+    $modelUrl = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin'
+    $model = Join-Path $build 'ggml-tiny.bin'
+    Get-VerifiedDownload $modelUrl $model 'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21'
+    $modelDir = (New-Item -ItemType Directory "$Stage/models").FullName
+    Copy-Item $model $modelDir
+    $licenseDir = (New-Item -ItemType Directory "$Stage/ThirdParty/Whisper").FullName
+    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.3/LICENSE' -OutFile "$licenseDir/LICENSE.txt"
+    @($whisperUrl, $modelUrl, 'https://github.com/openai/whisper/blob/main/LICENSE') |
+        Set-Content "$licenseDir/source.txt" -Encoding utf8
+
+    $stemName = 'sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts'
+    $stemArchive = Join-Path $build "$stemName.tar.bz2"
+    $stemUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/$stemName.tar.bz2"
+    Get-VerifiedDownload $stemUrl $stemArchive '88adaac47d3b3fe5b341634fd17f8287340d1b99e23ba1b5a57ffc0a2a38d0bc'
+    $stemRoot = Join-Path $build $stemName
+    if (!(Test-Path "$stemRoot/bin/sherpa-onnx-offline-source-separation.exe")) {
+        Invoke-Checked tar.exe @('-xjf', $stemArchive, '-C', $build)
+    }
+    $stemBin = (New-Item -ItemType Directory "$Stage/Helpers/StemSeparation").FullName
+    Copy-Item "$stemRoot/bin/sherpa-onnx-offline-source-separation.exe" $stemBin
+    Get-ChildItem -LiteralPath $stemRoot -Filter '*.dll' -File -Recurse | Copy-Item -Destination $stemBin
+    $stemModelUrl = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR-MDX-NET-Voc_FT.onnx'
+    $stemModel = Join-Path $build 'UVR-MDX-NET-Voc_FT.onnx'
+    Get-VerifiedDownload $stemModelUrl $stemModel 'e411182ce2c53541fefdcc99a8f46f2fe03978eb22038b9497c1d9d95a00fad4'
+    Copy-Item $stemModel $modelDir
+    $stemLicense = (New-Item -ItemType Directory "$Stage/ThirdParty/Sherpa").FullName
+    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/LICENSE' -OutFile "$stemLicense/LICENSE.txt"
+    @($stemUrl, $stemModelUrl, 'https://github.com/microsoft/onnxruntime/blob/main/LICENSE') |
+        Set-Content "$stemLicense/source.txt" -Encoding utf8
+}
+
 function Test-Package([string]$Archive, [string]$Work) {
     Expand-Archive -LiteralPath $Archive -DestinationPath "$Work\Unpacked"
     $packageRoot = Join-Path $Work 'Unpacked\AntCut'
@@ -30,6 +93,37 @@ function Test-Package([string]$Archive, [string]$Work) {
         '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=320x180:r=25:d=2',
         '-c:v', 'libopenh264', '-pix_fmt', 'yuv420p', $fixture
     )
+    $spoken = Join-Path $Work 'speech.wav'
+    $speechRequest = @{
+        op = 'speak'
+        text = 'This is a test of video editing and subtitle recognition.'
+        output = $spoken
+        style = @{ voicePreset = 'system' }
+    } | ConvertTo-Json -Compress
+    $speech = $speechRequest | & "$packageRoot\AntAssistant.exe" | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $speech.error -or $speech.durationMs -lt 1000 -or !(Test-Path $spoken)) {
+        throw "Packaged Windows speech synthesis failed: $($speech.error)"
+    }
+    $speech16 = Join-Path $Work 'speech16.wav'
+    $transcript = Join-Path $Work 'transcript'
+    Invoke-Checked "$packageRoot\Helpers\ffmpeg.exe" @('-nostdin', '-v', 'error', '-i', $spoken, '-ar', '16000', '-ac', '1', $speech16)
+    Invoke-Checked "$packageRoot\Helpers\whisper-cli.exe" @('-m', "$packageRoot\models\ggml-tiny.bin", '-f', $speech16, '-l', 'en', '-ng', '-oj', '-of', $transcript)
+    $cues = (Get-Content "$transcript.json" -Raw | ConvertFrom-Json).transcription
+    if (!($cues | Where-Object { $_.text.Trim() })) { throw 'Packaged Whisper produced no transcript' }
+    $stemOutput = (New-Item -ItemType Directory (Join-Path $Work 'stems')).FullName
+    $stemRequest = @{
+        op = 'separateVocals'
+        path = $spoken
+        durationMs = [int]$speech.durationMs
+        keep = 'both'
+        outputDir = $stemOutput
+    } | ConvertTo-Json -Compress
+    $stems = $stemRequest | & "$packageRoot\AntAssistant.exe" | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $stems.error -or !$stems.frames -or
+        !(Test-Path "$stemOutput\vocals.m4a") -or !(Test-Path "$stemOutput\backing.m4a")) {
+        throw "Packaged Windows stem separation failed: $($stems.error)"
+    }
+    Write-Output 'Windows SAPI, offline Whisper and UVR ran from the unpacked ZIP.'
 
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = "$packageRoot\AntCut.exe"
@@ -122,6 +216,7 @@ try {
     }
     Copy-Item "$repo\mac\Voices\catalog.json" -Destination (New-Item -ItemType Directory -Path "$stage\Voices").FullName
     Copy-Item "$ffmpeg\bin\ffmpeg.exe", "$ffmpeg\bin\ffprobe.exe", "$ffmpeg\bin\*.dll" -Destination "$stage\Helpers"
+    Add-SpeechRuntime $stage
     Copy-Item "$repo\mac\ThirdParty\Qt\*.txt" -Destination "$stage\ThirdParty\Qt"
     @"
 Qt 6.9.3
