@@ -28,6 +28,8 @@ class Studio : public QObject {
     Q_PROPERTY(QVariantList activeAssistantMessages READ activeAssistantMessages NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList attachments READ attachments NOTIFY conversationChanged)
     Q_PROPERTY(QVariantList jobs READ jobs NOTIFY jobsChanged)
+    Q_PROPERTY(QVariantList exportTasks READ exportTasks NOTIFY exportsChanged)
+    Q_PROPERTY(QVariantList homePlans READ homePlans NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList styles READ styles NOTIFY settingsChanged)
     Q_PROPERTY(QVariantMap referenceTasks READ referenceTasks NOTIFY referenceTasksChanged)
     Q_PROPERTY(QVariantMap stemTasks READ stemTasks NOTIFY stemTasksChanged)
@@ -57,6 +59,9 @@ class Studio : public QObject {
     Q_PROPERTY(QString activeStyleId READ activeStyleId WRITE setActiveStyleId NOTIFY settingsChanged)
     Q_PROPERTY(
         QString activeConnectionId READ activeConnectionId WRITE setActiveConnectionId NOTIFY settingsChanged)
+    Q_PROPERTY(QString managerConnectionId READ managerConnectionId NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap editorModelChoices READ editorModelChoices NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantMap managerModelChoices READ managerModelChoices NOTIFY settingsChanged)
     Q_PROPERTY(QString dataPath READ dataPath CONSTANT)
   public:
     Studio(const QString &directory, MediaEngine *media, QObject *parent = nullptr);
@@ -66,7 +71,7 @@ class Studio : public QObject {
     QString projectSortMode() const;
     QStringList manualProjectOrder() const;
     QVariantMap project() const {
-        return current.toVariantMap();
+        return current["id"].toString().isEmpty() ? QVariantMap{} : current.toVariantMap();
     }
     QString previewQuality() const { return prefs["previewQuality"].toString("720"); }
     QString speechMode() const { return prefs["speechMode"].toString("performance"); }
@@ -81,6 +86,8 @@ class Studio : public QObject {
     QVariantList activeAssistantMessages() const;
     QVariantList attachments() const;
     QVariantList jobs() const;
+    QVariantList exportTasks() const;
+    QVariantList homePlans() const;
     QVariantList styles() const;
     QVariantMap referenceTasks() const { return referenceStates; }
     QVariantMap stemTasks() const { return stemStates; }
@@ -121,6 +128,9 @@ class Studio : public QObject {
     void setOutputDirectory(const QString &value);
     QString activeStyleId() const;
     QString activeConnectionId() const;
+    QString managerConnectionId() const;
+    QVariantMap editorModelChoices() const { return prefs["editorModelChoices"].toObject().toVariantMap(); }
+    QVariantMap managerModelChoices() const { return prefs["managerModelChoices"].toObject().toVariantMap(); }
     void setActiveStyleId(const QString &);
     void setActiveConnectionId(const QString &);
     QString selectedClipId() const {
@@ -142,6 +152,7 @@ class Studio : public QObject {
     Q_INVOKABLE void attachUrls(const QVariantList &urls);
     Q_INVOKABLE void attachProject(const QString &id);
     Q_INVOKABLE void attachFolder(const QString &id);
+    Q_INVOKABLE void attachLibraryItems(const QVariantList &items);
     Q_INVOKABLE void setAttachmentRole(const QString &id, const QString &role);
     Q_INVOKABLE void removeAttachment(const QString &id);
     Q_INVOKABLE void send(const QString &text);
@@ -161,6 +172,8 @@ class Studio : public QObject {
     QStringList testingConnections() const;
     Q_INVOKABLE void refreshChatModels(const QString &id);
     Q_INVOKABLE bool chooseChatModel(const QString &id, const QString &model);
+    Q_INVOKABLE void selectChatConnection(const QString &id, bool management);
+    Q_INVOKABLE bool selectChatModel(const QString &id, const QString &model, bool management);
     Q_INVOKABLE bool saveChatModels(const QString &id, const QStringList &models);
     Q_INVOKABLE bool saveConnection(const QVariantMap &map);
     Q_INVOKABLE QString connectionEndpointError(const QString &address) const;
@@ -203,6 +216,7 @@ class Studio : public QObject {
     void projectChanged();
     void connectionSaved(QString id);
     void jobsChanged();
+    void exportsChanged();
     void conversationChanged();
     void settingsChanged();
     void usageChanged();
@@ -265,6 +279,7 @@ class Studio : public QObject {
     QSet<QString> activeJobs, dispatching, imports;
     QHash<QString, quint64> epochs;
     QHash<QString, QPointer<MediaEngine>> renderers;
+    QHash<QString, QJsonObject> pendingConnections;
     struct ProxyTask {
         QString source, state, error;
         int hasAudio = -1;
@@ -289,6 +304,7 @@ class Studio : public QObject {
     void refreshProject(const QString &id, bool mediaChanged = true);
     void attach(QJsonObject value);
     QJsonObject connectionConfig(QString id) const;
+    QString chatModel(const QString &id, bool management) const;
     QJsonObject speechConnection(const QJsonObject &style) const;
     QJsonObject styleConfig(QString id) const;
     QJsonObject learnProjectStyle(const QString &projectId, const QString &requestedName);
@@ -325,9 +341,16 @@ class Studio : public QObject {
     void handleUrls(const QString &id, QStringList paths, ImportDestination destination, qint64 at);
     void dispatchNext(const QString &scope);
     void dispatchMessage(const QString &scope, QJsonObject message);
+    void createHomeJob(QJsonObject message, const QStringList &files);
+    void planHomeJob(QJsonObject job);
+    bool executeHomeCommand(const QJsonObject &job, const QJsonObject &command, const QString &step,
+                            std::function<void()> done);
+    QJsonObject connectionFromMessage(const QString &input) const;
+    void connectFromHome(QJsonObject job);
     void learnAttachedReferences(const QString &scope, QJsonObject message, const QStringList &files,
                                  bool batch);
-    void createJobs(const QString &scope, QJsonObject message, const QStringList &sourceFiles, bool batch);
+    void createJobs(const QString &scope, QJsonObject message, const QStringList &sourceFiles, bool batch,
+                    const QString &dispatchStep = {});
     void pump();
     void advance(const QString &id);
     void queueAdvance(const QString &id, int ms = 0);
@@ -343,6 +366,8 @@ class Studio : public QObject {
     bool manageCommand(const QJsonObject &job, const QJsonObject &cmd, const QString &step);
     void executeCommand(QJsonObject job, QJsonObject cmd);
     void exportJob(QJsonObject job);
+    void restoreManualExport();
+    void finishManualExport(const QString &path, const QString &error);
     void applyGuides(QJsonObject job);
     QString helperPath() const;
     void acceptCommands(QJsonObject job, const QJsonObject &reply, bool guiding);

@@ -1,4 +1,5 @@
 #include "common.h"
+#include "core/analysisinput.h"
 #include "core/edits.h"
 #include "core/files.h"
 #include "media/mediaengine.h"
@@ -28,7 +29,8 @@ QString commandLabel(const QJsonObject &command) {
         {"setAdjustments", "调整画面色彩"}, {"setAudioEffects", "调整音效"}, {"setAudioFade", "调整音频淡入淡出"},
         {"addMarker", "添加时间线标记"}, {"detachAudio", "分离视频原声"}, {"separateVocals", "分离人声和背景声"},
         {"setClipEnabled", "调整片段启用状态"}, {"selectStyle", "选择剪辑风格"}, {"selectConnection", "切换模型连接"},
-        {"addSource", "添加素材目录"}, {"removeSource", "移除素材目录"}, {"setAutoMemory", "调整记忆设置"},
+        {"delegateEdits", "安排剪辑助手"}, {"learnStyle", "学习剪辑风格"}, {"reportSettings", "查看应用设置"},
+        {"renameProject", "重命名项目"}, {"addSource", "添加素材目录"}, {"removeSource", "移除素材目录"}, {"setAutoMemory", "调整记忆设置"},
         {"setOutputDirectory", "设置导出目录"}, {"setAppearance", "调整界面外观"}, {"saveStyle", "保存剪辑风格"},
         {"deleteMemory", "移除本地记忆"}, {"listSources", "查看素材目录"}, {"setLook", "调整滤镜"},
         {"setFade", "调整画面淡入淡出"}, {"newProject", "新建项目"}, {"addFolder", "新建文件夹"},
@@ -45,6 +47,7 @@ QString commandLabel(const QJsonObject &command) {
 }
 QString assistantStageLabel(const QJsonObject &job) {
     const auto stage = job["stage"].toString();
+    if (stage == "manage") return job["phase"].toString("安排任务");
     if (stage == "prepare") return QStringLiteral("读取素材");
     if (stage == "analyze") return QStringLiteral("分析画面");
     if (stage == "plan")
@@ -110,12 +113,6 @@ bool liveJob(const QJsonObject &j) {
 bool doneJob(const QJsonObject &j) {
     return j["status"] == "completed" || j["status"] == "failed" || j["status"] == "cancelled";
 }
-QJsonArray tail(const QJsonArray &a, int n) {
-    QJsonArray out;
-    for (int i = qMax(0, int(a.size()) - n); i < a.size(); ++i)
-        out << a[i];
-    return out;
-}
 } // namespace
 QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
     // Only host-authored labels and persisted execution state belong in the disclosure.
@@ -154,7 +151,7 @@ QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
     if (analyzed && stage != "analyze")
         append("分析画面", "completed");
     const auto currentStatus = state == "running" ? QStringLiteral("running") : state;
-    if (stage == "prepare" || stage == "analyze" || stage == "plan")
+    if (stage == "manage" || stage == "prepare" || stage == "analyze" || stage == "plan")
         append(assistantStageLabel(job), currentStatus);
     for (int position = 0; position < commands.size(); ++position) {
         const auto step = commands.at(position).toObject();
@@ -210,12 +207,31 @@ QVariantList Studio::activeAssistantMessages() const {
     return rows;
 }
 void Studio::planJob(QJsonObject j) {
-    const auto id = j["id"].toString(), pid = j["projectId"].toString(), s = j["scope"].toString();
+    const auto id = j["id"].toString(), pid = j["projectId"].toString();
     auto doc = db.get("documents", pid);
     const bool guiding = !j["handling"].toArray().isEmpty();
-    if (!guiding && !pid.isEmpty() &&
-        (j["analysisRanges"].isObject() || !j["analysis"].toArray().isEmpty()) &&
-        j["analysisRanges"] != Edit::videoSourceRanges(doc)) {
+    const auto ranges = requestsProjectMetadata(j) ? QJsonObject{} : Edit::videoSourceRanges(doc);
+    QJsonObject paths;
+    for (const auto &value : doc["assets"].toArray()) {
+        const auto asset = value.toObject();
+        paths[asset["id"].toString()] = asset["path"];
+    }
+    QJsonArray refs;
+    QSet<QString> ready;
+    for (const auto &entry : j["analysis"].toArray()) {
+        auto ref = entry.toObject();
+        const auto aid = ref["assetId"].toString();
+        if (ready.contains(aid) || !ranges.contains(aid) || ref["sourceRanges"] != ranges[aid] ||
+            paths[aid] != ref["path"] || !ref["signature"].isString() ||
+            ref["signature"] != analysisFileSignature(ref["path"].toString())) continue;
+        const auto data = db.get("analysisData", ref["ref"].toString());
+        if (data.isEmpty()) continue;
+        ready.insert(aid);
+        ref["analysis"] = data;
+        refs.append(without(ref, {"path", "signature", "ref"}));
+    }
+    if (!pid.isEmpty() && (ready.size() != ranges.size() ||
+        (!ranges.isEmpty() && j["analysisRanges"] != ranges))) {
         beginAnalysis(j);
         return;
     }
@@ -239,17 +255,6 @@ void Studio::planJob(QJsonObject j) {
             a["project"] = without(d, {"thumbnail", "openedAt"});
         }
         attached.append(a);
-    }
-    QJsonArray refs;
-    const auto ranges = Edit::videoSourceRanges(doc);
-    for (auto v : j["analysis"].toArray()) {
-        auto ref = v.toObject();
-        const auto aid = ref["assetId"].toString();
-        if (!ref["sourceRanges"].isArray() || ref["sourceRanges"] != ranges[aid])
-            continue;
-        if (!ref.contains("analysis"))
-            ref["analysis"] = db.get("analysisData", ref["ref"].toString());
-        refs.append(without(ref, {"path"}));
     }
     QJsonArray assets;
     for (auto v : doc["assets"].toArray())
@@ -283,12 +288,15 @@ void Studio::planJob(QJsonObject j) {
     const auto visualStyle = j["analysisConnection"].toString();
     const auto vision = visualStyle.isEmpty() ? QJsonObject{} : db.get("connections", visualStyle);
     auto connCfg = connectionConfig(guiding ? activeConnectionId() : j["connectionId"].toString());
-    if (!guiding && j.contains("requestedModel"))
-        connCfg["model"] = j["requestedModel"];
-    connCfg["sessionId"] = pid.isEmpty() ? id : pid;
-    j["connectionId"] = connCfg["id"];
-    j["connectionName"] = connCfg["name"];
-    j["model"] = connCfg["model"];
+    if (guiding) {
+        connCfg["model"] = chatModel(connCfg["id"].toString(), false);
+    } else {
+        if (j.contains("requestedModel")) connCfg["model"] = j["requestedModel"];
+        j["connectionId"] = connCfg["id"];
+        j["connectionName"] = connCfg["name"];
+        j["model"] = connCfg["model"];
+    }
+    connCfg["sessionId"] = id;
     QJsonArray styleDirectory;
     for (auto v : db.list("styles")) {
         auto st = v.toObject();
@@ -326,12 +334,9 @@ void Studio::planJob(QJsonObject j) {
                                             {"styles", styleDirectory},
                                             {"voices", QJsonArray::fromVariantList(voices)},
                                             {"connections", conn}}}};
-    QJsonArray chat;
-    for (auto v : tail(db.list("chat/" + s), 14)) {
-        auto m = v.toObject();
-        chat.append(QJsonObject{{"role", m["role"]}, {"text", m["text"]}});
-    }
-    req["conversation"] = chat;
+    // The current prompt and this job's explicit guidance form its conversation.
+    // Project edits/memory remain available without inheriting another task's messages.
+    req["conversation"] = QJsonArray{};
     if (guiding) {
         req["isSteering"] = true;
         auto g = j["handling"].toArray().last().toObject();
@@ -363,6 +368,18 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     auto id = j["id"].toString(), s = j["scope"].toString();
     auto old = j["commands"].toArray();
     auto commands = reply["commands"].toArray();
+    if (requestsProjectMetadata(j)) {
+        static const QSet<QString> metadataCommands{
+            "history", "listProjects", "listStyles", "listMemory", "listConnections", "listSources", "usage"
+        };
+        for (const auto &value : commands) {
+            const auto type = value.toObject()["type"].toString();
+            if (metadataCommands.contains(type) || (type == "rename" &&
+                containsAny(j["prompt"].toString(), {"更名", "改名", "命名", "项目名改"}))) continue;
+            failJob(id, "模型为项目信息请求提出了其他操作，已停止。");
+            return;
+        }
+    }
     if (!guiding && commands.isEmpty() && j["sceneNarration"].toBool() && !j["analysis"].toArray().isEmpty()) {
         const QString notice = j["visionNotice"].toString();
         if (!notice.isEmpty()) {
@@ -379,7 +396,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
             }
         }
         if (!analyzed) {
-            failJob(id, "这段画面缺少可用于旁白的动作信息。可在「模型连接」安装本机画面模型，或选择支持图片的连接后重试。");
+            failJob(id, "这段画面缺少可用于旁白的动作信息。请在「模型设置」配置支持图片的模型，或在剪辑对话中切换到支持图片的模型后重试。");
             return;
         }
         j["wantsExport"] = false;
@@ -460,7 +477,7 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         job.remove("activityStepId");
         job["progress"] = 0.42 + 0.43 * job["index"].toInt() / qMax(1, int(job["commands"].toArray().size()));
         updateJob(job);
-        const bool visible = current["id"] == job["projectId"];
+        const bool visible = !job["projectId"].toString().isEmpty() && current.value("id") == job["projectId"];
         const bool structural = type == "move" || type == "remove" || type == "addClip" ||
                                 type == "split" || type == "splitAll" || type.startsWith("trim");
         queueAdvance(id, !visible ? 0 : structural && !reducedMotion ? 420 : 180);
@@ -483,7 +500,7 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         }
         cmd["durationMs"] = slot;
     }
-    const bool onScreen = !pid.isEmpty() && current["id"] == pid;
+    const bool onScreen = !pid.isEmpty() && current.value("id") == pid;
     QString panelName;
     if (type == "subtitle" && cmd["clipId"].toString().isEmpty())
         panelName = "字幕";
@@ -505,6 +522,14 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
     j["activityStepId"] = cmd["stepId"];
     j["activeClipId"] = cmd["clipId"];
     updateJob(j);
+    if (j["manager"].toBool() && executeHomeCommand(j, cmd, step, done))
+        return;
+    if (j["homeManagerId"].isString()) {
+        static const QSet<QString> managementOnly{"newProject", "addFolder", "openProject", "moveProject", "favorite",
+            "trashProject", "restoreProject", "setAppearance", "setOutputDirectory", "setAutoMemory",
+            "selectConnection", "addSource", "removeSource", "saveStyle", "deleteMemory"};
+        require(!managementOnly.contains(type), "剪辑助手只能处理获分配的项目");
+    }
     if (type == "separateVocals") {
         const auto epoch = epochs.value(id);
         runStemSeparation(pid, cmd["clipId"].toString(), "AI", id, step, [this, id, epoch, done](QString error) {
@@ -722,7 +747,7 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         QString created;
         db.transaction([&] {
             created = createDocument(cmd["name"].toString());
-            if (pid.isEmpty()) {
+            if (pid.isEmpty() && !j["manager"].toBool()) {
                 auto next = db.get("jobs", id);
                 next["projectId"] = created;
                 db.put("jobs", id, next);
@@ -963,22 +988,25 @@ void Studio::finishJob(QJsonObject j) {
     j["progress"] = 1.0;
     j.remove("exportDocument");
     updateJob(j);
-    const bool grouped = !j["batchId"].toString().isEmpty();
+    bool grouped = !j["batchId"].toString().isEmpty();
     bool others = false, failed = false;
     int count = 0;
     for (auto v : db.list("jobHeads")) {
         auto c = v.toObject();
         if (c["messageId"] != mid)
             continue;
-        ++count;
+        if (!c["manager"].toBool())
+            ++count;
         if (c["status"] == "failed")
             failed = true;
         if (!doneJob(c))
             others = true;
     }
+    grouped = grouped || (s == "home" && count > 0 &&
+                           (j["manager"].toBool() || j["homeManagerId"].isString()));
     if (!others) {
         setMessageStatus(s, mid, failed ? "error" : "done");
-        QString msg = grouped ? QString("本批 %1 项已处理。%2")
+        QString msg = grouped ? QString("已处理 %1 项剪辑任务。%2")
                                     .arg(count)
                                     .arg(failed ? "有项目需要单独重试。" : "可在批量任务中查看草稿和成片。")
                               : j["reply"].toString();
@@ -986,7 +1014,8 @@ void Studio::finishJob(QJsonObject j) {
             msg += "\n成片已导出到 " + j["outputPath"].toString();
         if (!grouped && j["narrationFitSkipped"].toInt() > 0)
             msg += QString("\n有 %1 句旁白超出可用画面时长，已跳过。").arg(j["narrationFitSkipped"].toInt());
-        say(s, msg.isEmpty() ? "剪辑已完成并保存。" : msg, grouped ? QJsonObject{} : j);
+        say(s, msg.isEmpty() ? (j["manager"].toBool() ? "已完成。" : "剪辑已完成并保存。") : msg,
+            grouped ? QJsonObject{} : j);
     }
     emit conversationChanged();
     emit jobsChanged();
@@ -1252,19 +1281,7 @@ void Studio::resumeAfterOpen() {
                     setMessageStatus(s, mid, failed ? "error" : "done");
             }
         }
-        if (!prefs["lastProject"].toString().isEmpty() &&
-            !db.get("documents", prefs["lastProject"].toString()).isEmpty())
-            openProject(prefs["lastProject"].toString());
-        const auto interrupted = db.get("app", "manualExport");
-        if (!interrupted.isEmpty() && !media->exporting()) {
-            const QString target = interrupted["path"].toString();
-            if (QFileInfo::exists(target))
-                db.erase("app", "manualExport");
-            else {
-                feedback("正在恢复上次导出");
-                media->exportProject(interrupted["document"].toObject(), target);
-            }
-        }
+        restoreManualExport();
         pump();
         for (const auto &s : scopes)
             dispatchNext(s);

@@ -134,6 +134,8 @@ int main(int argc, char **argv) {
             QFile marker(flag);
             insist(marker.open(QIODevice::ReadOnly), "找不到保存标记");
             auto want = QJsonDocument::fromJson(marker.readAll()).object();
+            insist(studio.project().isEmpty(), "重新启动时应显示项目管理");
+            studio.openProject(want["project"].toString());
             insist(studio.project()["id"].toString() == want["project"].toString(), "草稿未恢复");
             wait(studio, "恢复任务", [&] {
                 return !studio.jobs().isEmpty() && studio.jobs().first().toMap()["status"] == "completed";
@@ -147,10 +149,21 @@ int main(int argc, char **argv) {
                        track(studio, "subtitle").size() == 2,
                    "恢复后片段重复或丢失");
             studio.exportTo(QUrl::fromLocalFile(path));
+            insist(!studio.exportTasks().isEmpty() && studio.exportTasks().first().toMap()["status"] == "running",
+                   "导出列表没有显示正在导出的任务");
             wait(studio, "恢复后的导出", [&] { return QFileInfo::exists(path) && !media.exporting(); });
+            insist(studio.exportTasks().first().toMap()["status"] == "completed",
+                   "导出列表没有记录完成状态");
             return 0;
         }
         if (mode == "--finish-sample") {
+            for (const auto &entry : studio.projects()) {
+                const auto row = entry.toMap();
+                if (row["name"] == "蛙趣送包裹 · Mac 试剪") {
+                    studio.openProject(row["id"].toString());
+                    break;
+                }
+            }
             insist(studio.project()["name"] == "蛙趣送包裹 · Mac 试剪", "试剪草稿没有打开");
             const auto pid = studio.project()["id"].toString();
             QVariantMap active;

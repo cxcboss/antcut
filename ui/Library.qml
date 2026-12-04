@@ -9,17 +9,19 @@ RowLayout {
     property string area: "全部项目"
     property string folderId: ""
     property string selectedId: ""
-    property bool managedArea: ["批量任务", "本地记忆"].includes(area)
+    property var selectionKeys: []
+    property string selectionAnchor: ""
+    readonly property bool managedArea: area === "批量任务"
     readonly property bool viewingUsage: area === "用量统计"
-    readonly property bool showProjects: !managedArea && !viewingUsage
+    readonly property bool viewingExports: area === "导出"
+    readonly property bool showProjects: !managedArea && !viewingUsage && !viewingExports
     property bool trash: area === "最近删除"
-    readonly property bool canReorder: showProjects && !trash && area !== "最近打开"
-    readonly property string sortMode: area === "最近打开" ? "opened" : studio.projectSortMode
+    readonly property bool canReorder: showProjects && !trash
+    readonly property string sortMode: studio.projectSortMode
     readonly property var projectRows: {
         const query = search.text.toLowerCase()
         const rows = studio.projects.filter(p => (!!p.trashedAt === trash)
-            && (!folderId || p.folderId === folderId)
-            && (area !== "已收藏" || p.favorite) && p.name.toLowerCase().includes(query))
+            && (!folderId || p.folderId === folderId) && p.name.toLowerCase().includes(query))
         if (sortMode === "opened")
             return rows.sort((a, b) => String(b.openedAt || b.updatedAt).localeCompare(String(a.openedAt || a.updatedAt)))
         if (sortMode === "name")
@@ -35,7 +37,7 @@ RowLayout {
     property var dropPlan: null
 
     function folderName(id) {
-        return (studio.folders.find(f => f.id === id) || {}).name || "本机草稿箱"
+        return (studio.folders.find(f => f.id === id) || {}).name || "—"
     }
     function projectDuration(p) {
         return p.durationMs ?? (p.clips || []).reduce((n, c) => Math.max(n, c.startMs + c.durationMs), 0)
@@ -44,8 +46,68 @@ RowLayout {
         cancelLibraryDrag()
         folderId = ""
         area = name
-        selectedId = ""
+        resetSelection()
         managed.current = {}
+    }
+    function enterFolder(id) {
+        resetSelection()
+        folderId = id
+    }
+    function resetSelection() {
+        selectionKeys = []
+        selectionAnchor = ""
+        selectedId = ""
+    }
+    function visibleKeys() {
+        const folders = folderList?.visible ? studio.folders.map(f => "folder/" + f.id) : []
+        return folders.concat(projectRows.map(p => "project/" + p.id))
+    }
+    function reference(kind, id) { return kind + "/" + id }
+    function chooseReference(kind, id, modifiers, preserveGroup) {
+        const key = reference(kind, id)
+        const keys = visibleKeys()
+        if (modifiers & Qt.ShiftModifier) {
+            const start = keys.indexOf(selectionAnchor)
+            const end = keys.indexOf(key)
+            selectionKeys = start < 0 || end < 0 ? [key]
+                : keys.slice(Math.min(start, end), Math.max(start, end) + 1)
+        } else if (modifiers & (Qt.ControlModifier | Qt.MetaModifier)) {
+            selectionKeys = selectionKeys.includes(key) ? selectionKeys.filter(k => k !== key) : selectionKeys.concat(key)
+            selectionAnchor = key
+        } else if (!preserveGroup || !selectionKeys.includes(key)) {
+            selectionKeys = [key]
+            selectionAnchor = key
+        }
+        selectedId = kind === "project" && selectionKeys.includes(key) ? id :
+            (selectionKeys.find(k => k.startsWith("project/")) || "").slice(8)
+    }
+    function librarySelectionKey(event, kind, id) {
+        if (event.matches(StandardKey.SelectAll)) {
+            selectionKeys = visibleKeys()
+            selectionAnchor = reference(kind, id)
+            selectedId = kind === "project" ? id : (selectionKeys.find(k => k.startsWith("project/")) || "").slice(8)
+            return true
+        }
+        const added = event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)
+        if (event.key === Qt.Key_Space && added) {
+            chooseReference(kind, id, event.modifiers, false)
+            return true
+        }
+        if (event.modifiers & (Qt.AltModifier | Qt.ControlModifier | Qt.MetaModifier)) return false
+        const direction = (kind === "folder" && event.key === Qt.Key_Left) || event.key === Qt.Key_Up ? -1 :
+                          (kind === "folder" && event.key === Qt.Key_Right) || event.key === Qt.Key_Down ? 1 : 0
+        if (!direction) return false
+        const entries = visibleKeys()
+        const target = entries[entries.indexOf(reference(kind, id)) + direction]
+        if (!target) return false
+        const [targetKind, targetId] = target.split("/")
+        chooseReference(targetKind, targetId, event.modifiers, false)
+        const list = targetKind === "folder" ? folderList : projects
+        const index = targetKind === "folder" ? studio.folders.findIndex(f => f.id === targetId) : projectIndex(targetId)
+        list.positionViewAtIndex(index, ListView.Contain)
+        list.forceLayout()
+        list.itemAtIndex(index)?.forceActiveFocus(Qt.TabFocusReason)
+        return true
     }
     function projectIndex(id) {
         return projectRows.findIndex(p => p.id === id)
@@ -85,7 +147,7 @@ RowLayout {
         const distance = y + projects.contentY - projects.originY
         const rowIndex = Math.max(0, Math.min(projects.count - 1, Math.floor((distance + projects.spacing / 2) / step)))
         const slot = rowIndex + (distance - rowIndex * step < projects.rowHeight / 2 ? 0 : 1)
-        insertSlot = slot === source || slot === source + 1 ? -1 : slot
+        insertSlot = dragVisual.referenceItems.length === 1 && (slot === source || slot === source + 1) ? -1 : slot
     }
     function trackLibraryDrag(handle) {
         if (!dragVisual.dragging || dragVisual.referenceId !== handle.referenceId)
@@ -100,7 +162,13 @@ RowLayout {
         settleMotion.stop()
         dragVisual.referenceId = handle.referenceId
         dragVisual.referenceKind = handle.referenceKind
-        dragVisual.title = handle.title
+        const key = reference(handle.referenceKind, handle.referenceId)
+        const keys = selectionKeys.includes(key) ? visibleKeys().filter(k => selectionKeys.includes(k)) : [key]
+        dragVisual.referenceItems = keys.map(k => {
+            const [kind, id] = k.split("/")
+            return {kind, id}
+        })
+        dragVisual.title = keys.length > 1 ? keys.length + " 个项目或文件夹" : handle.title
         dragVisual.thumbnail = handle.thumbnail
         dragVisual.origin = handle.mapToItem(dragVisual.parent, handle.pressX, handle.pressY)
         dragVisual.x = dragVisual.origin.x
@@ -142,12 +210,20 @@ RowLayout {
         if (!accepted) {
             dismissLibraryDrag(dragVisual.origin)
         } else if (plan?.folderId) {
-            studio.perform("moveProject", {projectId: id, folderId: plan.folderId})
-            const moved = studio.projects.find(p => p.id === id)?.folderId === plan.folderId
+            for (const item of dragVisual.referenceItems)
+                if (studio.projects.find(p => p.id === item.id)?.folderId !== plan.folderId)
+                    studio.perform("moveProject", {projectId: item.id, folderId: plan.folderId})
+            const moved = dragVisual.referenceItems.every(item => studio.projects.find(p => p.id === item.id)?.folderId === plan.folderId)
             dismissLibraryDrag(moved ? plan.point : dragVisual.origin)
         } else if (plan?.slot >= 0) {
             const from = Qt.point(dragVisual.x, dragVisual.y)
-            reorderProject(id, plan.slot, false)
+            const current = projectRows.map(p => p.id)
+            const picked = new Set(dragVisual.referenceItems.map(item => item.id))
+            const insertion = current.slice(0, plan.slot).filter(pid => !picked.has(pid)).length
+            const remaining = current.filter(pid => !picked.has(pid))
+            remaining.splice(insertion, 0, ...current.filter(pid => picked.has(pid)))
+            if (remaining.join(",") !== current.join(","))
+                studio.perform("reorderProjects", {projectIds: remaining})
             Qt.callLater(() => {
                 if (!dragVisual.visible || dragVisual.dragging) return
                 projects.forceLayout()
@@ -169,18 +245,23 @@ RowLayout {
         property bool canDrag: true
         property real pressX: 0
         property real pressY: 0
-        signal picked()
+        signal picked(int modifiers)
+        property bool didDrag: false
         hoverEnabled: true
         cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.ArrowCursor
         drag.target: canDrag ? pointer : null
         drag.smoothed: false
-        drag.onActiveChanged: if (drag.active) root.startLibraryDrag(handle)
+        drag.onActiveChanged: if (drag.active) {
+            didDrag = true
+            root.startLibraryDrag(handle)
+        }
         onPressed: mouse => {
             pressX = mouse.x
             pressY = mouse.y
             pointer.x = mouse.x
             pointer.y = mouse.y
-            picked()
+            didDrag = false
+            picked(mouse.modifiers)
         }
         onPositionChanged: if (drag.active) root.trackLibraryDrag(handle)
         onReleased: root.releaseLibraryDrag(referenceId)
@@ -202,6 +283,7 @@ RowLayout {
         Accessible.ignored: true
         property string referenceId: ""
         property string referenceKind: ""
+        property var referenceItems: []
         property string title: ""
         property string thumbnail: ""
         property point origin
@@ -293,8 +375,15 @@ RowLayout {
             }
         }
     }
+    onProjectRowsChanged: {
+        const available = new Set(visibleKeys())
+        selectionKeys = selectionKeys.filter(key => available.has(key))
+        if (selectedId && !selectionKeys.includes("project/" + selectedId)) selectedId = ""
+    }
     component Nav: ActionButton {
         required property string name
+        property string panelName: ""
+        objectName: "libraryNav-" + name
         text: name
         plain: true
         active: root.area === name && !root.folderId
@@ -332,7 +421,7 @@ RowLayout {
                 Layout.fillWidth: true
             }
         }
-        onClicked: root.enter(name)
+        onClicked: panelName ? root.host.showManager(panelName) : root.enter(name)
     }
     Panel {
         Layout.preferredWidth: Math.max(143, root.width * .128)
@@ -341,40 +430,13 @@ RowLayout {
             anchors.fill: parent
             anchors.margins: 10
             spacing: 5
-            LabelText {
-                text: "资料库"
-                color: Theme.secondary
-                font.pixelSize: 11
-                Layout.margins: 5
-            }
             Nav {
                 name: "全部项目"
                 glyph: "grid"
             }
             Nav {
-                name: "最近打开"
-                glyph: "homeClock"
-            }
-            Nav {
-                name: "已收藏"
-                glyph: "homeBookmark"
-            }
-            Rectangle {
-                Layout.fillWidth: true
-                height: 1
-                color: Theme.line
-                Layout.topMargin: 10
-                Layout.bottomMargin: 6
-            }
-            LabelText {
-                text: "位置"
-                color: Theme.secondary
-                font.pixelSize: 11
-                Layout.margins: 5
-            }
-            Nav {
-                name: "本机草稿箱"
-                glyph: "homeFolder"
+                name: "导出"
+                glyph: "editExport"
             }
             Nav {
                 name: "批量任务"
@@ -384,10 +446,6 @@ RowLayout {
                 name: "用量统计"
                 glyph: "homeList"
             }
-            Nav {
-                name: "本地记忆"
-                glyph: "home7"
-            }
             Item {
                 Layout.fillHeight: true
             }
@@ -395,29 +453,15 @@ RowLayout {
                 name: "最近删除"
                 glyph: "homeTrash"
             }
-            ActionButton {
-                text: "素材目录"
+            Nav {
+                name: "素材目录"
                 glyph: "homeFolder"
-                plain: true
-                onClicked: root.host.showManager("素材目录")
+                panelName: name
             }
-            ActionButton {
-                text: "模型连接"
-                glyph: "editTune"
-                plain: true
-                onClicked: root.host.showManager("模型连接")
-            }
-            ActionButton {
-                text: "剪辑风格"
+            Nav {
+                name: "剪辑风格"
                 glyph: "editStack"
-                plain: true
-                onClicked: root.host.showManager("剪辑风格")
-            }
-            LabelText {
-                text: "项目保存在此设备"
-                color: Theme.secondary
-                font.pixelSize: 10
-                Layout.margins: 5
+                panelName: name
             }
         }
     }
@@ -433,7 +477,7 @@ RowLayout {
                 ActionButton {
                     visible: !!root.folderId
                     text: "‹"
-                    onClicked: root.folderId = ""
+                    onClicked: root.enterFolder("")
                 }
                 LabelText {
                     Layout.fillWidth: true
@@ -466,6 +510,13 @@ RowLayout {
                 Layout.fillHeight: true
                 sourceComponent: Component { UsagePage {} }
             }
+            Loader {
+                active: root.viewingExports
+                visible: active
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                sourceComponent: Component { ExportsPage { host: root.host } }
+            }
             Manager {
                 id: managed
                 host: root.host
@@ -475,7 +526,7 @@ RowLayout {
                 Layout.fillWidth: true
             }
             RowLayout {
-                visible: root.showProjects && !root.trash && !root.folderId && root.area !== "已收藏"
+                visible: root.showProjects && !root.trash && !root.folderId
                 Layout.fillWidth: true
                 LabelText {
                     text: "文件夹"
@@ -493,7 +544,7 @@ RowLayout {
             }
             ListView {
                 id: folderList
-                visible: root.showProjects && !root.trash && !root.folderId && root.area !== "已收藏" && count > 0
+                visible: root.showProjects && !root.trash && !root.folderId && count > 0
                 Layout.fillWidth: true
                 Layout.preferredHeight: 66
                 orientation: ListView.Horizontal
@@ -505,19 +556,33 @@ RowLayout {
                     required property var modelData
                     objectName: "libraryFolder-" + modelData.id
                     readonly property bool dropHighlighted: folderDrop.containsDrag
+                    readonly property bool selected: root.selectionKeys.includes("folder/" + modelData.id)
                     width: Math.min(230, Math.max(145, folderList.width * .32))
                     height: 60
-                    opacity: dragVisual.visible && dragVisual.referenceKind === "folder"
-                             && dragVisual.referenceId === modelData.id ? .44 : 1
-                    color: dropHighlighted ? Theme.selected
+                    opacity: dragVisual.visible &&
+                             dragVisual.referenceItems.some(item => item.kind === "folder" && item.id === modelData.id) ? .44 : 1
+                    color: dropHighlighted || selected ? Theme.selected
                         : folderMouse.pressed ? Theme.pressed : folderMouse.containsMouse ? Theme.hover : Theme.inset
                     radius: 8
-                    border.color: dropHighlighted ? Theme.focus : Theme.line
+                    border.color: dropHighlighted || activeFocus ? Theme.focus : Theme.line
                     border.width: dropHighlighted ? 2 : 1
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: modelData.name
+                    Accessible.selected: selected
+                    Keys.onPressed: event => {
+                        if (root.librarySelectionKey(event, "folder", modelData.id))
+                            event.accepted = true
+                        else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                            root.enterFolder(modelData.id)
+                            event.accepted = true
+                        }
+                    }
                     Behavior on opacity { enabled: !Theme.reduceMotion; NumberAnimation { duration: 100 } }
                     RowLayout {
                         anchors.fill: parent
                         anchors.margins: 10
+                        anchors.rightMargin: 41
                         ThemedIcon {
                             color: "transparent"
                             source: Theme.dark ? "icons/libraryFolderDark.svg" : "icons/libraryFolder.svg"
@@ -539,26 +604,50 @@ RowLayout {
                                 font.pixelSize: 10
                             }
                         }
-                        ThemedIcon {
-                            source: "icons/homeRight.svg"
-                            Layout.preferredWidth: 10
-                            Layout.preferredHeight: 10
-                        }
                     }
                     LibraryDragHandle {
                         id: folderMouse
+                        z: 1
                         anchors.fill: parent
                         referenceKind: "folder"
                         referenceId: folderTile.modelData.id
                         title: folderTile.modelData.name
-                        onClicked: root.folderId = folderTile.modelData.id
+                        onPicked: modifiers => {
+                            root.chooseReference("folder", referenceId, modifiers, true)
+                            folderTile.forceActiveFocus(Qt.MouseFocusReason)
+                        }
+                        onClicked: mouse => {
+                            if (!didDrag && !mouse.modifiers)
+                                root.chooseReference("folder", referenceId, 0, false)
+                        }
+                        onDoubleClicked: mouse => { if (!mouse.modifiers) root.enterFolder(referenceId) }
+                    }
+                    ActionButton {
+                        z: 2
+                        anchors.right: parent.right
+                        anchors.rightMargin: 7
+                        anchors.verticalCenter: parent.verticalCenter
+                        glyph: "homeRight"
+                        plain: true
+                        hint: "打开文件夹"
+                        onClicked: root.enterFolder(folderTile.modelData.id)
+                    }
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: (point, button) => folderOptions.popup(folderTile, point.position.x, point.position.y)
+                    }
+                    AntMenu {
+                        id: folderOptions
+                        AntMenuItem { text: "打开文件夹"; onTriggered: root.enterFolder(folderTile.modelData.id) }
+                        AntMenuItem { text: "添加到对话"; onTriggered: studio.attachFolder(folderTile.modelData.id) }
                     }
                     DropArea {
                         id: folderDrop
                         anchors.fill: parent
                         function accepts(event) {
-                            return event.source === dragVisual && dragVisual.referenceKind === "project"
-                                && root.projectRows.find(p => p.id === dragVisual.referenceId)?.folderId !== folderTile.modelData.id
+                            return event.source === dragVisual && dragVisual.referenceItems.every(item => item.kind === "project")
+                                && dragVisual.referenceItems.some(item =>
+                                    studio.projects.find(p => p.id === item.id)?.folderId !== folderTile.modelData.id)
                         }
                         onEntered: event => event.accepted = accepts(event)
                         onDropped: event => {
@@ -578,7 +667,7 @@ RowLayout {
                     font.weight: Font.DemiBold
                 }
                 LabelText {
-                    text: projects.count + " 个项目"
+                    text: root.selectionKeys.length > 1 ? "已选 " + root.selectionKeys.length + " 项" : projects.count + " 个项目"
                     color: Theme.secondary
                     font.pixelSize: 11
                     Layout.fillWidth: true
@@ -592,8 +681,7 @@ RowLayout {
                 ActionButton {
                     id: sortButton
                     objectName: "librarySort"
-                    visible: root.area !== "最近打开"
-                    text: root.sortMode === "name" ? "按名称排序"
+                    text: root.sortMode === "name" ? "按名称排序" : root.sortMode === "opened" ? "按打开时间排序"
                         : root.sortMode === "manual" ? "自定义排序" : "按修改时间排序"
                     glyph: "homeList"
                     onClicked: projectSortMenu.popup(sortButton, 0, sortButton.height + 4)
@@ -601,6 +689,13 @@ RowLayout {
                         id: projectSortMenu
                         popupType: Popup.Item
                         ButtonGroup { id: librarySortChoices }
+                        AntMenuItem {
+                            text: "按打开时间排序"
+                            checkable: true
+                            ButtonGroup.group: librarySortChoices
+                            checked: root.sortMode === "opened"
+                            onTriggered: studio.perform("setProjectSort", {mode: "opened"})
+                        }
                         AntMenuItem {
                             objectName: "librarySort-modified"
                             text: "按修改时间排序"
@@ -677,7 +772,7 @@ RowLayout {
                     property real pointerY: 0
                     onEntered: event => {
                         event.accepted = root.canReorder && event.source === dragVisual
-                            && dragVisual.referenceKind === "project"
+                            && dragVisual.referenceItems.every(item => item.kind === "project")
                         if (!event.accepted) return
                         pointerY = event.y
                         root.updateInsertSlot(pointerY)
@@ -725,7 +820,7 @@ RowLayout {
                 LabelText {
                     anchors.centerIn: parent
                     visible: projects.count === 0
-                    text: search.text ? "没有匹配的项目" : root.area === "已收藏" ? "暂无收藏项目" : "暂无项目"
+                    text: search.text ? "没有匹配的项目" : "暂无项目"
                     color: Theme.secondary
                 }
                 delegate: Rectangle {
@@ -734,24 +829,27 @@ RowLayout {
                     required property int index
                     objectName: "libraryProject-" + modelData.id
                     readonly property string thumbnail: modelData.thumbnail || ""
+                    readonly property bool selected: root.selectionKeys.includes("project/" + modelData.id)
+                    readonly property bool optionsOpen: opts.opened
                     width: ListView.view.width
                     height: projects.rowHeight
                     radius: 6
-                    opacity: dragVisual.visible && dragVisual.referenceKind === "project"
-                             && dragVisual.referenceId === modelData.id ? .44 : 1
+                    opacity: dragVisual.visible && dragVisual.referenceItems.some(item => item.kind === "project" && item.id === modelData.id) ? .44 : 1
                     color: rowMouse.pressed && !dragVisual.dragging ? Theme.pressed
-                        : root.selectedId === modelData.id ? Theme.selected
+                        : selected ? Theme.selected
                         : rowMouse.containsMouse ? Theme.hover : "transparent"
                     activeFocusOnTab: true
                     border.color: activeFocus ? Theme.focus : "transparent"
                     Accessible.role: Accessible.ListItem
                     Accessible.name: modelData.name
-                    Accessible.selected: root.selectedId === modelData.id
-                    Accessible.onPressAction: root.selectedId = modelData.id
+                    Accessible.selected: selected
+                    Accessible.onPressAction: root.chooseReference("project", modelData.id, 0, false)
                     Behavior on opacity { enabled: !Theme.reduceMotion; NumberAnimation { duration: 100 } }
                     Keys.onPressed: event => {
                         if (event.modifiers === Qt.AltModifier && (event.key === Qt.Key_Up || event.key === Qt.Key_Down))
                             event.accepted = root.reorderByStep(modelData.id, event.key === Qt.Key_Up ? -1 : 1)
+                        else if (root.librarySelectionKey(event, "project", modelData.id))
+                            event.accepted = true
                         else if (event.modifiers === Qt.NoModifier && !root.trash
                                  && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
                             studio.openProject(modelData.id)
@@ -765,11 +863,24 @@ RowLayout {
                         referenceId: row.modelData.id
                         title: row.modelData.name
                         thumbnail: row.thumbnail
-                        onPicked: {
-                            root.selectedId = row.modelData.id
+                        canDrag: !root.trash
+                        onPicked: modifiers => {
+                            root.chooseReference("project", referenceId, modifiers, true)
                             row.forceActiveFocus(Qt.MouseFocusReason)
                         }
-                        onDoubleClicked: if (!root.trash) studio.openProject(row.modelData.id)
+                        onClicked: mouse => {
+                            if (!didDrag && !mouse.modifiers)
+                                root.chooseReference("project", referenceId, 0, false)
+                        }
+                        onDoubleClicked: mouse => { if (!root.trash && !mouse.modifiers) studio.openProject(referenceId) }
+                    }
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: (point, button) => {
+                            root.chooseReference("project", row.modelData.id, 0, true)
+                            row.forceActiveFocus(Qt.MouseFocusReason)
+                            opts.popup(row, point.position.x, point.position.y)
+                        }
                     }
                     RowLayout {
                         anchors.fill: parent
@@ -824,51 +935,54 @@ RowLayout {
                             font.pixelSize: 11
                         }
                         ActionButton {
+                            id: projectOverflow
                             glyph: "homeMore"
                             plain: true
                             hint: "项目操作"
                             onClicked: {
-                                root.selectedId = row.modelData.id
-                                opts.popup()
+                                root.chooseReference("project", row.modelData.id, 0, true)
+                                opts.popup(projectOverflow, 0, projectOverflow.height)
                             }
-                            AntMenu {
-                                id: opts
-                                AntMenuItem {
-                                    visible: !root.trash
-                                    text: "打开项目"
-                                    onTriggered: studio.openProject(row.modelData.id)
-                                }
-                                AntMenuItem {
-                                    visible: !root.trash
-                                    text: "添加到对话"
-                                    onTriggered: studio.attachProject(row.modelData.id)
-                                }
-                                AntMenuItem {
-                                    visible: !root.trash
-                                    text: row.modelData.favorite ? "取消收藏" : "收藏"
-                                    onTriggered: studio.perform("favorite", {
-                                                                    projectId: row.modelData.id
-                                                                })
-                                }
-                                AntMenuItem {
-                                    visible: root.canReorder
-                                    enabled: row.index > 0
-                                    text: "上移"
-                                    onTriggered: root.reorderByStep(row.modelData.id, -1)
-                                }
-                                AntMenuItem {
-                                    visible: root.canReorder
-                                    enabled: row.index < projects.count - 1
-                                    text: "下移"
-                                    onTriggered: root.reorderByStep(row.modelData.id, 1)
-                                }
-                                AntMenuItem {
-                                    text: root.trash ? "恢复项目" : "移到最近删除"
-                                    onTriggered: studio.perform(root.trash ? "restoreProject" : "trashProject", {
-                                                                    projectId: row.modelData.id
-                                                                })
-                                }
-                            }
+                        }
+                    }
+                    AntMenu {
+                        id: opts
+                        popupType: Popup.Item
+                        objectName: "libraryProjectOptions-" + row.modelData.id
+                        AntMenuItem {
+                            visible: !root.trash
+                            text: "打开项目"
+                            onTriggered: studio.openProject(row.modelData.id)
+                        }
+                        AntMenuItem {
+                            visible: !root.trash
+                            text: "添加到对话"
+                            onTriggered: studio.attachProject(row.modelData.id)
+                        }
+                        AntMenuItem {
+                            visible: !root.trash
+                            text: row.modelData.favorite ? "取消收藏" : "收藏"
+                            onTriggered: studio.perform("favorite", {
+                                                            projectId: row.modelData.id
+                                                        })
+                        }
+                        AntMenuItem {
+                            visible: root.canReorder
+                            enabled: row.index > 0
+                            text: "上移"
+                            onTriggered: root.reorderByStep(row.modelData.id, -1)
+                        }
+                        AntMenuItem {
+                            visible: root.canReorder
+                            enabled: row.index < projects.count - 1
+                            text: "下移"
+                            onTriggered: root.reorderByStep(row.modelData.id, 1)
+                        }
+                        AntMenuItem {
+                            text: root.trash ? "恢复项目" : "移到最近删除"
+                            onTriggered: studio.perform(root.trash ? "restoreProject" : "trashProject", {
+                                                            projectId: row.modelData.id
+                                                        })
                         }
                     }
                 }
@@ -877,7 +991,7 @@ RowLayout {
     }
     Chat {
         objectName: "projectLibraryChat"
-        visible: root.showProjects
+        visible: root.showProjects || root.viewingExports
         Layout.preferredWidth: Math.max(298, Math.min(470, root.width * .32))
         Layout.fillHeight: true
         host: root.host

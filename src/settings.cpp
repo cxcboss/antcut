@@ -138,6 +138,10 @@ QJsonObject Studio::connectionConfig(QString id) const {
         c["apiKey"] = Keys::read(id);
     return c;
 }
+QString Studio::chatModel(const QString &id, bool management) const {
+    const auto choices = prefs[management ? "managerModelChoices" : "editorModelChoices"].toObject();
+    return choices[id].toString(db.get("connections", id)["model"].toString());
+}
 QJsonObject Studio::styleConfig(QString id) const {
     if (id.isEmpty())
         id = activeStyleId();
@@ -359,7 +363,8 @@ QString Studio::mentionedStyleId(const QString &prompt) const {
         }
     }
     if (matched.isEmpty() &&
-        containsAny(prompt, {"适合小孩子", "适合小朋友", "适合儿童", "儿童手工风", "儿童手作", "给小朋友看"}))
+        containsAny(prompt, {"适合小孩子", "适合小朋友", "适合儿童", "儿童手工风", "儿童手作", "给小朋友看",
+                             "儿童解说", "小朋友解说", "儿童讲解"}))
         matched = "kids-craft";
     return matched;
 }
@@ -376,6 +381,9 @@ QStringList Studio::testingConnections() const {
     return ids;
 }
 bool Studio::chooseChatModel(const QString &id, const QString &model) {
+    return selectChatModel(id, model, false);
+}
+bool Studio::selectChatModel(const QString &id, const QString &model, bool management) {
     bool saved = false;
     safe([&] {
         auto connection = db.get("connections", id);
@@ -384,14 +392,17 @@ bool Studio::chooseChatModel(const QString &id, const QString &model) {
         require(kind == "api" || kind == "codex" || kind == "gemini", "这个连接由本机管理模型");
         require(next.size() <= 256 && (kind != "api" || !next.isEmpty()), "请输入有效的模型 ID");
         auto recent = connection["recentModels"].toVariant().toStringList();
-        for (const auto &name : {connection["model"].toString(), next}) {
+        for (const auto &name : {chatModel(id, management), next}) {
             recent.removeAll(name);
             if (!name.isEmpty()) recent.prepend(name);
         }
         connection["recentModels"] = QJsonArray::fromStringList(recent.mid(0, 20));
-        connection["model"] = next;
         auto updated = prefs;
-        updated["activeConnectionId"] = id;
+        const auto key = management ? "managerModelChoices" : "editorModelChoices";
+        auto choices = updated[key].toObject();
+        choices[id] = next;
+        updated[key] = choices;
+        updated[management ? "managerConnectionId" : "activeConnectionId"] = id;
         db.transaction([&] {
             db.put("connections", id, connection);
             db.put("app", "preferences", updated);
@@ -438,7 +449,12 @@ void Studio::refreshChatModels(const QString &id) {
                     row.value("kind") != cfg.value("kind") || connectionConfig(id).value("apiKey") != cfg.value("apiKey"))
                     return;
                 row["catalogError"] = error;
-                if (error.isEmpty() && result["models"].isArray()) row["models"] = result["models"];
+                if (error.isEmpty() && result["models"].isArray()) {
+                    const auto models = result["models"].toArray();
+                    row["models"] = models;
+                    if (row["kind"] == "api" && row["model"].toString().isEmpty() && !models.isEmpty())
+                        row["model"] = models.first();
+                }
                 if (error.isEmpty() && result["visionModels"].isArray()) {
                     const auto models = result["visionModels"].toArray();
                     row["visionModels"] = models;
@@ -491,8 +507,13 @@ bool Studio::saveConnection(const QVariantMap &map) {
             if (a.contains(k) && (!official || k == "model" || k == "cliPath" || k == "visionModel"))
                 c[k] = a[k].toString().trimmed();
         const auto previous = db.get("connections", id);
-        if (previous["endpoint"] != c["endpoint"] || previous["kind"] != kind) {
+        const bool changedService = previous["endpoint"] != c["endpoint"] || previous["kind"] != kind;
+        if (changedService) {
             for (const auto &field : {"models", "recentModels", "visionModels", "catalogError"}) c.remove(field);
+            if (!a.contains("visionModel")) {
+                c.remove("visionModel");
+                c.remove("vision");
+            }
         }
         if (kind == "fish" && c["endpoint"].toString().isEmpty())
             c["endpoint"] = "https://api.fish.audio";
@@ -549,11 +570,16 @@ void Studio::deleteConnection(const QString &id) {
         if (db.get("connections", id)["hasKey"].toBool())
             Keys::remove(id);
         db.erase("connections", id);
-        if (activeConnectionId() == id) {
+        if (activeConnectionId() == id)
             prefs["activeConnectionId"] = "local";
-            persistPrefs();
+        if (managerConnectionId() == id)
+            prefs["managerConnectionId"] = "local";
+        for (const auto *key : {"managerModelChoices", "editorModelChoices"}) {
+            auto choices = prefs[key].toObject();
+            choices.remove(id);
+            prefs[key] = choices;
         }
-        emit settingsChanged();
+        persistPrefs();
     });
 }
 void Studio::testConnection(const QString &id) {
@@ -809,13 +835,18 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
             (dimensions.contains(QStringLiteral("caption")) || dimensions.contains(QStringLiteral("writing")) ||
              dimensions.contains(QStringLiteral("pace")));
         const auto selected = db.get("connections", activeConnectionId());
-        if (visualLearning && selected["vision"].toBool() &&
-            (selected["kind"] == "api" || selected["kind"] == "gemini")) {
+        if (visualLearning && (selected["kind"] == "api" || selected["kind"] == "gemini")) {
             auto connection = connectionConfig(selected["id"].toString());
-            if (!connection["visionModel"].toString().isEmpty())
+            const auto chosen = chatModel(selected["id"].toString(), false);
+            const bool chosenVisual = selected["visionModels"].toArray().contains(chosen) ||
+                (selected["vision"].toBool() && selected["visionModel"].toString().isEmpty());
+            if (chosenVisual)
+                connection["model"] = chosen;
+            else
                 connection["model"] = connection["visionModel"];
             if (!connection["model"].toString().isEmpty() &&
                 (connection["kind"] == "api" || !connection["apiKey"].toString().isEmpty())) {
+                connection["vision"] = true;
                 request["connection"] = connection;
                 route = {{"id", taskId}, {"connectionId", connection["id"]}, {"connectionName", connection["name"]},
                          {"model", connection["model"]}};

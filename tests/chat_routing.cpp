@@ -1,8 +1,10 @@
 #include "common.h"
+#include "core/analysisinput.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include <QElapsedTimer>
 #include <QGuiApplication>
+#include <QImage>
 #include <QProcess>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -17,6 +19,8 @@ class Endpoint {
     QStringList models;
     QString lastTarget;
     QJsonObject lastPlan;
+    int imageCount = 0;
+    QSize sampledSize;
     QTcpSocket *pending = nullptr;
     bool advertisesVision = false;
 
@@ -42,17 +46,28 @@ class Endpoint {
                         QJsonObject{{"id","model-beta-2"}, {"modalities", textOnly}},
                         QJsonObject{{"id","model-alpha"}, {"modalities", textOnly}},
                         QJsonObject{{"id","manual-first"}, {"modalities", textOnly}}};
-                    if (advertisesVision)
-                        catalog.append(QJsonObject{{"id","image-model"},
-                            {"modalities", QJsonObject{{"input", QJsonArray{"text","image"}}, {"output", QJsonArray{"text"}}}}});
+                    if (advertisesVision) {
+                        const QJsonObject acceptsImages{{"input", QJsonArray{"text","image"}}, {"output", QJsonArray{"text"}}};
+                        for (const auto *name : {"image-model", "image-model-z"})
+                            catalog.append(QJsonObject{{"id",name}, {"modalities", acceptsImages}});
+                    }
                     write(socket, {{"data", catalog}});
                     return;
                 }
                 const auto payload = QJsonDocument::fromJson(buffer.mid(end + 4, length)).object();
                 models << payload["model"].toString();
                 const auto messages = payload["messages"].toArray();
-                if (!messages.isEmpty())
-                    lastPlan = QJsonDocument::fromJson(messages.last().toObject()["content"].toString().toUtf8()).object();
+                if (!messages.isEmpty()) {
+                    const auto content = messages.last().toObject().value("content");
+                    imageCount = 0;
+                    for (const auto &part : content.toArray()) {
+                        if (part.toObject()["type"] != "image_url") continue;
+                        const auto uri = part.toObject()["image_url"].toObject()["url"].toString().toLatin1();
+                        sampledSize = QImage::fromData(QByteArray::fromBase64(uri.mid(uri.indexOf(',') + 1)), "JPEG").size();
+                        ++imageCount;
+                    }
+                    lastPlan = QJsonDocument::fromJson(content.toString().toUtf8()).object();
+                }
                 pending = socket;
             });
         });
@@ -91,6 +106,22 @@ void awaitCondition(Studio &studio, const std::function<bool()> &ready) {
 int main(int argc, char **argv) {
     QGuiApplication app(argc,argv);
     try {
+        const auto range = [](qint64 start, qint64 end) {
+            return QJsonObject{{"startMs", start}, {"endMs", end}};
+        };
+        const auto shortVideo = analysisSampling({range(0, 6000)}, 160, 12, quint64(32) << 30);
+        require(shortVideo["maxEdge"] == 160 && shortVideo["samples"].toArray().size() == 3,
+                "短小素材未保留原生尺寸或采样过量");
+        const QJsonArray disjoint{range(0, 1500), range(300000, 620000)};
+        const auto high = analysisSampling(disjoint, 3840, 12, quint64(32) << 30);
+        const auto lowCpu = analysisSampling(disjoint, 3840, 4, quint64(32) << 30);
+        const auto lowRam = analysisSampling(disjoint, 3840, 12, quint64(8) << 30);
+        require(lowCpu == lowRam && lowCpu["workers"] == 1 && high["workers"] == 2 &&
+                lowCpu["decoderThreads"] == 1 && lowCpu["maxEdge"] == 320 && high["maxEdge"] == 384 &&
+                lowCpu["samples"].toArray().size() == 12 && high["samples"].toArray().size() == 20 &&
+                lowCpu["samples"].toArray().first().toObject()["sampleMs"] == 750 &&
+                lowCpu["samples"].toArray().at(1).toObject()["startMs"] == 300000,
+                "长视频未按设备预算抽帧，或跳过了保留区间");
         QTemporaryDir directory;
         require(directory.isValid(), "临时资料库不可用");
         Endpoint first, second;
@@ -117,17 +148,17 @@ int main(int argc, char **argv) {
             studio.setActiveConnectionId("first");
             studio.send("第一条指令");
             awaitCondition(studio, [&] { return first.pending; });
-            studio.send("排队指令");
             studio.refreshChatModels("second");
             awaitCondition(studio, [&] { return !studio.loadingModelConnections().contains("second"); });
             require(second.lastTarget == "/v1/models?revision=2","读取模型目录的路径或参数错误");
             require(studio.chooseChatModel("second","model-beta-2"),studio.error());
+            studio.send("排队指令");
+            require(studio.chooseChatModel("second","model-manual"),studio.error());
             first.answer(25,10);
             awaitCondition(studio, [&] { return second.pending; });
             require(first.models == QStringList{"model-alpha"} && second.models == QStringList{"model-beta-2"},
                     "发往 A、B 的请求没有使用各自所选模型");
             require(second.lastTarget == "/v1/chat/completions?revision=2","规划端点错误");
-            studio.chooseChatModel("second","model-manual");
             second.answer(19,4);
             awaitCondition(studio, [&] { return studio.usage().size() == 2; });
             studio.send("验证手填模型");
@@ -185,11 +216,12 @@ int main(int argc, char **argv) {
                 if (tail["startMs"].toInt() == 2400)
                     studio.perform("remove", {{"clipId", tail["id"]}});
             }
-            studio.send("请根据当前画面生成配套字幕和旁白文案，只要字幕。");
+            studio.send("按照选择的风格剪辑视频");
             awaitCondition(studio, [&] { return second.pending; });
             require(second.lastPlan["manualEdits"].toArray().first().toObject()["label"] == "删除片段",
                     "规划请求缺少最近的人工删除记录");
             const auto evidence = second.lastPlan["analysis"].toArray();
+            require(second.lastPlan["conversation"].toArray().isEmpty(), "新任务继承了旧对话");
             require(evidence.size() == 1, "规划缺少保留片段的画面证据");
             const auto analyzed = evidence.first().toObject()["analysis"].toObject()["segments"].toArray();
             require(!analyzed.isEmpty(), "保留范围没有帧");
@@ -223,7 +255,7 @@ int main(int argc, char **argv) {
         for (const auto &item : restored.connections()) {
             const auto c = item.toMap();
             if (c["id"] != "second") continue;
-            require(c["model"] == "model-manual" && c["models"].toStringList().contains("model-beta-2")
+            require(restored.editorModelChoices().value("second") == "model-manual" && c["models"].toStringList().contains("model-beta-2")
                     && c["recentModels"].toStringList().contains("model-beta")
                     && c["savedModels"].toStringList() == QStringList{"model-beta-2", "model-manual"},
                     "模型选择或目录未保存");
@@ -251,7 +283,33 @@ int main(int argc, char **argv) {
         Endpoint::writeBytes(visual.pending, "text/event-stream", chunk("处理计划如下：\n```json\n") +
             chunk(R"({"reply":"已改名","commands":[{"type":"rename","name":"流式改名成功"}]})") +
             chunk("\n```") + "data: [DONE]\n\n");
+        visual.pending = nullptr;
         awaitCondition(restored, [&] { return restored.project()["name"] == "流式改名成功" && !restored.busy(); });
+        require(restored.chooseChatModel("vision-auto", "image-model-z"), restored.error());
+        restored.importUrls({QUrl::fromLocalFile(directory.filePath("trim-test.mp4"))});
+        awaitCondition(restored, [&] { return restored.project().value("clips").toList().size() == 1; });
+        restored.send("按照选择的风格剪辑视频");
+        awaitCondition(restored, [&] { return visual.pending; });
+        require(visual.models.last() == "image-model-z" && visual.imageCount > 0,
+                "剪辑任务未先把抽帧交给对话里选择的视觉模型");
+        require(visual.sampledSize == QSize(160, 90), "短视频的小尺寸画面被二次缩放");
+        QJsonArray observed;
+        for (int i = 0; i < visual.imageCount; ++i) observed.append("读取了第" + QString::number(i + 1) + "张画面");
+        visual.answer(16, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"descriptions", observed}}).toJson()));
+        awaitCondition(restored, [&] { return visual.pending; });
+        const auto seen = visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject()["segments"].toArray();
+        require(!seen.isEmpty() && seen.first().toObject()["description"] == observed.first() &&
+                seen.first().toObject()["visualProvider"] == "image-model-z", "规划未收到所选模型返回的分析");
+        visual.answer(8, 0);
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        restored.send("查看项目用量");
+        awaitCondition(restored, [&] { return visual.pending; });
+        require(visual.imageCount == 0 && visual.lastPlan["analysis"].toArray().isEmpty(), "查询用量读取了视频内容");
+        const auto markers = restored.project()["markers"];
+        visual.answer(6, 0, R"({"reply":"计划调整画面","commands":[{"type":"addMarker","atMs":100}]})");
+        awaitCondition(restored, [&] { return !restored.busy() || !restored.error().isEmpty(); });
+        require(restored.project()["markers"] == markers && !restored.jobs().isEmpty() &&
+                restored.jobs().first().toMap()["status"] == "failed", "项目信息请求执行了未分析的视频编辑");
         return 0;
     } catch (const std::exception &e) {
         qCritical() << e.what();

@@ -336,7 +336,7 @@ Item {
                 onActivated: root.memoryFilter = currentText
             }
             ActionButton {
-                visible: root.section === "模型连接"
+                visible: root.section === "模型连接" && Qt.platform.os === "osx"
                 text: "本机画面模型"
                 hint: "首次安装约 1.9 GB"
                 onClicked: installVision.open()
@@ -448,8 +448,6 @@ Item {
                 id: connectionsDelegate
                 ConnectionRow {
                     onEditRequested: record => root.edit(record)
-                    onModelsRequested: id => root.host.showModels(id)
-                    onDeleteRequested: record => root.erase(record)
                 }
             }
             Component {
@@ -699,12 +697,6 @@ Item {
                 }
             }
         }
-        ActionButton {
-            visible: root.section === "模型连接"
-            text: "查看用量统计"
-            glyph: "homeList"
-            onClicked: root.host.showManager("用量统计")
-        }
         LabelText {
             visible: ["模型连接", "剪辑风格"].includes(root.section) && !!studio.status && studio.status !== "已保存"
                      && !(root.section === "剪辑风格" && Object.values(studio.referenceTasks).some(t => t.phase === studio.status))
@@ -729,6 +721,10 @@ Item {
     ConnectionDialog {
         id: connectionEditor
         onModelsRequested: id => root.host.showModels(id)
+        onDeleteRequested: record => {
+            connectionEditor.close()
+            root.erase(record)
+        }
     }
     AntDialog {
         id: editDialog

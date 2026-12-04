@@ -94,7 +94,7 @@ void verifyReference(Studio &studio, const QString &sample) {
                           "drawbox=x=155:y=134:w=114:h=10:color=0xffe063:t=fill", "-c:v", "mpeg4", sample});
     SampleEndpoint endpoint;
     QVariantMap config{{"id", "fixture-model"}, {"name", "本地测试服务"}, {"kind", "api"},
-                       {"model", "plan-model"}, {"visionModel", "caption-model"}, {"vision", false}, {"visionAuto", false},
+                       {"model", "plan-model"}, {"visionModel", "caption-model"}, {"visionAuto", false},
                        {"endpoint", QString("http://127.0.0.1:%1/v1").arg(endpoint.server.serverPort())}};
     check(studio.saveConnection(config), studio.error());
     studio.setActiveConnectionId("fixture-model");
@@ -102,13 +102,6 @@ void verifyReference(Studio &studio, const QString &sample) {
     const auto status = [&studio](const auto &id) {
         return studio.referenceTasks().value(id).toMap();
     };
-    const auto skipped = studio.learnNewStyle("无授权", url, {"caption"});
-    check(!skipped.isEmpty(), "无法创建参考风格");
-    waitFor("未同意发送抽帧时报告限制", [&] { return status(skipped).value("status") == "failed"; });
-    check(endpoint.requests == 0, "未勾选发送抽样画面时发出了网络请求");
-    studio.clearError();
-    config["vision"] = true;
-    check(studio.saveConnection(config), studio.error());
     const auto learned = studio.learnNewStyle("参考字幕", url, {"caption", "writing"});
     check(!learned.isEmpty(), "无法创建参考风格");
     waitFor("完成模型识别参考字幕", [&] {
@@ -222,6 +215,10 @@ int main(int argc, char **argv) {
         {
             MediaEngine media;
             Studio reopened(library, &media);
+            reopened.resumeAfterOpen();
+            check(reopened.project().isEmpty() && reopened.exportTasks().size() == 1 &&
+                  reopened.exportTasks().first().toMap()["status"] == "completed",
+                  "启动时应显示项目管理并恢复导出记录");
             reopened.openProject(projectId);
             check(reopened.project().value("name") == "剪辑验收" && reopened.assets().size() == 1,
                   "重开应用未恢复草稿和素材");

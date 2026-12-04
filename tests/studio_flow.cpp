@@ -62,8 +62,9 @@ QVariantMap message(const Studio &studio, const QString &text) {
   return items.isEmpty() ? QVariantMap{} : items.last().toMap();
 }
 QVariantMap jobFor(const Studio &studio, const QString &prompt) {
-  const auto items = matching(studio.jobs(), "prompt", prompt);
-  return items.isEmpty() ? QVariantMap{} : items.first().toMap();
+  for (const auto &item : matching(studio.jobs(), "prompt", prompt))
+    if (!item.toMap().value("manager").toBool()) return item.toMap();
+  return {};
 }
 void waitFor(Studio &studio, const QString &label,
              const std::function<bool()> &ready, int timeout = 120000) {
@@ -175,7 +176,8 @@ int main(int argc, char **argv) {
             "目录附件类型错误");
       studio.send(batchPrompt);
       waitFor(studio, "建立五条批量任务", [&] {
-        return matching(studio.jobs(), "prompt", batchPrompt).size() == 5;
+        const auto batch = jobFor(studio, batchPrompt).value("batchId");
+        return !batch.toString().isEmpty() && matching(studio.jobs(), "batchId", batch).size() == 5;
       });
       const auto firstJob = jobFor(studio, batchPrompt);
       const auto batch = firstJob.value("batchId").toString();
@@ -234,6 +236,7 @@ int main(int argc, char **argv) {
       MediaEngine media;
       Studio studio(library, &media);
       studio.resumeAfterOpen();
+      check(studio.project().isEmpty(), "重启后应显示项目管理");
       check(studio.projects().isEmpty(), "新库已有示例项目");
       studio.saveStyle({{"id", "plain"}, {"voicePreset", "system"}});
       studio.newProject("手动草稿");
@@ -347,6 +350,8 @@ int main(int argc, char **argv) {
       MediaEngine media;
       Studio studio(library, &media);
       studio.resumeAfterOpen();
+      check(studio.project().isEmpty(), "重启后应显示项目管理");
+      studio.openProject(projectId);
       check(studio.project().value("id") == projectId &&
                 studio.project().value("name") == "停止后可手动编辑",
             "重启后没有恢复草稿");
@@ -414,6 +419,8 @@ int main(int argc, char **argv) {
               "重启后重复导出了已完成项目：" + i.key());
       check(QDir(output).entryList({"*.mp4"}, QDir::Files).size() == 5,
             "重启后产生了重复成片");
+      check(matching(studio.exportTasks(), "status", "completed").size() == 5,
+            "导出列表未显示五个已完成的批量成片");
       studio.openProject(projectId);
     }
     for (auto i = hashes.cbegin(); i != hashes.cend(); ++i)

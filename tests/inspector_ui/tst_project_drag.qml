@@ -43,6 +43,62 @@ Item {
             mouseMove(app.contentItem, x, y, 30, Qt.LeftButton)
             tryCompare(item("libraryDragPreview"), "visible", true)
         }
+        function test_homeNavigationAndMixedSelection() {
+            studio.clearError()
+            studio.newProject("同时选择 A")
+            const a = studio.project.id
+            studio.newProject("同时选择 B")
+            const b = studio.project.id
+            studio.goHome()
+            studio.perform("addFolder", {name: "同时选择文件夹"})
+            const folder = studio.folders.find(f => f.name === "同时选择文件夹").id
+            app.requestActivate()
+            waitForPolish(app.contentItem)
+            search("同时选择")
+            mouseClick(row(a), 90, 24, Qt.LeftButton)
+            mouseClick(row(b), 90, 24, Qt.LeftButton, Qt.ControlModifier)
+            const tile = item("libraryFolder-" + folder)
+            waitForRendering(tile)
+            mouseClick(tile, 45, 25, Qt.LeftButton, Qt.ControlModifier)
+            tryCompare(item("libraryFolder-" + folder), "selected", true)
+            tryCompare(row(a), "selected", true)
+            tryCompare(row(b), "selected", true)
+            row(a).forceActiveFocus()
+            keyClick(Qt.Key_A, Qt.ControlModifier)
+            tryCompare(tile, "selected", true)
+            tryCompare(row(b), "selected", true)
+            const chat = item("projectLibraryChat")
+            const target = chat.mapToItem(app.contentItem, chat.width / 2, chat.height / 2)
+            beginDrag(a, target.x, target.y)
+            mouseRelease(app.contentItem, target.x, target.y)
+            tryVerify(() => [a, b].every(id => studio.attachments.some(ref => ref.projectId === id)))
+            tryVerify(() => studio.attachments.some(ref => ref.folderId === folder))
+            for (const ref of studio.attachments) studio.removeAttachment(ref.id)
+            tryCompare(item("libraryDragPreview"), "visible", false)
+
+            mouseClick(row(a), 85, 25, Qt.RightButton)
+            tryCompare(row(a), "optionsOpen", true)
+            keyClick(Qt.Key_Escape)
+            tryCompare(row(a), "optionsOpen", false)
+
+            const draft = item("assistantDraft")
+            draft.forceActiveFocus()
+            draft.text = "请用@儿童"
+            draft.cursorPosition = draft.length
+            tryCompare(item("assistantStyleMentions"), "visible", true)
+            keyClick(Qt.Key_Return)
+            verify(draft.text.includes("@「儿童手工」"))
+            draft.clear()
+
+            mouseClick(item("libraryNav-导出"))
+            tryVerify(() => item("libraryExports").visible)
+            verify(item("chooseExportDirectory").visible)
+            mouseClick(item("assistantModelSettings"))
+            tryCompare(item("managementDialog"), "title", "模型设置")
+            tryVerify(() => item("addConnection").visible)
+            keyClick(Qt.Key_Escape)
+            mouseClick(item("libraryNav-全部项目"))
+        }
         function test_dragBeyondTheViewport() {
             studio.clearError()
             const ids = []

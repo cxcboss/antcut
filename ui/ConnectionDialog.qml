@@ -12,8 +12,9 @@ AntDialog {
     title: record.id ? "编辑模型连接" : "添加模型连接"
     property var record: ({})
     signal modelsRequested(string id)
-    property bool chooseAfterSave: false
+    signal deleteRequested(var record)
     property string savedId: ""
+    readonly property var savedRecord: studio.connections.find(c => c.id === record.id) || ({})
     readonly property var providers: [
         {id:"generic", kind:"api", name:"通用 API · Chat Completions"},
         {id:"mimo", kind:"api", name:"小米 MiMo · 按量 API", endpoint:"https://api.xiaomimimo.com/v1", model:"mimo-v2.6-pro"},
@@ -48,31 +49,27 @@ AntDialog {
         modelInput.text = record.model || ""
         secret.clear()
         cli.text = record.cliPath || ""
-        sendImages.checked = !!(record.vision || record.visionModel)
-        visionAutomatic.checked = record.visionAuto !== false
-        visionModel.text = record.visionModel || ""
-        advanced.checked = !!(sendImages.checked || record.cliPath)
         saveError = ""
         scroll.contentY = 0
         open()
     }
-    function commit() {
-        if (!complete) return
-        chooseAfterSave = kind === "api" && (!record.id || !modelInput.text.trim())
+    function commit(closeSheet = true) {
+        if (!complete) return false
         savedId = ""
         const value = {kind: kind, provider: provider.id, name: nameInput.text.trim(), model: modelInput.text.trim(),
-                       visionAuto: kind === "api" && visionAutomatic.checked,
-                       vision: !voiceService && sendImages.checked,
-                       visionModel: !voiceService && sendImages.checked ? visionModel.text.trim() : "",
+                       visionAuto: kind === "api",
                        cliPath: usesAddress ? "" : cli.text.trim(), endpoint: usesAddress ? endpoint.text.trim() : ""}
         if (record.id) value.id = record.id
         if (usesAddress && secret.text.length) value.apiKey = secret.text
         if (studio.saveConnection(value)) {
-            const id = savedId
-            const showModels = chooseAfterSave
-            accept()
-            if (showModels && id) Qt.callLater(() => sheet.modelsRequested(id))
-        } else saveError = studio.error
+            record = studio.connections.find(c => c.id === savedId) || record
+            secret.clear()
+            saveError = ""
+            if (closeSheet) accept()
+            return true
+        }
+        saveError = studio.error
+        return false
     }
     Connections {
         target: studio
@@ -120,9 +117,6 @@ AntDialog {
                         endpoint.text = provider.endpoint || ""
                         modelInput.text = provider.model || ""
                         secret.clear()
-                        sendImages.checked = false
-                        visionAutomatic.checked = true
-                        visionModel.clear()
                         saveError = ""
                         if (provider.endpoint) secret.forceActiveFocus()
                     }
@@ -154,14 +148,14 @@ AntDialog {
                     color: Theme.danger
                     font.pixelSize: 12
                 }
-                Caption { text: "模型 ID"; visible: !sheet.voiceService }
+                Caption { text: "默认模型"; visible: !sheet.voiceService }
                 AntField {
                     id: modelInput
                     objectName: "connectionModel"
                     Layout.fillWidth: true
                     visible: !sheet.voiceService
                     Accessible.name: "模型 ID"
-                    placeholderText: sheet.kind === "api" ? "可手填，或保存后获取并选择" : "默认使用官方工具的模型"
+                    placeholderText: sheet.kind === "api" ? "可留空以获取服务模型目录" : "使用官方工具的默认模型"
                 }
                 Caption { text: "API Key"; visible: sheet.usesAddress }
                 AntField {
@@ -171,45 +165,52 @@ AntDialog {
                     visible: sheet.usesAddress
                     Accessible.name: "API Key"
                     echoMode: TextInput.Password
-                    placeholderText: sheet.record.hasKey ? "已存入钥匙串，留空沿用"
+                    placeholderText: sheet.record.hasKey ? "已保存，留空沿用"
                         : sheet.provider.id === "mimo-token" ? "套餐密钥（tp- 或 ttp-）" : "服务需要鉴权时填写"
                 }
-            }
-            Rectangle { visible: !sheet.voiceService; Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
-            RowLayout {
-                visible: !sheet.voiceService
-                Layout.fillWidth: true
-                AntCheckBox {
-                    id: advanced
-                    text: "高级设置"
-                }
-            }
-            GridLayout {
-                visible: advanced.checked && !sheet.voiceService
-                columns: 2
-                rowSpacing: 9
-                columnSpacing: 12
-                Layout.fillWidth: true
                 Caption { visible: !sheet.usesAddress; text: "CLI 路径" }
-                AntField { id: cli; visible: !sheet.usesAddress; Layout.fillWidth: true; Accessible.name: "CLI 路径"; placeholderText: "自动查找官方工具" }
-                Caption { visible: sheet.kind === "api"; text: "视觉检测" }
-                AntCheckBox { id: visionAutomatic; visible: sheet.kind === "api"; text: "自动检测并选用"; checked: true }
-                Caption { text: "画面分析" }
-                AntCheckBox {
-                    id: sendImages
-                    objectName: "connectionVision"
-                    text: "发送抽样画面给模型"
-                    onToggled: if (!checked && sheet.record.vision) visionAutomatic.checked = false
-                }
-                Caption { visible: sendImages.checked || sheet.kind === "api"; text: "视觉模型" }
                 AntField {
-                    id: visionModel
-                    visible: sendImages.checked || sheet.kind === "api"
+                    id: cli
+                    visible: !sheet.usesAddress
                     Layout.fillWidth: true
-                    Accessible.name: "视觉模型"
-                    placeholderText: visionAutomatic.checked ? "自动选择，也可填写模型 ID" : "可选"
-                    onTextEdited: if (text.trim()) sendImages.checked = true
+                    Accessible.name: "CLI 路径"
+                    placeholderText: "自动查找官方工具"
                 }
+            }
+            RowLayout {
+                visible: !!sheet.record.id
+                Layout.fillWidth: true
+                ActionButton {
+                    objectName: "test_" + sheet.record.id
+                    text: studio.testingConnections.includes(sheet.record.id) ? "测试中…" : "测试连接"
+                    enabled: sheet.complete && !studio.testingConnections.includes(sheet.record.id)
+                    onClicked: if (sheet.commit(false)) studio.testConnection(sheet.record.id)
+                }
+                ActionButton {
+                    visible: !sheet.usesAddress
+                    text: "登录"
+                    enabled: sheet.complete
+                    onClicked: if (sheet.commit(false)) studio.authorizeConnection(sheet.record.id)
+                }
+                ActionButton {
+                    visible: !sheet.voiceService
+                    text: "管理模型"
+                    onClicked: if (sheet.commit(false)) sheet.modelsRequested(sheet.record.id)
+                }
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    visible: !sheet.record.builtIn
+                    text: "删除连接"
+                    onClicked: sheet.deleteRequested(sheet.record)
+                }
+            }
+            LabelText {
+                visible: !!sheet.savedRecord.lastTest
+                Layout.fillWidth: true
+                text: sheet.savedRecord.lastError || "连接测试通过"
+                color: sheet.savedRecord.lastError ? Theme.danger : Theme.secondary
+                wrapMode: Text.Wrap
+                font.pixelSize: 12
             }
             LabelText { visible: !!sheet.saveError; text: sheet.saveError; color: Theme.danger; wrapMode: Text.Wrap; Layout.fillWidth: true }
         }
@@ -220,7 +221,7 @@ AntDialog {
         ActionButton { text: "取消"; Layout.bottomMargin: 16; onClicked: sheet.reject() }
         ActionButton {
             objectName: "saveConnection"
-            text: sheet.kind === "api" && (!sheet.record.id || !modelInput.text.trim()) ? "保存并选模型" : "保存连接"
+            text: "保存连接"
             primary: true
             enabled: sheet.complete
             Layout.rightMargin: 20

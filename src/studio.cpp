@@ -70,6 +70,8 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
         }
     if (!prefs.contains("activeConnectionId"))
         prefs["activeConnectionId"] = "local";
+    if (!prefs.contains("managerConnectionId"))
+        prefs["managerConnectionId"] = prefs["activeConnectionId"];
     if (!prefs.contains("activeStyleId"))
         prefs["activeStyleId"] = "plain";
     if (!prefs.contains("autoMemory"))
@@ -113,15 +115,9 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
         if (!s.isEmpty())
             failure(s);
     });
-    connect(media, &MediaEngine::exportFinished, this, [this](const QString &path, const QString &error) {
-        safe([&] {
-            db.erase("app", "manualExport");
-            if (error.isEmpty())
-                feedback("已导出 · " + path);
-            else
-                failure(error);
-        });
-    });
+    connect(media, &MediaEngine::exportFinished, this, &Studio::finishManualExport);
+    connect(media, &MediaEngine::exportChanged, this, &Studio::exportsChanged);
+    connect(this, &Studio::jobsChanged, this, &Studio::exportsChanged);
     QDir().mkpath(directory + "/generated");
     QDir().mkpath(directory + "/analysis");
 }
@@ -234,13 +230,16 @@ QVariantList Studio::attachments() const {
     return db.list("attachment/" + scope()).toVariantList();
 }
 QVariantList Studio::history() const {
-    return current.isEmpty() ? QVariantList{} : db.history(scope()).toVariantList();
+    return scope() == "home" ? QVariantList{} : db.history(scope()).toVariantList();
 }
 QString Studio::activeStyleId() const {
     return prefs["activeStyleId"].toString();
 }
 QString Studio::activeConnectionId() const {
     return prefs["activeConnectionId"].toString();
+}
+QString Studio::managerConnectionId() const {
+    return prefs["managerConnectionId"].toString("local");
 }
 bool Studio::autoMemory() const {
     return prefs["autoMemory"].toBool(true);
@@ -257,11 +256,14 @@ void Studio::setActiveStyleId(const QString &id) {
     });
 }
 void Studio::setActiveConnectionId(const QString &id) {
+    selectChatConnection(id, false);
+}
+void Studio::selectChatConnection(const QString &id, bool management) {
     safe([&] {
         auto c = db.get("connections", id);
         require(!c.isEmpty(), "找不到连接");
         require(c["kind"] != "fish" && c["kind"] != "azure", "请选择剪辑规划连接，音色服务可在风格中设置");
-        prefs["activeConnectionId"] = id;
+        prefs[management ? "managerConnectionId" : "activeConnectionId"] = id;
         persistPrefs();
     });
 }
@@ -301,7 +303,12 @@ void Studio::clearError() {
     emit feedbackChanged();
 }
 void Studio::setDraft(const QString &text) {
-    safe([&] { db.put("draftText", scope(), {{"text", text}}); });
+    safe([&] {
+        if (connectionFromMessage(text).isEmpty())
+            db.put("draftText", scope(), {{"text", text}});
+        else
+            db.erase("draftText", scope());
+    });
 }
 QString Studio::draft() const {
     return db.get("draftText", scope())["text"].toString();
@@ -326,7 +333,7 @@ void Studio::openProject(const QString &id) {
         require(!d.isEmpty(), "找不到这个草稿");
         d["openedAt"] = nowISO();
         db.transaction([&] { db.saveDocument(d); });
-        if (current["id"] != id)
+        if (current.value("id") != id)
             setSelectedClipId({});
         current = d;
         prepareProxies(current);
@@ -355,7 +362,7 @@ void Studio::goHome() {
     });
 }
 void Studio::refreshProject(const QString &id, bool mediaChanged) {
-    if (!id.isEmpty() && current["id"] == id) {
+    if (!id.isEmpty() && current.value("id") == id) {
         current = db.get("documents", id);
         prepareProxies(current);
         if (indexOfId(current["clips"].toArray(), selection) < 0)
@@ -375,7 +382,7 @@ bool Studio::isLocked(const QString &id) const {
     return false;
 }
 bool Studio::busy() const {
-    if (!current.isEmpty())
+    if (scope() != "home")
         return isLocked(scope());
     for (const auto &j : db.list("jobHeads")) {
         auto v = j.toObject();
@@ -385,7 +392,7 @@ bool Studio::busy() const {
     return dispatching.contains(scope());
 }
 void Studio::guardManual() const {
-    require(!current.isEmpty(), "请先打开草稿");
+    require(scope() != "home", "请先打开草稿");
     require(!isLocked(scope()), "AI 正在修改草稿，可以先停止本轮");
 }
 bool Studio::edit(const QString &id, const QString &type, QJsonObject args, const QString &actor,
@@ -451,7 +458,7 @@ void Studio::perform(const QString &type, const QVariantMap &input) {
         }
         if (type == "setProjectSort") {
             const auto mode = a["mode"].toString();
-            require(mode == "modified" || mode == "name" || mode == "manual", "无效的项目排序方式");
+            require(mode == "modified" || mode == "opened" || mode == "name" || mode == "manual", "无效的项目排序方式");
             saveProjectOrdering(mode, mode == "manual" ? completeManualProjectOrder(projects()) : manualProjectOrder());
             return;
         }
@@ -483,7 +490,7 @@ void Studio::perform(const QString &type, const QVariantMap &input) {
             emit settingsChanged();
             return;
         }
-        QString id = a["projectId"].toString(current["id"].toString());
+        QString id = a["projectId"].toString(current.value("id").toString());
         require(!id.isEmpty(), "请先选择一个项目");
         require(!isLocked(id), "AI 正在修改这个项目，可以先停止任务");
         if (type == "makeProxy" || type == "relinkAsset") {
@@ -675,7 +682,7 @@ void Studio::importUrlsTo(const QVariantList &urls, ImportDestination destinatio
     safe([&] {
         if (urls.isEmpty())
             return;
-        if (current.isEmpty())
+        if (scope() == "home")
             newProject("");
         guardManual();
         QStringList paths;
@@ -715,18 +722,25 @@ void Studio::attachUrls(const QVariantList &urls) {
     });
 }
 void Studio::attachProject(const QString &id) {
-    safe([&] {
-        auto v = db.get("projects", id);
-        require(!v.isEmpty(), "项目不存在");
-        attach({{"projectId", id}, {"name", v["name"]}, {"kind", "project"}});
-        emit conversationChanged();
-    });
+    attachLibraryItems({QVariantMap{{"id", id}, {"kind", "project"}}});
 }
 void Studio::attachFolder(const QString &id) {
+    attachLibraryItems({QVariantMap{{"id", id}, {"kind", "folder"}}});
+}
+void Studio::attachLibraryItems(const QVariantList &items) {
     safe([&] {
-        auto v = db.get("folders", id);
-        require(!v.isEmpty(), "文件夹不存在");
-        attach({{"folderId", id}, {"name", v["name"]}, {"kind", "folder"}});
+        db.transaction([&] {
+            for (const auto &item : items) {
+                const auto reference = item.toMap();
+                const auto id = reference.value("id").toString();
+                const bool folder = reference.value("kind").toString() == "folder";
+                const auto value = db.get(folder ? "folders" : "projects", id);
+                require(!value.isEmpty() && value["trashedAt"].toString().isEmpty(),
+                        folder ? "文件夹不存在" : "项目不存在或已移到最近删除");
+                attach({{folder ? "folderId" : "projectId", id}, {"name", value["name"]},
+                        {"kind", folder ? "folder" : "project"}});
+            }
+        });
         emit conversationChanged();
     });
 }
@@ -747,26 +761,6 @@ void Studio::setAttachmentRole(const QString &id, const QString &role) {
         a["role"] = role;
         db.put(s, id, a);
         emit conversationChanged();
-    });
-}
-void Studio::exportTo(const QUrl &url) {
-    safe([&] {
-        guardManual();
-        auto path = url.toLocalFile();
-        if (path.isEmpty())
-            return;
-        if (!path.endsWith(".mp4", Qt::CaseInsensitive))
-            path += ".mp4";
-        require(!QFileInfo::exists(path), "该文件名已存在，请选择新名称");
-        require(!current["clips"].toArray().isEmpty(), "时间线为空");
-        require(!media->exporting(), "已有导出进行中");
-        auto snapshot = db.get("documents", scope());
-        const auto range = snapshot.value("workRange").toObject();
-        if (!range.isEmpty())
-            snapshot.insert("exportRange", range);
-        db.put("app", "manualExport", {{"document", snapshot}, {"path", path}});
-        feedback("正在导出");
-        media->exportProject(snapshot, path);
     });
 }
 void Studio::showFile(const QString &p) {

@@ -10,7 +10,14 @@ Panel {
     property var pausedJob: studio.jobs.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
     property string scopeKey: studio.project.id || "home"
     property var expandedMessages: new Set()
-    readonly property var liveMessages: studio.activeAssistantMessages || []
+    readonly property var liveMessages: projectChat ? (studio.activeAssistantMessages || []) : []
+    readonly property var plans: projectChat ? [] : studio.homePlans
+    property bool plansExpanded: true
+    property bool mentionDismissed: false
+    readonly property var mention: projectChat || mentionDismissed ? null :
+        draft.text.slice(0, draft.cursorPosition).match(/@([^\s@，,。！？：:「」]{0,28})$/)
+    readonly property var matchingStyles: mention ?
+        studio.styles.filter(style => style.name.toLowerCase().includes(mention[1].toLowerCase())).slice(0, 6) : []
     property var liveMessageIds: []
     onLiveMessagesChanged: {
         const ids = liveMessages.map(message => message.id)
@@ -34,6 +41,14 @@ Panel {
         expandedMessages = next
     }
     function focusDraft() { draft.forceActiveFocus() }
+    function insertStyle(style) {
+        if (!style || !mention) return
+        const end = draft.cursorPosition
+        const start = end - mention[0].length
+        draft.remove(start, end)
+        draft.insert(start, "@「" + style.name + "」 ")
+        draft.forceActiveFocus()
+    }
     function sendDraft() {
         if (!draft.text.trim())
             return
@@ -44,6 +59,8 @@ Panel {
     function receive(drop) {
         if (drop.hasUrls)
             studio.attachUrls(drop.urls)
+        else if (!root.projectChat && drop.source?.referenceItems?.length)
+            studio.attachLibraryItems(drop.source.referenceItems)
         else if (drop.source && drop.source.referenceKind === "project")
             studio.attachProject(drop.source.referenceId)
         else if (drop.source && drop.source.referenceKind === "folder")
@@ -211,7 +228,7 @@ Panel {
             visible: row.statusText.length > 0
             LabelText { text: row.statusText; color: Theme.secondary; font.pixelSize: 11 }
             ActionButton {
-                visible: row.message.status === "queued"
+                visible: root.projectChat && row.message.status === "queued"
                 text: "立即引导"
                 onClicked: studio.steer(row.message.id)
             }
@@ -237,9 +254,18 @@ Panel {
                 Layout.fillWidth: true
             }
             ActionButton {
-                hint: "用量统计"
+                visible: !root.projectChat
+                objectName: "assistantModelSettings"
+                text: "模型设置"
+                glyph: "editTune"
+                plain: true
+                onClicked: root.host.showManager("模型连接")
+            }
+            ActionButton {
+                visible: root.projectChat
                 glyph: "home6"
                 plain: true
+                hint: "用量统计"
                 onClicked: root.host.showManager("用量统计")
             }
             ActionButton {
@@ -248,6 +274,95 @@ Panel {
                 plain: true
                 hint: "编辑历史"
                 onClicked: root.host.showManager("编辑历史")
+            }
+        }
+        Rectangle {
+            objectName: "homeTaskPlan"
+            visible: root.plans.length > 0
+            Layout.fillWidth: true
+            Layout.preferredHeight: planBox.implicitHeight + 12
+            color: Theme.inset
+            radius: 7
+            border.color: Theme.line
+            ColumnLayout {
+                id: planBox
+                anchors.fill: parent
+                anchors.margins: 6
+                spacing: 3
+                ActionButton {
+                    Layout.fillWidth: true
+                    plain: true
+                    glyph: "homeList"
+                    text: "任务计划 · " + root.plans.length + " 组 " + (root.plansExpanded ? "⌃" : "⌄")
+                    onClicked: root.plansExpanded = !root.plansExpanded
+                }
+                Flickable {
+                    id: planScroll
+                    visible: root.plansExpanded
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(138, planRows.implicitHeight)
+                    contentWidth: width
+                    contentHeight: planRows.implicitHeight
+                    clip: true
+                    ScrollBar.vertical: ScrollBar {}
+                    Column {
+                        id: planRows
+                        width: planScroll.width - 10
+                        spacing: 8
+                        Repeater {
+                            model: root.plans
+                            Column {
+                                required property var modelData
+                                width: planRows.width
+                                spacing: 4
+                                LabelText {
+                                    width: parent.width
+                                    font.weight: Font.DemiBold
+                                    font.pixelSize: 11
+                                    text: parent.modelData.title
+                                }
+                                LabelText {
+                                    visible: text.length > 0
+                                    width: parent.width
+                                    text: parent.modelData.summary
+                                    color: Theme.secondary
+                                    font.pixelSize: 11
+                                }
+                                LabelText {
+                                    visible: !parent.modelData.steps.length
+                                    text: "等候安排"
+                                    color: Theme.secondary
+                                    font.pixelSize: 11
+                                }
+                                Repeater {
+                                    model: parent.modelData.steps
+                                    RowLayout {
+                                        required property var modelData
+                                        width: parent.width
+                                        ThemedIcon {
+                                            source: "icons/" + (parent.modelData.status === "completed" ? "editCheckCircle" : "homeClock") + ".svg"
+                                            Layout.preferredWidth: 12
+                                            Layout.preferredHeight: 12
+                                        }
+                                        LabelText {
+                                            Layout.fillWidth: true
+                                            text: parent.modelData.name
+                                            font.pixelSize: 11
+                                        }
+                                        LabelText {
+                                            Layout.maximumWidth: parent.width * .51
+                                            text: (parent.modelData.phase || "等待安排") +
+                                                (parent.modelData.status === "running" && parent.modelData.progress > 0
+                                                ? " " + Math.round(100 * parent.modelData.progress) + "%" : "")
+                                            color: parent.modelData.status === "failed" ? Theme.danger : Theme.secondary
+                                            font.pixelSize: 11
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         ListView {
@@ -343,26 +458,73 @@ Panel {
                     id: draft
                     objectName: "assistantDraft"
                     Component.onCompleted: text = studio.draft()
-                    onTextChanged: studio.setDraft(text)
+                    onTextChanged: {
+                        root.mentionDismissed = false
+                        styleSuggestions.choice = 0
+                        studio.setDraft(text)
+                    }
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     wrapMode: TextEdit.Wrap
                     verticalAlignment: TextEdit.AlignTop
                     color: Theme.text
                     placeholderTextColor: Theme.muted
-                    placeholderText: root.projectChat ? "描述你的剪辑需求…" : "给项目助手发消息，或拖入项目、文件夹和文件…"
+                    placeholderText: root.projectChat ? "描述你的剪辑需求…" : "拖入素材或项目，输入要求。用 @ 提及风格。"
                     font.pixelSize: 12
                     background: null
                     selectByMouse: true
-                    Keys.onReturnPressed: function (event) {
+                    function submit(event) {
                         if (!(event.modifiers & Qt.ShiftModifier)) {
-                            root.sendDraft()
+                            if (styleSuggestions.visible)
+                                root.insertStyle(root.matchingStyles[styleSuggestions.choice])
+                            else root.sendDraft()
                             event.accepted = true
                         } else
                             event.accepted = false
                     }
+                    Keys.onReturnPressed: event => submit(event)
+                    Keys.onEnterPressed: event => submit(event)
+                    Keys.onPressed: event => {
+                        if (!styleSuggestions.visible) return
+                        if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
+                            const count = root.matchingStyles.length
+                            styleSuggestions.choice = (styleSuggestions.choice + count +
+                                (event.key === Qt.Key_Down ? 1 : -1)) % count
+                        } else if (event.key === Qt.Key_Tab) {
+                            root.insertStyle(root.matchingStyles[styleSuggestions.choice])
+                        } else if (event.key === Qt.Key_Escape) {
+                            root.mentionDismissed = true
+                        } else return
+                        event.accepted = true
+                    }
+                    Popup {
+                        id: styleSuggestions
+                        objectName: "assistantStyleMentions"
+                        parent: draft
+                        y: -height - 4
+                        width: Math.min(240, draft.width)
+                        padding: 4
+                        property int choice: 0
+                        visible: draft.activeFocus && root.matchingStyles.length > 0
+                        closePolicy: Popup.NoAutoClose
+                        background: Rectangle { color: Theme.raised; border.color: Theme.strongLine; radius: 7 }
+                        contentItem: Column {
+                            Repeater {
+                                model: root.matchingStyles
+                                ActionButton {
+                                    required property var modelData
+                                    required property int index
+                                    width: parent.width
+                                    active: styleSuggestions.choice === index
+                                    plain: true
+                                    text: modelData.name
+                                    onClicked: root.insertStyle(modelData)
+                                }
+                            }
+                        }
+                    }
                 }
-                ChatModels { id: chatModels; Layout.fillWidth: true; host: root.host }
+                ChatModels { id: chatModels; Layout.fillWidth: true; host: root.host; management: !root.projectChat }
                 LabelText {
                     visible: !!chatModels.selected.catalogError
                     text: "模型目录不可用，可填写模型 ID"
@@ -399,6 +561,7 @@ Panel {
                         }
                     }
                     ActionButton {
+                        visible: root.projectChat
                         readonly property var activeStyle: studio.styles.find(s => s.id === studio.activeStyleId) || {}
                         text: (activeStyle.name || "风格").slice(0, 10)
                         plain: true
@@ -454,7 +617,7 @@ Panel {
                         objectName: "assistantSend"
                         glyph: root.projectChat && !studio.busy ? "editSend" : ""
                         hint: "发送消息"
-                        text: studio.busy ? "排队" : root.projectChat ? "" : "发送"
+                        text: root.projectChat ? (studio.busy ? "排队" : "") : "发送"
                         implicitHeight: 24
                         enabled: draft.text.trim().length > 0
                         onClicked: root.sendDraft()

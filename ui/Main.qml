@@ -125,6 +125,8 @@ ApplicationWindow {
         folderSource.open()
     }
     function selectOutputDirectory() {
+        if (studio.outputDirectory)
+            folderOutput.currentFolder = fileUrl(studio.outputDirectory)
         folderOutput.open()
     }
     FolderDialog {
@@ -140,8 +142,8 @@ ApplicationWindow {
     }
     FolderDialog {
         id: folderOutput
-        title: "选择批量输出目录"
-        onAccepted: studio.outputDirectory = decodeURIComponent(selectedFolder.toString().replace(/^file:\/\//, ""))
+        title: "选择默认导出位置"
+        onAccepted: studio.perform("setOutputDirectory", {path: selectedFolder})
     }
     function newProject() {
         prompt("新建项目", "未命名项目", name => studio.newProject(name))
@@ -350,7 +352,7 @@ ApplicationWindow {
         width: Math.min(app.management === "用量统计" ? 970 : app.management === "模型连接" ? 720 : 800, app.width - 64)
         height: Math.min(650, app.height - 64, app.management === "模型连接" ? 210 + studio.connections.length * 80 : 650)
         objectName: "managementDialog"
-        title: app.management
+        title: app.management === "模型连接" ? "模型设置" : app.management
         standardButtons: Dialog.Close
         Item {
             anchors.fill: parent

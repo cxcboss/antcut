@@ -1,4 +1,5 @@
 #include "common.h"
+#include "core/analysisinput.h"
 #include "core/edits.h"
 #include "core/files.h"
 #include "media/mediaengine.h"
@@ -6,12 +7,33 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFutureWatcher>
+#include <QThread>
 #include <QTimer>
 #include <QtConcurrent>
 #include <algorithm>
 #include <optional>
+#ifdef Q_OS_MACOS
+#include <sys/sysctl.h>
+#elif defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
+quint64 physicalMemoryBytes() {
+#ifdef Q_OS_MACOS
+    quint64 bytes = 0;
+    size_t size = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0) return bytes;
+#elif defined(Q_OS_WIN)
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory)) return memory.ullTotalPhys;
+#endif
+    return 0;
+}
 bool live(const QJsonObject &j) {
     return j["status"] == "queued" || j["status"] == "running";
 }
@@ -44,11 +66,6 @@ bool hasExplicitScript(const QString &prompt) {
     static const QRegularExpression explicitScript(
         QStringLiteral(R"re((?:字幕|旁白|配音|解说)(?:写成|内容为|改为|为|说)?[：:\s]*[「“『"]|(?:字幕|旁白|配音|解说)(?:内容为|[：:]))re"));
     return explicitScript.match(prompt).hasMatch();
-}
-bool needsVision(const QString &prompt) {
-    if (containsAny(prompt, {"根据画面", "按画面", "分析画面", "视频内容", "智能命名", "describe"})) return true;
-    if (hasExplicitScript(prompt) || containsAny(prompt, {"朗读", "换音色", "字幕颜色", "字幕字号", "字幕字体"})) return false;
-    return containsAny(prompt, {"画面", "分析", "解说", "旁白", "字幕", "配音", "按风格", "剪辑成片", "智能剪辑", "narrat", "caption"});
 }
 bool needsSceneDescriptions(const QString &prompt) {
     if (!containsAny(prompt, {"旁白", "解说", "配音", "成片", "风格", "按画面", "根据画面", "视频内容", "讲解", "智能剪辑"}))
@@ -139,12 +156,19 @@ QStringList findSource(const QString &q, const QStringList &roots, const QJsonAr
 void Studio::send(const QString &input) {
     safe([&] {
         auto prompt = input.trimmed();
-        require(!prompt.isEmpty(), "请输入剪辑要求");
+        require(!prompt.isEmpty(), "请输入消息");
         const QString s = scope(), id = newId();
+        const bool management = s == "home";
+        const auto credentials = connectionFromMessage(prompt);
+        if (!credentials.isEmpty()) {
+            require(management, "请在首页项目助手中添加 API 连接");
+            prompt = QStringLiteral("检测并添加 API 连接");
+        }
         bool outstanding = dispatching.contains(s);
         for (auto v : db.list("jobHeads")) {
             auto j = v.toObject();
-            if ((j["scope"] == s || j["projectId"] == s) && live(j))
+            if ((!management || j["manager"].toBool()) &&
+                (j["scope"] == s || j["projectId"] == s) && live(j))
                 outstanding = true;
         }
         if (!outstanding)
@@ -157,22 +181,32 @@ void Studio::send(const QString &input) {
                 }
             }
         const auto linked = db.list("attachment/" + s);
+        const auto connection = management ? managerConnectionId() : activeConnectionId();
         QJsonObject msg{{"id", id},
                         {"role", "user"},
                         {"text", prompt},
                         {"status", outstanding ? "queued" : "pending"},
                         {"attachments", linked},
                         {"styleId", activeStyleId()},
-                        {"connectionId", activeConnectionId()},
+                        {"connectionId", connection},
+                        {"requestedModel", chatModel(connection, management)},
                         {"createdAt", nowISO()},
                         {"playheadMs", media->positionMs()},
                         {"selectedClipId", selection}};
+        if (management) {
+            msg["editorConnectionId"] = activeConnectionId();
+            msg["editorModel"] = chatModel(activeConnectionId(), false);
+        }
+        if (!credentials.isEmpty())
+            msg["credentialSetup"] = true;
         db.transaction([&] {
             recordMessage(s, msg);
             for (auto v : linked)
                 db.erase("attachment/" + s, v.toObject()["id"].toString());
             db.erase("draftText", s);
         });
+        if (!credentials.isEmpty())
+            pendingConnections.insert(id, credentials);
         emit conversationChanged();
         QTimer::singleShot(0, this, [this, s] { safe([&] { dispatchNext(s); }); });
     });
@@ -180,11 +214,12 @@ void Studio::send(const QString &input) {
 void Studio::dispatchNext(const QString &s) {
     if (shuttingDown || dispatching.contains(s) || db.get("paused", s)["value"].toBool())
         return;
-    for (auto v : db.list("jobHeads")) {
-        auto j = v.toObject();
-        if ((j["scope"] == s || j["projectId"] == s) && live(j))
-            return;
-    }
+    if (s != "home")
+        for (auto v : db.list("jobHeads")) {
+            auto j = v.toObject();
+            if ((j["scope"] == s || j["projectId"] == s) && live(j))
+                return;
+        }
     for (auto v : db.list("chat/" + s)) {
         auto m = v.toObject();
         if (m["role"] == "user" && (m["status"] == "queued" || m["status"] == "pending")) {
@@ -200,6 +235,11 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
     emit jobsChanged();
     const auto p = m["text"].toString();
     auto att = m["attachments"].toArray();
+    if (s == "home" && m["credentialSetup"].toBool()) {
+        dispatching.remove(s);
+        createHomeJob(m, {});
+        return;
+    }
     if (const auto learning = projectStyleRequest(p); s != "home" && att.isEmpty() && learning) {
         const auto mid = m["id"].toString();
         try {
@@ -278,7 +318,10 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
                 dispatchNext(s);
                 return;
             }
-            learnAttachedReferences(s, m, files, batchRequest(m["text"].toString()));
+            if (s == "home")
+                createHomeJob(m, files);
+            else
+                learnAttachedReferences(s, m, files, batchRequest(m["text"].toString()));
         });
     });
     w->setFuture(QtConcurrent::run([sources, roots, p, search, facts, priorOutputs, directFiles] {
@@ -386,7 +429,10 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
                      learnAttachedReferences(s, m, files, batch);
                  });
 }
-void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &files, bool batch) {
+void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &files, bool batch,
+                        const QString &dispatchStep) {
+    if (db.applied(dispatchStep))
+        return;
     const auto prompt = m["text"].toString();
     auto att = m["attachments"].toArray();
     bool hasExternalDir = false;
@@ -410,8 +456,10 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
             }
         }
     }
-    batch = batch || (hasExternalDir && files.size() > 1 &&
-                      containsAny(prompt, {"都", "全部", "整批", "整个文件夹", "每段"}));
+    targets.removeDuplicates();
+    batch = !m["keepTogether"].toBool() &&
+        (batch || (hasExternalDir && files.size() > 1 &&
+                   containsAny(prompt, {"都", "全部", "整批", "整个文件夹", "每段"})));
     if (hasExternalDir && files.isEmpty() && targets.isEmpty()) {
         say(s, "这个目录里没有找到可剪辑的视频。");
         setMessageStatus(s, m["id"].toString(), "error");
@@ -442,7 +490,7 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
     const QString bid = (batch || targets.size() > 1) ? newId() : QString();
     const QString mid = m["id"].toString();
     const QString cid = m["connectionId"].toString("local");
-    const QString matchedStyle = mentionedStyleId(prompt);
+    const QString matchedStyle = m["assignedStyleId"].toString(mentionedStyleId(prompt));
     auto style = styleConfig(matchedStyle.isEmpty() ? m["styleId"].toString() : matchedStyle);
     const bool requestedStyle = !matchedStyle.isEmpty() || m["referenceStyle"].isObject();
     if (m["referenceStyle"].isObject())
@@ -456,7 +504,6 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
             break;
         }
     }
-    QStringList spawn;
     db.transaction([&] {
         auto add = [&](QString pid, QStringList reads, QString name, bool automatic) {
             if (pid.isEmpty() && (!reads.isEmpty() || !looseName.isEmpty()))
@@ -485,6 +532,8 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
                 {"prompt", prompt},
                 {"sceneNarration", needsSceneDescriptions(prompt)},
                 {"connectionId", cid},
+                {"requestedModel", m["requestedModel"].toString(chatModel(cid, false))},
+                {"homeManagerId", m["homeManagerId"]},
                 {"style", st},
                 {"playheadMs", m["playheadMs"]},
                 {"selectedClipId", m["selectedClipId"]},
@@ -497,7 +546,6 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
                 {"createdAt", nowISO()}};
             db.put("jobs", id, j);
             db.put("jobHeads", id, jobSummary(j));
-            spawn << id;
         };
         if (!targets.isEmpty())
             for (const auto &pid : targets)
@@ -512,6 +560,8 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
         if (autoMemory() && containsAny(prompt, {"以后", "一直记住", "从今以后", "每次都"}) &&
             !containsAny(prompt, {"这批", "本批"}))
             remember(prompt, "global", "来自用户在对话里明确提出的长期习惯");
+        if (!dispatchStep.isEmpty())
+            db.markApplied(dispatchStep);
     });
     for (auto a : att) {
         auto path = a.toObject()["path"].toString();
@@ -537,28 +587,65 @@ void Studio::pump() {
         return;
     pumping = true;
     try {
-        for (auto v : db.list("jobHeads")) {
-            if (activeJobs.size() >= 2)
-                break;
+        const auto heads = db.list("jobHeads");
+        int editing = 0;
+        bool managing = false;
+        QHash<QString, int> runningByMessage;
+        QSet<QString> busyProjects;
+        QList<QJsonObject> waiting;
+        for (const auto &v : heads) {
             auto j = v.toObject();
-            if (j["status"] != "queued" || db.get("paused", j["scope"].toString())["value"].toBool())
-                continue;
-            const auto pid = j["projectId"].toString();
-            bool clash = false;
-            for (const auto &other : std::as_const(activeJobs))
-                if (!pid.isEmpty() && db.get("jobHeads", other)["projectId"] == pid)
-                    clash = true;
-            if (clash)
-                continue;
-            auto id = j["id"].toString();
+            if (activeJobs.contains(j["id"].toString())) {
+                if (j["manager"].toBool())
+                    managing = true;
+                else {
+                    ++editing;
+                    ++runningByMessage[j["messageId"].toString()];
+                    const auto project = j["projectId"].toString();
+                    if (!project.isEmpty()) busyProjects.insert(project);
+                }
+            } else if (j["status"] == "queued" && !db.get("paused", j["scope"].toString())["value"].toBool())
+                waiting.append(j);
+        }
+        auto start = [&](const QJsonObject &head) {
+            const auto id = head["id"].toString();
             activeJobs.insert(id);
-            j = db.get("jobs", id);
-            j["status"] = "running";
-            const auto selected = activeConnectionId();
-            j["connectionId"] = selected;
-            j["requestedModel"] = db.get("connections", selected)["model"].toString();
-            updateJob(j);
+            auto job = db.get("jobs", id);
+            job["status"] = "running";
+            const bool home = job["manager"].toBool();
+            auto connection = job["connectionId"].toString();
+            if (connection.isEmpty()) {
+                connection = home ? managerConnectionId() : activeConnectionId();
+                job["connectionId"] = connection;
+            }
+            if (!job.contains("requestedModel"))
+                job["requestedModel"] = chatModel(connection, home);
+            updateJob(job);
             queueAdvance(id);
+        };
+        for (const auto &j : std::as_const(waiting)) {
+            if (managing || !j["manager"].toBool())
+                continue;
+            start(j);
+            managing = true;
+        }
+        while (editing < 2) {
+            auto next = waiting.end();
+            for (auto it = waiting.begin(); it != waiting.end(); ++it) {
+                if (it->value("manager").toBool() || busyProjects.contains(it->value("projectId").toString()))
+                    continue;
+                if (next == waiting.end() || runningByMessage.value(it->value("messageId").toString()) <
+                                             runningByMessage.value(next->value("messageId").toString()))
+                    next = it;
+            }
+            if (next == waiting.end())
+                break;
+            start(*next);
+            ++editing;
+            ++runningByMessage[next->value("messageId").toString()];
+            const auto project = next->value("projectId").toString();
+            if (!project.isEmpty()) busyProjects.insert(project);
+            waiting.erase(next);
         }
     } catch (...) {
         pumping = false;
@@ -585,7 +672,11 @@ void Studio::advance(const QString &id) {
     if (j["status"] != "running")
         return;
     const QString stage = j["stage"].toString(), pid = j["projectId"].toString();
-    if (stage == "execute" && !j["guides"].toArray().isEmpty() && !j["handlingGuides"].toBool()) {
+    if (stage == "manage") {
+        planHomeJob(j);
+        return;
+    }
+    if (stage == "execute" && !j["manager"].toBool() && !j["guides"].toArray().isEmpty() && !j["handlingGuides"].toBool()) {
         applyGuides(j);
         return;
     }
@@ -740,7 +831,7 @@ void Studio::advance(const QString &id) {
 void Studio::beginAnalysis(QJsonObject j) {
     const auto id = j["id"].toString(), pid = j["projectId"].toString();
     const auto doc = db.get("documents", pid);
-    const auto required = Edit::videoSourceRanges(doc);
+    const auto required = requestsProjectMetadata(j) ? QJsonObject{} : Edit::videoSourceRanges(doc);
     const auto assets = doc["assets"].toArray();
     QJsonArray records;
     for (const auto &value : j["analysis"].toArray()) {
@@ -751,12 +842,14 @@ void Studio::beginAnalysis(QJsonObject j) {
             continue;
         for (const auto &entry : assets) {
             const auto asset = entry.toObject();
-            if (asset["id"] == aid && asset["path"] == record["path"])
+            if (asset["id"] == aid && asset["path"] == record["path"] && record["signature"].isString() &&
+                record["signature"] == analysisFileSignature(asset["path"].toString()) &&
+                !db.get("analysisData", record["ref"].toString()).isEmpty())
                 records.append(record);
         }
     }
     j["analysis"] = records;
-    if (!pid.isEmpty() && (j["autoName"].toBool() || needsVision(j["prompt"].toString()))) {
+    if (!pid.isEmpty()) {
         for (const auto &v : assets) {
             const auto a = v.toObject();
             const auto aid = a["id"].toString();
@@ -772,40 +865,48 @@ void Studio::beginAnalysis(QJsonObject j) {
             auto connection = connectionConfig(j["connectionId"].toString());
             if (j.contains("requestedModel"))
                 connection["model"] = j["requestedModel"];
-            connection["sessionId"] = pid;
             j["connectionId"] = connection["id"];
             j["model"] = connection["model"];
             j["connectionName"] = connection["name"];
+            const auto selected = connection["model"].toString();
+            const auto capabilities = db.get("connections", connection["id"].toString())["visionModels"].toArray();
+            const bool officialImages = capabilities.isEmpty() &&
+                (connection["kind"] == "codex" || connection["kind"] == "gemini");
+            if (capabilities.contains(selected) || officialImages) {
+                connection["vision"] = true;
+                connection["visionModel"] = selected;
+            }
             bool automaticVision = false;
-            if (!connection["vision"].toBool() && connection["visionModel"].toString().isEmpty() &&
-                !j["automaticVisionUnavailable"].toBool() && needsSceneDescriptions(j["prompt"].toString())) {
-                const auto installed = db.get("connections", "local-vision");
-                if (!installed.isEmpty()) {
-                    connection = installed;
-                    automaticVision = true;
+            if (!connection["vision"].toBool() && connection["visionModel"].toString().isEmpty()) {
+                if (!j["automaticVisionUnavailable"].toBool()) {
+                    const auto installed = db.get("connections", "local-vision");
+                    if (!installed.isEmpty()) {
+                        connection = installed;
+                        automaticVision = true;
+                    }
                 }
             }
             const auto configuredVision = connection["visionModel"].toString();
             const bool vision = connection["vision"].toBool() || !configuredVision.isEmpty();
             const auto model = configuredVision.isEmpty() ? connection["model"].toString() : configuredVision;
+            connection["vision"] = vision;
+            connection["sessionId"] = id;
             const auto endpoint = connection["kind"] == "local" ? connection["visionEndpoint"].toString()
                                                                  : connection["endpoint"].toString();
             QFileInfo original(a["path"].toString());
             require(original.isFile(), "原素材已移动，请重新关联后继续");
             const QString variant =
-                vision ? "visual-frames-v4/" + connection["id"].toString() + "/" + endpoint + "/" + model
-                       : QString("AppleVision-v5");
+                vision ? "adaptive-frames-v1/" + connection["id"].toString() + "/" + endpoint + "/" + model
+                       : QString("AppleVision-adaptive-v1");
             const auto scopeKey = QString::fromUtf8(QJsonDocument(ranges).toJson(QJsonDocument::Compact));
             const auto identity = original.canonicalFilePath() + "|" + variant + "|" + scopeKey,
-                       signature = QString::number(original.size()) + "/" +
-                                   QString::number(original.lastModified().toMSecsSinceEpoch()) + "/" +
-                                   QString::number(original.metadataChangeTime().toMSecsSinceEpoch());
+                       signature = analysisFileSignature(original.filePath());
             const auto known = db.get("analysisIndex", identity);
             auto useResult = [this, id, epoch = epochs.value(id), a, aid, pid, identity, signature,
                               variant, ranges, automaticVision, routeId=vision ? connection["id"].toString() : QStringLiteral("local"),
                               routeName=vision ? connection["name"].toString() : db.get("connections", "local")["name"].toString(),
                               routeModel=vision ? model : QStringLiteral("Apple Vision")](QJsonObject result, QString err) {
-                if (err.isEmpty() && variant == "AppleVision-v5") {
+                if (err.isEmpty() && variant == "AppleVision-adaptive-v1") {
                     auto usage = result["usage"].toObject();
                     usage["remoteRequests"] = 0;
                     result["usage"] = usage;
@@ -829,17 +930,32 @@ void Studio::beginAnalysis(QJsonObject j) {
                 if (routeId == "local-vision")
                     job["analysisConnection"] = routeId;
                 auto data = result["analysis"].toObject();
-                if (data.isEmpty()) {
-                    failJob(id, "没有生成可用的画面分析");
-                    return;
+                const auto segments = data["segments"].toArray();
+                for (const auto &value : ranges) {
+                    const auto range = value.toObject();
+                    const auto first = range["startMs"].toInteger(), end = range["endMs"].toInteger();
+                    const auto observed = std::any_of(segments.begin(), segments.end(), [&](const QJsonValue &entry) {
+                        const auto segment = entry.toObject();
+                        const auto sample = segment["sampleMs"].toInteger(-1);
+                        return sample >= first && sample < end && segment["startMs"].toInteger(-1) >= first &&
+                            segment["endMs"].toInteger() <= end && (!segment["description"].toString().trimmed().isEmpty() ||
+                            !segment["ocr"].toArray().isEmpty());
+                    });
+                    if (!observed) {
+                        failJob(id, QString("素材 %1 在 %2 至 %3 秒没有可用的画面分析")
+                            .arg(a["name"].toString()).arg(first / 1000., 0, 'f', 2).arg(end / 1000., 0, 'f', 2));
+                        return;
+                    }
                 }
-                const QString reference = data["sha256"].toString(identity) + "|" + variant;
+                const QString reference = data["sha256"].toString(identity + "|" + signature) + "|" + variant;
                 if (db.get("analysisData", reference).isEmpty())
                     db.put("analysisData", reference, data);
                 db.put("analysisIndex", identity, {{"ref", reference}, {"signature", signature}});
-                auto rec = job["analysis"].toArray();
+                QJsonArray rec;
+                for (const auto &prior : job["analysis"].toArray())
+                    if (prior.toObject()["assetId"] != aid) rec.append(prior);
                 rec.append(QJsonObject{{"assetId", aid}, {"ref", reference}, {"cached", result["cached"]},
-                                       {"sourceRanges", ranges}, {"path", a["path"]}});
+                                       {"sourceRanges", ranges}, {"path", a["path"]}, {"signature", signature}});
                 job["analysis"] = rec;
                 QString text = data["title"].toString();
                 for (auto seg : data["segments"].toArray())
@@ -881,7 +997,13 @@ void Studio::beginAnalysis(QJsonObject j) {
             updateJob(j);
             QJsonObject request{{"op", "analyze"},
                                 {"path", a["path"]},
+                                {"assetKind", a["kind"]},
                                 {"sourceRanges", ranges},
+                                {"durationMs", a["durationMs"]},
+                                {"sourceKey", QString::fromLatin1(QCryptographicHash::hash((identity + "|" + signature).toUtf8(),
+                                                                                         QCryptographicHash::Sha256).toHex())},
+                                {"sampling", analysisSampling(ranges, qMax(a["width"].toInt(), a["height"].toInt()),
+                                                            QThread::idealThreadCount(), physicalMemoryBytes())},
                                 {"cacheDir", directory + "/analysis"},
                                 {"connection", connection}};
             if (connection["id"] == "local-vision") {
@@ -899,6 +1021,10 @@ void Studio::beginAnalysis(QJsonObject j) {
                 launchWorker(id, request, useResult);
             return;
         }
+    }
+    if (records.size() != required.size()) {
+        failJob(id, "时间线引用的素材无效，请重新关联视频后重试");
+        return;
     }
     j["stage"] = "plan";
     j.remove("analysisAssetId");

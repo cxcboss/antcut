@@ -8,6 +8,10 @@ Item {
     property bool copyWhole: false
     readonly property bool selected: target.selectionStart !== target.selectionEnd
     readonly property bool editable: !target.readOnly
+    readonly property var entries: editable ? [
+        {title: "复制", key: "copy"}, {title: "全选", key: "select"}, {title: "剪切", key: "cut"},
+        {title: "粘贴", key: "paste"}, {title: "删除", key: "delete"}
+    ] : [{title: "复制", key: "copy"}, {title: "全选", key: "select"}]
 
     function copy() {
         if (selected) {
@@ -37,15 +41,27 @@ Item {
         objectName: "textActionsMenu"
         parent: Overlay.overlay
         onClosed: if (root.target.visible) root.target.forceActiveFocus(Qt.MouseFocusReason)
-        AntMenuItem { objectName: "copyTextAction"; text: "复制"; enabled: root.selected || (root.copyWhole && root.target.length > 0); onTriggered: root.copy() }
-        AntMenuItem { text: "全选"; enabled: root.target.length > 0; onTriggered: root.target.selectAll() }
-        AntMenuItem { text: "剪切"; visible: root.editable; enabled: root.selected; onTriggered: root.target.cut() }
-        AntMenuItem { text: "粘贴"; visible: root.editable; enabled: root.target.canPaste; onTriggered: root.target.paste() }
-        AntMenuItem {
-            text: "删除"
-            visible: root.editable
-            enabled: root.selected
-            onTriggered: root.target.remove(root.target.selectionStart, root.target.selectionEnd)
+        Instantiator {
+            model: root.entries
+            onObjectAdded: (index, item) => menu.insertItem(index, item)
+            onObjectRemoved: (index, item) => menu.removeItem(item)
+            delegate: AntMenuItem {
+                required property var modelData
+                objectName: modelData.key + "TextAction"
+                text: modelData.title
+                enabled: modelData.key === "copy" ? root.selected || (root.copyWhole && root.target.length > 0)
+                    : modelData.key === "select" ? root.target.length > 0
+                    : modelData.key === "paste" ? root.target.canPaste : root.selected
+                onTriggered: {
+                    switch (modelData.key) {
+                    case "copy": root.copy(); break
+                    case "select": root.target.selectAll(); break
+                    case "cut": root.target.cut(); break
+                    case "paste": root.target.paste(); break
+                    case "delete": root.target.remove(root.target.selectionStart, root.target.selectionEnd); break
+                    }
+                }
+            }
         }
     }
 }

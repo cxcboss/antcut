@@ -55,6 +55,13 @@ Item {
             verify(userBubble.x > assistantBubble.x)
             verify(userBubble.color.toString() !== assistantBubble.color.toString())
             verify(item("assistantConversation").spacing >= 14)
+            const copyMenu = findChild(assistantBubble, "textActionsMenu")
+            verify(!!copyMenu)
+            mouseClick(assistantBubble, 13, 10, Qt.RightButton)
+            tryCompare(copyMenu, "visible", true)
+            compare(copyMenu.count, 2)
+            verify(copyMenu.height < 85 && copyMenu.width < 130, "复制和全选菜单没有贴合内容")
+            copyMenu.close()
 
             const disclosure = item("chatDetails-" + reply.id)
             compare(disclosure.checked, false)

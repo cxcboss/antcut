@@ -145,18 +145,47 @@ function Test-Package([string]$Archive, [string]$Work) {
     }
     $process = [Diagnostics.Process]::Start($start)
     try {
+        $imported = $false
         $until = [DateTime]::UtcNow.AddSeconds(35)
         while ([DateTime]::UtcNow -lt $until -and !$process.HasExited) {
             $process.Refresh()
             $cover = Get-ChildItem "$library\covers" -Filter '*.png' -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($cover -and (Test-Path "$library\library.sqlite3") -and $process.MainWindowHandle -ne 0) {
                 Write-Output 'Unpacked app opened a real Windows window and imported Unicode media.'
+                $imported = $true
+                break
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if (!$imported) {
+            if ($process.HasExited) { throw "Unpacked app exited: $($process.StandardError.ReadToEnd())" }
+            throw 'Unpacked app did not create a window and import the test media.'
+        }
+    } finally {
+        if (!$process.HasExited) {
+            $null = $process.CloseMainWindow()
+            if (!$process.WaitForExit(5000)) { $process.Kill($true); $process.WaitForExit() }
+        }
+        $process.Dispose()
+    }
+    $start.ArgumentList.Clear()
+    $start.ArgumentList.Add('--data-dir')
+    $start.ArgumentList.Add($library)
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $until = [DateTime]::UtcNow.AddSeconds(35)
+        while ([DateTime]::UtcNow -lt $until -and !$process.HasExited) {
+            $process.Refresh()
+            if ($process.MainWindowHandle -ne 0) {
+                if ($process.MainWindowTitle -ne '项目文件 · 剪辑蚁') {
+                    throw "Expected the project manager on startup, got '$($process.MainWindowTitle)'."
+                }
+                Write-Output 'Unpacked app reopened the project manager with an existing draft.'
                 return
             }
             Start-Sleep -Milliseconds 250
         }
-        if ($process.HasExited) { throw "Unpacked app exited: $($process.StandardError.ReadToEnd())" }
-        throw 'Unpacked app did not create a window and import the test media.'
+        throw 'Unpacked app did not open the project manager on relaunch.'
     } finally {
         if (!$process.HasExited) {
             $null = $process.CloseMainWindow()
