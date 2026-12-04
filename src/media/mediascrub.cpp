@@ -1,15 +1,16 @@
 #include "mediaengine.h"
 
 void MediaEngine::beginScrub() {
-    if (scrubbing || durationMs() <= 0) return;
+    if (scrubActive || durationMs() <= 0) return;
     resumeAfterScrub = playing();
-    if (resumeAfterScrub) playPause();
     scrubTarget = positionMs();
-    scrubbing = true;
+    scrubActive = true;
+    if (resumeAfterScrub) playPause();
+    emit scrubbingChanged();
 }
 
 void MediaEngine::scrubTo(qint64 position) {
-    if (!scrubbing) {
+    if (!scrubActive) {
         seek(position);
         return;
     }
@@ -19,9 +20,10 @@ void MediaEngine::scrubTo(qint64 position) {
 }
 
 void MediaEngine::endScrub() {
-    if (!scrubbing) return;
-    scrubbing = false;
+    if (!scrubActive) return;
+    scrubActive = false;
     commitScrubPosition(scrubTarget, resumeAfterScrub);
     scrubTarget = -1;
     resumeAfterScrub = false;
+    emit scrubbingChanged();
 }

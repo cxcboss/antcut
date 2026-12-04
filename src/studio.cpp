@@ -104,12 +104,14 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     proxyPool.setMaxThreadCount(1);
     proxyPool.setThreadPriority(QThread::LowPriority);
     proxyPool.setServiceLevel(QThread::QualityOfService::Eco);
-    connect(media, &MediaEngine::playingChanged, this, [this] {
-        if (!media->playing() && proxyTimelinePending) {
+    auto refreshProxyTimeline = [this] {
+        if (!media->playing() && !media->scrubbing() && proxyTimelinePending) {
             proxyTimelinePending = false;
             media->setTimeline(current, true);
         }
-    }, Qt::QueuedConnection);
+    };
+    connect(media, &MediaEngine::playingChanged, this, refreshProxyTimeline, Qt::QueuedConnection);
+    connect(media, &MediaEngine::scrubbingChanged, this, refreshProxyTimeline, Qt::QueuedConnection);
     connect(media, &MediaEngine::mediaError, this, [this](const QString &s) {
         if (!s.isEmpty())
             failure(s);

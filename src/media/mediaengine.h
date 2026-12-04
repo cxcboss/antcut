@@ -13,6 +13,7 @@ class MediaEngine final : public QObject {
     Q_PROPERTY(qint64 positionMs READ positionMs NOTIFY positionChanged)
     Q_PROPERTY(qint64 hoverPositionMs READ hoverPositionMs NOTIFY hoverPositionChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
+    Q_PROPERTY(bool scrubbing READ scrubbing NOTIFY scrubbingChanged)
     Q_PROPERTY(qint64 durationMs READ durationMs NOTIFY durationChanged)
     Q_PROPERTY(bool exporting READ exporting NOTIFY exportChanged)
     Q_PROPERTY(double exportProgress READ exportProgress NOTIFY exportChanged)
@@ -22,6 +23,7 @@ class MediaEngine final : public QObject {
     qint64 positionMs() const;
     qint64 hoverPositionMs() const;
     bool playing() const;
+    bool scrubbing() const { return scrubActive; }
     qint64 durationMs() const;
     bool exporting() const;
     double exportProgress() const;
@@ -55,6 +57,7 @@ class MediaEngine final : public QObject {
     void positionChanged();
     void hoverPositionChanged();
     void playingChanged();
+    void scrubbingChanged();
     void durationChanged();
     void exportChanged();
     void exportFinished(QString path, QString error);
@@ -70,7 +73,7 @@ class MediaEngine final : public QObject {
     void updateScrubPosition(qint64 position);
     void commitScrubPosition(qint64 position, bool resume);
     qint64 scrubTarget = -1;
-    bool scrubbing = false;
+    bool scrubActive = false;
     bool resumeAfterScrub = false;
 };
 

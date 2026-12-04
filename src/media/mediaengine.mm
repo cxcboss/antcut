@@ -1449,7 +1449,7 @@ void MediaEngine::hoverPreview(qint64 timeMs) {
         emit hoverPositionChanged();
         emit hoverFrameReady(milliseconds(CMTimeMake(frame, d->fps)));
     } else if (!d->hoverInFlight && !d->hoverTimer.isActive()) {
-        const int delay = scrubbing ? 0 : d->lastHoverDecode.isValid() ? qMax<qint64>(0, 24 - d->lastHoverDecode.elapsed()) : 8;
+        const int delay = scrubbing() ? 0 : d->lastHoverDecode.isValid() ? qMax<qint64>(0, 24 - d->lastHoverDecode.elapsed()) : 8;
         d->hoverTimer.start(delay);
     }
 }
@@ -1501,7 +1501,7 @@ void MediaEngine::decodeHover() {
                                      }
                                  }
                                  if (state.hoverTarget != frame && state.hoverTarget != state.hoverDecoded)
-                                     state.hoverTimer.start(self->scrubbing ? 0 : qMax<qint64>(0, 24 - state.lastHoverDecode.elapsed()));
+                                     state.hoverTimer.start(self->scrubbing() ? 0 : qMax<qint64>(0, 24 - state.lastHoverDecode.elapsed()));
                                });
                              }];
 }

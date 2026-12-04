@@ -41,17 +41,21 @@ Item {
             const from = Math.round(media.durationMs * 0.20 * timeline.scale)
             const to = Math.round(media.durationMs * 0.70 * timeline.scale)
             mousePress(viewport, from, 14)
+            verify(media.scrubbing, "按下标尺后应进入拖动预览")
             mouseMove(viewport, to, 14, 25, Qt.LeftButton)
             verify(Math.abs(media.positionMs - to / timeline.scale) < 5)
-            tryVerify(() => media.hoverPositionMs > 0)
+            if (nativePlaybackAvailable) tryVerify(() => media.hoverPositionMs > 0)
             mouseRelease(viewport, to, 14)
+            verify(!media.scrubbing)
             verify(Math.abs(media.positionMs - to / timeline.scale) < 5)
 
             const progress = item("previewProgress")
             mousePress(progress, progress.width * 0.7, progress.height / 2)
+            verify(media.scrubbing, "按下预览进度条后应进入拖动预览")
             mouseMove(progress, progress.width * 0.3, progress.height / 2, 25, Qt.LeftButton)
             verify(Math.abs(media.positionMs / media.durationMs - 0.3) < 0.07)
             mouseRelease(progress, progress.width * 0.3, progress.height / 2)
+            verify(!media.scrubbing)
             verify(Math.abs(media.positionMs / media.durationMs - 0.3) < 0.07)
         }
         function test_dragCreateTrackAndMarkExport() {

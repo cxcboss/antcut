@@ -50,12 +50,12 @@ Panel {
     readonly property real previewTimeMs: media.playing ? -1 : hoverTimeMs
     property bool ownsHoverFrame: false
     onPreviewTimeMsChanged: {
-        if (previewTimeMs >= 0) {
+        if (previewTimeMs >= 0 && !media.scrubbing) {
             ownsHoverFrame = true
             media.hoverPreview(previewTimeMs)
         } else if (ownsHoverFrame) {
             ownsHoverFrame = false
-            media.clearHoverPreview()
+            if (!media.scrubbing) media.clearHoverPreview()
         }
     }
     Component.onDestruction: if (ownsHoverFrame && media) media.clearHoverPreview()

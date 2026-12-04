@@ -53,7 +53,7 @@ void Studio::notifyProxyChange(const QString &source, bool ready) {
             continue;
         prepareProxies(current);
         if (ready) {
-            if (media->playing())
+            if (media->playing() || media->scrubbing())
                 proxyTimelinePending = true;
             else
                 media->setTimeline(current, true);
