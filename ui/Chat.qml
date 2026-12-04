@@ -10,6 +10,10 @@ Panel {
     property var pausedJob: studio.jobs.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
     property string scopeKey: studio.project.id || "home"
     property var expandedMessages: new Set()
+    readonly property var history: studio.messages
+    readonly property int historyCount: history.length
+    readonly property int historyPageSize: 30
+    property int historyLimit: historyPageSize
     readonly property var liveMessages: projectChat ? (studio.activeAssistantMessages || []) : []
     readonly property var plans: projectChat ? [] : studio.homePlans
     property bool plansExpanded: true
@@ -19,19 +23,27 @@ Panel {
     readonly property var matchingStyles: mention ?
         studio.styles.filter(style => style.name.toLowerCase().includes(mention[1].toLowerCase())).slice(0, 6) : []
     property var liveMessageIds: []
+    onHistoryCountChanged: if (conversation) conversation.showLatest()
     onLiveMessagesChanged: {
         const ids = liveMessages.map(message => message.id)
         if (ids.join(",") === liveMessageIds.join(","))
             return
         liveMessageIds = ids
-        if (ids.length)
-            Qt.callLater(conversation.positionViewAtEnd)
+        if (ids.length && conversation)
+            conversation.showLatest()
     }
-    onScopeKeyChanged: Qt.callLater(function () {
-        expandedMessages = new Set()
-        if (draft)
+    onScopeKeyChanged: if (scopeReset) scopeReset.restart()
+
+    Timer {
+        id: scopeReset
+        interval: 0
+        onTriggered: {
+            root.expandedMessages = new Set()
+            root.historyLimit = root.historyPageSize
+            conversation.showLatest()
             draft.text = studio.draft()
-    })
+        }
+    }
     function setExpanded(id, expanded) {
         const next = new Set(expandedMessages)
         if (expanded)
@@ -365,32 +377,69 @@ Panel {
                 }
             }
         }
-        ListView {
+        Flickable {
             id: conversation
             objectName: "assistantConversation"
             Layout.fillWidth: true
             Layout.fillHeight: true
+            contentWidth: width
+            contentHeight: thread.implicitHeight
+            flickableDirection: Flickable.VerticalFlick
+            boundsBehavior: Flickable.StopAtBounds
             clip: true
-            spacing: 16
-            model: studio.messages
-            onCountChanged: Qt.callLater(positionViewAtEnd)
-            ScrollBar.vertical: ScrollBar {}
-            delegate: MessageBubble {
-                required property var modelData
-                message: modelData
-                width: ListView.view.width - 8
+            readonly property int spacing: 16
+            property bool followingLatest: true
+
+            function positionAtLatest() {
+                if (followingLatest)
+                    contentY = Math.max(0, contentHeight - height)
             }
-            footer: Column {
-                width: conversation.width - 8
-                topPadding: runningRows.count > 0 && conversation.count > 0 ? conversation.spacing : 0
+            function showLatest() {
+                followingLatest = true
+                Qt.callLater(positionAtLatest)
+            }
+            function loadEarlier() {
+                followingLatest = false
+                const previousHeight = contentHeight
+                const previousOffset = contentY
+                root.historyLimit += root.historyPageSize
+                thread.forceLayout()
+                contentY = Math.max(0, previousOffset + contentHeight - previousHeight)
+            }
+            Component.onCompleted: showLatest()
+            onHeightChanged: Qt.callLater(positionAtLatest)
+            onContentHeightChanged: Qt.callLater(positionAtLatest)
+            onMovementStarted: followingLatest = false
+            ScrollBar.vertical: ScrollBar {
+                onPressedChanged: if (pressed) conversation.followingLatest = false
+            }
+
+            Column {
+                id: thread
+                width: Math.max(0, conversation.width - 8)
                 spacing: conversation.spacing
+                ActionButton {
+                    objectName: "loadEarlierChatMessages"
+                    visible: root.historyCount > root.historyLimit
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: "查看更早消息"
+                    plain: true
+                    onClicked: conversation.loadEarlier()
+                }
                 Repeater {
-                    id: runningRows
+                    model: root.history.slice(-root.historyLimit)
+                    delegate: MessageBubble {
+                        required property var modelData
+                        message: modelData
+                        width: thread.width
+                    }
+                }
+                Repeater {
                     model: root.liveMessageIds
                     delegate: MessageBubble {
                         required property string modelData
                         message: root.liveMessages.find(entry => entry.id === modelData) || ({})
-                        width: conversation.width - 8
+                        width: thread.width
                     }
                 }
             }

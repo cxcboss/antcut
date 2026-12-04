@@ -71,6 +71,26 @@ class InspectorTest final : public QObject {
     }
 
   public:
+    Q_INVOKABLE void seedChatStartupHistory(int count) {
+        Store store(sandbox.path());
+        store.transaction([&] {
+            for (int i = 0; i < count; ++i) {
+                const auto id = QString("startup-message-%1").arg(i);
+                const bool fromUser = i % 2 == 0;
+                const auto text = i % 3 == 0 ? QStringLiteral("请查看这段素材。").repeated(18)
+                                             : QStringLiteral("已整理项目。").repeated(i % 5 + 1);
+                store.put("chat/home", id, {{"id", id}, {"role", fromUser ? "user" : "assistant"},
+                                           {"status", "completed"}, {"text", text}});
+            }
+        });
+    }
+    Q_INVOKABLE void removeChatStartupHistory(int count) {
+        Store store(sandbox.path());
+        store.transaction([&] {
+            for (int i = 0; i < count; ++i)
+                store.erase("chat/home", QString("startup-message-%1").arg(i));
+        });
+    }
     Q_INVOKABLE QUrl captionedVideo() {
         const QString result = sandbox.filePath("风格样片.mp4");
         if (QFileInfo::exists(result)) return QUrl::fromLocalFile(result);
