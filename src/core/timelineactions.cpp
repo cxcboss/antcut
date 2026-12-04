@@ -1,4 +1,5 @@
 #include "edits.h"
+#include "exportselection.h"
 #include "store.h"
 #include "common.h"
 #include <cmath>
@@ -103,6 +104,27 @@ QJsonObject Edit::transcriptionSource(const QJsonObject &doc, const QString &cli
 }
 
 QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const QJsonObject &args) {
+    if (type == "addExportSegment" || type == "removeExportSegment" || type == "clearExportSegments") {
+        auto segments = doc["exportSegments"].toArray();
+        if (type == "addExportSegment") {
+            auto segment = ExportSelection::range(doc, args);
+            for (const auto &entry : segments) {
+                const auto existing = entry.toObject();
+                if (existing["inMs"] == segment["inMs"] && existing["outMs"] == segment["outMs"])
+                    return QStringLiteral("加入导出片段");
+            }
+            segment["id"] = newId();
+            segments.append(segment);
+        } else if (type == "removeExportSegment") {
+            const auto index = indexOfId(segments, args["segmentId"].toString());
+            if (index >= 0) segments.removeAt(index);
+        } else {
+            segments = {};
+        }
+        if (segments.isEmpty()) doc.remove("exportSegments");
+        else doc["exportSegments"] = segments;
+        return type == "addExportSegment" ? QStringLiteral("加入导出片段") : QStringLiteral("移除导出片段");
+    }
     if (type == "transcribeCaptions") {
         insertTranscription(doc, args);
         return QStringLiteral("生成字幕");

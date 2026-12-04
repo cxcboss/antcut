@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QJsonObject>
 #include <QImage>
+#include <QRectF>
 #include <atomic>
 #include <memory>
 
@@ -25,6 +26,9 @@ class MediaEngine final : public QObject {
     bool exporting() const;
     double exportProgress() const;
     Q_INVOKABLE void seek(qint64);
+    Q_INVOKABLE void beginScrub();
+    Q_INVOKABLE void scrubTo(qint64);
+    Q_INVOKABLE void endScrub();
     Q_INVOKABLE void hoverPreview(qint64 timeMs);
     Q_INVOKABLE void clearHoverPreview();
     Q_INVOKABLE void playPause();
@@ -42,6 +46,9 @@ class MediaEngine final : public QObject {
     void exportProject(const QJsonObject &, const QString &outputPath);
     // CPU access is lazy. The Qt Quick Metal surface samples the native buffer directly.
     const QImage &previewFrame() const;
+#ifdef Q_OS_MACOS
+    const QImage &previewCaption(QRectF &rect) const;
+#endif
     void *nativePreviewBuffer() const;
     QSize previewSize() const;
   signals:
@@ -60,6 +67,11 @@ class MediaEngine final : public QObject {
     std::unique_ptr<Impl> d;
     void tick();
     void decodeHover();
+    void updateScrubPosition(qint64 position);
+    void commitScrubPosition(qint64 position, bool resume);
+    qint64 scrubTarget = -1;
+    bool scrubbing = false;
+    bool resumeAfterScrub = false;
 };
 
 void registerMediaTypes();

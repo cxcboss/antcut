@@ -18,6 +18,7 @@ ApplicationWindow {
     Connections {
         target: studio
         function onAppearanceRequested(mode) { Theme.mode = mode }
+        function onUpdateCheckRequested() { if (app.updateService) app.updateService.check() }
     }
     title: editing ? studio.project.name + " · 剪辑蚁" : "项目文件 · 剪辑蚁"
     font.family: macTitleBar ? "PingFang SC" : "Microsoft YaHei UI"
@@ -25,8 +26,11 @@ ApplicationWindow {
     property var updateService: null
     readonly property bool hasUpdate: !!updateService && !!updateService.latestVersion
     property bool editing: !!studio.project.id
+    readonly property var exportSegments: studio.project.exportSegments || []
     readonly property bool editorObscured: editorKeys.blocked
     property string management: ""
+    property bool loadManagerPanel: false
+    readonly property var managerPanel: managerLoader.item
     property bool attaching: false
     property string promptTitle: ""
     property var applyPrompt
@@ -88,7 +92,7 @@ ApplicationWindow {
     }
     function learnFromVideo() {
         showManager("剪辑风格")
-        Qt.callLater(() => managerPanel.openLearning(""))
+        Qt.callLater(() => managerPanel?.openLearning(""))
     }
     function showModels(id) { modelsDialog.show(id) }
     ModelSelection { id: modelsDialog }
@@ -102,6 +106,7 @@ ApplicationWindow {
             return
         }
         management = name
+        if (name !== "用量统计") loadManagerPanel = true
         managementDialog.open()
     }
     function formatTime(ms) {
@@ -149,8 +154,7 @@ ApplicationWindow {
         prompt("新建项目", "未命名项目", name => studio.newProject(name))
     }
     function exportFile() {
-        let filename = (studio.project.name || "未命名项目").replace(/[\/:*?"<>|]/g, " ").trim() || "未命名项目"
-        output.currentFile = fileUrl((studio.outputDirectory || studio.dataPath) + "/" + filename + ".mp4")
+        output.currentFile = fileUrl(studio.suggestedExportFile())
         output.open()
     }
     FileDialog {
@@ -169,7 +173,7 @@ ApplicationWindow {
             if (app.learnId) studio.learnStyleFiles(app.learnId, selectedFiles, app.learnDimensions)
             else {
                 const style = studio.learnNewStyleFiles(app.learnName, selectedFiles, app.learnDimensions)
-                if (style) managerPanel.revealStyle(style)
+                if (style) managerPanel?.revealStyle(style)
             }
         }
     }
@@ -180,6 +184,46 @@ ApplicationWindow {
         defaultSuffix: "mp4"
         nameFilters: ["MP4 视频 (*.mp4)"]
         onAccepted: studio.exportTo(selectedFile)
+    }
+    AntDialog {
+        id: exportSegmentsDialog
+        objectName: "exportSegmentsDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: "导出片段"
+        width: Math.min(390, app.width - 50)
+        standardButtons: Dialog.Close
+        contentItem: ColumnLayout {
+            ListView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(280, Math.max(36, count * 36))
+                model: app.exportSegments
+                clip: true
+                delegate: RowLayout {
+                    required property var modelData
+                    required property int index
+                    width: ListView.view.width
+                    height: 36
+                    LabelText {
+                        Layout.fillWidth: true
+                        text: String(index + 1).padStart(2, "0") + "  " + app.formatTimecode(modelData.inMs) + " – " + app.formatTimecode(modelData.outMs)
+                    }
+                    ActionButton {
+                        text: "移除"
+                        plain: true
+                        onClicked: studio.perform("removeExportSegment", {segmentId: modelData.id})
+                    }
+                }
+                LabelText { anchors.centerIn: parent; visible: !app.exportSegments.length; text: "暂无导出片段" }
+                ScrollBar.vertical: ScrollBar {}
+            }
+            ActionButton {
+                objectName: "clearExportSegmentsAction"
+                text: "清空列表"
+                enabled: app.exportSegments.length > 0
+                onClicked: studio.perform("clearExportSegments", {})
+            }
+        }
     }
     AntDialog {
         id: nameDialog
@@ -356,12 +400,12 @@ ApplicationWindow {
         standardButtons: Dialog.Close
         Item {
             anchors.fill: parent
-            Manager {
-                id: managerPanel
+            Loader {
+                id: managerLoader
+                active: app.loadManagerPanel
                 visible: managementDialog.visible && app.management !== "用量统计"
                 anchors.fill: parent
-                section: app.management
-                host: app
+                sourceComponent: Component { Manager { section: app.management; host: app } }
             }
             Loader {
                 active: managementDialog.visible && app.management === "用量统计"
@@ -438,14 +482,33 @@ ApplicationWindow {
                     onClicked: app.showManager("编辑历史")
                 }
                 ActionButton {
+                    id: exportAction
                     objectName: "exportAction"
+                    readonly property alias segmentsMenu: exportSegmentsMenu
                     visible: app.editing
                     enabled: media.exporting || (!studio.busy && media.durationMs > 0)
                     primary: enabled
                     primaryColor: Theme.accent
                     glyph: enabled ? "editExportActive" : "editExport"
-                    text: media.exporting ? "取消导出 " + Math.round(media.exportProgress * 100) + "%" : "导出"
-                    onClicked: media.exporting ? media.cancelExport() : app.exportFile()
+                    text: media.exporting ? "取消导出 " + Math.round(media.exportProgress * 100) + "%"
+                        : app.exportSegments.length ? "导出 · " + app.exportSegments.length : "导出"
+                    onClicked: {
+                        if (media.exporting) media.cancelExport()
+                        else if (app.exportSegments.length) exportSegmentsMenu.popup(exportAction, 0, exportAction.height)
+                        else app.exportFile()
+                    }
+                    AntMenu {
+                        id: exportSegmentsMenu
+                        objectName: "exportSegmentsMenu"
+                        popupType: Popup.Item
+                        AntMenuItem {
+                            objectName: "exportAllSegmentsAction"
+                            text: "导出全部片段（" + app.exportSegments.length + "）"
+                            onTriggered: studio.exportSavedSegments()
+                        }
+                        AntMenuItem { text: "管理导出片段…"; onTriggered: exportSegmentsDialog.open() }
+                        AntMenuItem { text: "另存为视频…"; onTriggered: app.exportFile() }
+                    }
                 }
             }
         }
@@ -500,7 +563,7 @@ ApplicationWindow {
         id: editorKeys
         host: app
         editor: app.editing ? workspaceLoader.item : null
-        blocked: settingsDialog.visible || managementDialog.visible || modelsDialog.visible || nameDialog.visible || files.visible || sample.visible ||
+        blocked: settingsDialog.visible || managementDialog.visible || modelsDialog.visible || nameDialog.visible || files.visible || sample.visible || exportSegmentsDialog.visible ||
                  output.visible || folderSource.visible || folderOutput.visible || replacementFile.visible
     }
 }

@@ -537,7 +537,8 @@ AntDialog {
                 from: 0
                 to: Math.max(1, media.durationMs)
                 value: media.positionMs
-                onMoved: media.seek(value)
+                onPressedChanged: pressed ? media.beginScrub() : media.endScrub()
+                onMoved: media.scrubTo(value)
             }
             ActionButton {
                 id: safeAreaButton

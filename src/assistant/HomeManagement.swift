@@ -3,7 +3,10 @@ import Foundation
 func homeManagementPlan(_ request: Obj) throws -> Obj {
   let connection = request["connection"] as? Obj ?? [:]
   let system = str(request, "managementRules")
-  let payload = request.filter { ["prompt", "videos", "attachments", "library"].contains($0.key) }
+  let payload = request.filter {
+    ["prompt", "videos", "attachments", "library", "conversation", "focusProjects", "memories", "lookupResults", "analysisOutcomes"]
+      .contains($0.key)
+  }
   let input = String(decoding: try data(payload), as: UTF8.self)
   func ask(_ instructions: String) throws -> (String, Obj) {
     switch str(connection, "kind") {
@@ -14,7 +17,11 @@ func homeManagementPlan(_ request: Obj) throws -> Obj {
     }
   }
   func checked(_ text: String) throws -> Obj {
-    let answer = try parsedMessage(text)
+    var answer = try parsedMessage(text)
+    if let lookups = answer["lookups"] as? [Obj], !lookups.isEmpty {
+      if answer["reply"] == nil { answer["reply"] = "" }
+      if answer["commands"] == nil { answer["commands"] = [Obj]() }
+    }
     guard answer["reply"] is String, let commands = answer["commands"] as? [Obj], commands.count <= 24 else {
       throw Failure("模型没有返回有效的项目任务计划")
     }

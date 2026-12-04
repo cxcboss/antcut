@@ -1,6 +1,6 @@
 #include "common.h"
 #include "core/edits.h"
-#include "platform/keychain.h"
+#include "core/connectionkeys.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include <QCoreApplication>
@@ -127,7 +127,7 @@ void Studio::setSpeechMode(const QString &value) {
         emit settingsChanged();
     });
 }
-QJsonObject Studio::connectionConfig(QString id, bool allowCredentialPrompt) const {
+QJsonObject Studio::connectionConfig(QString id) const {
     if (id.isEmpty())
         id = activeConnectionId();
     auto c = db.get("connections", id);
@@ -135,14 +135,20 @@ QJsonObject Studio::connectionConfig(QString id, bool allowCredentialPrompt) con
     for (const auto &field : {"models", "savedModels", "recentModels", "visionModels", "catalogError", "lastTest", "lastReply", "lastError"})
         c.remove(field);
     if (c["hasKey"].toBool()) {
-        const auto key = Keys::read(id, allowCredentialPrompt);
-        require(!key.isEmpty(), "系统凭证中找不到这个连接的密钥，请在「模型设置」重新填写");
+        const auto key = ConnectionKeys::read(directory, id);
+        require(!key.isEmpty(), "请在「模型设置」编辑此连接，补填一次 API Key 后保存");
         c["apiKey"] = key;
     }
     return c;
 }
-QString Studio::chatModel(const QString &id, bool management) const {
+QString Studio::chatModel(const QString &id, bool management, const QString &projectId) const {
     const auto choices = prefs[management ? "managerModelChoices" : "editorModelChoices"].toObject();
+    if (!management) {
+        const auto pid = projectId.isEmpty() ? current["id"].toString() : projectId;
+        const auto route = prefs["editorProjectRoutes"].toObject().value(pid).toObject();
+        const auto specific = route["models"].toObject().value(id);
+        if (specific.isString()) return specific.toString();
+    }
     return choices[id].toString(db.get("connections", id)["model"].toString());
 }
 QJsonObject Studio::styleConfig(QString id) const {
@@ -387,25 +393,40 @@ bool Studio::chooseChatModel(const QString &id, const QString &model) {
     return selectChatModel(id, model, false);
 }
 bool Studio::selectChatModel(const QString &id, const QString &model, bool management) {
+    return configureChatModel(id, model, management, current["id"].toString());
+}
+bool Studio::configureChatModel(const QString &id, const QString &model, bool management, const QString &projectId) {
     bool saved = false;
     safe([&] {
         auto connection = db.get("connections", id);
         const auto kind = connection["kind"].toString();
         const auto next = model.trimmed();
-        require(kind == "api" || kind == "codex" || kind == "gemini", "这个连接由本机管理模型");
+        require(kind == "api" || kind == "codex" || kind == "gemini" || kind == "local", "这个连接不能作为助手模型");
         require(next.size() <= 256 && (kind != "api" || !next.isEmpty()), "请输入有效的模型 ID");
         auto recent = connection["recentModels"].toVariant().toStringList();
-        for (const auto &name : {chatModel(id, management), next}) {
+        for (const auto &name : {chatModel(id, management, projectId), next}) {
             recent.removeAll(name);
             if (!name.isEmpty()) recent.prepend(name);
         }
         connection["recentModels"] = QJsonArray::fromStringList(recent.mid(0, 20));
         auto updated = prefs;
         const auto key = management ? "managerModelChoices" : "editorModelChoices";
-        auto choices = updated[key].toObject();
-        choices[id] = next;
-        updated[key] = choices;
-        updated[management ? "managerConnectionId" : "activeConnectionId"] = id;
+        if (!management && !projectId.isEmpty() && projectId != "home") {
+            require(!db.get("projects", projectId).isEmpty(), "找不到要配置的剪辑项目");
+            auto routes = updated["editorProjectRoutes"].toObject();
+            auto route = routes[projectId].toObject();
+            auto models = route["models"].toObject();
+            if (kind != "local") models[id] = next;
+            route["models"] = models;
+            route["connectionId"] = id;
+            routes[projectId] = route;
+            updated["editorProjectRoutes"] = routes;
+        } else {
+            auto choices = updated[key].toObject();
+            if (kind != "local") choices[id] = next;
+            updated[key] = choices;
+            updated[management ? "managerConnectionId" : "activeConnectionId"] = id;
+        }
         db.transaction([&] {
             db.put("connections", id, connection);
             db.put("app", "preferences", updated);
@@ -548,7 +569,7 @@ bool Studio::saveConnection(const QVariantMap &map) {
             require(!key.trimmed().isEmpty() || c["hasKey"].toBool(), "请填写 Azure Speech 资源密钥");
         }
         if (!key.trimmed().isEmpty() && !official) {
-            Keys::write(id, key.trimmed());
+            ConnectionKeys::write(directory, id, key.trimmed());
             c["hasKey"] = true;
         }
         if (c["name"].toString().isEmpty())
@@ -571,9 +592,9 @@ void Studio::deleteConnection(const QString &id) {
     safe([&] {
         require(!db.get("connections", id)["builtIn"].toBool(), "内置连接始终可用");
         if (db.get("connections", id)["hasKey"].toBool())
-            Keys::remove(id);
+            ConnectionKeys::remove(directory, id);
         db.erase("connections", id);
-        if (activeConnectionId() == id)
+        if (prefs["activeConnectionId"] == id)
             prefs["activeConnectionId"] = "local";
         if (managerConnectionId() == id)
             prefs["managerConnectionId"] = "local";
@@ -588,7 +609,7 @@ void Studio::deleteConnection(const QString &id) {
 void Studio::testConnection(const QString &id) {
     safe([&] {
         require(!workers.contains("test/" + id), "这个连接正在测试");
-        auto c = connectionConfig(id, true);
+        auto c = connectionConfig(id);
         feedback(c["kind"] == "codex" ? "正在用 Codex 发起一次简短测试" : "正在测试连接");
         launchWorker("test/" + id, {{"op", "test"}, {"connection", c}},
                      [this, id, model = c["model"].toString(), name = c["name"].toString()](QJsonObject result, QString error) {
@@ -930,6 +951,12 @@ void Studio::remember(QString text, QString sc, QString source, QString id) {
     QString topic;
     if (text.contains("字幕") && containsAny(text, {"每行", "一行", "断行"}))
         topic = "字幕断行";
+    else if (text.contains("字幕") && containsAny(text, {"颜色", "字体", "描边", "字号", "字幕样式"}))
+        topic = "字幕外观";
+    else if (containsAny(text, {"旁白", "配音", "解说"}) && containsAny(text, {"声音", "音色", "语速", "口吻", "声线"}))
+        topic = "旁白偏好";
+    else if (containsAny(text, {"剪辑", "转场", "镜头"}) && containsAny(text, {"节奏", "过渡", "快剪", "慢剪"}))
+        topic = "剪辑节奏";
     for (auto v : db.list("memory")) {
         auto o = v.toObject();
         if (id.isEmpty() && o["scope"] == sc &&

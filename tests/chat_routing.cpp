@@ -126,6 +126,7 @@ int main(int argc, char **argv) {
         require(directory.isValid(), "临时资料库不可用");
         Endpoint first, second;
         MediaEngine media;
+        QString routedProject;
         {
             Studio studio(directory.path(), &media);
             auto configure = [&](QString id, QString label, Endpoint &endpoint, QString model) {
@@ -145,6 +146,7 @@ int main(int argc, char **argv) {
             require(studio.saveChatModels("first", {"model-alpha", "first-only"}), studio.error());
             require(studio.saveChatModels("second", {"model-beta-2", "model-manual"}), studio.error());
             studio.newProject("路由测试");
+            routedProject = studio.project().value("id").toString();
             studio.setActiveConnectionId("first");
             studio.send("第一条指令");
             awaitCondition(studio, [&] { return first.pending; });
@@ -221,7 +223,14 @@ int main(int argc, char **argv) {
             require(second.lastPlan["manualEdits"].toArray().first().toObject()["label"] == "删除片段",
                     "规划请求缺少最近的人工删除记录");
             const auto evidence = second.lastPlan["analysis"].toArray();
-            require(second.lastPlan["conversation"].toArray().isEmpty(), "新任务继承了旧对话");
+            bool previousRequestInConversation = false;
+            for (const auto &entry : second.lastPlan["conversation"].toArray()) {
+                const auto message = entry.toObject();
+                if (message["role"] != "user") continue;
+                require(message["text"] != "按照选择的风格剪辑视频", "当前请求重复进入对话历史");
+                if (message["text"] == "再调整一下节奏") previousRequestInConversation = true;
+            }
+            require(previousRequestInConversation, "同一项目没有保留前一轮对话");
             require(evidence.size() == 1, "规划缺少保留片段的画面证据");
             const auto analyzed = evidence.first().toObject()["analysis"].toObject()["segments"].toArray();
             require(!analyzed.isEmpty(), "保留范围没有帧");
@@ -243,6 +252,56 @@ int main(int argc, char **argv) {
                             "字幕跨越已删除部分");
             }
 
+            studio.setOutputDirectory(directory.path());
+            studio.perform("addExportSegment", {{"inMs",100}, {"outMs",800}});
+            studio.perform("addExportSegment", {{"inMs",1040}, {"outMs",2190}});
+            studio.perform("addExportSegment", {{"inMs",20}, {"outMs",160}});
+            const auto segments = studio.project()["exportSegments"].toList();
+            require(segments.size() == 3, "未保存时间线导出片段");
+            studio.perform("removeExportSegment", {{"segmentId", segments.last().toMap()["id"]}});
+            studio.exportSavedSegments();
+            auto completedExports = [&] {
+                QVariantList completed;
+                for (const auto &entry : studio.exportTasks())
+                    if (entry.toMap()["status"] == "completed") completed.append(entry);
+                return completed;
+            };
+            awaitCondition(studio, [&] { return completedExports().size() == 2; });
+            QList<qint64> durations;
+            for (const auto &entry : completedExports()) {
+                const auto path = entry.toMap()["path"].toString();
+                require(QFileInfo(path).absolutePath() == directory.path(), "片段没有输出到设定的目录");
+                durations.append(MediaEngine::probe(path)["durationMs"].toInteger());
+            }
+            std::sort(durations.begin(), durations.end());
+            require(qAbs(durations[0] - 700) <= 90 && qAbs(durations[1] - 1150) <= 90, "导出文件没有采用各自的区间");
+            studio.exportSelection({{"inMs", 1600}, {"outMs", 2300}});
+            awaitCondition(studio, [&] { return completedExports().size() == 3; });
+            studio.perform("clearExportSegments", {});
+            require(studio.project()["exportSegments"].toList().isEmpty(), "未清理待导出列表");
+
+            studio.send("把当前视频剪成两段并分别导出");
+            awaitCondition(studio, [&] { return second.pending; });
+            second.answer(14, 0, R"({"reply":"按两段导出","commands":[
+                {"type":"export","startMs":0,"endMs":1100,"name":"开头成片"},
+                {"type":"export","startMs":1250,"endMs":2400,"name":"结尾成片"}]})");
+            awaitCondition(studio, [&] {
+                for (const auto &entry : studio.jobs()) {
+                    const auto job = entry.toMap();
+                    if (job["prompt"] == "把当前视频剪成两段并分别导出")
+                        require(job["status"] != "failed", job["error"].toString());
+                }
+                for (const auto &entry : studio.exportTasks()) {
+                    const auto task = entry.toMap();
+                    require(task["status"] != "failed", task["error"].toString());
+                }
+                const auto last = studio.messages().last().toMap();
+                require(last["status"] != "error", last["text"].toString());
+                return completedExports().size() == 5 && !studio.busy();
+            });
+            require(QFileInfo(directory.filePath("开头成片.mp4")).isFile() &&
+                    QFileInfo(directory.filePath("结尾成片.mp4")).isFile(), "剪辑助手未分别导出并应用所提议的文件名");
+
             const auto usageBeforeTest = studio.usage().size();
             studio.testConnection("second");
             awaitCondition(studio, [&] { return second.pending; });
@@ -251,7 +310,9 @@ int main(int argc, char **argv) {
             require(!studio.error().isEmpty(), "测试校验失败未提示");
         }
         Studio restored(directory.path(), &media);
-        require(restored.activeConnectionId() == "second", "未保留连接");
+        require(restored.activeConnectionId() == "local", "项目连接覆盖了默认剪辑连接");
+        restored.openProject(routedProject);
+        require(restored.activeConnectionId() == "second", "重新打开项目后未保留它的连接");
         for (const auto &item : restored.connections()) {
             const auto c = item.toMap();
             if (c["id"] != "second") continue;

@@ -122,7 +122,7 @@ QString freeExportPath(const QString &directory, const QString &name) {
     QDir dir(directory);
     auto base = cleanFilename(name);
     QString result = dir.filePath(base + ".mp4");
-    for (int i = 2; QFileInfo::exists(result); ++i)
+    for (int i = 2; QFileInfo::exists(result) || QFileInfo(result).isSymLink(); ++i)
         result = dir.filePath(base + QString(" (%1).mp4").arg(i));
     return result;
 }

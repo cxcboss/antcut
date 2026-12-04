@@ -555,6 +555,7 @@ RowLayout {
                     id: folderTile
                     required property var modelData
                     objectName: "libraryFolder-" + modelData.id
+                    readonly property alias contextMenu: folderOptions
                     readonly property bool dropHighlighted: folderDrop.containsDrag
                     readonly property bool selected: root.selectionKeys.includes("folder/" + modelData.id)
                     width: Math.min(230, Math.max(145, folderList.width * .32))
@@ -638,8 +639,17 @@ RowLayout {
                     }
                     AntMenu {
                         id: folderOptions
+                        popupType: Popup.Item
                         AntMenuItem { text: "打开文件夹"; onTriggered: root.enterFolder(folderTile.modelData.id) }
                         AntMenuItem { text: "添加到对话"; onTriggered: studio.attachFolder(folderTile.modelData.id) }
+                        AntMenuItem {
+                            objectName: "deleteLibraryFolderAction"
+                            text: "删除文件夹"
+                            onTriggered: {
+                                folderDeletion.targetFolder = folderTile.modelData
+                                folderDeletion.open()
+                            }
+                        }
                     }
                     DropArea {
                         id: folderDrop
@@ -987,6 +997,21 @@ RowLayout {
                     }
                 }
             }
+        }
+    }
+    AntDialog {
+        id: folderDeletion
+        objectName: "deleteLibraryFolderDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        width: 320
+        property var targetFolder: ({})
+        title: "删除「" + (targetFolder.name || "") + "」？"
+        standardButtons: Dialog.Yes | Dialog.No
+        onAccepted: studio.perform("deleteFolder", {folderId: targetFolder.id})
+        contentItem: LabelText {
+            text: "文件夹内的项目会移到「最近删除」。"
+            wrapMode: Text.Wrap
         }
     }
     Chat {

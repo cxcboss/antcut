@@ -117,6 +117,10 @@ func oversizedSceneNarration(_ reply: Obj, _ r: Obj) -> Bool {
   }
 }
 func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
+  if let lookups = reply["managerLookups"] as? [Obj], !lookups.isEmpty {
+    guard lookups.count <= 2 else { throw Failure("每次最多向项目助手查询两项记录") }
+    return ["reply": str(reply, "reply"), "commands": [Obj](), "managerLookups": lookups]
+  }
   guard let message = reply["reply"] as? String, let raw = reply["commands"] as? [Obj],
     raw.count <= 1000
   else { throw Failure("模型没有返回有效剪辑指令") }
@@ -173,7 +177,7 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
         continue
       }
       if [
-        "volume", "startMs", "durationMs", "inMs", "atMs", "width", "height", "fps", "rateWPM",
+        "volume", "startMs", "endMs", "durationMs", "inMs", "atMs", "width", "height", "fps", "rateWPM",
         "fadeInMs", "fadeOutMs", "audioFadeInMs", "audioFadeOutMs",
       ]
       .contains(k) {

@@ -106,6 +106,43 @@ QList<QJsonObject> videos(const QJsonArray &clips, const QJsonValue &lane = {}) 
     return ordered;
 }
 
+void assignLane(QJsonObject &item, const QJsonArray &clips, const QJsonObject &args) {
+    if (args["newTrack"].toBool() || (item["track"] == "video" && args["newVideoLane"].toBool())) {
+        int order = 0;
+        for (const auto &entry : clips) {
+            const auto other = entry.toObject();
+            if (other["track"] == item["track"]) order = qMax(order, other["videoLaneOrder"].toInt());
+        }
+        item["videoLane"] = newId();
+        item["videoLaneOrder"] = order + 1;
+    } else if (args.contains("videoLane")) {
+        const auto lane = args["videoLane"].toString();
+        if (lane.isEmpty()) {
+            item.remove("videoLane");
+            item.remove("videoLaneOrder");
+            return;
+        }
+        for (const auto &entry : clips) {
+            const auto other = entry.toObject();
+            if (other["track"] == item["track"] && other["videoLane"] == lane) {
+                item["videoLane"] = lane;
+                item["videoLaneOrder"] = other["videoLaneOrder"].toInt(1);
+                return;
+            }
+        }
+        fail(QStringLiteral("找不到指定轨道"));
+    }
+}
+
+void packPrimaryVideo(QJsonArray &clips, const QList<QJsonObject> &ordered) {
+    qint64 cursor = 0;
+    for (auto item : ordered) {
+        item["startMs"] = cursor;
+        clips[indexOf(clips, item["id"].toString())] = item;
+        cursor = end(item);
+    }
+}
+
 // Place a primary clip without covering existing footage. Only following video clips that
 // actually collide move forward. Audio and subtitle tracks retain their absolute timing.
 void place(QJsonArray &clips, QJsonObject c, qint64 at) {
@@ -243,28 +280,7 @@ void addMedia(QJsonArray &clips, const QJsonObject &asset, const QString &track,
     if (kind != "image" && length > available)
         fail(QStringLiteral("片段超出素材时长"));
     auto c = clip(asset["id"].toString(), track, length);
-    if (track == "video") {
-        if (args["newVideoLane"].toBool()) {
-            int lastOrder = 0;
-            for (const auto &entry : clips)
-                lastOrder = qMax(lastOrder, entry.toObject()["videoLaneOrder"].toInt());
-            c["videoLane"] = c["id"];
-            c["videoLaneOrder"] = lastOrder + 1;
-        } else if (args.contains("videoLane")) {
-            const auto lane = requiredText(args, "videoLane");
-            int order = -1;
-            for (const auto &entry : clips) {
-                const auto item = entry.toObject();
-                if (item["track"] == "video" && item["videoLane"] == lane) {
-                    order = item["videoLaneOrder"].toInt(1);
-                    break;
-                }
-            }
-            if (order <= 0) fail(QStringLiteral("找不到指定视频轨道"));
-            c["videoLane"] = lane;
-            c["videoLaneOrder"] = order;
-        }
-    }
+    assignLane(c, clips, args);
     c["inMs"] = sourceIn;
     if (args.contains("text"))
         c["text"] = args["text"];
@@ -632,6 +648,8 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         const auto first = number(args, "startMs");
         const auto subtitles = args["subtitles"].toObject();
         QHash<QString, qint64> cursors;
+        QHash<QString, QString> newLanes;
+        const auto placements = args["placements"].toObject();
         for (const auto &entry : args["assets"].toArray()) {
             const auto incoming = entry.toObject();
             bool added = false;
@@ -641,6 +659,9 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             if (kind == "audio") track = "audio";
             if (kind == "subtitle" || kind == "text") track = "subtitle";
             const auto at = cursors.value(track, first);
+            auto placement = placements[track].toObject();
+            if (newLanes.contains(track))
+                placement = {{"videoLane", newLanes.value(track)}};
             if (track == "subtitle") {
                 const auto cues = subtitles[incoming["path"].toString()].toArray();
                 if (cues.isEmpty()) fail(QStringLiteral("字幕文件没有可用的时间码和文字"));
@@ -656,6 +677,11 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
                     const auto text = requiredText(data, "text");
                     const auto duration = timed ? number(data, "durationMs") : readingDuration(text);
                     auto caption = clip({}, track, duration);
+                    assignLane(caption, clips, placement);
+                    if (placement["newTrack"].toBool()) {
+                        newLanes[track] = caption["videoLane"].toString();
+                        placement = {{"videoLane", newLanes.value(track)}};
+                    }
                     caption["text"] = text;
                     if (!timed) caption["autoReadingMs"] = duration;
                     place(clips, caption, time);
@@ -664,7 +690,9 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
                 cursors[track] = next;
                 continue;
             }
-            if (track == "video") {
+            const bool primaryVideo = track == "video" && !placement["newTrack"].toBool() &&
+                                      placement["videoLane"].toString().isEmpty();
+            if (primaryVideo) {
                 for (int i = 0; i < clips.size(); ++i) {
                     const auto existing = clips.at(i).toObject();
                     if (existing["track"] == "video" && existing["videoLane"].toString().isEmpty() &&
@@ -674,8 +702,15 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
                     }
                 }
             }
-            addMedia(clips, asset, track, {{"startMs", at}});
+            placement["startMs"] = at;
+            addMedia(clips, asset, track, placement);
+            if (placement["newTrack"].toBool()) newLanes[track] = clips.last().toObject()["videoLane"].toString();
             cursors[track] = end(clips.last().toObject());
+        }
+        if (args["magnetic"].toBool() && cursors.contains("video") && !newLanes.contains("video") &&
+            placements["video"].toObject()["videoLane"].toString().isEmpty()) {
+            packPrimaryVideo(clips, videos(clips));
+            moveSourceCaptions(doc["clips"].toArray(), clips);
         }
         label = QStringLiteral("添加素材到时间线");
     } else if (type == "importAssets") {
@@ -768,8 +803,10 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
                               : entity(clips, requiredText(args, "clipId"));
         if (sticker["track"] != "sticker")
             fail(QStringLiteral("请先选择贴纸片段"));
-        if (adding)
+        if (adding) {
             sticker["stickerId"] = requiredText(args, "stickerId");
+            assignLane(sticker, clips, args);
+        }
         const auto artwork = Sticker::find(sticker["stickerId"].toString());
         if (!artwork)
             fail(QStringLiteral("找不到贴纸模板"));
@@ -1074,10 +1111,26 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             place(clips, c, start(c));
             label = QStringLiteral("修剪片段");
         } else if (type == "move") {
-            if (c["track"] == "video")
+            const bool fromPrimary = c["track"] == "video" && c["videoLane"].toString().isEmpty();
+            const auto oldLane = c["videoLane"].toString();
+            assignLane(c, clips, args);
+            const bool toPrimary = c["track"] == "video" && c["videoLane"].toString().isEmpty();
+            const bool changedLane = oldLane != c["videoLane"].toString();
+            if (toPrimary && args["magnetic"].toBool() && args.contains("startMs")) {
+                const auto at = number(args, "startMs");
+                auto ordered = videos(clips);
+                ordered.removeIf([&](const QJsonObject &item) { return item["id"] == c["id"]; });
+                const auto before = std::find_if(ordered.cbegin(), ordered.cend(), [at](const QJsonObject &item) {
+                    return at < start(item) + item["durationMs"].toInteger() / 2;
+                });
+                ordered.insert(before, c);
+                packPrimaryVideo(clips, ordered);
+            } else if (c["track"] == "video" && !changedLane)
                 moveVideo(clips, c, args);
             else
                 place(clips, c, number(args, "startMs"));
+            if (fromPrimary && !toPrimary && args["magnetic"].toBool())
+                packPrimaryVideo(clips, videos(clips));
             if (c["track"] == "video" || c["track"] == "audio" || c["track"] == "voice")
                 moveSourceCaptions(doc["clips"].toArray(), clips);
             label = QStringLiteral("移动片段");
@@ -1320,7 +1373,7 @@ int preserveVideoRanges(QJsonObject &result, const QJsonObject &before) {
                 continue;
             }
             auto item = clips.at(i).toObject(), old = original.at(prior).toObject();
-            for (const auto key : {"startMs", "durationMs", "inMs","sourceDurationMs","speed"}) {
+            for (const auto key : {"startMs", "durationMs", "inMs", "sourceDurationMs", "speed", "videoLane", "videoLaneOrder"}) {
                 if (item[key] == old[key])
                     continue;
                 item.insert(key, old.value(key));

@@ -117,8 +117,14 @@ FocusScope {
                 from: 0
                 to: Math.max(1, media.durationMs)
                 value: media.positionMs
-                onMoved: media.seek(value)
-                onPressedChanged: if (!pressed) idle.restart()
+                onMoved: media.scrubTo(value)
+                onPressedChanged: {
+                    if (pressed) media.beginScrub()
+                    else {
+                        media.endScrub()
+                        idle.restart()
+                    }
+                }
             }
         }
     }

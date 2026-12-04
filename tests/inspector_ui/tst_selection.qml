@@ -169,11 +169,12 @@ Item {
             studio.deleteStyle("new-style-during-learning")
         }
         function test_newStyleFromVideo() {
-            const dialog = findChild(app, "learnVideoStyleDialog")
-            verify(!!dialog)
             let id = ""
+            let dialog
             try {
                 app.learnFromVideo()
+                tryVerify(() => !!app.managerPanel && !!findChild(app.managerPanel, "learnVideoStyleDialog"))
+                dialog = findChild(app.managerPanel, "learnVideoStyleDialog")
                 tryCompare(dialog, "visible", true)
                 verify(!!findVisible(dialog.contentItem, "newStyleSampleName"))
                 waitForPolish(app.contentItem)
@@ -235,7 +236,7 @@ Item {
                 compare(edited.fontSizeRatio, undefined)
                 compare(edited.captionY, undefined)
             } finally {
-                dialog.close()
+                dialog?.close()
                 app.closeManager()
                 if (id) studio.deleteStyle(id)
                 studio.clearError()
@@ -287,11 +288,13 @@ Item {
         }
         function test_providerPresetsAndSavedModels() {
             const manager = findChild(app, "managementDialog")
-            const editor = findChild(app, "connectionEditor")
             const models = findChild(app, "connectionModelSelection")
-            verify(!!manager && !!editor && !!models)
+            let editor
+            verify(!!manager && !!models)
             try {
                 app.showManager("模型连接")
+                tryVerify(() => !!app.managerPanel && !!findChild(app.managerPanel, "connectionEditor"))
+                editor = findChild(app.managerPanel, "connectionEditor")
                 tryVerify(() => !!findVisible(manager.contentItem, "addConnection"))
                 mouseClick(findVisible(manager.contentItem, "addConnection"))
                 tryCompare(editor, "visible", true)
@@ -333,7 +336,7 @@ Item {
                 compare(connection.model, "已有模型")
             } finally {
                 models.close()
-                editor.close()
+                editor?.close()
                 app.closeManager()
                 if (studio.connections.some(row => row.id === "fixture-models"))
                     studio.deleteConnection("fixture-models")

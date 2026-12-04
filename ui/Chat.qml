@@ -15,6 +15,12 @@ Panel {
     readonly property int historyPageSize: 30
     property int historyLimit: historyPageSize
     readonly property var liveMessages: projectChat ? (studio.activeAssistantMessages || []) : []
+    readonly property var activeStyle: studio.styles.find(style => style.id === studio.activeStyleId) || ({})
+    readonly property string styleStarterPrompt: "按照选择的风格剪辑视频"
+    readonly property bool showStyleStarter: projectChat && scopeKey !== "home" && historyCount === 0 && liveMessages.length === 0
+    readonly property bool hasStarterVideo: showStyleStarter && ((studio.project.clips || []).some(clip =>
+        clip.track === "video" && !clip.disabled && (clip.opacity ?? 1) > 0) || studio.attachments.some(attachment =>
+        attachment.role !== "reference" && (attachment.kind === "video" || attachment.kind === "directory")))
     readonly property var plans: projectChat ? [] : studio.homePlans
     property bool plansExpanded: true
     property bool mentionDismissed: false
@@ -89,6 +95,8 @@ Panel {
         readonly property bool hasExecution: !fromUser && (execution.steps || []).length > 0
         readonly property bool expanded: root.expandedMessages.has(message.id)
         readonly property bool live: message.progress !== undefined
+        readonly property string styleName: root.projectChat && fromUser && message.text === root.styleStarterPrompt
+            ? (studio.styles.find(style => style.id === message.styleId)?.name || "") : ""
         readonly property string statusText: ({
             "queued": "等待中", "pending": "待处理", "steering": "正在引导",
             "received": "已接收", "running": "处理中", "error": "执行失败", "stopped": "已停止"
@@ -121,10 +129,11 @@ Panel {
                 spacing: 6
                 TextEdit {
                     id: body
+                    objectName: "chatMessageText"
                     width: parent.width
                     readOnly: true
                     selectByMouse: true
-                    text: row.message.text || ""
+                    text: row.styleName ? row.message.text + "\n风格 · " + row.styleName : (row.message.text || "")
                     wrapMode: TextEdit.Wrap
                     font.pixelSize: 13
                     color: Theme.text
@@ -418,6 +427,36 @@ Panel {
                 id: thread
                 width: Math.max(0, conversation.width - 8)
                 spacing: conversation.spacing
+                Column {
+                    visible: root.showStyleStarter
+                    width: parent.width
+                    spacing: 5
+                    ActionButton {
+                        id: styleStarter
+                        objectName: "assistantStyleStarter"
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: Math.min(parent.width, implicitWidth)
+                        text: root.styleStarterPrompt
+                        hint: root.activeStyle.name ? "剪辑风格 · " + root.activeStyle.name : "选择剪辑风格"
+                        enabled: root.hasStarterVideo
+                        onClicked: {
+                            if (!root.activeStyle.id) {
+                                styleMenu.popup()
+                                return
+                            }
+                            const unsent = draft.text
+                            studio.send(root.styleStarterPrompt)
+                            if (unsent.length) studio.setDraft(unsent)
+                        }
+                    }
+                    LabelText {
+                        visible: !styleStarter.enabled
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: "先添加视频素材"
+                        color: Theme.secondary
+                        font.pixelSize: 11
+                    }
+                }
                 ActionButton {
                     objectName: "loadEarlierChatMessages"
                     visible: root.historyCount > root.historyLimit
@@ -611,11 +650,10 @@ Panel {
                     }
                     ActionButton {
                         visible: root.projectChat
-                        readonly property var activeStyle: studio.styles.find(s => s.id === studio.activeStyleId) || {}
-                        text: (activeStyle.name || "风格").slice(0, 10)
+                        text: (root.activeStyle.name || "风格").slice(0, 10)
                         plain: true
                         implicitHeight: 24
-                        hint: "剪辑风格 · " + (activeStyle.name || "")
+                        hint: "剪辑风格 · " + (root.activeStyle.name || "")
                         onClicked: styleMenu.popup()
                         AntMenu {
                             id: styleMenu

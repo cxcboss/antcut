@@ -24,8 +24,12 @@ inline QString localPath(const QVariant &v) {
 inline QString cleanFilename(QString name) {
     name.replace(QRegularExpression(QStringLiteral(R"([/\\:*?"<>|\x00-\x1F])")), QStringLiteral(" "));
     name = name.simplified().left(100);
+    while (name.toUtf8().size() > 200) name.chop(name.back().isLowSurrogate() ? 2 : 1);
     while (name.endsWith('.') || name.endsWith(' '))
         name.chop(1);
+    static const QRegularExpression reserved(QStringLiteral(R"(^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$))"),
+                                              QRegularExpression::CaseInsensitiveOption);
+    if (reserved.match(name).hasMatch()) name.prepend('_');
     return name.isEmpty() || name == ".." ? QStringLiteral("未命名项目") : name;
 }
 inline bool containsAny(const QString &s, std::initializer_list<const char *> terms) {
@@ -74,12 +78,12 @@ inline QJsonObject without(QJsonObject o, std::initializer_list<const char *> na
 }
 inline QJsonObject jobSummary(const QJsonObject &job) {
     return without(job, {"analysis", "commands", "exportDocument", "attachments", "acceptedGuides", "handling",
-                         "guides", "style", "sourcePaths"});
+                         "guides", "style", "sourcePaths", "recordRequests", "focusProjects", "managerRequests"});
 }
 
 inline bool suppressExport(const QString &s) {
     return s.contains(
-        QRegularExpression(QStringLiteral("(?:不必|不要|不用|无需|先不|暂不|别|禁止|取消|不)(?:再|自动|进行)?"
+        QRegularExpression(QStringLiteral("(?:不必|不要|不用|无需|先不|暂不|(?<!分)别|禁止|取消|不)(?:再|自动|进行)?"
                                           "导出|只(?:存|保存)草稿|do(?:n’t|n't| not) export|no export"),
                            QRegularExpression::CaseInsensitiveOption));
 }

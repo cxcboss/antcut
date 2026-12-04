@@ -312,7 +312,18 @@ struct Timeline {
     QString error;
 };
 
-CIImage *captionImage(const QJsonArray &captions, int width, int height) {
+struct CaptionPanel {
+    QImage image;
+    QRect rect;
+};
+
+QJsonObject captionAppearance(const QJsonObject &clip) {
+    QJsonObject caption{{"text", clip["text"]}};
+    for (const auto key : Edit::captionAppearanceKeys) caption.insert(key, clip.value(key));
+    return caption;
+}
+
+CaptionPanel rasterCaptionPanel(const QJsonArray &captions, int width, int height) {
     struct Row {
         std::shared_ptr<QTextLayout> layout;
         QColor color;
@@ -426,7 +437,7 @@ CIImage *captionImage(const QJsonArray &captions, int width, int height) {
     }
     panel = panel.intersected(QRect(0, 0, width, height));
     if (panel.isEmpty())
-        return nil;
+        return {};
     QImage overlay(panel.size(), QImage::Format_ARGB32_Premultiplied);
     overlay.fill(Qt::transparent);
     QPainter painter(&overlay);
@@ -463,6 +474,12 @@ CIImage *captionImage(const QJsonArray &captions, int width, int height) {
         row.layout->draw(&painter, row.offset);
     }
     painter.end();
+    return {overlay, panel};
+}
+
+CIImage *captionImage(const QJsonArray &captions, int width, int height) {
+    const auto [overlay, panel] = rasterCaptionPanel(captions, width, height);
+    if (overlay.isNull()) return nil;
     CGImageRef image = overlay.toCGImage();
     CIImage *result = [[CIImage imageWithCGImage:image]
         imageByApplyingTransform:CGAffineTransformMakeTranslation(panel.x(),
@@ -470,6 +487,66 @@ CIImage *captionImage(const QJsonArray &captions, int width, int height) {
     CGImageRelease(image);
     return result;
 }
+
+class PreviewCaptions {
+  public:
+    bool setClips(QList<QJsonObject> updated, QSize project) {
+        std::stable_sort(updated.begin(), updated.end(), [](const auto &a, const auto &b) {
+            return a["videoLaneOrder"].toInt() < b["videoLaneOrder"].toInt();
+        });
+        if (clips == updated && canvas == project) return false;
+        if (canvas != project) {
+            canvas = project;
+            cache.clear();
+            active = {};
+            panel = {};
+        }
+        clips = std::move(updated);
+        until = 0;
+        return true;
+    }
+
+    void select(qint64 position) {
+        if (position >= from && position < until) return;
+        QJsonArray visible;
+        from = 0;
+        until = LLONG_MAX;
+        for (const auto &clip : clips) {
+            const auto start = clip["startMs"].toInteger();
+            const auto end = start + clip["durationMs"].toInteger();
+            if (position < start) until = qMin(until, start);
+            else if (position >= end) from = qMax(from, end);
+            else {
+                from = qMax(from, start);
+                until = qMin(until, end);
+                visible.append(captionAppearance(clip));
+            }
+        }
+        if (visible == active) return;
+        active = visible;
+        if (active.isEmpty()) {
+            panel = {};
+            return;
+        }
+        const auto key = QJsonDocument(active).toJson(QJsonDocument::Compact);
+        if (const auto *found = cache.object(key)) {
+            panel = *found;
+            return;
+        }
+        panel = rasterCaptionPanel(active, canvas.width(), canvas.height());
+        if (!panel.image.isNull())
+            cache.insert(key, new CaptionPanel(panel), qMax<qsizetype>(1, panel.image.sizeInBytes() / 1024));
+    }
+
+    CaptionPanel panel;
+    QSize canvas;
+
+  private:
+    QList<QJsonObject> clips;
+    QJsonArray active;
+    qint64 from = 0, until = 0;
+    QCache<QByteArray, CaptionPanel> cache{12288}; // KiB of cropped caption panels.
+};
 
 // A one-frame native H.264 clock keeps AVFoundation rendering gaps, stills and audio-only projects.
 AVAsset *clockAsset(QString &error) {
@@ -546,7 +623,7 @@ bool matchingProxy(AVAssetTrack *source, AVAssetTrack *proxy) {
            std::abs(milliseconds(source.timeRange.start) - milliseconds(proxy.timeRange.start)) <= 2 &&
            std::abs(milliseconds(source.timeRange.duration) - milliseconds(proxy.timeRange.duration)) <= 2;
 }
-Timeline build(const QJsonObject &doc, bool preview = false) {
+Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions = true) {
     Timeline timeline;
     const int width = std::clamp(doc["width"].toInt(1920), 2, 8192) & ~1;
     const int height = std::clamp(doc["height"].toInt(1080), 2, 8192) & ~1;
@@ -598,6 +675,7 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
         if (length <= 0 || c["disabled"].toBool())
             continue;
         QString lane = c["track"].toString();
+        if (lane == "subtitle" && !embedCaptions) continue;
         Segment seg{start, start + length, kCMPersistentTrackID_Invalid, CGAffineTransformIdentity, nil, {}};
         seg.clip = c;
         seg.look = c["look"].toObject();
@@ -788,12 +866,7 @@ Timeline build(const QJsonObject &doc, bool preview = false) {
         for (const auto &seg : segments) {
             if (at < seg.start || at >= seg.end)
                 continue;
-            if (!seg.text.isEmpty()) {
-                QJsonObject caption{{"text", seg.text}};
-                for (const auto key : Edit::captionAppearanceKeys)
-                    caption.insert(key, seg.clip.value(key));
-                activeCaptions.append(caption);
-            }
+            if (!seg.text.isEmpty()) activeCaptions.append(captionAppearance(seg.clip));
             if (seg.sticker) {
                 [activeStickers addObject:seg.sticker];
                 instruction.animatedStickers |= seg.sticker.animated;
@@ -947,8 +1020,40 @@ class VideoNode final : public QSGNode {
     ~VideoNode() override {
         QObject::disconnect(completion);
         delete image->texture();
+        if (caption) delete caption->texture();
         if (cache)
             CFRelease(cache);
+    }
+    void setCaption(MediaEngine *engine, const QRectF &videoRect) {
+        QRectF rect;
+        const QImage &overlay = engine->previewCaption(rect);
+        if (!lease || overlay.isNull()) {
+            if (caption) {
+                removeChildNode(caption);
+                delete caption->texture();
+                delete caption;
+                caption = nullptr;
+                captionKey = 0;
+            }
+            return;
+        }
+        if (!caption) {
+            caption = window->createImageNode();
+            caption->setOwnsTexture(false);
+            caption->setFiltering(QSGTexture::Linear);
+            appendChildNode(caption);
+        }
+        if (captionKey != overlay.cacheKey()) {
+            auto *texture = window->createTextureFromImage(overlay);
+            if (!texture) return;
+            auto *previous = caption->texture();
+            caption->setTexture(texture);
+            delete previous;
+            captionKey = overlay.cacheKey();
+        }
+        caption->setRect(QRectF(videoRect.x() + rect.x() * videoRect.width(),
+                                videoRect.y() + rect.y() * videoRect.height(),
+                                rect.width() * videoRect.width(), rect.height() * videoRect.height()));
     }
     bool load(MediaEngine *engine) {
         auto pixels = static_cast<CVPixelBufferRef>(engine->nativePreviewBuffer());
@@ -987,6 +1092,8 @@ class VideoNode final : public QSGNode {
     std::shared_ptr<NativeFrameLease> lease;
 
   private:
+    QSGImageNode *caption = nullptr;
+    qint64 captionKey = 0;
     CVMetalTextureCacheRef cache = nullptr;
     QMetaObject::Connection completion;
 };
@@ -1028,6 +1135,7 @@ class PreviewSurface : public QQuickItem {
         QRectF target(QPointF(), size);
         target.moveCenter(boundingRect().center());
         node->image->setRect(target);
+        node->setCaption(m_engine, target);
         nativeActive.store(bool(node->lease), std::memory_order_relaxed);
         return node;
     }
@@ -1069,9 +1177,21 @@ struct MediaEngine::Impl {
     AVAssetExportSession *session = nil;
     QTimer timer;
     QImage frame;
+    QImage compositedFrame;
+    PreviewCaptions captions;
+    qint64 videoFrameTime = 0;
+    void refreshCaption() {
+        compositedFrame = {};
+        captions.select(hoverImage.isNull() ? videoFrameTime : milliseconds(CMTimeMake(hoverDecoded, fps)));
+    }
+    void presentAt(qint64 time) {
+        videoFrameTime = time;
+        refreshCaption();
+    }
     CVPixelBufferRef nativeFrame = nullptr;
     void adoptFrame(CVPixelBufferRef pixels) {
         frame = {};
+        compositedFrame = {};
         if (nativeFrame)
             CVPixelBufferRelease(nativeFrame);
         nativeFrame = pixels;
@@ -1123,25 +1243,39 @@ QSize MediaEngine::previewSize() const {
         return {int(CVPixelBufferGetWidth(buffer)), int(CVPixelBufferGetHeight(buffer))};
     return d->frame.size();
 }
+const QImage &MediaEngine::previewCaption(QRectF &rect) const {
+    const auto panel = d->captions.panel.rect;
+    const auto size = d->captions.canvas;
+    if (panel.isEmpty() || size.isEmpty()) rect = {};
+    else rect = QRectF(panel.x() / double(size.width()), panel.y() / double(size.height()),
+                       panel.width() / double(size.width()), panel.height() / double(size.height()));
+    return d->captions.panel.image;
+}
 const QImage &MediaEngine::previewFrame() const {
-    if (!d->hoverImage.isNull())
-        return d->hoverImage;
-    auto buffer = d->nativeFrame;
-    if (!d->frame.isNull() || !buffer)
-        return d->frame;
-    if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
-        return d->frame;
-    auto *data = static_cast<const uchar *>(CVPixelBufferGetBaseAddress(buffer));
-    d->frame = QImage(
-        data, int(CVPixelBufferGetWidth(buffer)), int(CVPixelBufferGetHeight(buffer)),
-        qsizetype(CVPixelBufferGetBytesPerRow(buffer)), QImage::Format_RGB32,
-        [](void *info) {
-            auto pixels = static_cast<CVPixelBufferRef>(info);
-            CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
-            CVPixelBufferRelease(pixels);
-        },
-        CVPixelBufferRetain(buffer));
-    return d->frame;
+    if (d->hoverImage.isNull() && d->frame.isNull() && d->nativeFrame) {
+        auto buffer = d->nativeFrame;
+        if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+            auto *data = static_cast<const uchar *>(CVPixelBufferGetBaseAddress(buffer));
+            d->frame = QImage(data, int(CVPixelBufferGetWidth(buffer)), int(CVPixelBufferGetHeight(buffer)),
+                qsizetype(CVPixelBufferGetBytesPerRow(buffer)), QImage::Format_RGB32, [](void *info) {
+                    auto pixels = static_cast<CVPixelBufferRef>(info);
+                    CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+                    CVPixelBufferRelease(pixels);
+                }, CVPixelBufferRetain(buffer));
+        }
+    }
+    const QImage &picture = d->hoverImage.isNull() ? d->frame : d->hoverImage;
+    QRectF rect;
+    const QImage &caption = previewCaption(rect);
+    if (picture.isNull() || caption.isNull()) return picture;
+    if (d->compositedFrame.isNull()) {
+        d->compositedFrame = picture.copy();
+        QPainter painter(&d->compositedFrame);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawImage(QRectF(rect.x() * picture.width(), rect.y() * picture.height(),
+                                 rect.width() * picture.width(), rect.height() * picture.height()), caption);
+    }
+    return d->compositedFrame;
 }
 
 void MediaEngine::setPreviewLimit(int longEdge) {
@@ -1153,14 +1287,20 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
         relevant[key] = doc[key];
     QSet<QString> needed;
     QJsonArray timeline;
+    QList<QJsonObject> captions;
+    qint64 fullDuration = 0;
     for (const auto value : doc["clips"].toArray()) {
         const auto clip = value.toObject();
+        fullDuration = qMax(fullDuration, clip["startMs"].toInteger() + clip["durationMs"].toInteger());
+        if (clip["track"] == "subtitle") {
+            if (!clip["disabled"].toBool() && clip["durationMs"].toInteger() > 0 && !clip["text"].toString().isEmpty())
+                captions.append(clip);
+            continue;
+        }
         QJsonObject entry;
         for (const auto key : {"track", "videoLaneOrder", "assetId", "startMs", "inMs", "durationMs", "volume", "text", "look",
                                "audioTimbre","audioEffects",
                                "disabled","audioDetached","fadeInMs","fadeOutMs","audioFadeInMs","audioFadeOutMs","scaleX","scaleY","positionX","positionY","rotation","flipX","opacity","speed","sourceDurationMs","temperature","tint","saturation","brightness","contrast","highlights","shadows","whites","blacks","sharpness","vignette"})
-            entry.insert(key, clip.value(key));
-        for (const auto key : Edit::captionAppearanceKeys)
             entry.insert(key, clip.value(key));
         if (clip["track"] == "sticker")
             for (const auto key : {"stickerId", "stickerX", "stickerY", "stickerScale", "stickerRotation",
@@ -1170,6 +1310,10 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
         timeline.append(entry);
     }
     relevant["clips"] = timeline;
+    relevant["duration"] = fullDuration;
+    const QSize canvas(std::clamp(doc["width"].toInt(1920), 2, 8192) & ~1,
+                       std::clamp(doc["height"].toInt(1080), 2, 8192) & ~1);
+    const bool captionsChanged = d->captions.setClips(std::move(captions), canvas);
     QJsonObject sources;
     for (const auto value : doc["assets"].toArray()) {
         const auto asset = value.toObject();
@@ -1189,15 +1333,20 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
     }
     relevant["assets"] = sources;
     QByteArray fingerprint = QJsonDocument(relevant).toJson(QJsonDocument::Compact);
-    if (fingerprint == d->fingerprint)
+    if (fingerprint == d->fingerprint) {
+        if (captionsChanged) {
+            d->refreshCaption();
+            emit frameChanged();
+        }
         return;
+    }
     clearHoverPreview();
     d->recentHoverFrames.clear();
     d->lastHoverDecode.invalidate();
     d->hoverGenerator = nil;
     [d->playbackStills cancelAllCGImageGeneration];
     d->playbackStills = nil;
-    const Timeline t = build(doc, d->previewLimit > 0);
+    const Timeline t = build(doc, d->previewLimit > 0, false);
     if (!t.error.isEmpty())
         emit mediaError(t.error);
     d->fingerprint = t.error.isEmpty() ? fingerprint : QByteArray{};
@@ -1225,13 +1374,26 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
         d->timer.setInterval(std::clamp(900 / d->fps, 4, 16));
         d->stills = [AVAssetImageGenerator assetImageGeneratorWithAsset:t.composition];
         d->stills.videoComposition = t.video;
-        d->hoverGenerator = [AVAssetImageGenerator assetImageGeneratorWithAsset:t.composition];
         AVMutableVideoComposition *small = [t.video mutableCopy];
         auto hoverSize = small.renderSize;
         auto factor = std::min(1., 960. / std::max(hoverSize.width, hoverSize.height));
         small.renderSize = CGSizeMake(std::max(2, qRound(hoverSize.width * factor / 2) * 2),
                                       std::max(2, qRound(hoverSize.height * factor / 2) * 2));
-        d->hoverGenerator.videoComposition = small;
+        auto hoverComposition = t.composition;
+        auto hoverVideo = small;
+        if (d->previewLimit <= 0 && std::any_of(sources.constBegin(), sources.constEnd(), [](const auto &source) {
+                return source.toObject()["proxyExists"].toBool();
+            })) {
+            // Cached all-intra proxies preserve the source timestamps while accelerating random access.
+            const Timeline proxy = build(doc, true, false);
+            if (proxy.composition && proxy.error.isEmpty()) {
+                hoverComposition = proxy.composition;
+                hoverVideo = proxy.video;
+                hoverVideo.renderSize = small.renderSize;
+            }
+        }
+        d->hoverGenerator = [AVAssetImageGenerator assetImageGeneratorWithAsset:hoverComposition];
+        d->hoverGenerator.videoComposition = hoverVideo;
         d->hoverGenerator.requestedTimeToleranceBefore = kCMTimeZero;
         d->hoverGenerator.requestedTimeToleranceAfter = kCMTimeZero;
         d->playbackStills = [AVAssetImageGenerator assetImageGeneratorWithAsset:t.composition];
@@ -1250,6 +1412,9 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
     [d->player replaceCurrentItemWithPlayerItem:item];
     if (!preservePreviewFrame || !item) {
         d->adoptFrame(nullptr);
+        emit frameChanged();
+    } else if (captionsChanged && !previewSize().isEmpty()) {
+        d->refreshCaption();
         emit frameChanged();
     }
     if (d->duration != t.duration) {
@@ -1279,11 +1444,12 @@ void MediaEngine::hoverPreview(qint64 timeMs) {
         d->hoverTimer.stop();
         d->hoverImage = *saved;
         d->hoverDecoded = frame;
+        d->refreshCaption();
         emit frameChanged();
         emit hoverPositionChanged();
         emit hoverFrameReady(milliseconds(CMTimeMake(frame, d->fps)));
     } else if (!d->hoverInFlight && !d->hoverTimer.isActive()) {
-        const int delay = d->lastHoverDecode.isValid() ? qMax<qint64>(0, 24 - d->lastHoverDecode.elapsed()) : 8;
+        const int delay = scrubbing ? 0 : d->lastHoverDecode.isValid() ? qMax<qint64>(0, 24 - d->lastHoverDecode.elapsed()) : 8;
         d->hoverTimer.start(delay);
     }
 }
@@ -1297,6 +1463,7 @@ void MediaEngine::clearHoverPreview() {
     d->hoverInFlight = false;
     if (!d->hoverImage.isNull()) {
         d->hoverImage = {};
+        d->refreshCaption();
         emit hoverPositionChanged();
         emit frameChanged();
     }
@@ -1327,15 +1494,37 @@ void MediaEngine::decodeHover() {
                                      if (state.hoverTarget != state.hoverDecoded) {
                                          state.hoverImage = result;
                                          state.hoverDecoded = frame;
+                                         state.refreshCaption();
                                          emit self->frameChanged();
                                          emit self->hoverPositionChanged();
                                          emit self->hoverFrameReady(milliseconds(at));
                                      }
                                  }
                                  if (state.hoverTarget != frame && state.hoverTarget != state.hoverDecoded)
-                                     state.hoverTimer.start(qMax<qint64>(0, 24 - state.lastHoverDecode.elapsed()));
+                                     state.hoverTimer.start(self->scrubbing ? 0 : qMax<qint64>(0, 24 - state.lastHoverDecode.elapsed()));
                                });
                              }];
+}
+void MediaEngine::updateScrubPosition(qint64 position) {
+    if (d->pendingFrame.isValid()) {
+        d->pendingFrame.invalidate();
+        ++d->seekSerial;
+        d->seeking = false;
+        [d->stills cancelAllCGImageGeneration];
+    }
+    if (d->position != position) {
+        d->position = position;
+        emit positionChanged();
+    }
+}
+void MediaEngine::commitScrubPosition(qint64 position, bool resume) {
+    if (!d->hoverImage.isNull()) {
+        d->adoptFrame(nullptr);
+        d->videoFrameTime = hoverPositionMs();
+        d->frame = d->hoverImage;
+    }
+    seek(position);
+    if (resume && !playing()) playPause();
 }
 void MediaEngine::seek(qint64 pos) {
     clearHoverPreview();
@@ -1453,6 +1642,7 @@ void MediaEngine::tick() {
         }
         CVPixelBufferRef buffer = nullptr;
         CMTime outputTime = time;
+        CMTime displayTime = kCMTimeInvalid;
         if (d->playing && d->player.rate > 0) {
             const CMTime display = [d->output itemTimeForHostTime:CACurrentMediaTime()];
             if (CMTIME_IS_NUMERIC(display) && std::abs(CMTimeGetSeconds(CMTimeSubtract(display, time))) < .25)
@@ -1460,7 +1650,6 @@ void MediaEngine::tick() {
         }
         if (!d->seeking && item.status == AVPlayerItemStatusReadyToPlay &&
             !(pendingSeek && d->strictStartupSeek) && [d->output hasNewPixelBufferForItemTime:outputTime]) {
-            CMTime displayTime = kCMTimeInvalid;
             buffer = [d->output copyPixelBufferForItemTime:outputTime itemTimeForDisplay:&displayTime];
             if (pendingSeek && buffer) {
                 // Do not mistake a delayed initial frame for the most recent scrub.
@@ -1488,6 +1677,7 @@ void MediaEngine::tick() {
                             if (!frame.isNull()) {
                                 guard->d->adoptFrame(nullptr);
                                 guard->d->frame = frame;
+                                guard->d->presentAt(milliseconds(exact));
                                 emit guard->frameChanged();
                             } else {
                                 guard->d->lastPlaybackFrame.restart();
@@ -1520,6 +1710,7 @@ void MediaEngine::tick() {
                                              if (!frame.isNull()) {
                                                  guard->d->adoptFrame(nullptr);
                                                  guard->d->frame = frame;
+                                                 guard->d->presentAt(milliseconds(exact));
                                                  emit guard->frameChanged();
                                              } else if (message)
                                                  emit guard->mediaError(QString::fromNSString(message));
@@ -1533,6 +1724,7 @@ void MediaEngine::tick() {
             return;
         }
         d->adoptFrame(buffer);
+        d->presentAt(milliseconds(CMTIME_IS_NUMERIC(displayTime) ? displayTime : time));
         d->lastPlaybackFrame.restart();
         d->pendingFrame.invalidate();
         emit frameChanged();

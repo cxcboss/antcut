@@ -131,6 +131,14 @@ QJsonArray Store::list(const QString &space) const {
         arr.append(q.data(0).object());
     return arr;
 }
+void Store::visitNewest(const QString &space, const std::function<bool(const QString &, const QJsonObject &)> &visit) const {
+    Query query(db, "SELECT id,body FROM items WHERE space=? ORDER BY rowid DESC");
+    query.bind(1, space);
+    while (query.next()) {
+        if (!visit(query.str(0), query.data(1).object()))
+            return;
+    }
+}
 void Store::put(const QString &space, const QString &id, const QJsonObject &v) {
     Query q(db, "INSERT INTO items(space,id,body) VALUES(?,?,?) ON CONFLICT(space,id) DO UPDATE SET "
                 "body=excluded.body");
@@ -195,16 +203,17 @@ void Store::record(const QString &project, const QString &actor, const QString &
     q.json(6, QJsonDocument(patch));
     q.next();
 }
-QJsonArray Store::history(const QString &id, int limit, bool includeChanges, const QString &actor) const {
+QJsonArray Store::history(const QString &id, int limit, bool includeChanges, const QString &actor, int offset) const {
     const QByteArray fields = includeChanges ? "seq,actor,label,roundid,created,undone,patch"
                                              : "seq,actor,label,roundid,created,undone";
     const QByteArray filter = actor.isEmpty() ? "" : " AND actor=?";
-    const QByteArray sql = "SELECT " + fields + " FROM edits WHERE project=?" + filter + " ORDER BY seq DESC LIMIT ?";
+    const QByteArray sql = "SELECT " + fields + " FROM edits WHERE project=?" + filter + " ORDER BY seq DESC LIMIT ? OFFSET ?";
     Query q(db, sql.constData());
     q.bind(1, id);
     if (!actor.isEmpty())
         q.bind(2, actor);
     q.bind(actor.isEmpty() ? 2 : 3, limit);
+    q.bind(actor.isEmpty() ? 3 : 4, offset);
     QJsonArray out;
     while (q.next()) {
         QJsonObject row{{"seq", q.number(0)},  {"actor", q.str(1)},     {"label", q.str(2)},

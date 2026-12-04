@@ -17,10 +17,10 @@ Item {
     readonly property bool canShowEdit: visible && host.editing && !host.editorObscured && !playerFocused && !douyinPreview.visible &&
                                          !canvasDialog.visible && !trim.visible
     readonly property var readingSources: new Map()
-    function insertSticker(templateId, at) {
+    function insertSticker(templateId, at, placement) {
         if (interactionLocked || studio.busy) return
         const count = (studio.project.clips || []).length
-        studio.perform("addSticker", {stickerId: templateId, startMs: at})
+        studio.perform("addSticker", Object.assign(placement || ({}), {stickerId: templateId, startMs: at}))
         const clips = studio.project.clips || []
         if (clips.length === count + 1) {
             studio.selectedClipId = clips[clips.length - 1].id
@@ -906,13 +906,15 @@ Item {
                 }
             }
             AntSlider {
+                objectName: "previewProgress"
                 Layout.fillWidth: true
                 Layout.leftMargin: 8
                 Layout.rightMargin: 8
                 from: 0
                 to: Math.max(1, media.durationMs)
                 value: media.positionMs
-                onMoved: media.seek(value)
+                onPressedChanged: pressed ? media.beginScrub() : media.endScrub()
+                onMoved: media.scrubTo(value)
                 implicitHeight: 20
             }
             RowLayout {
@@ -970,7 +972,7 @@ Item {
         parent: timelineDock
         anchors.fill: parent
         host: root.host
-        onStickerDropped: (templateId, at) => root.insertSticker(templateId, at)
+        onStickerDropped: (templateId, at, placement) => root.insertSticker(templateId, at, placement)
         onEditTransition: inspector.tab = "转场"
         interactionLocked: root.interactionLocked || !root.canShowEdit
     }

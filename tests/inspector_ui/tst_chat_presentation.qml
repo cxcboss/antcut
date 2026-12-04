@@ -79,5 +79,43 @@ Item {
             compare(studio.messages.find(m => m.id === reply.id).execution.steps[0].status, "completed")
             studio.goHome()
         }
+
+        function test_styleStarterInEmptyProject() {
+            const previousStyle = studio.activeStyleId
+            const style = studio.styles.find(entry => entry.id !== previousStyle)
+            verify(!!style)
+            studio.newProject("风格快捷剪辑验收")
+            const projectId = studio.project.id
+            studio.activeStyleId = style.id
+
+            const starter = item("assistantStyleStarter")
+            tryCompare(starter, "visible", true)
+            compare(starter.enabled, false)
+            studio.importUrls([fixtureFiles[0]])
+            tryCompare(starter, "enabled", true, 12000)
+            const draft = item("assistantDraft")
+            draft.text = "还没发送的剪辑备注"
+            waitForPolish(app.contentItem)
+            mouseClick(starter)
+
+            tryCompare(starter, "visible", false)
+            const message = studio.messages.find(entry => entry.role === "user")
+            verify(!!message)
+            compare(message.text, "按照选择的风格剪辑视频")
+            compare(message.styleId, style.id)
+            compare(studio.draft(), "还没发送的剪辑备注")
+            const body = findChild(item("chatBubble-" + message.id), "chatMessageText")
+            verify(!!body && body.text.includes(style.name))
+            tryVerify(() => studio.jobs.some(job => job.messageId === message.id && job.projectId === projectId), 10000)
+            if (studio.busy)
+                studio.stopTask()
+            tryVerify(() => !studio.busy, 10000)
+
+            studio.goHome()
+            studio.openProject(projectId)
+            tryCompare(item("assistantStyleStarter"), "visible", false)
+            studio.activeStyleId = previousStyle
+            studio.goHome()
+        }
     }
 }

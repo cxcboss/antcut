@@ -191,14 +191,15 @@ int main(int argc, char **argv) {
         QTest::mouseMove(win, hoverPoint);
         QTest::qWait(120);
         const int beforeDrag = hoverFrames;
-        // Press in the ruler and scrub. A new preview request must never replace
-        // the frame chosen by the transport while the pointer is held down.
-        QPoint rulerPoint = tracks->mapToScene(QPointF(tracks->width() * .25, 12)).toPoint();
+        const double scale = timeline->property("scale").toDouble();
+        QPoint rulerPoint = tracks->mapToScene(QPointF(scale * 1050, 12)).toPoint();
+        QPoint dragPoint = rulerPoint + QPoint(qRound(scale * 250), 0);
         QTest::mousePress(win, Qt::LeftButton, Qt::NoModifier, rulerPoint);
-        QTest::mouseMove(win, rulerPoint + QPoint(25, 0));
-        QTest::qWait(100);
-        check(hoverFrames == beforeDrag, "hover interfered with a pressed scrub");
-        QTest::mouseRelease(win, Qt::LeftButton, Qt::NoModifier, rulerPoint + QPoint(25, 0));
+        QTest::mouseMove(win, dragPoint);
+        check(qAbs(media.positionMs() - 1300) < 25, "the playhead did not follow the pressed scrub");
+        check(QTest::qWaitFor([&] { return hoverFrames > beforeDrag && qAbs(hoverAt - media.positionMs()) <= 80; }),
+              "the preview did not follow the pressed scrub");
+        QTest::mouseRelease(win, Qt::LeftButton, Qt::NoModifier, dragPoint);
         QTest::mouseMove(win, QPoint(1, 1));
         timeline->forceActiveFocus();
         auto key = [&](Qt::Key k, Qt::KeyboardModifiers mod = Qt::NoModifier) {

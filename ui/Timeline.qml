@@ -7,7 +7,7 @@ import QtCore
 Panel {
     id: root
     required property var host
-    signal stickerDropped(string templateId, real at)
+    signal stickerDropped(string templateId, real at, var placement)
     signal editTransition()
     property bool interactionLocked: false
     HoverHandler {
@@ -82,7 +82,17 @@ Panel {
     }
     readonly property var trackKinds: [["subtitle", "字幕"], ["sticker", "贴纸"], ["video", "视频"],
                                        ["audio", "原声"], ["voice", "配音"]]
-    readonly property real laneHeight: Math.max(30, Math.min(54, (trackScroll.height - 34) / 4))
+    readonly property real laneHeight: lanes.count === 1 ? Math.max(30, trackScroll.height - 24)
+        : Math.max(30, Math.min(62, (trackScroll.height - 24) / Math.max(1, lanes.count)))
+    property real trackMoveY: -1
+    property real rangeFrom: -1
+    property real rangeTo: -1
+    property var contextRange: ({})
+    readonly property alias exportRangeMenu: rangeMenu
+    readonly property var workRange: studio.project.workRange || ({})
+    readonly property bool hasWorkRange: workRange.inMs !== undefined || workRange.outMs !== undefined
+    readonly property var shownRange: rangeFrom >= 0
+        ? ({inMs: Math.min(rangeFrom, rangeTo), outMs: Math.max(rangeFrom, rangeTo)}) : workRange
     ListModel { id: lanes }
     function updateLanes() {
         const clips = studio.project.clips || []
@@ -93,9 +103,10 @@ Panel {
             const ids = [...new Set(matching.map(c => c.videoLane || ""))]
             ids.sort((a, b) => (matching.find(c => (c.videoLane || "") === a)?.videoLaneOrder || 0) -
                               (matching.find(c => (c.videoLane || "") === b)?.videoLaneOrder || 0))
-            ids.reverse().forEach((id, i) => rows.push({
+            if (!["audio", "voice"].includes(track)) ids.reverse()
+            ids.forEach((id, i) => rows.push({
                 key: track + "/" + id, trackType: track, laneId: id,
-                title: title + (track === "video" && ids.length > 1 ? " " + (ids.length - i) : ""),
+                title: ids.length <= 1 ? title : track === "video" && !id ? "主视频" : title + " " + (i + 1),
                 shown: matching.some(c => (c.videoLane || "") === id && !c.disabled)
             }))
         }
@@ -112,6 +123,54 @@ Panel {
             }
         })
         if (laneColumn) laneColumn.forceLayout()
+    }
+    function dropPlacement(track, viewportY) {
+        if (!track || laneIndex(track) < 0) return {}
+        const y = viewportY + trackScroll.contentY - 24
+        const index = Math.floor(y / root.laneHeight)
+        const row = index >= 0 && index < lanes.count ? lanes.get(index) : null
+        if (row?.trackType !== track) return {newTrack: true}
+        const offset = y - index * root.laneHeight
+        return offset <= 8 || offset >= root.laneHeight - 8 ? {newTrack: true} : {videoLane: row.laneId}
+    }
+    function assetDropPlacement(viewportY, track) {
+        const placements = {}
+        if (track) placements[track] = dropPlacement(track, viewportY)
+        else {
+            const index = Math.floor((viewportY + trackScroll.contentY - 24) / root.laneHeight)
+            const row = index >= 0 && index < lanes.count ? lanes.get(index) : null
+            if (row) placements[row.trackType] = dropPlacement(row.trackType, viewportY)
+            else if (viewportY < 24) placements.video = dropPlacement("video", viewportY)
+            else placements.audio = dropPlacement("audio", viewportY)
+        }
+        return {placements: placements, magnetic: root.magnetic}
+    }
+    function previewRange(viewportX) {
+        return Math.min(media.durationMs, root.timeAt(viewportX))
+    }
+    function startRange(viewportX) {
+        if (root.interactionLocked || studio.busy || media.durationMs <= 0) return
+        rangeFrom = previewRange(viewportX)
+        rangeTo = rangeFrom
+    }
+    function updateRange(viewportX) {
+        if (rangeFrom >= 0) rangeTo = previewRange(viewportX)
+    }
+    function endRange() {
+        const hasDrag = rangeFrom >= 0 && Math.abs(rangeTo - rangeFrom) * root.scale > 3
+        const range = shownRange
+        rangeFrom = -1
+        if (hasDrag) studio.perform("setWorkRange", range)
+        return hasDrag
+    }
+    function showsRangeAt(time) {
+        return hasWorkRange && time >= (workRange.inMs || 0) && time <= (workRange.outMs ?? media.durationMs)
+    }
+    function showExportMenu(area, x, y) {
+        if (!hasWorkRange || root.interactionLocked || studio.busy) return
+        contextRange = workRange
+        const point = area.mapToItem(rangeMenu.parent, x, y)
+        rangeMenu.popup(point.x, point.y)
     }
     function laneIndex(track, id) {
         let first = -1
@@ -209,6 +268,26 @@ Panel {
     ResultFlight { id: splitFlight }
     ResultFlight { id: backingFlight }
     AntMenu {
+        id: rangeMenu
+        objectName: "timelineRangeMenu"
+        parent: Overlay.overlay
+        popupType: Popup.Item
+        AntMenuItem {
+            objectName: "saveTimelineExportRange"
+            text: "作为单个视频导出"
+            onTriggered: studio.perform("addExportSegment", root.contextRange)
+        }
+        AntMenuItem {
+            objectName: "exportTimelineRangeNow"
+            text: "立即导出当前选区"
+            onTriggered: studio.exportSelection(root.contextRange)
+        }
+        AntMenuItem {
+            text: "清除选区"
+            onTriggered: studio.perform("setWorkRange", {clear: true})
+        }
+    }
+    AntMenu {
         id: clipMenu
         objectName: "timelineClipMenu"
         parent: Overlay.overlay
@@ -216,6 +295,14 @@ Panel {
         AntMenuItem { text: "分割"; enabled: root.canSplit(); onTriggered: root.split() }
         AntMenuItem { text: "复制"; onTriggered: studio.copyTimeline(false, false, false) }
         AntMenuItem { text: "删除"; onTriggered: root.remove() }
+        AntMenuItem {
+            text: "作为单个视频导出"
+            onTriggered: studio.perform("addExportSegment", {inMs: root.selected.startMs, outMs: root.selected.startMs + root.selected.durationMs})
+        }
+        AntMenuItem {
+            text: "立即导出此片段"
+            onTriggered: studio.exportSelection({inMs: root.selected.startMs, outMs: root.selected.startMs + root.selected.durationMs})
+        }
         AntMenuItem {
             text: "编辑转场"
             visible: root.hasCaptionSource
@@ -353,17 +440,30 @@ Panel {
         if (points.length)
             media.seek(points.reduce((p, n) => direction < 0 ? Math.max(p, n) : Math.min(p, n)))
     }
+    readonly property var snapEdges: {
+        const project = studio.project
+        const edges = []
+        for (const marker of project.markers || []) edges.push({time: marker.atMs})
+        for (const clip of project.clips || []) {
+            edges.push({id: clip.id, time: clip.startMs})
+            edges.push({id: clip.id, time: clip.startMs + clip.durationMs})
+        }
+        return edges
+    }
     function snapPosition(at, clip) {
         if (!snapping || !scale) return Math.max(0, Math.round(at))
-        let targets = [0, media.positionMs, ...(studio.project.markers || []).map(m => m.atMs)]
-        for (const c of studio.project.clips || [])
-            if (c.id !== clip.id) targets.push(c.startMs, c.startMs + c.durationMs)
+        const clipEdges = [at, at + clip.durationMs]
         let delta = 8 / scale, offset = 0
-        for (const target of targets)
-            for (const edge of [at, at + clip.durationMs]) {
-                const d = target - edge
+        function checkTarget(time) {
+            for (const edge of clipEdges) {
+                const d = time - edge
                 if (Math.abs(d) < delta) { delta = Math.abs(d); offset = d }
             }
+        }
+        checkTarget(0)
+        checkTarget(media.positionMs)
+        for (const edge of snapEdges)
+            if (edge.id !== clip.id) checkTarget(edge.time)
         return Math.max(0, Math.round(at + offset))
     }
     ColumnLayout {
@@ -574,8 +674,9 @@ Panel {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 contentWidth: root.rulerWidth
-                contentHeight: Math.max(height, 24 + root.laneHeight * lanes.count + 10)
+                contentHeight: Math.max(height, 24 + root.laneHeight * lanes.count)
                 clip: true
+                acceptedButtons: Qt.NoButton
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.horizontal: ScrollBar {}
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -609,20 +710,16 @@ Panel {
                     onDropped: event => {
                         if (event.source?.draggedStickerId) {
                             const cursor = event.source.mapToItem(trackScroll, 0, 0)
-                            root.stickerDropped(event.source.draggedStickerId, root.timeAt(cursor.x))
+                            root.stickerDropped(event.source.draggedStickerId, root.timeAt(cursor.x), root.dropPlacement("sticker", cursor.y))
                         } else if (event.source?.draggedAssetId) {
                             const cursor = event.source.mapToItem(trackScroll, 0, 0)
-                            const index = atY(cursor.y)
-                            const row = index >= 0 ? lanes.get(index) : null
-                            if (row?.laneId && row.trackType === "video")
-                                studio.perform("addClip", {assetId: event.source.draggedAssetId, videoLane: row.laneId, startMs: root.timeAt(cursor.x)})
-                            else
-                                studio.dropTimelineAsset(event.source.draggedAssetId, root.timeAt(cursor.x))
+                            studio.dropTimelineAsset(event.source.draggedAssetId, root.timeAt(cursor.x),
+                                root.assetDropPlacement(cursor.y, event.source.draggedAssetTrack))
                         } else if (event.hasUrls) {
                             // Qt rounds drop coordinates after mapping to the item's fractional origin.
                             const scene = mapToItem(null, event.x, event.y)
                             const cursor = trackScroll.mapFromItem(null, Math.round(scene.x), Math.round(scene.y))
-                            studio.dropTimelineUrls(event.urls, root.timeAt(cursor.x))
+                            studio.dropTimelineUrls(event.urls, root.timeAt(cursor.x), root.assetDropPlacement(cursor.y, ""))
                         } else return
                         event.accept(Qt.CopyAction)
                     }
@@ -641,6 +738,15 @@ Panel {
                         height: parent.height
                         color: Theme.focus
                     }
+                }
+                Rectangle {
+                    parent: trackScroll
+                    visible: root.trackMoveY >= 0
+                    z: 7
+                    y: Math.max(23, Math.min(root.trackMoveY, trackScroll.height - 2))
+                    width: trackScroll.width
+                    height: 2
+                    color: Theme.focus
                 }
                 PinchHandler {
                     id: timelinePinch
@@ -676,13 +782,25 @@ Panel {
                     width: root.rulerWidth
                     height: trackScroll.contentHeight
                     Rectangle {
-                        property var range: studio.project.workRange || ({})
-                        visible: range.inMs !== undefined || range.outMs !== undefined
-                        x: (range.inMs || 0) * root.scale
-                        y: 0
-                        height: 3
-                        width: Math.max(0, ((range.outMs ?? media.durationMs) - (range.inMs || 0)) * root.scale)
-                        color: (Theme.dark ? "#e6bb80" : "#775528")
+                        objectName: "timelineWorkSelection"
+                        visible: (root.rangeFrom >= 0 || root.hasWorkRange) && width > 0
+                        x: (root.shownRange.inMs || 0) * root.scale
+                        width: Math.max(0, ((root.shownRange.outMs ?? media.durationMs) - (root.shownRange.inMs || 0)) * root.scale)
+                        height: Math.max(24, laneColumn.y + laneColumn.height)
+                        color: Theme.dark ? "#28e6bb80" : "#28775528"
+                        border.color: Theme.dark ? "#e6bb80" : "#775528"
+                        z: 6
+                    }
+                    Repeater {
+                        model: studio.project.exportSegments || []
+                        Rectangle {
+                            required property var modelData
+                            x: modelData.inMs * root.scale
+                            y: 20
+                            width: (modelData.outMs - modelData.inMs) * root.scale
+                            height: 3
+                            color: Theme.accent
+                        }
                     }
                     Item {
                         id: ruler
@@ -716,13 +834,69 @@ Panel {
                         }
                     }
                     MouseArea {
+                        id: rulerPointer
                         width: parent.width
                         height: 24
-                        onPressed: m => media.seek(m.x / root.scale)
-                        onPositionChanged: m => {
-                            if (pressed)
-                                media.seek(m.x / root.scale)
+                        preventStealing: true
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        property bool selectingRange: false
+                        property bool scrubbing: false
+                        onPressed: m => {
+                            if (m.button === Qt.RightButton) {
+                                root.showExportMenu(rulerPointer, m.x, m.y)
+                                return
+                            }
+                            selectingRange = !!(m.modifiers & Qt.ShiftModifier)
+                            if (selectingRange) root.startRange(mapToItem(trackScroll, m.x, m.y).x)
+                            else {
+                                scrubbing = true
+                                media.beginScrub()
+                                media.scrubTo(m.x / root.scale)
+                            }
                         }
+                        onPositionChanged: m => {
+                            if (!(pressedButtons & Qt.LeftButton)) return
+                            if (selectingRange) root.updateRange(mapToItem(trackScroll, m.x, m.y).x)
+                            else if (scrubbing) media.scrubTo(m.x / root.scale)
+                        }
+                        onReleased: m => {
+                            if (selectingRange) root.endRange()
+                            else if (scrubbing) {
+                                media.scrubTo(m.x / root.scale)
+                                media.endScrub()
+                            }
+                            selectingRange = false
+                            scrubbing = false
+                        }
+                        onCanceled: {
+                            if (scrubbing) media.endScrub()
+                            root.rangeFrom = -1
+                            selectingRange = false
+                            scrubbing = false
+                        }
+                    }
+                    MouseArea {
+                        id: laneBackground
+                        objectName: "timelineRangeDragArea"
+                        width: parent.width
+                        y: ruler.height
+                        height: Math.max(0, parent.height - y)
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        preventStealing: true
+                        onPressed: m => {
+                            if (m.button === Qt.RightButton) root.showExportMenu(laneBackground, m.x, m.y)
+                            else root.startRange(mapToItem(trackScroll, m.x, m.y).x)
+                        }
+                        onPositionChanged: m => {
+                            if (pressedButtons & Qt.LeftButton) root.updateRange(mapToItem(trackScroll, m.x, m.y).x)
+                        }
+                        onReleased: m => {
+                            if (m.button === Qt.LeftButton && !root.endRange()) {
+                                root.selection = ""
+                                media.seek(m.x / root.scale)
+                            }
+                        }
+                        onCanceled: root.rangeFrom = -1
                     }
                     Column {
                         id: laneColumn
@@ -733,6 +907,7 @@ Panel {
                             model: lanes
                             Rectangle {
                                 id: lane
+                                objectName: "timelineLane-" + trackType + (laneId ? "-" + laneId : "")
                                 required property string trackType
                                 required property string laneId
                                 width: root.rulerWidth
@@ -740,13 +915,6 @@ Panel {
                                 color: Theme.surface
                                 border.color: Theme.line
                                 clip: true
-                                MouseArea {
-                                    anchors.fill: parent
-                                    onClicked: m => {
-                                        root.selection = ""
-                                        media.seek(m.x / root.scale)
-                                    }
-                                }
                                 property var blocks: new Map()
                                 property string shownProject: ""
                                 function flashEdit(start, operation, duration) {
@@ -1049,29 +1217,49 @@ Panel {
                                             color: Theme.focus
                                         }
                                         MouseArea {
+                                            id: clipGrip
+                                            objectName: "timelineGrip-" + block.modelData.id
                                             anchors.fill: parent
+                                            preventStealing: true
                                             cursorShape: root.blade ? Qt.CrossCursor : pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                                             acceptedButtons: Qt.LeftButton | Qt.RightButton
                                             property bool contextual: false
-                                            property real initial
+                                            property bool selectingRange: false
+                                            property real initialX
+                                            property real initialY
                                             onPressed: m => {
-                                                initial = mapToItem(lane, m.x, m.y).x
+                                                const point = mapToItem(trackScroll, m.x, m.y)
+                                                initialX = point.x + trackScroll.contentX
+                                                initialY = point.y
                                                 root.selection = block.modelData.id
                                                 contextual = m.button === Qt.RightButton ||
                                                     (Qt.platform.os === "osx" && !!(m.modifiers & Qt.MetaModifier))
+                                                selectingRange = !contextual && !!(m.modifiers & Qt.ShiftModifier)
+                                                if (selectingRange) { root.startRange(point.x); return }
                                                 if (contextual && !studio.busy) {
-                                                    const pos = mapToItem(clipMenu.parent, m.x, m.y)
-                                                    clipMenu.popup(pos.x, pos.y)
+                                                    if (root.showsRangeAt(root.timeAt(point.x))) root.showExportMenu(clipGrip, m.x, m.y)
+                                                    else {
+                                                        const pos = mapToItem(clipMenu.parent, m.x, m.y)
+                                                        clipMenu.popup(pos.x, pos.y)
+                                                    }
                                                 }
                                             }
                                             onPositionChanged: m => {
-                                                if (pressed && !contextual && !root.blade)
-                                                    block.shift = Math.max(-block.modelData.startMs * root.scale, mapToItem(lane, m.x, m.y).x - initial)
+                                                if (!pressed || contextual || root.blade || studio.busy) return
+                                                const point = mapToItem(trackScroll, m.x, m.y)
+                                                if (selectingRange) { root.updateRange(point.x); return }
+                                                block.shift = Math.max(-block.modelData.startMs * root.scale, point.x + trackScroll.contentX - initialX)
+                                                root.trackMoveY = Math.abs(point.y - initialY) >= 14 ? Math.max(0, point.y) : -1
                                             }
                                             onReleased: m => {
                                                 if (contextual) return
-                                                let d = block.shift
+                                                if (selectingRange) { root.endRange(); selectingRange = false; return }
+                                                const point = mapToItem(trackScroll, m.x, m.y)
+                                                const d = block.shift
+                                                const vertical = Math.abs(point.y - initialY) >= 14
                                                 block.shift = 0
+                                                root.trackMoveY = -1
+                                                if (studio.busy) return
                                                 if (root.blade) {
                                                     const step = (studio.project.fps || 30) / 1000
                                                     const at = Math.round(Math.round((block.modelData.startMs + m.x / root.scale) * step) / step)
@@ -1079,19 +1267,23 @@ Panel {
                                                         media.seek(at)
                                                         studio.perform("split", {clipId: block.modelData.id, atMs: at})
                                                     }
-                                                } else if (Math.abs(d) > 3) {
+                                                } else if (Math.abs(d) > 3 || vertical) {
                                                     // Continue from the pointer on release, including when video placement snaps.
                                                     startMotion.stop()
                                                     block.displayedStart += d / root.scale
-                                                    studio.perform("move", {
+                                                    const placement = vertical ? root.dropPlacement(block.modelData.track, point.y) : ({})
+                                                    studio.perform("move", Object.assign(placement, {
                                                         clipId: block.modelData.id,
-                                                        startMs: root.snapPosition(block.modelData.startMs + d / root.scale, block.modelData)
-                                                    })
+                                                        startMs: root.snapPosition(block.modelData.startMs + d / root.scale, block.modelData),
+                                                        magnetic: root.magnetic
+                                                    }))
                                                     if (!startMotion.running) block.displayedStart = block.modelData.startMs
                                                 } else
                                                     media.seek(Math.max(0, block.modelData.startMs + m.x / root.scale))
                                             }
                                             onCanceled: {
+                                                if (selectingRange) { root.rangeFrom = -1; selectingRange = false }
+                                                root.trackMoveY = -1
                                                 if (block.moving && !Theme.reduceMotion) {
                                                     startMotion.stop()
                                                     startMotion.from = block.displayedStart + block.shift / root.scale
@@ -1109,6 +1301,7 @@ Panel {
                                         }
                                         MouseArea {
                                             id: trimGrip
+                                            preventStealing: true
                                             objectName: "stickerTrim-" + block.modelData.id
                                             anchors.top: parent.top
                                             anchors.bottom: parent.bottom

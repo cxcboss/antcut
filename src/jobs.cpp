@@ -1,5 +1,6 @@
 #include "common.h"
 #include "core/analysisinput.h"
+#include "core/managercontext.h"
 #include "core/edits.h"
 #include "core/files.h"
 #include "media/mediaengine.h"
@@ -517,6 +518,11 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
                     continue;
                 copyStyleDimension(st, styleConfig(link), dim);
             }
+            const auto assignedConnection = s == "home" ? editorConnectionFor(pid, cid) : cid;
+            const auto model = s == "home" &&
+                (assignedConnection != cid || !prefs["editorProjectRoutes"].toObject().value(pid).isUndefined())
+                ? chatModel(assignedConnection, false, pid)
+                : m["requestedModel"].toString(chatModel(cid, false, pid));
             QJsonObject j{
                 {"id", id},
                 {"scope", s},
@@ -531,8 +537,8 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
                 {"attachments", att},
                 {"prompt", prompt},
                 {"sceneNarration", needsSceneDescriptions(prompt)},
-                {"connectionId", cid},
-                {"requestedModel", m["requestedModel"].toString(chatModel(cid, false))},
+                {"connectionId", assignedConnection},
+                {"requestedModel", model},
                 {"homeManagerId", m["homeManagerId"]},
                 {"style", st},
                 {"playheadMs", m["playheadMs"]},
@@ -542,13 +548,19 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
                 {"stage", "prepare"},
                 {"progress", 0.0},
                 {"autoName", automatic},
-                {"wantsExport", !m["nameFromContent"].toBool() && !suppressExport(prompt) &&
-                    (batch || containsAny(prompt, {"导出", "export"}))},
+                {"wantsExport", !m["nameFromContent"].toBool() && !m["analysisOnly"].toBool() && !suppressExport(prompt) &&
+                    (batch || !m["exportOptions"].toObject().isEmpty() || containsAny(prompt, {"导出", "输出成品", "export"}))},
                 {"createdAt", nowISO()}};
+            if (m["exportOptions"].isObject()) j["exportOptions"] = m["exportOptions"];
             if (m["nameFromContent"].toBool()) {
                 j["nameFromContent"] = true;
                 j["titleConnectionId"] = m["titleConnectionId"];
                 j["titleModel"] = m["titleModel"];
+            }
+            if (m["analysisOnly"].toBool()) {
+                j["analysisOnly"] = true;
+                j["analysisRequest"] = m["analysisRequest"];
+                j["stage"] = "analyze";
             }
             db.put("jobs", id, j);
             db.put("jobHeads", id, jobSummary(j));
@@ -563,9 +575,11 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
             add({}, files,
                 files.isEmpty() ? QStringLiteral("项目助手") : QFileInfo(files.first()).completeBaseName(),
                 !files.isEmpty());
-        if (autoMemory() && containsAny(prompt, {"以后", "一直记住", "从今以后", "每次都"}) &&
-            !containsAny(prompt, {"这批", "本批"}))
-            remember(prompt, "global", "来自用户在对话里明确提出的长期习惯");
+        if (autoMemory() && s != "home" && !containsAny(prompt, {"这批", "本批"})) {
+            const auto preference = ManagerContext::preference(prompt);
+            if (!preference.isEmpty() && ManagerContext::explicitMemory(prompt).isEmpty())
+                remember(preference, containsAny(prompt, {"全局", "所有项目"}) ? "global" : s, "剪辑助手对话");
+        }
         if (!dispatchStep.isEmpty())
             db.markApplied(dispatchStep);
     });
@@ -603,7 +617,7 @@ void Studio::pump() {
             auto j = v.toObject();
             if (activeJobs.contains(j["id"].toString())) {
                 if (j["manager"].toBool())
-                    managing = true;
+                    managing = managing || j["stage"] != "awaitAnalysis";
                 else {
                     ++editing;
                     ++runningByMessage[j["messageId"].toString()];
@@ -630,10 +644,10 @@ void Studio::pump() {
             queueAdvance(id);
         };
         for (const auto &j : std::as_const(waiting)) {
-            if (managing || !j["manager"].toBool())
+            if (!j["manager"].toBool() || (managing && j["stage"] != "awaitAnalysis"))
                 continue;
             start(j);
-            managing = true;
+            managing = managing || j["stage"] != "awaitAnalysis";
         }
         while (editing < 2) {
             auto next = waiting.end();
@@ -678,8 +692,14 @@ void Studio::advance(const QString &id) {
     if (j["status"] != "running")
         return;
     const QString stage = j["stage"].toString(), pid = j["projectId"].toString();
+    if (!pid.isEmpty() && stage != "export")
+        require(db.get("projects", pid)["trashedAt"].toString().isEmpty(), "项目已移到最近删除，恢复后可重试");
     if (stage == "manage") {
         planHomeJob(j);
+        return;
+    }
+    if (stage == "awaitAnalysis") {
+        continueHomeAnalysis(j);
         return;
     }
     if (stage == "execute" && !j["manager"].toBool() && !j["guides"].toArray().isEmpty() && !j["handlingGuides"].toBool()) {
@@ -818,9 +838,7 @@ void Studio::advance(const QString &id) {
         const auto cmds = j["commands"].toArray();
         if (index >= cmds.size()) {
             if (j["wantsExport"].toBool() && !pid.isEmpty()) {
-                j["stage"] = "export";
-                updateJob(j);
-                queueAdvance(id);
+                prepareExportJob(j);
             } else
                 finishJob(j);
             return;
@@ -837,7 +855,11 @@ void Studio::advance(const QString &id) {
 void Studio::beginAnalysis(QJsonObject j) {
     const auto id = j["id"].toString(), pid = j["projectId"].toString();
     const auto doc = db.get("documents", pid);
-    const auto required = requestsProjectMetadata(j) ? QJsonObject{} : Edit::videoSourceRanges(doc);
+    const auto required = requiredVideoRanges(j, doc);
+    if (j["analysisOnly"].toBool() && required.isEmpty()) {
+        failJob(id, "找不到可读取的视频原片，请先重新关联素材");
+        return;
+    }
     const auto assets = doc["assets"].toArray();
     QJsonArray records;
     for (const auto &value : j["analysis"].toArray()) {
@@ -1030,6 +1052,12 @@ void Studio::beginAnalysis(QJsonObject j) {
     }
     if (records.size() != required.size()) {
         failJob(id, "时间线引用的素材无效，请重新关联视频后重试");
+        return;
+    }
+    if (j["analysisOnly"].toBool()) {
+        j["phase"] = "画面分析已保存";
+        j["reply"] = QString("已保存 %1 条视频的画面分析。").arg(records.size());
+        finishJob(j);
         return;
     }
     j["stage"] = "plan";

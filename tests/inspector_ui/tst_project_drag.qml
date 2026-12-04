@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls.Basic
 import QtTest
 import "../../ui" as Ant
 
@@ -42,6 +43,33 @@ Item {
             mouseMove(source, 126, 25, 30, Qt.LeftButton)
             mouseMove(app.contentItem, x, y, 30, Qt.LeftButton)
             tryCompare(item("libraryDragPreview"), "visible", true)
+        }
+        function test_deleteFolderWithProjects() {
+            studio.perform("addFolder", {name: "右键删除验收"})
+            const folder = studio.folders.find(f => f.name === "右键删除验收").id
+            studio.newProject("文件夹内项目一")
+            const first = studio.project.id
+            studio.perform("moveProject", {projectId: first, folderId: folder})
+            studio.newProject("文件夹内项目二")
+            const second = studio.project.id
+            studio.perform("moveProject", {projectId: second, folderId: folder})
+            studio.goHome()
+            app.requestActivate()
+            const tile = item("libraryFolder-" + folder)
+            waitForPolish(app.contentItem)
+            waitForRendering(tile)
+            mouseClick(tile, 48, 25, Qt.RightButton)
+            tryCompare(tile.contextMenu, "opened", true)
+            const deleteAction = tile.contextMenu.itemAt(2)
+            compare(deleteAction.objectName, "deleteLibraryFolderAction")
+            mouseClick(deleteAction)
+            const dialog = item("deleteLibraryFolderDialog")
+            tryCompare(dialog, "visible", true)
+            mouseClick(dialog.standardButton(Dialog.Yes))
+            tryVerify(() => !studio.folders.some(f => f.id === folder) && [first, second].every(id =>
+                studio.projects.some(project => project.id === id && !!project.trashedAt && !project.folderId)))
+            studio.perform("restoreProject", {projectId: first})
+            verify(studio.projects.some(project => project.id === first && !project.trashedAt && !project.folderId))
         }
         function test_homeNavigationAndMixedSelection() {
             studio.clearError()

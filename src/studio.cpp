@@ -4,7 +4,6 @@
 #include "core/edits.h"
 #include "core/files.h"
 #include "media/mediaengine.h"
-#include "platform/keychain.h"
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QFile>
@@ -236,7 +235,19 @@ QString Studio::activeStyleId() const {
     return prefs["activeStyleId"].toString();
 }
 QString Studio::activeConnectionId() const {
-    return prefs["activeConnectionId"].toString();
+    return editorConnectionFor(current["id"].toString(), prefs["activeConnectionId"].toString());
+}
+QString Studio::editorConnectionFor(const QString &projectId, const QString &fallback) const {
+    const auto id = prefs["editorProjectRoutes"].toObject().value(projectId).toObject()["connectionId"].toString();
+    return id.isEmpty() || db.get("connections", id).isEmpty() ? fallback : id;
+}
+QVariantMap Studio::editorModelChoices() const {
+    auto choices = prefs["editorModelChoices"].toObject().toVariantMap();
+    const auto project = prefs["editorProjectRoutes"].toObject().value(current["id"].toString()).toObject();
+    const auto specific = project["models"].toObject();
+    for (auto it = specific.constBegin(); it != specific.constEnd(); ++it)
+        choices.insert(it.key(), it.value().toVariant());
+    return choices;
 }
 QString Studio::managerConnectionId() const {
     return prefs["managerConnectionId"].toString("local");
@@ -263,7 +274,16 @@ void Studio::selectChatConnection(const QString &id, bool management) {
         auto c = db.get("connections", id);
         require(!c.isEmpty(), "找不到连接");
         require(c["kind"] != "fish" && c["kind"] != "azure", "请选择剪辑规划连接，音色服务可在风格中设置");
-        prefs[management ? "managerConnectionId" : "activeConnectionId"] = id;
+        if (!management && !current["id"].toString().isEmpty()) {
+            const auto pid = current["id"].toString();
+            auto routes = prefs["editorProjectRoutes"].toObject();
+            auto route = routes[pid].toObject();
+            route["connectionId"] = id;
+            routes[pid] = route;
+            prefs["editorProjectRoutes"] = routes;
+        } else {
+            prefs[management ? "managerConnectionId" : "activeConnectionId"] = id;
+        }
         persistPrefs();
     });
 }
@@ -331,6 +351,7 @@ void Studio::openProject(const QString &id) {
     safe([&] {
         auto d = db.get("documents", id);
         require(!d.isEmpty(), "找不到这个草稿");
+        require(d["trashedAt"].toString().isEmpty(), "请先在最近删除中恢复这个项目");
         d["openedAt"] = nowISO();
         db.transaction([&] { db.saveDocument(d); });
         if (current.value("id") != id)
@@ -376,7 +397,7 @@ void Studio::refreshProject(const QString &id, bool mediaChanged) {
 bool Studio::isLocked(const QString &id) const {
     for (const auto &j : db.list("jobHeads")) {
         const auto v = j.toObject();
-        if (v["projectId"] == id && v["status"] == "running")
+        if (v["projectId"] == id && v["status"] == "running" && !v["exportOnly"].toBool())
             return true;
     }
     return false;
@@ -424,7 +445,8 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
         if (id != scope() && (type == "importAssets" || type == "dropAssets" || type == "relinkAsset" || type == "pasteClips"))
             prepareProxies(after);
         refreshProject(id, type != "rename" && type != "favorite" && type != "moveProject" &&
-                           type != "setWorkRange" && type != "addMarker");
+                           type != "setWorkRange" && type != "addMarker" && !type.endsWith("ExportSegment") &&
+                           type != "clearExportSegments");
         feedback("已保存 · " + label);
         if (id == scope() && (type == "detachAudio" || type == "separateVocals")) {
             const auto source = args["clipId"].toString();
@@ -454,6 +476,40 @@ void Studio::perform(const QString &type, const QVariantMap &input) {
             auto id = newId();
             db.put("folders", id, {{"id", id}, {"name", name}});
             emit libraryChanged();
+            return;
+        }
+        if (type == "deleteFolder") {
+            const auto folder = a["folderId"].toString();
+            require(!db.get("folders", folder).isEmpty(), "找不到这个文件夹");
+            QList<QJsonObject> children;
+            for (const auto &entry : db.list("projects")) {
+                const auto project = entry.toObject();
+                if (project["folderId"] != folder) continue;
+                const auto id = project["id"].toString();
+                require(!isLocked(id), "文件夹中有正在剪辑的项目，请先停止任务");
+                children.append(db.get("documents", id));
+            }
+            const auto deleted = nowISO();
+            bool closeCurrent = false;
+            db.transaction([&] {
+                for (auto before : children) {
+                    auto after = before;
+                    const auto id = before["id"].toString();
+                    closeCurrent = closeCurrent || id == scope();
+                    before.remove("folderId");
+                    after.remove("folderId");
+                    if (after["trashedAt"].toString().isEmpty()) after["trashedAt"] = deleted;
+                    const auto patch = Edit::diff(before, after);
+                    after["updatedAt"] = deleted;
+                    after["revision"] = before["revision"].toInteger() + 1;
+                    db.saveDocument(after);
+                    if (!patch.isEmpty()) db.record(id, "用户", "删除文件夹中的项目", {}, patch);
+                }
+                db.erase("folders", folder);
+            });
+            if (closeCurrent) goHome();
+            emit libraryChanged();
+            feedback("文件夹已删除，项目已移到最近删除");
             return;
         }
         if (type == "setProjectSort") {
@@ -561,7 +617,7 @@ void Studio::updateImport(const QString &key, const QVariantMap &changes) {
         return;
     }
 }
-void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination destination, qint64 at) {
+void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination destination, qint64 at, const QJsonObject &placement) {
     struct Result {
         QJsonArray assets;
         QStringList errors;
@@ -577,14 +633,16 @@ void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination 
     };
     connect(watcher, &QFutureWatcherBase::progressTextChanged, this, progress);
     connect(watcher, &QFutureWatcherBase::progressValueChanged, this, progress);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, id, paths, key, destination, at] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, id, paths, key, destination, at, placement] {
         watcher->deleteLater();
         try {
             auto [arr, errs, subtitles] = watcher->result();
             require(!arr.isEmpty(), errs.isEmpty() ? "没有可导入的文件" : errs.join("、"));
             require(!isLocked(id), "项目已由 AI 接手，请稍后重新导入");
+            require(db.get("projects", id)["trashedAt"].toString().isEmpty(), "项目已移到最近删除");
             if (destination == ImportDestination::Timeline) {
-                edit(id, "dropAssets", {{"assets", arr}, {"subtitles", subtitles}, {"startMs", at}});
+                edit(id, "dropAssets", {{"assets", arr}, {"subtitles", subtitles}, {"startMs", at},
+                                        {"placements", placement["placements"]}, {"magnetic", placement["magnetic"]}});
             } else {
                 const bool append = destination == ImportDestination::Default;
                 edit(id, "importAssets", {{"assets", arr}, {"append", append}});
@@ -659,10 +717,10 @@ void Studio::importUrls(const QVariantList &urls) {
 void Studio::importBinUrls(const QVariantList &urls) {
     importUrlsTo(urls, ImportDestination::Bin);
 }
-void Studio::dropTimelineUrls(const QVariantList &urls, qint64 at) {
-    importUrlsTo(urls, ImportDestination::Timeline, at);
+void Studio::dropTimelineUrls(const QVariantList &urls, qint64 at, const QVariantMap &placement) {
+    importUrlsTo(urls, ImportDestination::Timeline, at, QJsonObject::fromVariantMap(placement));
 }
-void Studio::dropTimelineAsset(const QString &assetId, qint64 at) {
+void Studio::dropTimelineAsset(const QString &assetId, qint64 at, const QVariantMap &placement) {
     safe([&] {
         guardManual();
         const auto assets = current["assets"].toArray();
@@ -675,10 +733,14 @@ void Studio::dropTimelineAsset(const QString &assetId, qint64 at) {
         require(QFileInfo(path).isFile(), "原素材已移动，请重新关联后继续");
         QJsonObject subtitles;
         if (kind == "subtitle" || kind == "text") subtitles[path] = dropSubtitleCues(path, kind);
-        edit(scope(), "dropAssets", {{"assets", QJsonArray{asset}}, {"subtitles", subtitles}, {"startMs", at}});
+        auto args = QJsonObject::fromVariantMap(placement);
+        args["assets"] = QJsonArray{asset};
+        args["subtitles"] = subtitles;
+        args["startMs"] = at;
+        edit(scope(), "dropAssets", args);
     });
 }
-void Studio::importUrlsTo(const QVariantList &urls, ImportDestination destination, qint64 at) {
+void Studio::importUrlsTo(const QVariantList &urls, ImportDestination destination, qint64 at, const QJsonObject &placement) {
     safe([&] {
         if (urls.isEmpty())
             return;
@@ -693,7 +755,7 @@ void Studio::importUrlsTo(const QVariantList &urls, ImportDestination destinatio
         }
         require(!paths.isEmpty(), "请选择本地文件");
         feedback("正在读取素材");
-        handleUrls(scope(), paths, destination, at);
+        handleUrls(scope(), paths, destination, at, placement);
     });
 }
 void Studio::attach(QJsonObject a) {
@@ -794,9 +856,10 @@ void Studio::setMessageStatus(const QString &s, const QString &id, const QString
 void Studio::say(const QString &s, const QString &text, const QJsonObject &job) {
     if (!text.isEmpty()) {
         QJsonObject message{{"role", "assistant"}, {"text", text}, {"status", "done"}};
-        if (!job.isEmpty()) {
-            message["jobId"] = job["id"];
+        if (job["messageId"].isString())
             message["replyTo"] = job["messageId"];
+        if (job["id"].isString()) {
+            message["jobId"] = job["id"];
             const auto execution = assistantExecution(job);
             if (!execution.isEmpty())
                 message["execution"] = execution;

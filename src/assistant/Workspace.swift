@@ -1,6 +1,7 @@
 import Foundation
 
 let optionalEditorFields: [String: [String]] = [
+  "export": ["startMs", "endMs", "name"],
   "resize": ["fps"],
   "setAdjustments": ["temperature", "tint", "saturation", "brightness", "contrast", "highlights", "shadows",
                      "whites", "blacks", "sharpness", "vignette"],

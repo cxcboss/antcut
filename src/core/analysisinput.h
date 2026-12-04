@@ -1,4 +1,5 @@
 #pragma once
+#include "edits.h"
 #include <QDateTime>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -55,7 +56,7 @@ inline QString analysisFileSignature(const QString &path) {
 
 // Names and library statistics are available even when an offline project cannot decode its media.
 inline bool requestsProjectMetadata(const QJsonObject &job) {
-    if (job["nameFromContent"].toBool())
+    if (job["nameFromContent"].toBool() || job["analysisOnly"].toBool())
         return false;
     for (const auto *key : {"sourcePaths", "attachments", "handling", "acceptedGuides"})
         if (!job[key].toArray().isEmpty()) return false;
@@ -65,4 +66,21 @@ inline bool requestsProjectMetadata(const QJsonObject &job) {
         R"(|(?:查看|显示|列出|查询|统计|看看|打开)(?:一下)?(?:全部|所有|本次|当前|本机|项目|剪辑|的|\s)*)"
         R"((?:用量|消耗|历史|操作历史|编辑历史|修改记录|项目列表|全部项目|模型连接|连接列表|已有风格|风格列表|素材目录|记忆))[。！？!?]?$)"));
     return metadata.match(job["prompt"].toString().trimmed()).hasMatch();
+}
+
+inline QJsonObject requiredVideoRanges(const QJsonObject &job, const QJsonObject &document) {
+    if (!job["analysisOnly"].toBool())
+        return requestsProjectMetadata(job) ? QJsonObject{} : Edit::videoSourceRanges(document);
+    QJsonObject ranges;
+    const auto selected = job["analysisRequest"].toObject()["assetId"].toString();
+    for (const auto &entry : document["assets"].toArray()) {
+        const auto asset = entry.toObject();
+        const auto id = asset["id"].toString();
+        const auto duration = asset["durationMs"].toInteger();
+        if (asset["kind"] != "video" || id.isEmpty() || duration <= 0 || (!selected.isEmpty() && id != selected))
+            continue;
+        if (!QFileInfo(asset["path"].toString()).isFile()) continue;
+        ranges[id] = QJsonArray{QJsonObject{{"startMs", 0}, {"endMs", duration}}};
+    }
+    return ranges;
 }

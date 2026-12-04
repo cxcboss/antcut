@@ -129,7 +129,7 @@ class Studio : public QObject {
     QString activeStyleId() const;
     QString activeConnectionId() const;
     QString managerConnectionId() const;
-    QVariantMap editorModelChoices() const { return prefs["editorModelChoices"].toObject().toVariantMap(); }
+    QVariantMap editorModelChoices() const;
     QVariantMap managerModelChoices() const { return prefs["managerModelChoices"].toObject().toVariantMap(); }
     void setActiveStyleId(const QString &);
     void setActiveConnectionId(const QString &);
@@ -146,8 +146,8 @@ class Studio : public QObject {
     Q_INVOKABLE void pasteTimeline(bool attributes);
     Q_INVOKABLE void importUrls(const QVariantList &urls);
     Q_INVOKABLE void importBinUrls(const QVariantList &urls);
-    Q_INVOKABLE void dropTimelineUrls(const QVariantList &urls, qint64 at);
-    Q_INVOKABLE void dropTimelineAsset(const QString &assetId, qint64 at);
+    Q_INVOKABLE void dropTimelineUrls(const QVariantList &urls, qint64 at, const QVariantMap &placement = {});
+    Q_INVOKABLE void dropTimelineAsset(const QString &assetId, qint64 at, const QVariantMap &placement = {});
     Q_INVOKABLE void retryProxy(const QString &assetId);
     Q_INVOKABLE void attachUrls(const QVariantList &urls);
     Q_INVOKABLE void attachProject(const QString &id);
@@ -166,6 +166,9 @@ class Studio : public QObject {
     Q_INVOKABLE void redo();
     Q_INVOKABLE void undoRound();
     Q_INVOKABLE void exportTo(const QUrl &url);
+    Q_INVOKABLE QString suggestedExportFile() const;
+    Q_INVOKABLE void exportSelection(const QVariantMap &range);
+    Q_INVOKABLE void exportSavedSegments();
     Q_PROPERTY(QStringList loadingModelConnections READ loadingModelConnections NOTIFY modelCatalogChanged)
     Q_PROPERTY(QStringList testingConnections READ testingConnections NOTIFY modelCatalogChanged)
     QStringList loadingModelConnections() const;
@@ -223,6 +226,7 @@ class Studio : public QObject {
     void usageReportReady(int requestId, QVariantMap report);
     void modelCatalogChanged();
     void appearanceRequested(QString mode);
+    void updateCheckRequested();
     void voicePreviewChanged();
     void clipSpeechChanged();
     void timelineEditCommitted(QString projectId, QString operation, QString sourceClipId,
@@ -303,8 +307,10 @@ class Studio : public QObject {
     QString createDocument(const QString &name);
     void refreshProject(const QString &id, bool mediaChanged = true);
     void attach(QJsonObject value);
-    QJsonObject connectionConfig(QString id, bool allowCredentialPrompt = false) const;
-    QString chatModel(const QString &id, bool management) const;
+    QJsonObject connectionConfig(QString id) const;
+    QString chatModel(const QString &id, bool management, const QString &projectId = {}) const;
+    QString editorConnectionFor(const QString &projectId, const QString &fallback) const;
+    bool configureChatModel(const QString &id, const QString &model, bool management, const QString &projectId);
     QJsonObject speechConnection(const QJsonObject &style) const;
     QJsonObject styleConfig(QString id) const;
     QJsonObject learnProjectStyle(const QString &projectId, const QString &requestedName);
@@ -337,12 +343,13 @@ class Studio : public QObject {
     void recycleCommand(const QJsonObject &job, const QJsonObject &cmd, const QString &step);
     void reverseEdit(bool redo, bool round);
     enum class ImportDestination { Default, Bin, Timeline };
-    void importUrlsTo(const QVariantList &urls, ImportDestination destination, qint64 at = 0);
-    void handleUrls(const QString &id, QStringList paths, ImportDestination destination, qint64 at);
+    void importUrlsTo(const QVariantList &urls, ImportDestination destination, qint64 at = 0, const QJsonObject &placement = {});
+    void handleUrls(const QString &id, QStringList paths, ImportDestination destination, qint64 at, const QJsonObject &placement);
     void dispatchNext(const QString &scope);
     void dispatchMessage(const QString &scope, QJsonObject message);
     void createHomeJob(QJsonObject message, const QStringList &files);
     void planHomeJob(QJsonObject job);
+    void continueHomeAnalysis(QJsonObject job);
     void planVideoTitle(QJsonObject job, const QJsonArray &analysis);
     bool executeHomeCommand(const QJsonObject &job, const QJsonObject &command, const QString &step,
                             std::function<void()> done);
@@ -368,6 +375,11 @@ class Studio : public QObject {
     void executeCommand(QJsonObject job, QJsonObject cmd);
     void exportJob(QJsonObject job);
     void restoreManualExport();
+    void prepareExportJob(QJsonObject job);
+    QJsonArray exportParts(const QJsonObject &document, const QJsonArray &requests, const QJsonObject &options) const;
+    void saveExportTasks(const QJsonObject &document, const QJsonArray &parts, const QJsonObject &origin);
+    QString exportFolder(const QJsonObject &document, const QString &specified = {}, const QString &sourcePath = {}) const;
+    QString relocateExport(const QString &id, const QJsonObject &options, const QString &step);
     void finishManualExport(const QString &path, const QString &error);
     void applyGuides(QJsonObject job);
     QString helperPath() const;

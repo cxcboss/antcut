@@ -178,6 +178,18 @@ int main(int argc, char **argv) {
             waitFor("播放头随播放推进", [&] { return media.positionMs() >= 850; });
             media.playPause();
             check(!media.playing(), "预览未能暂停");
+            qint64 scrubPreview = -1;
+            QObject::connect(&media, &MediaEngine::hoverFrameReady, &media,
+                             [&](qint64 position) { scrubPreview = position; });
+            media.beginScrub();
+            media.scrubTo(320);
+            media.scrubTo(720);
+            check(media.positionMs() == 720, "拖动未立即更新播放头");
+            waitFor("拖动过程中刷新画面", [&] { return scrubPreview == 720; });
+            media.scrubTo(1120);
+            media.endScrub();
+            check(media.positionMs() == 1120 && media.hoverPositionMs() < 0 && !media.playing(),
+                  "松开拖动未提交最终播放位置");
 
             bool complete = false;
             QString error;

@@ -49,13 +49,22 @@ int main(int argc, char **argv) {
         qml.load(QUrl("qrc:/ui/Main.qml"));
         if (qml.rootObjects().isEmpty())
             return 1;
-        hideNativeTitle(qobject_cast<QQuickWindow *>(qml.rootObjects().first()));
+        auto window = qobject_cast<QQuickWindow *>(qml.rootObjects().first());
+        hideNativeTitle(window);
         QTimer::singleShot(2500, &updater, &ReleaseUpdater::check);
         QTimer updateTimer;
         QObject::connect(&updateTimer, &QTimer::timeout, &updater, &ReleaseUpdater::check);
         updateTimer.start(6 * 60 * 60 * 1000);
-        QTimer::singleShot(0, &studio, [&] {
+        bool resumed = false;
+        const auto restore = [&] {
+            if (resumed) return;
+            resumed = true;
             studio.resumeAfterOpen();
+        };
+        if (window) QObject::connect(window, &QQuickWindow::frameSwapped, &studio, restore,
+                                     Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection));
+        QTimer::singleShot(500, &studio, restore);
+        QTimer::singleShot(0, &studio, [&] {
             if (args.isSet("open-project"))
                 studio.openProject(args.value("open-project"));
             else if (args.isSet("open-media")) {

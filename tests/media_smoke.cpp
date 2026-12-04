@@ -259,6 +259,18 @@ int main(int argc, char **argv) {
         engine.setTimeline(doc);
         check(engine.positionMs() == 400 && before == engine.previewFrame().cacheKey(),
               "renaming rebuilt the native player");
+        auto edited = doc;
+        auto editedClips = clips;
+        auto caption = editedClips.at(2).toObject();
+        caption["text"] = "即时更新字幕";
+        editedClips.replace(2, caption);
+        edited["clips"] = editedClips;
+        const auto decodedVideo = engine.nativePreviewBuffer();
+        engine.setTimeline(edited, true);
+        check(engine.positionMs() == 400 && engine.nativePreviewBuffer() == decodedVideo &&
+                  !engine.previewFrame().isNull() && engine.previewFrame().cacheKey() != before,
+              "editing captions did not update the paused frame in place");
+        engine.setTimeline(doc, true);
         qint64 otherSeek = seekFrame(1600);
         auto widePreview = engine.previewFrame().copy();
         auto wideSource = frameAt(landscape, .6, {180, 320});
