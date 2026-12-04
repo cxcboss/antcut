@@ -385,7 +385,7 @@ Panel {
             contentWidth: width
             contentHeight: thread.implicitHeight
             flickableDirection: Flickable.VerticalFlick
-            boundsBehavior: Flickable.StopAtBounds
+            boundsBehavior: Flickable.DragAndOvershootBounds
             clip: true
             readonly property int spacing: 16
             property bool followingLatest: true

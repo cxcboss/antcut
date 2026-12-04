@@ -127,15 +127,18 @@ void Studio::setSpeechMode(const QString &value) {
         emit settingsChanged();
     });
 }
-QJsonObject Studio::connectionConfig(QString id) const {
+QJsonObject Studio::connectionConfig(QString id, bool allowCredentialPrompt) const {
     if (id.isEmpty())
         id = activeConnectionId();
     auto c = db.get("connections", id);
     require(!c.isEmpty(), "AI 连接已删除，请重新选择");
     for (const auto &field : {"models", "savedModels", "recentModels", "visionModels", "catalogError", "lastTest", "lastReply", "lastError"})
         c.remove(field);
-    if (c["hasKey"].toBool())
-        c["apiKey"] = Keys::read(id);
+    if (c["hasKey"].toBool()) {
+        const auto key = Keys::read(id, allowCredentialPrompt);
+        require(!key.isEmpty(), "系统凭证中找不到这个连接的密钥，请在「模型设置」重新填写");
+        c["apiKey"] = key;
+    }
     return c;
 }
 QString Studio::chatModel(const QString &id, bool management) const {
@@ -584,8 +587,8 @@ void Studio::deleteConnection(const QString &id) {
 }
 void Studio::testConnection(const QString &id) {
     safe([&] {
-        auto c = connectionConfig(id);
         require(!workers.contains("test/" + id), "这个连接正在测试");
+        auto c = connectionConfig(id, true);
         feedback(c["kind"] == "codex" ? "正在用 Codex 发起一次简短测试" : "正在测试连接");
         launchWorker("test/" + id, {{"op", "test"}, {"connection", c}},
                      [this, id, model = c["model"].toString(), name = c["name"].toString()](QJsonObject result, QString error) {

@@ -31,6 +31,7 @@ QString commandLabel(const QJsonObject &command) {
         {"setClipEnabled", "调整片段启用状态"}, {"selectStyle", "选择剪辑风格"}, {"selectConnection", "切换模型连接"},
         {"delegateEdits", "安排剪辑助手"}, {"learnStyle", "学习剪辑风格"}, {"reportSettings", "查看应用设置"},
         {"renameProject", "重命名项目"}, {"addSource", "添加素材目录"}, {"removeSource", "移除素材目录"}, {"setAutoMemory", "调整记忆设置"},
+        {"nameProjectsFromVideo", "按视频画面命名"},
         {"setOutputDirectory", "设置导出目录"}, {"setAppearance", "调整界面外观"}, {"saveStyle", "保存剪辑风格"},
         {"deleteMemory", "移除本地记忆"}, {"listSources", "查看素材目录"}, {"setLook", "调整滤镜"},
         {"setFade", "调整画面淡入淡出"}, {"newProject", "新建项目"}, {"addFolder", "新建文件夹"},
@@ -233,6 +234,10 @@ void Studio::planJob(QJsonObject j) {
     if (!pid.isEmpty() && (ready.size() != ranges.size() ||
         (!ranges.isEmpty() && j["analysisRanges"] != ranges))) {
         beginAnalysis(j);
+        return;
+    }
+    if (j["nameFromContent"].toBool()) {
+        planVideoTitle(j, refs);
         return;
     }
     auto mem = db.list("memory"), relevant = QJsonArray{};
@@ -982,7 +987,8 @@ void Studio::finishJob(QJsonObject j) {
     const auto id = j["id"].toString(), s = j["scope"].toString(), mid = j["messageId"].toString();
     activeJobs.remove(id);
     j["status"] = "completed";
-    j["phase"] = !j["outputPath"].toString().isEmpty() ? "已导出"
+    j["phase"] = j["nameFromContent"].toBool() && !j["manager"].toBool() ? "已命名"
+                 : !j["outputPath"].toString().isEmpty() ? "已导出"
                  : j["commands"].toArray().isEmpty() && !j["analysis"].toArray().isEmpty() ? "未修改时间线"
                  : "已完成";
     j["progress"] = 1.0;
@@ -1010,6 +1016,9 @@ void Studio::finishJob(QJsonObject j) {
                                     .arg(count)
                                     .arg(failed ? "有项目需要单独重试。" : "可在批量任务中查看草稿和成片。")
                               : j["reply"].toString();
+        if (grouped && j["nameFromContent"].toBool())
+            msg = failed ? QStringLiteral("项目命名已处理，未完成的项目可单独重试。")
+                         : QString("已按视频内容命名 %1 个项目。").arg(count);
         if (!grouped && !j["outputPath"].toString().isEmpty())
             msg += "\n成片已导出到 " + j["outputPath"].toString();
         if (!grouped && j["narrationFitSkipped"].toInt() > 0)

@@ -31,7 +31,7 @@ class Endpoint {
     QTcpServer server;
     QList<QPointer<QTcpSocket>> pendingEdits;
     QStringList managers, edits, inputs, violations;
-    int receivedImages = 0, verifiedCredentials = 0;
+    int receivedImages = 0, verifiedCredentials = 0, contentTitles = 0;
     bool holdEdits = true;
     static constexpr auto testKey = "synthetic-fixture-apikey-local-only";
 
@@ -75,9 +75,22 @@ class Endpoint {
                         segments.append(QJsonObject{{"description", "画面中有浅色方块和蓝色背景"}, {"ocr", QJsonArray{}}});
                     }
                     answer(socket, {{"descriptions", descriptions}, {"segments", segments}});
+                } else if (system.contains("给项目起一个短标题")) {
+                    const auto payload = json(client.toString().toUtf8());
+                    if (model != "fixture-manager" ||
+                        !payload["videos"].isArray() || !client.toString().contains("浅色方块"))
+                        violations << "命名模型没有收到项目视频的画面证据";
+                    ++contentTitles;
+                    answer(socket, {{"reply", ""}, {"commands", QJsonArray{
+                        QJsonObject{{"type", "renameProject"}, {"name", "蓝色背景与浅色方块"}}
+                    }}});
                 } else if (system.contains("首页的项目助手")) {
                     managers << model;
                     const auto payload = json(client.toString().toUtf8());
+                    if (payload["prompt"].toString().contains("命名")) {
+                        answer(socket, {{"reply", "需要改成什么名称？"}, {"commands", QJsonArray{}}});
+                        return;
+                    }
                     if (payload["videos"].toArray().isEmpty() || client.toString().contains(testKey))
                         violations << "管理助手的素材或凭据处理异常";
                     answer(socket, {{"reply", "已安排剪辑"}, {"planSummary", "每条视频分别剪辑"},
@@ -184,6 +197,37 @@ int main(int argc, char **argv) {
             }), "委派没有修改对应草稿");
         }
         studio.goHome();
+        QStringList unnamed;
+        for (const auto &entry : studio.projects().mid(0, 2)) {
+            const auto id = entry.toMap()["id"].toString();
+            studio.openProject(id);
+            studio.perform("rename", {{"name", "未命名项目"}});
+            unnamed << id;
+        }
+        studio.newProject("未命名项目");
+        const auto empty = studio.project()["id"].toString();
+        studio.newProject("未命名项目");
+        const auto trashed = studio.project()["id"].toString();
+        studio.goHome();
+        studio.perform("trashProject", {{"projectId", trashed}});
+        studio.send("把未命名的项目重新命名");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "等待命名澄清");
+        {
+            Store previous(area.filePath("library"));
+            previous.put("chat/home", "previous-title-request", {{"id", "previous-title-request"}, {"role", "user"},
+                {"text", "你按照视频的内容进行命名啊"}, {"status", "error"}});
+        }
+        studio.send("你按照视频的内容进行命名啊");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "等待按内容命名");
+        require(endpoint.contentTitles == 2 && endpoint.violations.isEmpty(),
+                QStringLiteral("只应读取两个有效项目的画面并生成名称：") + endpoint.violations.join("、"));
+        const Store catalog(area.filePath("library"), Store::Access::ReadOnly);
+        for (const auto &id : unnamed)
+            require(catalog.get("projects", id)["name"].toString().startsWith("蓝色背景与浅色方块"),
+                    "有效项目没有按视频内容改名");
+        require(catalog.get("projects", empty)["name"] == "未命名项目" &&
+                    catalog.get("projects", trashed)["name"] == "未命名项目",
+                "空项目或回收站项目被重命名");
         const auto paste = QString("请检测并接入\n%1\nAPI Key: %2\n模型 ID: fixture-link").arg(endpoint.url(), Endpoint::testKey);
         studio.setDraft(paste);
         require(studio.draft().isEmpty(), "API Key 被保存进未发消息");

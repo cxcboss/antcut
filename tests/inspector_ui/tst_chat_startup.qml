@@ -24,6 +24,7 @@ Item {
             verify(window.visible && !window.editing)
             const thread = findChild(window.contentItem, "assistantConversation")
             verify(!!thread)
+            compare(thread.boundsBehavior, Flickable.DragAndOvershootBounds)
             const lastId = "chatBubble-startup-message-" + (savedMessages - 1)
             tryVerify(() => thread.contentHeight > thread.height && thread.atYEnd &&
                 !!findChild(thread, lastId), 3000, "首页应显示最新一条已保存的对话")

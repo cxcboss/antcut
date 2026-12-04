@@ -303,7 +303,7 @@ class Studio : public QObject {
     QString createDocument(const QString &name);
     void refreshProject(const QString &id, bool mediaChanged = true);
     void attach(QJsonObject value);
-    QJsonObject connectionConfig(QString id) const;
+    QJsonObject connectionConfig(QString id, bool allowCredentialPrompt = false) const;
     QString chatModel(const QString &id, bool management) const;
     QJsonObject speechConnection(const QJsonObject &style) const;
     QJsonObject styleConfig(QString id) const;
@@ -343,6 +343,7 @@ class Studio : public QObject {
     void dispatchMessage(const QString &scope, QJsonObject message);
     void createHomeJob(QJsonObject message, const QStringList &files);
     void planHomeJob(QJsonObject job);
+    void planVideoTitle(QJsonObject job, const QJsonArray &analysis);
     bool executeHomeCommand(const QJsonObject &job, const QJsonObject &command, const QString &step,
                             std::function<void()> done);
     QJsonObject connectionFromMessage(const QString &input) const;

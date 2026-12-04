@@ -19,7 +19,7 @@ QSettings settings() {
 }
 }
 
-QString Keys::read(const QString &id) {
+QString Keys::read(const QString &id, bool) {
     auto encrypted = settings().value(id).toByteArray();
     if (encrypted.isEmpty()) return {};
     DATA_BLOB in{DWORD(encrypted.size()), reinterpret_cast<BYTE *>(encrypted.data())}, out{};

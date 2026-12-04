@@ -542,8 +542,14 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
                 {"stage", "prepare"},
                 {"progress", 0.0},
                 {"autoName", automatic},
-                {"wantsExport", !suppressExport(prompt) && (batch || containsAny(prompt, {"导出", "export"}))},
+                {"wantsExport", !m["nameFromContent"].toBool() && !suppressExport(prompt) &&
+                    (batch || containsAny(prompt, {"导出", "export"}))},
                 {"createdAt", nowISO()}};
+            if (m["nameFromContent"].toBool()) {
+                j["nameFromContent"] = true;
+                j["titleConnectionId"] = m["titleConnectionId"];
+                j["titleModel"] = m["titleModel"];
+            }
             db.put("jobs", id, j);
             db.put("jobHeads", id, jobSummary(j));
         };

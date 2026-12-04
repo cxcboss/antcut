@@ -55,6 +55,8 @@ inline QString analysisFileSignature(const QString &path) {
 
 // Names and library statistics are available even when an offline project cannot decode its media.
 inline bool requestsProjectMetadata(const QJsonObject &job) {
+    if (job["nameFromContent"].toBool())
+        return false;
     for (const auto *key : {"sourcePaths", "attachments", "handling", "acceptedGuides"})
         if (!job[key].toArray().isEmpty()) return false;
     static const QRegularExpression metadata(QStringLiteral(

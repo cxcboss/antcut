@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
-project(AntCut VERSION 0.6.1 LANGUAGES CXX)
-set(ANT_BUNDLE_BUILD 16)
+project(AntCut VERSION 0.6.2 LANGUAGES CXX)
+set(ANT_BUNDLE_BUILD 17)
 if(APPLE)
     enable_language(OBJCXX)
 elseif(WIN32)
