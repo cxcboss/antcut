@@ -60,19 +60,22 @@ QString executable(const QString &name) {
 struct Result {
     QByteArray output;
     QString error;
+    bool stalled = false;
 };
 
 Result run(const QString &tool, const QStringList &args, int timeoutMs = 45000,
            const std::shared_ptr<std::atomic_bool> &cancel = {},
-           const std::function<void(qint64)> &progress = {}) {
+           const std::function<void(qint64)> &progress = {}, int stallMs = 0) {
     const auto binary = executable(tool);
     if (binary.isEmpty()) return {{}, "找不到随应用提供的媒体工具 " + tool};
     QProcess p;
     p.start(binary, args);
     if (!p.waitForStarted())
         return {{}, p.errorString()};
-    QElapsedTimer wait;
+    QElapsedTimer wait, idle;
     wait.start();
+    idle.start();
+    qint64 latest = -1;
     QByteArray pending;
     auto drainProgress = [&] {
         if (!progress) return;
@@ -81,17 +84,24 @@ Result run(const QString &tool, const QStringList &args, int timeoutMs = 45000,
         while ((lineEnd = pending.indexOf('\n')) >= 0) {
             const auto line = pending.left(lineEnd).trimmed();
             pending.remove(0, lineEnd + 1);
-            if (line.startsWith("out_time_us="))
-                progress(line.mid(12).toLongLong() / 1000);
+            if (line.startsWith("out_time_us=")) {
+                const auto at = line.mid(12).toLongLong() / 1000;
+                if (at > latest) {
+                    latest = at;
+                    idle.restart();
+                    progress(at);
+                }
+            }
         }
     };
     while (p.state() != QProcess::NotRunning) {
         p.waitForFinished(60);
         drainProgress();
-        if ((cancel && cancel->load()) || (timeoutMs > 0 && wait.elapsed() >= timeoutMs)) {
+        const bool stalled = stallMs > 0 && idle.elapsed() >= stallMs;
+        if ((cancel && cancel->load()) || (timeoutMs > 0 && wait.elapsed() >= timeoutMs) || stalled) {
             p.kill();
             p.waitForFinished();
-            return {{}, cancel && cancel->load() ? QStringLiteral("操作已取消") : QStringLiteral("媒体工具处理超时")};
+            return {{}, cancel && cancel->load() ? QStringLiteral("操作已取消") : QStringLiteral("媒体工具处理超时"), stalled};
         }
     }
     drainProgress();
@@ -432,7 +442,8 @@ QImage decode(const Timeline &timeline, QSize size, qint64 position, bool allowP
 QStringList videoEncoder(QSize size, int fps, bool proxy = false) {
     const int bitrate = qBound(650, qRound(size.width() * double(size.height()) * fps / 5500.), 40000);
 #if defined(Q_OS_WIN)
-    return {"-c:v", "libopenh264", "-b:v", QString::number(bitrate) + "k", "-g", proxy ? "1" : QString::number(fps * 2)};
+    return {"-c:v", "libopenh264", "-threads", "2", "-b:v", QString::number(bitrate) + "k",
+            "-g", proxy ? "1" : QString::number(fps * 2)};
 #else
     if (proxy) return {"-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-g", "1"};
     return {"-c:v", "libx264", "-preset", "veryfast", "-crf", "16"};
@@ -478,7 +489,7 @@ struct ExportInputs {
 
     int input(const QString &path) {
         if (files.contains(path)) return files.value(path);
-        args << "-i" << path;
+        args << "-threads" << "2" << "-i" << path;
         files.insert(path, count);
         return count++;
     }
@@ -733,7 +744,7 @@ QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &
     graph << QString("[%1]trim=start=%2:end=%3,setpts=PTS-STARTPTS,format=yuv420p[output]")
                  .arg(picture, seconds(first), seconds(last));
     if (!audio.isEmpty()) {
-        graph << QString("%1amix=inputs=%2:duration=longest:normalize=0,apad,atrim=start=%3:end=%4,"
+        graph << QString("%1amix=inputs=%2:duration=longest:normalize=0,apad=whole_dur=%4,atrim=start=%3:end=%4,"
                          "asetpts=PTS-STARTPTS[sound]").arg(audio.join("")).arg(audio.size()).arg(seconds(first), seconds(last));
     }
     const auto filterFile = work.filePath("timeline.filter");
@@ -745,8 +756,19 @@ QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &
     inputs.args << "-/filter_complex" << filterFile << "-map" << "[output]";
     if (!audio.isEmpty()) inputs.args << "-map" << "[sound]" << "-c:a" << "aac" << "-b:a" << "192k";
     inputs.args += videoEncoder(timeline.size, timeline.fps);
-    inputs.args << "-movflags" << "+faststart" << "-f" << "mp4" << destination;
-    return run("ffmpeg", inputs.args, 0, cancel, progress).error;
+    inputs.args << "-t" << seconds(last-first) << "-movflags" << "+faststart" << "-f" << "mp4" << destination;
+    const int stallMs = qMax(timeline.size.width(),timeline.size.height()) <= 720 ? 18000 : 90000;
+    auto result = run("ffmpeg", inputs.args, 0, cancel, progress, stallMs);
+    if (result.stalled && !cancel->load()) {
+        qWarning("FFmpeg export stopped advancing. Retrying with single-threaded filters and codecs.");
+        for (qsizetype i = 1; i < inputs.args.indexOf("-/filter_complex"); ++i)
+            if (inputs.args.at(i-1) == "-threads" || inputs.args.at(i-1) == "-filter_complex_threads")
+                inputs.args[i] = "1";
+        const auto encoderThreads = inputs.args.lastIndexOf("-threads");
+        if (encoderThreads > inputs.args.indexOf("-/filter_complex")) inputs.args[encoderThreads+1] = "1";
+        result = run("ffmpeg", inputs.args, 0, cancel, progress, stallMs);
+    }
+    return result.error;
 }
 }
 
