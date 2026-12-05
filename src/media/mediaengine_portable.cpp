@@ -202,28 +202,36 @@ double fadeMultiplier(const QJsonObject &clip, qint64 position, bool audio) {
 }
 
 struct ColorAdjustment {
-    double saturation, contrast, brightness;
+    double saturation, contrast, brightness, red, green, blue;
+    bool hasColorBalance() const { return red != 0 || green != 0 || blue != 0; }
+    bool active() const { return saturation != 1 || contrast != 1 || brightness != 0 || hasColorBalance(); }
 };
 ColorAdjustment adjustment(const QJsonObject &clip) {
     const auto look = clip["look"].toObject();
+    const auto preset = look["preset"].toString();
+    const auto warmth = .002 * std::clamp(clip["temperature"].toDouble(), -100., 100.) +
+        (preset == "warm" ? .08 : preset == "cool" ? -.08 : 0.);
+    const auto tint = .0015 * std::clamp(clip["tint"].toDouble(), -100., 100.);
     return {std::clamp((look["preset"] == "mono" ? 0. : look["saturation"].toDouble(1)) *
                            (1 + clip["saturation"].toDouble() / 100.), 0., 3.),
             std::clamp(look["contrast"].toDouble(1) * (1 + .008 * clip["contrast"].toDouble()), .1, 3.),
-            std::clamp(look["brightness"].toDouble() + .003 * clip["brightness"].toDouble(), -.9, .9)};
+            std::clamp(look["brightness"].toDouble() + .003 * clip["brightness"].toDouble(), -.9, .9),
+            warmth + tint / 2, -tint, -warmth + tint / 2};
 }
 void applyColor(QImage &image, const ColorAdjustment &look) {
-    if (look.saturation == 1 && look.contrast == 1 && look.brightness == 0) return;
+    if (!look.active()) return;
     image = image.convertToFormat(QImage::Format_ARGB32);
-    auto channel = [&](int value, double gray) {
+    auto channel = [&](int value, double gray, double balance) {
         return qBound(0, qRound((gray + (value - gray) * look.saturation - 128.) * look.contrast +
-                                128. + look.brightness * 255), 255);
+                                128. + (look.brightness + balance) * 255), 255);
     };
     for (int y = 0; y < image.height(); ++y) {
         auto *row = reinterpret_cast<QRgb *>(image.scanLine(y));
         for (int x = 0; x < image.width(); ++x) {
             const auto rgb = row[x];
             const double gray = .299 * qRed(rgb) + .587 * qGreen(rgb) + .114 * qBlue(rgb);
-            row[x] = qRgba(channel(qRed(rgb), gray), channel(qGreen(rgb), gray), channel(qBlue(rgb), gray), qAlpha(rgb));
+            row[x] = qRgba(channel(qRed(rgb), gray, look.red), channel(qGreen(rgb), gray, look.green),
+                           channel(qBlue(rgb), gray, look.blue), qAlpha(rgb));
         }
     }
 }
@@ -343,7 +351,7 @@ QImage compose(const QHash<QString, QImage> &frames, const Timeline &timeline, Q
         if (frame.isNull()) continue;
         const auto fit = frame.size().scaled(size, Qt::KeepAspectRatio);
         const auto look = adjustment(clip);
-        if (look.saturation != 1 || look.contrast != 1 || look.brightness != 0) {
+        if (look.active()) {
             if (fit != frame.size()) frame = frame.scaled(fit, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             applyColor(frame, look);
         }
@@ -582,6 +590,10 @@ void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, con
     if (look.saturation != 1 || look.brightness != 0 || look.contrast != 1)
         filters << QString("eq=saturation=%1:brightness=%2:contrast=%3")
                        .arg(decimal(look.saturation), decimal(look.brightness), decimal(look.contrast));
+    if (look.hasColorBalance())
+        filters << QString("lutrgb=r='clip(val+(%1)*maxval,0,maxval)':g='clip(val+(%2)*maxval,0,maxval)':"
+                           "b='clip(val+(%3)*maxval,0,maxval)'")
+                       .arg(decimal(look.red), decimal(look.green), decimal(look.blue));
     filters << QString("scale=%1:%2:force_original_aspect_ratio=decrease:force_divisible_by=2")
                    .arg(canvas.width()).arg(canvas.height()) << "setsar=1";
     const double sx = std::clamp(clip["scaleX"].toDouble(1), .01, 10.);

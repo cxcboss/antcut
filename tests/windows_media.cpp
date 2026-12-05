@@ -60,6 +60,8 @@ void verifyFinishing(const QString &directory) {
     red["id"] = "red";
     blue["id"] = "blue";
     Edit::apply(doc, "importAssets", {{"assets", QJsonArray{red, blue}}});
+    const auto secondId = doc["clips"].toArray().at(1).toObject()["id"].toString();
+    Edit::apply(doc, "setAdjustments", {{"clipId", secondId}, {"temperature", 55}});
     Edit::apply(doc, "setTransition", {{"atMs", 2000}, {"transitionId", "dissolve"}, {"durationMs", 500}});
     Edit::apply(doc, "createGraphic", {{"startMs", 3100}, {"durationMs", 600}, {"graphic",
         QJsonObject{{"kind", "bar"}, {"title", "Test"}, {"data", QJsonArray{
@@ -94,6 +96,8 @@ void verifyFinishing(const QString &directory) {
           "叠化没有混合切点两侧的画面");
     const auto withChart = frame("3.4"), beforeChart = frame("3.02");
     check(!withChart.isNull() && !beforeChart.isNull() && withChart != beforeChart, "导出缺少图表画面");
+    check(qRed(beforeChart.pixel(160, 90)) > 15 && qBlue(beforeChart.pixel(160, 90)) > 185,
+          "导出没有应用色温调整");
     const auto amplitude = [&](const QString &at) {
         const auto samples = run("ffmpeg", {"-nostdin", "-v", "error", "-ss", at, "-i", destination,
             "-t", "0.1", "-vn", "-ac", "1", "-f", "s16le", "pipe:1"});
