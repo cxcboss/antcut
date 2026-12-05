@@ -408,11 +408,15 @@ void Studio::planJob(QJsonObject j) {
         if (!chosen.isEmpty())
             targets["namedMusic"] = QJsonObject{{"audioId", chosen["id"]}, {"title", chosen["title"]}};
         if (!targets.isEmpty()) req["editingTargets"] = targets;
-        for (qsizetype i = rows.size() - 1; i >= 0 && soundtrack.size() < 12; --i) {
-            const auto audio = rows.at(i).toObject();
+        const auto listAudio = [&soundtrack](const QJsonObject &audio) {
             soundtrack.append(QJsonObject{{"id", audio["id"]}, {"title", audio["title"]}, {"kind", audio["kind"]},
                                           {"tags", audio["tags"]}, {"scenes", audio["scenes"]},
                                           {"durationMs", audio["durationMs"]}});
+        };
+        if (!chosen.isEmpty()) listAudio(chosen);
+        for (qsizetype i = rows.size() - 1; i >= 0 && soundtrack.size() < 12; --i) {
+            const auto audio = rows.at(i).toObject();
+            if (chosen.isEmpty() || audio["id"] != chosen["id"]) listAudio(audio);
         }
         if (!soundtrack.isEmpty()) {
             auto library = req["library"].toObject();
@@ -551,15 +555,43 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     if (!clarification && !j["manager"].toBool() && !j["projectId"].toString().isEmpty()) {
         try {
             auto instruction = editIntent(j);
-            if (j["reviewRevision"].isObject())
+            const auto document = db.get("documents", j["projectId"].toString());
+            const auto chosen = EditPlan::namedMusic(instruction, audioCatalog->cached());
+            if (j["reviewRevision"].isObject()) {
                 instruction = j["reviewRevision"].toObject()["instruction"].toString(instruction);
-            if (!guiding && !j["reviewRevision"].isObject()) {
-                const auto chosen = EditPlan::namedMusic(instruction, audioCatalog->cached());
-                commands = EditPlan::preferNamedMusic(commands, chosen);
+                const auto musicId = EditPlan::musicClip(document, chosen["id"].toString());
+                if (!musicId.isEmpty()) {
+                    QJsonArray safe;
+                    for (const auto &entry : commands) {
+                        const auto command = entry.toObject();
+                        const auto type = command["type"].toString();
+                        if (type == "addLibraryAudio" && command["kind"] == "music") continue;
+                        if (command["clipId"] == musicId &&
+                            (type == "remove" || type == "setClipEnabled" ||
+                             (type == "volume" && command["volume"].toDouble(1) <= 0))) continue;
+                        safe.append(entry);
+                    }
+                    commands = safe;
+                } else if (!chosen.isEmpty()) commands = EditPlan::preferNamedMusic(commands, chosen);
+                commands = EditPlan::prepare(document, commands, instruction,
+                                             reply["usage"].toObject()["provider"] != "local",
+                                             j["playheadMs"].toInteger(), false, false);
+                if (!musicId.isEmpty()) {
+                    QJsonArray withoutExtraMusic;
+                    for (const auto &entry : commands) {
+                        const auto command = entry.toObject();
+                        if (command["type"] != "addLibraryAudio" || command["kind"] != "music")
+                            withoutExtraMusic.append(entry);
+                    }
+                    commands = withoutExtraMusic;
+                }
+            } else {
+                if (!guiding)
+                    commands = EditPlan::preferNamedMusic(commands, chosen);
+                commands = EditPlan::prepare(document, commands, instruction,
+                                             reply["usage"].toObject()["provider"] != "local",
+                                             j["playheadMs"].toInteger(), !guiding, j["planFeedback"].isString());
             }
-            commands = EditPlan::prepare(db.get("documents", j["projectId"].toString()), commands, instruction,
-                                         reply["usage"].toObject()["provider"] != "local", j["playheadMs"].toInteger(),
-                                         !guiding && !j["reviewRevision"].isObject());
         } catch (const std::exception &exception) {
             const auto reason = QString::fromUtf8(exception.what());
             if (j["planFeedback"].isUndefined() && reply["usage"].toObject()["provider"] != "local") {

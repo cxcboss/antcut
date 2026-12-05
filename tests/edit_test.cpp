@@ -31,6 +31,10 @@ int main() {
         Edit::apply(montage, "setTransition", {{"atMs", 4000}, {"transitionId", "dissolve"}, {"durationMs", 320}});
         CHECK(montage["clips"].toArray().at(1).toObject()["transition"].toObject()["id"] == "dissolve");
         CHECK(Edit::videoTimelineRanges(montage).last().second == 7000);
+        Edit::alignBeatCuts(montage, {{"beatsMs", QJsonArray{4050}}});
+        CHECK(montage["clips"].toArray().at(1).toObject()["startMs"] == 4050);
+        CHECK(Edit::videoTimelineRanges(montage).last().second == 7000);
+        CHECK(Edit::videoGaps(montage).isEmpty());
         CHECK(Edit::replay(montage, Edit::diff(before, montage), true) == 0 && montage == before);
     }
     auto mixed = fresh;

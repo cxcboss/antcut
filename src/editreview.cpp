@@ -1,4 +1,5 @@
 #include "studio.h"
+#include "audiocatalog.h"
 #include "common.h"
 #include "core/edits.h"
 #include "core/managercontext.h"
@@ -68,6 +69,7 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
         (!writesVoiceOrCaption || Edit::videoTimelineRanges(document).isEmpty()) && previous.isEmpty()) return;
     const auto intent = editIntent(job);
     const auto [minDuration, maxDuration] = EditPlan::durationGoal(intent);
+    const auto namedMusic = EditPlan::namedMusic(intent, audioCatalog->cached());
     const bool preserve = containsAny(intent, {"保留黑场", "保留黑屏", "保留空白", "留出空白", "保留间距", "保持时间线", "保持摆放位置",
                                               "不改变位置", "不移动", "不要移动", "保持现有剪辑"});
     const bool continuous = !preserve && (EditPlan::continuous(intent) ||
@@ -78,6 +80,7 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
     job["editReview"] = QJsonObject{{"continuous", whole}, {"preserve", preserve},
         {"expert", creative || previous["expert"].toBool()}, {"requested", previous["requested"].toBool()},
         {"musicRequired", EditPlan::requestsMusic(intent)}, {"transitionRequired", EditPlan::requestsTransition(intent)},
+        {"musicId", namedMusic["id"]}, {"musicTitle", namedMusic["title"]},
         {"preflightIndex", whole && afterPicture >= completed && afterPicture < commands.size() && writesVoiceOrCaption ? afterPicture : -1},
         {"minMs", whole ? minDuration : 0}, {"maxMs", whole ? maxDuration : 0},
         {"originalGaps", previous["originalGaps"].isArray() ? previous.value("originalGaps") : QJsonValue(savedGaps(document))},
@@ -196,7 +199,12 @@ void Studio::reviewEdit(QJsonObject job) {
     if (issues.isEmpty() && !ranges.isEmpty() && gaps.isEmpty()) report << "画面连续";
     if (!issues.isEmpty()) report << issues;
     QStringList requestedMissing;
-    if (final && review["musicRequired"].toBool() && !musicPresent) requestedMissing << "配乐尚未添加";
+    if (final && review["musicRequired"].toBool()) {
+        const auto id = review["musicId"].toString();
+        if (!id.isEmpty() && EditPlan::musicClip(document, id).isEmpty())
+            requestedMissing << QString("指定的配乐尚未添加 · %1").arg(review["musicTitle"].toString());
+        else if (!musicPresent) requestedMissing << "配乐尚未添加";
+    }
     if (final && review["transitionRequired"].toBool()) {
         const auto cutList = Transition::cuts(document);
         if (std::none_of(cutList.begin(), cutList.end(), [](const auto &cut) { return cut.kind != Transition::Kind::None; }))

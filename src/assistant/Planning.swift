@@ -197,8 +197,8 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
         cleaned[k] = value
         continue
       }
-      if k == "caption" || k == "removeFillers" || k == "enabled" || k == "flipX" || k == "bold" || k == "backplate" || k == "italic" || k == "underline" || k == "outlineEnabled" {
-        guard let v = c[k] as? Bool else { throw Failure("字幕开关格式无效") }
+      if k == "caption" || k == "removeFillers" || k == "prioritizeDialogue" || k == "enabled" || k == "flipX" || k == "bold" || k == "backplate" || k == "italic" || k == "underline" || k == "outlineEnabled" {
+        guard let v = c[k] as? Bool else { throw Failure("指令开关格式无效") }
         cleaned[k] = v
         continue
       }
@@ -271,11 +271,14 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
       let catalog = (r["library"] as? Obj)?["stickers"] as? [Obj] ?? []
       let existing = (project["clips"] as? [Obj] ?? []).first { str($0, "id") == str(c, "clipId") }
       let id = type == "addSticker" ? str(c, "stickerId") : str(existing ?? [:], "stickerId")
-      guard let sticker = catalog.first(where: { str($0, "id") == id }),
-            type == "addSticker" || (str(existing ?? [:], "track") == "sticker" && cleaned.count > 2)
+      let generated = id == "generated" && type == "setSticker"
+      let template = catalog.first(where: { str($0, "id") == id })
+      guard (generated || template != nil),
+            type == "addSticker" || (str(existing ?? [:], "track") == "sticker" && cleaned.count > 2),
+            generated || cleaned["graphic"] == nil
       else { throw Failure("找不到贴纸或缺少具体的贴纸修改") }
       if let title = c["stickerText"] as? String,
-         sticker["editableText"] as? Bool != true || title.unicodeScalars.count > 16 || title.contains(where: \.isNewline) {
+         template?["editableText"] as? Bool != true || title.unicodeScalars.count > 16 || title.contains(where: \.isNewline) {
         throw Failure("贴纸文字必须使用支持文字的模板并保持一行，最多 16 个字")
       }
       if let color = c["stickerColor"] as? String, color.range(of: #"^#[0-9a-fA-F]{6}$"#, options: .regularExpression) == nil {

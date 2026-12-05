@@ -101,6 +101,8 @@ void Studio::executeFinishing(const QJsonObject &job, const QJsonObject &command
     const auto id = job["id"].toString(), pid = job["projectId"].toString();
     const auto actor = job["manualTechnical"].toBool() ? QStringLiteral("用户") : QStringLiteral("AI");
     const bool mixing = command["type"] == "autoMixAudio";
+    const bool cameraDialogue = command["prioritizeDialogue"].toBool() ||
+        job["editorSkill"].toObject()["id"] == "interview";
     const auto doc = db.get("documents", pid);
     require(!doc.isEmpty(), "找不到要处理的草稿");
     const auto epoch = epochs.value(id);
@@ -115,9 +117,14 @@ void Studio::executeFinishing(const QJsonObject &job, const QJsonObject &command
             if (!db.applied(step)) db.markApplied(step);
             auto result = db.get("jobs", id);
             auto details = result["audioNotices"].toArray();
-            details.append(changed ? (mixing ? QStringLiteral("已校准各轨音量，配音段自动压低配乐和原声")
-                                             : QStringLiteral("已匹配相邻镜头的画面"))
-                                   : (mixing ? QStringLiteral("没有需要再调整的音轨") : QStringLiteral("未发现需匹配的相邻镜头")));
+            const bool ducked = mixing && std::any_of(values.cbegin(), values.cend(), [](const auto &value) {
+                return !value.toObject()["mixEnvelope"].toArray().isEmpty();
+            });
+            const auto notice = changed ?
+                (ducked ? QStringLiteral("已校准各轨音量，在对白或配音段压低背景") :
+                    (mixing ? QStringLiteral("已校准各轨音量") : QStringLiteral("已匹配相邻镜头的画面"))) :
+                (mixing ? QStringLiteral("没有需要再调整的音轨") : QStringLiteral("未发现需匹配的相邻镜头"));
+            if (!details.contains(notice)) details.append(notice);
             result["audioNotices"] = details;
             updateJob(result);
             done();
@@ -125,7 +132,7 @@ void Studio::executeFinishing(const QJsonObject &job, const QJsonObject &command
             failJob(id, QString::fromUtf8(error.what()));
         }
     });
-    watcher->setFuture(QtConcurrent::run([doc, mixing, command] {
+    watcher->setFuture(QtConcurrent::run([doc, mixing, command, cameraDialogue] {
         if (!mixing) return pictureMatch(doc, command["mode"] == "fill");
         QJsonObject measurements;
         for (const auto &entry : doc["clips"].toArray()) {
@@ -139,6 +146,6 @@ void Studio::executeFinishing(const QJsonObject &job, const QJsonObject &command
                 if (!values.isEmpty()) measurements[id] = values;
             } catch (const std::exception &) {}
         }
-        return AudioMix::layout(doc, measurements);
+        return AudioMix::layout(doc, measurements, cameraDialogue);
     }));
 }

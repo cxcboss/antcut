@@ -115,7 +115,8 @@ void Studio::expertReview(QJsonObject job) {
         if (systemIssue) {
             const auto warnings = deterministic["missingRequirements"].toArray();
             for (const auto &entry : warnings) {
-                if (entry == "配乐尚未添加") instruction += "\n请为现有成片添加合适的背景音乐。";
+                if (entry.toString().contains("配乐尚未添加"))
+                    instruction += "\n请为现有成片添加原始需求中指定的背景音乐。";
                 if (entry == "转场尚未添加") instruction += "\n请在合适的相邻镜头切点添加转场。";
             }
             instruction = instruction.trimmed();
@@ -150,7 +151,8 @@ void Studio::expertReview(QJsonObject job) {
         currentJob["stage"] = "execute";
         currentJob["phase"] = needsChanges ? "审片待处理" : "审片完成";
         updateJob(currentJob);
-        if (needsChanges && deterministic["technicalIssue"].toBool()) {
+        if (needsChanges && (deterministic["technicalIssue"].toBool() ||
+                             !deterministic["missingRequirements"].toArray().isEmpty())) {
             failJob(id, QStringLiteral("审片未通过，草稿已保留 · ") + summary);
             return;
         }

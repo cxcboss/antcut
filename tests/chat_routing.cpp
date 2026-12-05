@@ -595,11 +595,16 @@ int main(int argc, char **argv) {
         const QString unmet = "请剪成约4秒的版本，不导出";
         restored.send(unmet);
         awaitPlan(unmet);
-        visual.answer(7, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"reply", "已剪成4秒"},
-            {"commands", QJsonArray{trim(firstClip, 1350)}}}).toJson()));
+        const auto shortPlan = QString::fromUtf8(QJsonDocument(QJsonObject{{"reply", "已剪成4秒"},
+            {"commands", QJsonArray{trim(firstClip, 1350)}}}).toJson());
+        visual.answer(7, 0, shortPlan);
+        awaitPlan(unmet);
+        require(visual.lastPlan["planFeedback"].toString().contains("超出目标"), "时长校验未触发重新规划");
+        visual.answer(7, 0, shortPlan);
         awaitCondition(restored, [&] { return !restored.busy(); });
         require(restored.jobs().first().toMap()["status"] == "failed" &&
-            restored.messages().last().toMap()["text"].toString().contains("超出目标"), "复检不能把不符时长的草稿当成已完成");
+            restored.messages().last().toMap()["text"].toString().contains("超出目标") &&
+            restored.project()["clips"].toList() == reviewed, "目标时长不符的方案不应改动草稿");
         return 0;
     } catch (const std::exception &e) {
         qCritical() << e.what();

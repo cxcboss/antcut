@@ -7,7 +7,7 @@ let optionalEditorFields: [String: [String]] = [
   "setTransition": ["atMs", "rightClipId", "durationMs"],
   "createGraphic": ["stickerX", "stickerY", "stickerScale", "stickerColor"],
   "generateSound": ["durationMs", "volumeDb", "intensity"], "cleanSpeech": ["removeFillers"],
-  "unifyPicture": ["mode"],
+  "unifyPicture": ["mode"], "autoMixAudio": ["prioritizeDialogue"],
   "setAdjustments": ["temperature", "tint", "saturation", "brightness", "contrast", "highlights", "shadows",
                      "whites", "blacks", "sharpness", "vignette"],
   "setTransform": ["scaleX", "scaleY", "positionX", "positionY", "rotation", "flipX", "opacity"],
@@ -20,7 +20,7 @@ let optionalEditorFields: [String: [String]] = [
   "setStyleDimensions": ["writingStyleId", "paceStyleId", "voiceStyleId"],
   "readClip": ["voicePreset", "styleId"], "addClip": ["startMs", "inMs", "durationMs"],
   "addSticker": ["stickerText", "stickerColor", "stickerX", "stickerY", "stickerScale", "stickerRotation"],
-  "setSticker": ["startMs", "durationMs", "stickerText", "stickerColor", "stickerX", "stickerY", "stickerScale", "stickerRotation"],
+  "setSticker": ["startMs", "durationMs", "stickerText", "stickerColor", "stickerX", "stickerY", "stickerScale", "stickerRotation", "graphic"],
   "narrate": ["caption", "rateWPM", "voicePreset", "fontSize", "color", "verticalAlign", "bold", "backplate", "backplateColor", "backplateOpacity", "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin"],
   "subtitle": ["clipId", "startMs", "durationMs", "text", "fontSize", "color", "bold", "verticalAlign", "backplate", "fontFamily", "italic", "underline", "letterSpacing", "lineSpacing", "horizontalAlign", "backplateColor", "backplateOpacity", "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin"],
 ]

@@ -76,8 +76,15 @@ int main(int argc, char **argv) {
     };
     try { EditPlan::prepare(timeline, {arrange(16000)}, prompt, true, 0); }
     catch (const std::exception &) { rejected = true; }
-    if (!rejected || EditPlan::prepare(timeline, {arrange(11000)}, prompt, true, 0).first() != arrange(11000) ||
-        Edit::videoTimelineRanges(timeline).last().second != 18000) return 12;
+    const auto valid = EditPlan::prepare(timeline, {arrange(11000)}, prompt, true, 0);
+    const auto ranges = Edit::videoTimelineRanges(timeline);
+    if (!rejected || valid.first().toObject() != arrange(11000) || ranges.isEmpty() || ranges.last().second != 18000) {
+        qCritical() << "Duration preflight" << rejected << valid << ranges;
+        return 12;
+    }
+    const auto fitted = EditPlan::prepare(timeline, {arrange(9300)}, prompt, true, 0, true, true);
+    if (fitted.size() < 2 || fitted[1].toObject()["type"] != "trim" ||
+        fitted[1].toObject()["durationMs"].toInteger() != 11000) return 15;
 
     const QJsonObject audioDoc{{"assets", QJsonArray{QJsonObject{{"id", "media"}, {"kind", "video"}, {"hasAudio", true}}}},
         {"clips", QJsonArray{QJsonObject{{"id", "original"}, {"assetId", "media"}, {"track", "video"},

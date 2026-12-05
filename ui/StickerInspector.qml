@@ -9,6 +9,7 @@ ColumnLayout {
     required property var sticker
     readonly property var artwork: StickerCatalog.templates.find(art => art.id === sticker.stickerId) || ({})
     readonly property string fillColor: sticker.stickerColor || artwork.color || "#ffffff"
+    readonly property var graphic: sticker.graphic || ({})
     spacing: 9
 
     function change(key, value) {
@@ -33,6 +34,19 @@ ColumnLayout {
         onEditingFinished: {
             if (text.trim() !== (root.sticker.stickerText ?? root.artwork.text ?? ""))
                 root.change("stickerText", text)
+        }
+    }
+    AntField {
+        visible: !!root.graphic.title
+        Layout.fillWidth: true
+        Accessible.name: "图形标题"
+        placeholderText: "图形标题"
+        maximumLength: 42
+        text: root.graphic.title || ""
+        onEditingFinished: {
+            const title = text.trim()
+            if (title && title !== root.graphic.title)
+                root.change("graphic", Object.assign({}, root.graphic, {title: title}))
         }
     }
     RowLayout {

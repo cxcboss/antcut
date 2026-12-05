@@ -16,6 +16,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLockFile>
+#include <QMediaMetaData>
 #include <QMediaPlayer>
 #include <QPainter>
 #include <QPainterPath>

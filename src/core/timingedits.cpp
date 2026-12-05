@@ -26,7 +26,7 @@ QString Edit::alignBeatCuts(QJsonObject &doc, const QJsonObject &args) {
             (!c["videoLane"].toString().isEmpty() || c["audioDetached"].toBool()))
             return QStringLiteral("保留与字幕、旁白或叠轨同步的切点");
     }
-    const auto maxNudge = qint64(155);
+    const auto maxNudge = qint64(170);
     int moved = 0;
     for (const auto &cut : Transition::cuts(doc)) {
         const auto a = indexOfId(clips, cut.leftId), b = indexOfId(clips, cut.rightId);
@@ -38,7 +38,7 @@ QString Edit::alignBeatCuts(QJsonObject &doc, const QJsonObject &args) {
             if (qAbs(proposed) < qAbs(delta)) delta = proposed;
         }
         if (qAbs(delta) < 12 || qAbs(delta) > maxNudge ||
-            qAbs(delta) > qMin(cut.leftLength, cut.rightLength) * .045) continue;
+            qAbs(delta) > qMin(cut.leftLength, cut.rightLength) * .075) continue;
         const auto adjust = [](QJsonObject c, qint64 duration) {
             const auto source = sourceLength(c);
             c["durationMs"] = duration;

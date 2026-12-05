@@ -36,6 +36,44 @@ namespace {
 bool hasCommand(const QJsonArray &commands, const QString &type) {
     return std::any_of(commands.begin(), commands.end(), [&](const auto &value) { return value.toObject()["type"] == type; });
 }
+
+QJsonObject fitLastShot(const QJsonObject &original, const QJsonObject &projected, qint64 measured,
+                        qint64 minimum, qint64 maximum) {
+    if (!original["markers"].toArray().isEmpty() || !original["workRange"].toObject().isEmpty() ||
+        !original["exportSegments"].toArray().isEmpty()) return {};
+    const auto clips = projected["clips"].toArray();
+    QJsonObject last;
+    for (const auto &entry : clips) {
+        const auto clip = entry.toObject();
+        if (clip["disabled"].toBool()) continue;
+        if (clip["track"] != "video" || !clip["videoLane"].toString().isEmpty() ||
+            clip["audioDetached"].toBool()) return {};
+        if (clip["startMs"].toInteger() + clip["durationMs"].toInteger() == measured) {
+            if (!last.isEmpty()) return {};
+            last = clip;
+        }
+    }
+    if (last.isEmpty() || last["speed"].toDouble(1) != 1. || !last["transition"].toObject().isEmpty())
+        return {};
+    const auto in = last["inMs"].toInteger(), duration = last["durationMs"].toInteger();
+    const auto at = last["startMs"].toInteger();
+    const auto limit = std::clamp<qint64>((minimum + maximum) / 7, 500, 3000);
+    qint64 availableEnd = in + duration;
+    for (const auto &entry : original["clips"].toArray()) {
+        const auto clip = entry.toObject();
+        const auto sourceIn = clip["inMs"].toInteger();
+        const auto sourceEnd = sourceIn + clip["sourceDurationMs"].toInteger(
+            qRound64(clip["durationMs"].toInteger() * clip["speed"].toDouble(1)));
+        if (clip["track"] == "video" && clip["assetId"] == last["assetId"] &&
+            !clip["disabled"].toBool() && sourceIn <= in && sourceEnd >= in + duration)
+            availableEnd = qMax(availableEnd, sourceEnd);
+    }
+    const auto shortest = qMax(qMax(at + 400, measured - limit), minimum);
+    const auto longest = qMin(qMin(at + availableEnd - in, measured + limit), maximum);
+    if (longest < shortest) return {};
+    const auto target = qBound(shortest, (minimum + maximum) / 2, longest);
+    return {{"type", "trim"}, {"clipId", last["id"]}, {"inMs", in}, {"durationMs", target - at}};
+}
 }
 
 bool montage(const QString &intent) {
@@ -86,6 +124,20 @@ QJsonObject namedMusic(const QString &intent, const QJsonArray &catalog) {
     return match;
 }
 
+QString musicClip(const QJsonObject &doc, const QString &musicId) {
+    if (musicId.isEmpty()) return {};
+    const auto assets = doc["assets"].toArray();
+    for (const auto &entry : doc["clips"].toArray()) {
+        const auto clip = entry.toObject();
+        if (clip["track"] != "audio" || clip["disabled"].toBool() ||
+            clip["volume"].toDouble(1) <= 0) continue;
+        const auto index = indexOfId(assets, clip["assetId"].toString());
+        if (index >= 0 && assets.at(index).toObject()["audioLibrary"].toObject()["id"] == musicId)
+            return clip["id"].toString();
+    }
+    return {};
+}
+
 QJsonArray preferNamedMusic(const QJsonArray &commands, const QJsonObject &music) {
     if (music["id"].toString().isEmpty()) return commands;
     QJsonArray result;
@@ -122,14 +174,16 @@ bool pictureCommand(const QJsonObject &command, const QJsonArray &clips) {
 }
 
 QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &intent,
-                   bool modelPlan, qint64 playhead, bool requireAssembly) {
+                   bool modelPlan, qint64 playhead, bool requireAssembly, bool allowEndAdjustment) {
     if (!doc["id"].isString()) return commands;
     const auto start = doc["clips"].toArray();
     const bool hasPicture = !Edit::videoTimelineRanges(doc).isEmpty();
     const bool connect = continuous(intent) && hasPicture;
     const bool music = requestsMusic(intent);
     const bool transition = requestsTransition(intent);
+    const auto original = doc;
     QJsonArray resolved, deferred;
+    QJsonObject beatAlignment;
     qsizetype lastPicture = -1;
     for (qsizetype index = 0; index < commands.size(); ++index)
         if (pictureCommand(commands.at(index).toObject(), start)) lastPicture = index;
@@ -144,8 +198,8 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
     }
 
     const auto simulate = [&](QJsonObject command) {
-        const auto type = command["type"].toString();
-        const auto clipId = command["clipId"].toString();
+        const auto type = command.value("type").toString();
+        const auto clipId = command.value("clipId").toString();
         if (!clipId.isEmpty()) require(indexOfId(doc["clips"].toArray(), clipId) >= 0,
                                        "方案引用了已移除或不存在的片段");
         static const QSet<QString> checked{
@@ -156,40 +210,49 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         if (checked.contains(type)) {
             if (Edit::applyTimelineAction(doc, type, command).isEmpty()) Edit::apply(doc, type, command);
         }
-        if (type == "setTransition" && command["transitionId"] != "none") {
+        if (type == "setTransition" && command.value("transitionId") != "none") {
             for (const auto &cut : Transition::cuts(doc))
                 if (cut.kind != Transition::Kind::None &&
-                    (cut.rightId == command["rightClipId"].toString() ||
-                     qAbs(cut.at - command["atMs"].toInteger(-10000)) <= 42)) {
+                    (cut.rightId == command.value("rightClipId").toString() ||
+                     qAbs(cut.at - command.value("atMs").toInteger(-10000)) <= 42)) {
                     command["atMs"] = cut.at;
                     break;
                 }
         }
         resolved.append(command);
     };
-    const auto compact = [&] {
+    const auto validatePicture = [&] {
         if (connect && !Edit::videoGaps(doc).isEmpty())
             simulate({{"type", "closeVideoGaps"}});
+        if (connect) {
+            require(!Edit::videoTimelineRanges(doc).isEmpty(), "成片必须保留画面");
+            require(Edit::videoGaps(doc).isEmpty(), "剪辑方案仍有无画面空白，请校正镜头的剪后位置");
+        }
+        const auto [minimum, maximum] = durationGoal(intent);
+        if (!requireAssembly || maximum <= 0 || !hasPicture) return;
+        const auto ranges = Edit::videoTimelineRanges(doc);
+        const auto measured = ranges.isEmpty() ? 0 : ranges.last().second;
+        if (measured >= minimum && measured <= maximum) return;
+        const auto adjustment = allowEndAdjustment && lastPicture >= 0
+            ? fitLastShot(original, doc, measured, minimum, maximum) : QJsonObject{};
+        if (!adjustment.isEmpty()) {
+            const auto clipId = adjustment["clipId"].toString();
+            if (indexOfId(start, clipId) >= 0) {
+                simulate(adjustment);
+                return;
+            }
+        }
+        require(false, QString("方案画面长度为 %1 毫秒，超出目标 %2 至 %3 毫秒。请选择足够的有效镜头，用 assembleVideo 连续排布。")
+            .arg(measured).arg(minimum).arg(maximum));
     };
-    if (connect && lastPicture < 0) compact();
+    if (lastPicture < 0) validatePicture();
     for (qsizetype index = 0; index < commands.size(); ++index) {
         const auto command = commands.at(index).toObject();
         const auto type = command["type"].toString();
-        if (index <= lastPicture && (type == "addLibraryAudio" || type == "setTransition")) deferred.append(command);
+        if (type == "alignMusicBeats") beatAlignment = command;
+        else if (index <= lastPicture && (type == "addLibraryAudio" || type == "setTransition")) deferred.append(command);
         else simulate(command);
-        if (index == lastPicture) compact();
-    }
-    if (connect) {
-        require(!Edit::videoTimelineRanges(doc).isEmpty(), "成片必须保留画面");
-        require(Edit::videoGaps(doc).isEmpty(), "剪辑方案仍有无画面空白，请校正镜头的剪后位置");
-    }
-    const auto [minimum, maximum] = durationGoal(intent);
-    if (requireAssembly && maximum > 0 && hasPicture) {
-        const auto ranges = Edit::videoTimelineRanges(doc);
-        const auto measured = ranges.isEmpty() ? 0 : ranges.last().second;
-        require(measured >= minimum && measured <= maximum,
-            QString("方案画面长度为 %1 毫秒，目标 %2 至 %3 毫秒。请选择足够的有效镜头，用 assembleVideo 连续排布；检查各段的 durationMs 总和。")
-                .arg(measured).arg(minimum).arg(maximum));
+        if (index == lastPicture) validatePicture();
     }
     for (const auto &value : deferred) simulate(value.toObject());
     if (transition && !hasCommand(resolved, "setTransition")) {
@@ -230,19 +293,28 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         else if (containsAny(intent, {"紧张", "悬疑"})) query = "suspense instrumental";
         resolved.append(QJsonObject{{"type", "addLibraryAudio"}, {"kind", "music"}, {"query", query}, {"startMs", 0}});
     }
-    if (!hasCommand(resolved, "alignMusicBeats") && containsAny(intent, {"音乐卡点", "做卡点", "卡点", "踩点", "卡拍"}) &&
-        !containsAny(intent, {"不要卡点", "不用卡点", "别卡点"}))
-        resolved.append(QJsonObject{{"type", "alignMusicBeats"}});
+    if (!containsAny(intent, {"不要卡点", "不用卡点", "别卡点"})) {
+        if (!beatAlignment.isEmpty()) resolved.append(beatAlignment);
+        else if (containsAny(intent, {"音乐卡点", "做卡点", "卡点", "踩点", "卡拍"}))
+            resolved.append(QJsonObject{{"type", "alignMusicBeats"}});
+    }
     if (!hasCommand(resolved, "cleanSpeech") && containsAny(intent, {"精简口播", "口播剪", "剪口播", "剪一下口播",
                     "剪掉停顿", "去掉停顿", "去语气词", "去掉语气词", "剪掉语气词", "口播顺一点"}) &&
         !containsAny(intent, {"不剪口播", "不要剪口播", "保留停顿", "不要去"}))
         resolved.append(QJsonObject{{"type", "cleanSpeech"}, {"removeFillers", true}});
-    const bool addingAudio = hasCommand(resolved, "narrate") || hasCommand(resolved, "readClip") || hasCommand(resolved, "addLibraryAudio");
+    const auto pictureClips = doc["clips"].toArray();
+    const bool hasBacking = std::any_of(pictureClips.cbegin(), pictureClips.cend(), [](const auto &value) {
+        const auto clip = value.toObject();
+        return clip["track"] == "audio" && clip["libraryAudioKind"] == "music" && !clip["disabled"].toBool();
+    });
+    const bool addingAudio = hasCommand(resolved, "addLibraryAudio") ||
+        (hasCommand(resolved, "narrate") && (hasBacking || (modelPlan && montage(intent))));
     if (!hasCommand(resolved, "autoMixAudio") && (addingAudio || containsAny(intent, {"平衡声音", "混音", "平衡音量",
         "声音平衡", "原声小一点", "忽大忽小", "配乐不要盖过", "配音压背景"})) &&
         !containsAny(intent, {"不用混音", "不要改音量", "不要混音", "原声音量保持", "保持原声大小"}) &&
         (addingAudio || !hasCommand(resolved, "volume")))
-        resolved.append(QJsonObject{{"type", "autoMixAudio"}});
+        resolved.append(QJsonObject{{"type", "autoMixAudio"}, {"prioritizeDialogue",
+            containsAny(intent, {"突出对白", "对白优先", "保留对白", "口播清楚", "口播优先", "采访原声"})}});
     if (!hasCommand(resolved, "unifyPicture") && containsAny(intent, {"统一色调", "画面色调统一", "匹配色调", "画面统一", "统一画面"}))
         resolved.append(QJsonObject{{"type", "unifyPicture"}});
     return resolved;

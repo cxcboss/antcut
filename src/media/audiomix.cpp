@@ -70,18 +70,23 @@ QString expression(const QJsonObject &clip) {
     return QString::number(gain(clip), 'f', 7) + "*(" + text + ")";
 }
 
-QJsonArray layout(const QJsonObject &document, const QJsonObject &measurements) {
+QJsonArray layout(const QJsonObject &document, const QJsonObject &measurements, bool useCameraDialogue) {
     const auto clips = document["clips"].toArray();
     const auto assets = document["assets"].toArray();
-    QList<QPair<qint64, qint64>> speech;
+    QList<QPair<qint64, qint64>> speech, dialogue;
     bool hasMusic = false;
     for (const auto &entry : clips) {
         const auto clip = entry.toObject();
         if (clip["disabled"].toBool() || clip["volume"].toDouble(1) <= 0) continue;
         const auto from = clip["startMs"].toInteger();
         if (clip["track"] == "voice") speech.append({from, from + clip["durationMs"].toInteger()});
+        if (useCameraDialogue && clip["track"] == "video" && clip["videoLane"].toString().isEmpty() &&
+            measurements[clip["id"].toString()].toObject()["activeFraction"].toDouble() > .12)
+            dialogue.append({from, from + clip["durationMs"].toInteger()});
         hasMusic |= clip["track"] == "audio" && clip["libraryAudioKind"] == "music";
     }
+    const bool cameraForeground = speech.isEmpty() && !dialogue.isEmpty();
+    if (cameraForeground) speech = dialogue;
     std::sort(speech.begin(), speech.end());
     QList<QPair<qint64, qint64>> regions;
     for (const auto &range : speech) {
@@ -100,7 +105,9 @@ QJsonArray layout(const QJsonObject &document, const QJsonObject &measurements) 
             !assets.at(index).toObject()["hasAudio"].toBool(true)) continue;
         const auto manual = clip["volume"].toDouble(1);
         if (manual <= 0.) continue;
-        const bool narration = track == "voice";
+        const bool narration = track == "voice" ||
+            (cameraForeground && track == "video" && clip["videoLane"].toString().isEmpty() &&
+             measurements[id].toObject()["activeFraction"].toDouble() > .12);
         const bool music = clip["libraryAudioKind"] == "music";
         const bool effect = clip["libraryAudioKind"] == "effect";
         const bool original = !narration && !music && !effect;
