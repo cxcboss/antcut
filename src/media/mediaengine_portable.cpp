@@ -814,9 +814,9 @@ QJsonObject MediaEngine::probe(const QString &path) {
             {"durationMs", duration}, {"audioStream", selectedAudioStream}, {"fps", fps}, {"width", qMax(0, size.width())}, {"height", qMax(0, size.height())}};
 }
 
-QList<QImage> MediaEngine::reviewFrames(const QJsonObject &document, const QList<qint64> &times) {
+QList<QImage> MediaEngine::reviewFrames(const QJsonObject &document, const QList<qint64> &times, int longEdge) {
     const Timeline timeline(document);
-    const auto size = timeline.size.scaled(QSize(320, 320), Qt::KeepAspectRatio);
+    const auto size = timeline.size.scaled(QSize(longEdge, longEdge), Qt::KeepAspectRatio);
     QList<QImage> frames;
     auto cancel = std::make_shared<std::atomic_bool>(false);
     for (const auto at : times) frames.append(decode(timeline, size, at, true, cancel));

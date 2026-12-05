@@ -168,7 +168,7 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     for k in keys + (optionalEditorFields[type] ?? []).filter({ c[$0] != nil }) {
       if k == "motion" && type == "createMotionGraphic" {
         guard let spec = c[k] as? Obj else { throw Failure("需要动效设计参数") }
-        cleaned[k] = spec.filter { ["kind","mode","title","subtitle","theme","placement","animation","pattern","items","unit","value"].contains($0.key) }
+        cleaned[k] = spec.filter { ["kind","mode","title","subtitle","theme","placement","animation","pattern","fontScale","items","unit","value"].contains($0.key) }
         continue
       }
       if k == "motion" {

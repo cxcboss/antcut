@@ -77,7 +77,37 @@ QJsonObject storyboard(const QJsonObject &document, const QList<qint64> &times) 
     QBuffer buffer(&bytes);
     buffer.open(QIODevice::WriteOnly);
     if (!sheet.save(&buffer, "JPEG", 82)) return {};
-    return {{"image", QString::fromLatin1(bytes.toBase64())}, {"timesMs", actual}};
+    QHash<QString,QString> motionKinds;
+    for (const auto &value : document["assets"].toArray()) {
+        const auto asset = value.toObject();
+        if (asset["motion"].isObject())
+            motionKinds.insert(asset["id"].toString(),asset["motion"].toObject().value("mode").toString());
+    }
+    QList<qint64> detailTimes;
+    QJsonArray detailClips;
+    const auto clips = document["clips"].toArray();
+    for (const auto &mode : {QStringLiteral("overlay"),QStringLiteral("insert")}) {
+        for (const auto &value : clips) {
+            const auto clip = value.toObject();
+            if (clip["disabled"].toBool() || motionKinds.value(clip["assetId"].toString())!=mode) continue;
+            detailTimes.append(clip["startMs"].toInteger()+clip["durationMs"].toInteger()*3/5);
+            detailClips.append(clip["id"]);
+            break;
+        }
+    }
+    QJsonArray details;
+    if (!detailTimes.isEmpty()) {
+        const auto images = MediaEngine::reviewFrames(document,detailTimes,1080);
+        for (qsizetype i=0;i<images.size();++i) {
+            QByteArray encoded;
+            QBuffer file(&encoded);
+            file.open(QIODevice::WriteOnly);
+            if (images[i].save(&file,"JPEG",87))
+                details.append(QJsonObject{{"atMs",detailTimes[i]},{"clipId",detailClips[i]},
+                    {"image",QString::fromLatin1(encoded.toBase64())}});
+        }
+    }
+    return {{"image", QString::fromLatin1(bytes.toBase64())}, {"timesMs", actual},{"details",details}};
 }
 
 QJsonObject reviewEvidence(const QJsonObject &document) {
@@ -119,6 +149,8 @@ void Studio::expertReview(QJsonObject job) {
     auto connection = connectionConfig(job["connectionId"].toString());
     if (job["model"].isString()) connection["model"] = job["model"];
     const auto kind = connection["kind"].toString();
+    if (kind == "api" && !connection["visionModel"].toString().isEmpty())
+        connection["model"] = connection["visionModel"];
     const auto model = connection["model"].toString();
     const auto capabilities = db.get("connections", connection["id"].toString())["visionModels"].toArray();
     const bool withImages = kind == "codex" || kind == "gemini" || connection["vision"].toBool() ||
@@ -128,8 +160,9 @@ void Studio::expertReview(QJsonObject job) {
         auto currentJob = db.get("jobs", id);
         const bool systemIssue = deterministic["warning"].toBool();
         const bool modelDone = error.isEmpty() && result["approved"].isBool();
-        const bool needsChanges = systemIssue || (modelDone && !result["approved"].toBool());
-        auto instruction = result["fix"].toString().trimmed().left(1500);
+        const bool visual = modelDone && result["visual"].toBool();
+        const bool needsChanges = systemIssue || (visual && !result["approved"].toBool());
+        auto instruction = visual ? result["fix"].toString().trimmed().left(1500) : QString();
         if (systemIssue) {
             const auto warnings = deterministic["missingRequirements"].toArray();
             for (const auto &entry : warnings) {
@@ -157,8 +190,9 @@ void Studio::expertReview(QJsonObject job) {
             queueAdvance(id, 35);
             return;
         }
-        QString status = modelDone ? QStringLiteral("passed") : QStringLiteral("local");
-        QString summary = modelDone ? result["summary"].toString().trimmed().left(450)
+        QString status = visual ? QStringLiteral("passed") : QStringLiteral("local");
+        QString summary = visual ? result["summary"].toString().trimmed().left(450)
+                       : modelDone ? QStringLiteral("已检查时间线与量测 · ") + deterministic["report"].toString().left(360)
                        : error.isEmpty() ? QStringLiteral("已完成本机时间线检查")
                                          : QStringLiteral("模型审片未完成，已执行本机检查 · ") + error.left(160);
         if (needsChanges) {
@@ -166,11 +200,11 @@ void Studio::expertReview(QJsonObject job) {
             if (summary.isEmpty()) summary = "仍有需要调整的地方";
             if (systemIssue) summary += " · " + deterministic["report"].toString().left(360);
             currentJob["wantsExport"] = false;
-        } else if (result["visual"].toBool()) {
+        } else if (visual) {
             summary = "已查看剪后画面抽样 · " + summary;
         }
         currentJob["expertReview"] = QJsonObject{{"status", status}, {"summary", summary},
-                                                  {"visual", result["visual"].toBool()}};
+                                                  {"visual", visual}};
         currentJob["stage"] = "execute";
         currentJob["phase"] = needsChanges ? "审片待处理" : "审片完成";
         updateJob(currentJob);
@@ -199,16 +233,19 @@ void Studio::expertReview(QJsonObject job) {
             request["measuredBeatAlignment"] = alignment;
         }
     }
-    const auto run = [this, active, id, finish, job, request](const QJsonObject &sheet) {
+    const auto run = [this, active, id, finish, connection, request](const QJsonObject &sheet) {
         auto payload = request;
         if (!active()) return;
         if (!sheet.isEmpty()) {
             payload["frameSheet"] = sheet["image"];
             payload["frameTimesMs"] = sheet["timesMs"];
+            payload["reviewDetailFrames"] = sheet["details"];
         }
-        launchWorker(id, payload, [this, active, finish, job](QJsonObject result, QString error) {
+        launchWorker(id, payload, [this, active, id, finish, connection](QJsonObject result, QString error) {
             if (!active()) return;
-            logUsage(result, job, "review");
+            auto usageJob = db.get("jobs",id);
+            usageJob["model"] = connection["model"];
+            logUsage(result, usageJob, "review");
             finish(result, error);
         });
     };

@@ -83,6 +83,11 @@ QJsonObject design(const QJsonObject &spec) {
         {"unit",textField(spec["unit"],10,"单位")}};
     if (spec.contains("pattern"))
         result["pattern"] = enumField(spec,"pattern","none",{"none","grid","lines","dots"});
+    if (spec.contains("fontScale")) {
+        const auto scale = spec["fontScale"].toDouble();
+        require(scale>=.85 && scale<=1.25, "动效文字缩放需在 85% 到 125% 之间");
+        result["fontScale"] = scale;
+    }
     const auto isNumber = [](const QJsonValue &value) {
         return value.isDouble() && std::isfinite(value.toDouble()) && qAbs(value.toDouble()) <= 1e9;
     };
@@ -212,7 +217,7 @@ QJsonObject render(const QJsonObject &document, const QJsonObject &command, cons
     const int frames=qRound(command["durationMs"].toDouble()*fps/1000.);
     require(frames>=30 && frames<=360, "动效帧数超出范围");
     auto input=QJsonObject{{"spec",spec},{"fps",fps},{"frames",frames},{"width",size.width()},{"height",size.height()}};
-    const auto hash=QCryptographicHash::hash("antcut-hyperframes-v2\n"+QJsonDocument(input).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256).toHex();
+    const auto hash=QCryptographicHash::hash("antcut-hyperframes-v3\n"+QJsonDocument(input).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256).toHex();
     QDir location(directory + "/generated/motion");
     require(QDir().mkpath(location.absolutePath()), "无法创建动效缓存");
     const auto path=location.filePath(QString::fromLatin1(hash)+(spec["mode"]=="overlay"?".mov":".mp4"));

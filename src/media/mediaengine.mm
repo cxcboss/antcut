@@ -1913,13 +1913,13 @@ QJsonObject MediaEngine::probe(const QString &path) {
                 {"height", std::max(0, size.height())}};
     }
 }
-QList<QImage> MediaEngine::reviewFrames(const QJsonObject &document, const QList<qint64> &times) {
+QList<QImage> MediaEngine::reviewFrames(const QJsonObject &document, const QList<qint64> &times, int longEdge) {
     @autoreleasepool {
         const auto timeline = build(document, true);
         if (!timeline.error.isEmpty() || !timeline.composition) return {};
         AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:timeline.composition];
         generator.videoComposition = timeline.video;
-        generator.maximumSize = CGSizeMake(320, 320);
+        generator.maximumSize = CGSizeMake(longEdge, longEdge);
         const auto tolerance = CMTimeMake(1, qBound(1, document["fps"].toInt(30), 120));
         generator.requestedTimeToleranceBefore = tolerance;
         generator.requestedTimeToleranceAfter = tolerance;
