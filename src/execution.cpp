@@ -4,6 +4,7 @@
 #include "core/transitions.h"
 #include "media/generatedsound.h"
 #include "common.h"
+#include "media/motiongraphics.h"
 #include "core/exportselection.h"
 #include "core/analysisinput.h"
 #include "core/managercontext.h"
@@ -50,7 +51,7 @@ QString commandLabel(const QJsonObject &command) {
         {"favorite", "调整项目收藏"}, {"setStyleDimensions", "应用风格设置"}, {"resize", "调整画布设置"},
         {"addClip", "添加片段"}, {"assembleVideo", "连续编排主轨镜头"}, {"setTransition", "布置切点转场"},
         {"closeVideoGaps", "收拢无画面空白"}, {"alignMusicBeats", "分析音乐节拍"}, {"cleanSpeech", "整理口播节奏"},
-        {"createGraphic", "生成贴纸或图表"}, {"generateSound", "合成音效"}, {"addLibraryAudio", "正在匹配音频素材"},
+        {"createMotionGraphic","渲染动画素材"}, {"createGraphic", "生成贴纸或图表"}, {"generateSound", "合成音效"}, {"addLibraryAudio", "正在匹配音频素材"},
         {"undo", "撤销编辑"}, {"redo", "重做编辑"}, {"undoRound", "撤销整轮剪辑"},
         {"listProjects", "查看项目列表"}, {"history", "查看编辑历史"}, {"listStyles", "查看剪辑风格"},
         {"listMemory", "查看本地记忆"}, {"listConnections", "查看模型连接"}, {"usage", "查看用量统计"},
@@ -407,6 +408,7 @@ void Studio::planJob(QJsonObject j) {
                                             {"voices", QJsonArray::fromVariantList(voiceOptions())},
                                             {"connections", conn}}}};
     if (!pid.isEmpty()) {
+        req["motionCuts"] = MotionGraphics::insertionPoints(doc);
         QJsonArray soundtrack;
         const auto rows = audioCatalog->cached();
         const auto chosen = EditPlan::namedMusic(intent, rows);
@@ -458,8 +460,11 @@ void Studio::planJob(QJsonObject j) {
             req["playheadMs"] = g["playheadMs"];
         if (!g["selectedClipId"].toString().isEmpty())
             req["selectedClipId"] = g["selectedClipId"];
-    } else
+    } else if (j["manualContinuation"].toBool()) {
+        req["manualContinuation"] = true;
+    } else {
         req.remove("remainingCommands");
+    }
     j["phase"] = guiding ? "正在采纳引导" : "正在整理画面和剪辑要求";
     j["progress"] = qMax(.35, j["progress"].toDouble());
     updateJob(j);
@@ -546,9 +551,10 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     auto commands = reply["commands"].toArray();
     bool plannedLibraryAudio = false;
     bool setRequestedTiming = false;
+    const bool resumingAfterEdit = j["manualContinuation"].toBool();
     const bool localProvider = reply["usage"].toObject()["provider"] == "local";
     const bool emptyLocalPlan = localProvider && commands.isEmpty();
-    if (localProvider) {
+    if (localProvider && !resumingAfterEdit) {
         auto request = j["prompt"].toString();
         auto playhead = j["playheadMs"].toInteger();
         auto selected = j["selectedClipId"].toString();
@@ -587,6 +593,15 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
             failJob(id, "模型为项目信息请求提出了其他操作，已停止。");
             return;
         }
+    }
+    for (qsizetype i=0;i<commands.size();++i) {
+        auto command=commands.at(i).toObject();
+        if (command["type"]!="createMotionGraphic" || !command["clipId"].toString().isEmpty()) continue;
+        auto motion=command["motion"].toObject();
+        if (!motion.contains("theme"))
+            motion["theme"]=MotionGraphics::themeForSkill(j["editorSkill"].toObject()["id"].toString());
+        command["motion"]=motion;
+        commands[i]=command;
     }
     const auto message = reply["reply"].toString();
     const bool clarification = commands.isEmpty() && containsAny(message, {"？", "?"}) &&
@@ -637,15 +652,20 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                     commands = withoutExtraMusic;
                 }
             } else {
-                if (!guiding) {
+                if (!guiding && !resumingAfterEdit) {
                     const auto anchored = EditPlan::anchorGraphicsAndEffects(document, commands, instruction);
                     setRequestedTiming = anchored != commands;
                     commands = anchored;
                     commands = EditPlan::preferNamedMusic(commands, chosen);
                 }
+                if (resumingAfterEdit) {
+                    for (const auto &entry : commands)
+                        require(entry.toObject()["type"] != "assembleVideo", "继续任务时请保留当前手剪的镜头，使用局部命令修改");
+                    instruction.clear();
+                }
                 commands = EditPlan::prepare(document, commands, instruction,
                                              reply["usage"].toObject()["provider"] != "local",
-                                             j["playheadMs"].toInteger(), !guiding, j.value("planFeedback").isString());
+                                             j["playheadMs"].toInteger(), !guiding && !resumingAfterEdit, j.value("planFeedback").isString());
             }
         } catch (const std::exception &exception) {
             const auto reason = QString::fromUtf8(exception.what());
@@ -684,8 +704,9 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     }
     QJsonArray next;
     const bool revising = j["reviewRevision"].isObject();
-    int index = guiding || revising ? j["index"].toInt() : 0;
-    if (guiding || revising)
+    const bool preserveProgress = guiding || revising || resumingAfterEdit;
+    int index = preserveProgress ? j["index"].toInt() : 0;
+    if (preserveProgress)
         for (int i = 0; i < index && i < old.size(); ++i)
             next << old[i];
     QString exportInstruction = j["prompt"].toString();
@@ -702,7 +723,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     const bool draftOnly = suppressExport(exportInstruction);
     if (draftOnly)
         j["wantsExport"] = false;
-    auto exportPlan = (guiding || revising) && !draftOnly ? j["exportPlan"].toArray() : QJsonArray{};
+    auto exportPlan = preserveProgress && !draftOnly ? j["exportPlan"].toArray() : QJsonArray{};
     QJsonArray newExports;
     for (auto v : commands) {
         auto c = v.toObject();
@@ -728,6 +749,8 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     j["planSummary"] = reply["planSummary"].toString().trimmed().left(360);
     j["suggestedProjectName"] = reply["suggestedProjectName"].toString().trimmed().left(48);
     j.remove("reviewRevision");
+    j.remove("manualContinuation");
+    j.remove("interruptedRevision");
     configureEditReview(j, next, index);
     if (guiding) {
         auto accepted = j["acceptedGuides"].toArray();
@@ -846,6 +869,11 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
     }
     if (type == "cleanSpeech" || type == "alignMusicBeats") {
         executeAudioTiming(j, cmd, step, done);
+        return;
+    }
+    require(type != "placeMotionClip", "请通过动效生成工具写入片段");
+    if (type == "createMotionGraphic") {
+        executeMotion(j,cmd,step,done);
         return;
     }
     if (type == "generateSound") {
@@ -1444,6 +1472,7 @@ void Studio::failJob(const QString &id, const QString &reason) {
     j["status"] = "failed";
     j["error"] = reason;
     j["phase"] = "需要重试";
+    j["interruptedRevision"] = db.get("documents", j["projectId"].toString())["revision"];
     updateJob(j);
     auto s = j["scope"].toString();
     if (j["analysisOnly"].toBool()) {
@@ -1480,11 +1509,13 @@ void Studio::stopJob(const QString &id, bool pauseScope) {
     };
     stopProcess(workers.take(id));
     stopProcess(cliWorkers.take(id));
+    if (const auto rendering = motionRenders.take(id)) rendering->store(true);
     auto r = renderers.take(id);
     if (r)
         r->cancelExport();
     j["status"] = "paused";
     j["phase"] = "已暂停";
+    j["interruptedRevision"] = db.get("documents", j["projectId"].toString())["revision"];
     updateJob(j);
     QString s = j["scope"].toString();
     if (pauseScope)
@@ -1557,6 +1588,15 @@ void Studio::retryJob(const QString &id) {
         j["status"] = "queued";
         j["phase"] = "等待继续";
         j.remove("error");
+        const auto doc = db.get("documents", j["projectId"].toString());
+        if (!doc.isEmpty() && j["interruptedRevision"].isDouble() && doc["revision"] != j["interruptedRevision"] &&
+            j["index"].toInt() < j["commands"].toArray().size() && !j["manualTechnical"].toBool() &&
+            !j["manager"].toBool()) {
+            j["manualContinuation"] = true;
+            j["stage"] = "plan";
+            j.remove("reviewRevision");
+            j.remove("planFeedback");
+        }
         if (j["sceneNarration"].toBool() && j["index"].toInt() == 0 &&
             j["commands"].toArray().isEmpty()) {
             j.remove("automaticVisionUnavailable");

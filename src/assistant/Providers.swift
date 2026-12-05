@@ -34,7 +34,7 @@ func plannerPayload(_ r: Obj) -> Obj {
     "conversation", "selection", "selectedClipId", "playheadMs", "prompt", "library",
     "completedUntilMs", "remainingCommands", "guidance", "analysis", "project",
     "style", "memories", "history", "manualEdits", "attachments", "managerBrief", "managerResults",
-    "planFeedback", "reviewRevision", "editorSkill", "editingTargets",
+    "planFeedback", "reviewRevision", "editorSkill", "editingTargets", "motionCuts", "manualContinuation",
   ] { payload[key] = r[key] }
   if var library = payload["library"] as? Obj, let connections = library["connections"] as? [Obj] {
     library["connections"] = connections.map {
@@ -84,6 +84,9 @@ func remotePlan(_ r: Obj, _ conn: Obj) throws -> Obj {
     + "用 autoMixAudio 测量音轨的有效电平和峰值，压低配音期间的配乐和原声，保持旁白居前。只有原声口播或人物对白是主体时设置 prioritizeDialogue:true。可依据已经测量的 mixMeasures 读音量数据，不能从截图判断实际响度。单轨精调用 volume、setAudioFade、setAudioEffects，用户给出精确值优先。画面构图用 framePicture(mode:fit或fill) 和 setTransform 调缩放与位置；请求统一色调时用 unifyPicture，相邻镜头按实际画面亮度和偏色微调，明确要填满全片时可用 mode:fill。"
     + "要求按音乐卡点时，先选好镜头并用 addLibraryAudio 放入音乐，再调用 alignMusicBeats，按实测节拍轻调已相邻的主轨切点。口播原声需要精简、去长停顿或去独立语气词时调用 cleanSpeech(clipId,removeFillers)，保持原发言和声音。修改已有口播字幕可用 subtitle，用户明确要求重写并重新生成配音时沿用 readClip/narrate；不要把实拍原声重新合成成未经要求的旁白。"
     + "缺图形素材时用 createGraphic。graphic.kind 取 label、badge、arrow、highlight、stat、progress、bar、line、donut；graphic 可带 title、detail、unit。stat/progress 用 value（progress 0 到 100）；图表用 2 至 6 项 data[{label,value}]，没有明确数据时可做文字标签或箭头，不能编数字。用 startMs/durationMs 标定显示时段，stickerX/Y 是画面比例，避免挡住人脸、操作区和字幕。修改现有生成图形用 setSticker(clipId,graphic)，带上更新后的完整 graphic。缺短音效时用 generateSound，soundId 从 library.generatedSounds 选择，按场景选掠过、提示、轻击或环境风。它合成可编辑音轨，可以离线用。"
+    + "动画图表、信息卡、步骤、章节卡或独立过场必须用 createMotionGraphic(motion,atMs,durationMs)，HyperFrames 会按帧渲染进项目。motion.kind 可取 bars（数值条形图）、table（表格）、steps（步骤）、metric（数字卡）、chapter（章节）、quote（引言）。title 需精简，可加 subtitle；items 提供 2–5 项 {label,value}，bars 和 metric 的数值只用用户提供或素材能核对的数据，没有数据可用说明卡。motion.mode 取 overlay（透明叠层）或 insert（独立主轨片段，后续内容顺延）。插入用当前连续镜头的安全切点 motionCuts，若先剪镜头则按剪后切点。已渲染的设计存于 project.assets 的 motion，修改用 createMotionGraphic(clipId,motion) 只给修改项。按素材和题材选 theme，documentary 适合自然纪实、editorial 适合暖色叙事、technical 适合教程和数据、playful 适合轻快活动、cinematic 适合电影叙事、minimal 适合简洁图表。placement 左、中、右分别写 left、center、right。animation 可用 rise、wipe 或 step，快慢依节奏决定，数据要留够读完的时间。只在用户要求或叙事确需时加入。整片目标时长要把 insert 算进去；叠层不改变片长。"
+    + "只要目标片段对应 project.assets 中的 motion，就必须用 createMotionGraphic(clipId,motion) 修改。只改标题时 motion 只给 title，并保留选中片段的位置、尺寸和动画，禁止用 createGraphic 或 setSticker。例如 {type:\"createMotionGraphic\",clipId:\"C3\",motion:{title:\"路线用时\"}}。bars 的 items.value 只写 JSON 数字，单位写在 motion.unit。需要图案的独立片段可选 motion.pattern 为 grid、lines、dots 或 none。"
+    + "manualContinuation 表示用户暂停后手剪了当前项目，当前时间线优先。只处理 remainingCommands 中尚未完成且仍适用的工作，按手剪后的位置重新定位。不可重建已有的配乐、标题或镜头，也不可再次执行已完成的步骤。"
     + "editorSkill 是适配当前视频题材的流程和验收条件。按原始要求与画面证据应用其中的选材、节奏、转场、字幕、配乐和音量规则。style 为空时按照用户本轮明确要求决定表现。"
     + "library.onlineAudio.online 为 true 时，音乐和音效可以在线搜索。library.audio 只列已缓存项目，空列表表示尚未缓存。用户明确要求音乐时用 addLibraryAudio，优先库里的场景关键词，继续完成视频，不等用户上传曲目。仅在用户明确要求或剪辑任务确实需要时加素材。"
     + "用 project.assets 中的 editRef（如 A1）作为 assetId，用 project.clips 中的 editRef（如 C1）作为 clipId，避免手写长编号。整片重剪先按画面证据选内容，处理好开头、推进、结果和收尾。只有主轨有画面且没有已编排的其他轨时，用一条 assembleVideo 完成画面，segments 按片中顺序写 [{assetId,inMs,durationMs}]，时间用源片毫秒，不与 trim 或 remove 混用。已有字幕、配音、叠轨或标记时，逐段编辑保留对应关系。连续成片不要落空，必要时 closeVideoGaps。"

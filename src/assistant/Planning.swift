@@ -4,6 +4,7 @@ let editorTools: [String: [String]] = [
   "rename": ["name"], "subtitle": [],
   "addLibraryAudio": ["kind", "startMs"],
   "assembleVideo": ["segments"], "setTransition": ["transitionId"], "closeVideoGaps": [],
+  "createMotionGraphic": ["motion"],
   "createGraphic": ["graphic", "startMs", "durationMs"], "generateSound": ["soundId", "startMs"],
   "cleanSpeech": ["clipId"], "alignMusicBeats": [],
   "autoMixAudio": [], "unifyPicture": [], "framePicture": ["clipId", "mode"],
@@ -146,16 +147,30 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
   }
   let paths = Set(attachments + (project["assets"] as? [Obj] ?? []).map { str($0, "path") })
   var commands = [Obj]()
+  let selected = str(r, "selectedClipId")
+  let selectedAsset = clipRows.first(where: { str($0, "id") == selected }).map { str($0, "assetId") }
+  let selectedMotion = selectedAsset.flatMap { id in assetRows.first { str($0, "id") == id } }?["motion"] as? Obj
   for proposal in raw {
     var c = proposal
     for key in ["clipId", "leftClipId", "rightClipId"] where c[key] is String {
       c[key] = shortReference(str(c, key), in: clipRows)
     }
     if c["assetId"] is String { c["assetId"] = shortReference(str(c, "assetId"), in: assetRows) }
+    if ["createGraphic", "setSticker"].contains(str(c, "type")), selectedMotion != nil,
+      str(c, "clipId").isEmpty || str(c, "clipId") == selected,
+      str(r, "prompt").range(of: "只改标题|只修改标题|只改图表标题", options: .regularExpression) != nil,
+      let title = (c["graphic"] as? Obj)?["title"] as? String, !title.isEmpty {
+      c = ["type": "createMotionGraphic", "clipId": selected, "motion": ["title": title]]
+    }
     let type = str(c, "type")
     guard let keys = editorTools[type] else { throw Failure("收到未知编辑操作 " + type) }
     var cleaned: Obj = ["type": type]
     for k in keys + (optionalEditorFields[type] ?? []).filter({ c[$0] != nil }) {
+      if k == "motion" && type == "createMotionGraphic" {
+        guard let spec = c[k] as? Obj else { throw Failure("需要动效设计参数") }
+        cleaned[k] = spec.filter { ["kind","mode","title","subtitle","theme","placement","animation","pattern","items","unit","value"].contains($0.key) }
+        continue
+      }
       if k == "motion" {
         guard str(c, "transitionId") == "camera-move", let motion = c[k] as? Obj,
           motion.keys.allSatisfy({ ["zoom", "x", "y"].contains($0) }),

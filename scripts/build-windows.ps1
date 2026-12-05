@@ -48,6 +48,21 @@ function Add-SpeechRuntime([string]$Stage) {
     Copy-Item "$nodeRoot/LICENSE" "$adapter/node-license.txt"
     Invoke-Checked "$nodeRoot/node.exe" @("$nodeRoot/node_modules/npm/bin/npm-cli.js", '--prefix', $adapter, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund')
 
+    $motion = (New-Item -ItemType Directory "$Stage/Motion").FullName
+    Copy-Item "$repo/motion/package.json", "$repo/motion/package-lock.json", "$repo/motion/composition.mjs", "$repo/motion/render.mjs", "$repo/motion/HyperFrames-LICENSE.txt" $motion
+    Invoke-Checked "$nodeRoot/node.exe" @("$nodeRoot/node_modules/npm/bin/npm-cli.js", '--prefix', $motion, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund')
+    $chromeVersion = '158.0.8127.107'
+    $chromeName = 'chrome-headless-shell-win64'
+    $chromeUrl = "https://storage.googleapis.com/chrome-for-testing-public/$chromeVersion/win64/$chromeName.zip"
+    $chromeArchive = Join-Path $build "$chromeName-$chromeVersion.zip"
+    Get-VerifiedDownload $chromeUrl $chromeArchive '8d16d67cab7cd6a45a90af8cb56446c02afad7e5d6f2e3741f026054607b7de8'
+    $chromeRoot = Join-Path $build "$chromeName-$chromeVersion"
+    if (!(Test-Path "$chromeRoot/$chromeName/chrome-headless-shell.exe")) {
+        Expand-Archive -LiteralPath $chromeArchive -DestinationPath $chromeRoot -Force
+    }
+    Copy-Item "$chromeRoot/$chromeName" "$motion/browser" -Recurse
+    @('https://github.com/heygen-com/hyperframes', $chromeUrl) | Set-Content "$motion/source.txt" -Encoding utf8
+
     $whisperUrl = 'https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.3/whisper-bin-x64.zip'
     $whisperArchive = Join-Path $build 'whisper-v1.8.3-x64.zip'
     $whisperRoot = Join-Path $build 'whisper-v1.8.3-x64'
@@ -132,6 +147,41 @@ function Test-Package([string]$Archive, [string]$Work) {
         throw "Packaged Windows stem separation failed: $($stems.error)"
     }
     Write-Output 'Windows SAPI, offline Whisper and UVR ran from the unpacked ZIP.'
+
+    foreach ($mode in @('overlay', 'insert')) {
+        $motionWork = (New-Item -ItemType Directory (Join-Path $Work "motion-$mode")).FullName
+        $motionRequest = Join-Path $motionWork 'request.json'
+        $ext = if ($mode -eq 'overlay') { 'mov' } else { 'mp4' }
+        $motionVideo = Join-Path $motionWork "动效.$ext"
+        @{
+            ffmpeg = "$packageRoot\Helpers\ffmpeg.exe"
+            chrome = "$packageRoot\Motion\browser\chrome-headless-shell.exe"
+            width = 320; height = 180; frames = 48; fps = 30
+            spec = @{
+                kind = 'bars'; title = '测试图表'; subtitle = ''; theme = 'technical'
+                placement = 'left'; animation = 'rise'; unit = ''; mode = $mode
+                items = @(@{ label = '甲'; value = 3 }, @{ label = '乙'; value = 5 })
+            }
+        } | ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath $motionRequest -Encoding utf8NoBOM
+        Invoke-Checked "$packageRoot\Helpers\node.exe" @("$packageRoot\Motion\render.mjs", $motionRequest, $motionVideo)
+        $stream = & "$packageRoot\Helpers\ffprobe.exe" -v error -select_streams v:0 -show_streams -of json $motionVideo | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $stream.streams[0].nb_frames -ne '48' -or
+            ($mode -eq 'overlay' -and $stream.streams[0].pix_fmt -notlike 'yuva*') -or
+            ($mode -eq 'insert' -and $stream.streams[0].codec_name -ne 'h264')) {
+            throw "Packaged HyperFrames rendered unexpected $mode video"
+        }
+    }
+    Write-Output 'Packaged HyperFrames rendered both translucent graphics and standalone video with pinned Chrome and FFmpeg.'
+    $originalPath = $env:PATH
+    $env:PATH = "$QtRoot\bin;$packageRoot\Helpers;$originalPath"
+    $env:ANT_MOTION_RUNTIME = "$packageRoot\Motion"
+    $env:QT_QPA_PLATFORM = 'offscreen'
+    try {
+        Invoke-Checked "$build\Release\motion_flow.exe" @()
+    } finally {
+        $env:PATH = $originalPath
+        Remove-Item Env:ANT_MOTION_RUNTIME, Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+    }
 
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = "$packageRoot\AntCut.exe"

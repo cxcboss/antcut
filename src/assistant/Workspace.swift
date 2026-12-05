@@ -5,6 +5,7 @@ let optionalEditorFields: [String: [String]] = [
   "resize": ["fps"],
   "addLibraryAudio": ["query", "audioId", "durationMs", "volumeDb"],
   "setTransition": ["atMs", "rightClipId", "durationMs", "motion"],
+  "createMotionGraphic": ["atMs", "durationMs", "clipId"],
   "createGraphic": ["stickerX", "stickerY", "stickerScale", "stickerColor"],
   "generateSound": ["durationMs", "volumeDb", "intensity"], "cleanSpeech": ["removeFillers"],
   "unifyPicture": ["mode"], "autoMixAudio": ["prioritizeDialogue"],

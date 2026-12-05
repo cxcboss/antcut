@@ -43,6 +43,7 @@ Panel {
     }
     function describe(item, source) {
         if (item.track === "video") {
+            if (source.motion) return {kind:"silentVideo", pages:["动效", "画面", "变速", "调节", "转场"]}
             if (source.kind === "image") return {kind:"image", pages:["画面", "调节", "转场"]}
             const hasAudio = source.hasAudio ?? source.audio
             const silent = item.audioDetached || hasAudio === false || (hasAudio === undefined && source.waveform?.length === 0)
@@ -218,7 +219,7 @@ Panel {
             LabelText {
                 objectName: root.activeTab === "音频" ? "audioSourceType" : ""
                 text: root.activeTab === "音频" ? (root.kind === "voice" ? "配音" : root.kind === "video" ? "视频原声" : "音频片段")
-                    : root.activeTab === "变速" ? "常规变速" : "基础"
+                    : root.activeTab === "变速" ? "常规变速" : root.activeTab === "动效" ? "内容" : "基础"
                 font.pixelSize: 12
                 font.weight: Font.DemiBold
                 Layout.fillWidth: true
@@ -533,6 +534,52 @@ Panel {
                             increment: .01; decimals: 2; suffix: "s"
                             amount: (incoming ? root.fadeInMs : root.fadeOutMs) / 1000
                             onEdited: n => root.change("setAudioFade",modelData[1],Math.round(n * 1000))
+                        }
+                    }
+                }
+                Loader {
+                    active: root.activeTab === "动效" && !!root.asset.motion
+                    visible: active
+                    Layout.fillWidth: true
+                    sourceComponent: ColumnLayout {
+                        id: motionControls
+                        readonly property var design: root.asset.motion || ({})
+                        readonly property var themes: [
+                            {label:"自然纪实", value:"documentary"}, {label:"暖色叙事", value:"editorial"},
+                            {label:"清晰数据", value:"technical"}, {label:"活泼明亮", value:"playful"},
+                            {label:"电影氛围", value:"cinematic"}, {label:"简洁", value:"minimal"}
+                        ]
+                        LabelText { text: "标题" }
+                        AntField {
+                            id: motionTitle
+                            objectName: "motionTitle"
+                            Layout.fillWidth: true
+                            text: motionControls.design.title || ""
+                            maximumLength: motionControls.design.mode === "insert" ? 38 : 30
+                        }
+                        LabelText { text: "副标题" }
+                        AntField {
+                            id: motionSubtitle
+                            Layout.fillWidth: true
+                            text: motionControls.design.subtitle || ""
+                            maximumLength: motionControls.design.mode === "insert" ? 66 : 50
+                        }
+                        LabelText { text: "风格" }
+                        AntComboBox {
+                            id: motionTheme
+                            Layout.fillWidth: true
+                            model: motionControls.themes
+                            textRole: "label"
+                            valueRole: "value"
+                            currentIndex: Math.max(0, motionControls.themes.findIndex(t => t.value === motionControls.design.theme))
+                        }
+                        ActionButton {
+                            objectName: "applyMotionDesign"
+                            text: "重新渲染"
+                            enabled: !studio.busy && !!motionTitle.text.trim()
+                            onClicked: studio.reviseMotionGraphic(root.clipId, {
+                                title: motionTitle.text, subtitle: motionSubtitle.text, theme: motionTheme.currentValue
+                            })
                         }
                     }
                 }

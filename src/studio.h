@@ -159,6 +159,7 @@ class Studio : public QObject {
     Q_INVOKABLE void newProject(const QString &name);
     Q_INVOKABLE void openProject(const QString &id);
     Q_INVOKABLE void goHome();
+    Q_INVOKABLE void reviseMotionGraphic(const QString &clipId, const QVariantMap &design);
     Q_INVOKABLE void perform(const QString &type, const QVariantMap &args);
     Q_INVOKABLE void copyTimeline(bool cut, bool attributes, bool ripple = false);
     Q_INVOKABLE void pasteTimeline(bool attributes);
@@ -333,6 +334,7 @@ class Studio : public QObject {
     QSet<QString> activeJobs, dispatching, imports;
     QHash<QString, quint64> epochs;
     QHash<QString, QPointer<MediaEngine>> renderers;
+    QHash<QString, std::shared_ptr<std::atomic_bool>> motionRenders;
     QHash<QString, QJsonObject> pendingConnections;
     struct ProxyTask {
         QString source, state, error;
@@ -433,6 +435,8 @@ class Studio : public QObject {
     void queueAdvance(const QString &id, int ms = 0);
     void updateJob(QJsonObject job);
     void failJob(const QString &id, const QString &reason);
+    void executeMotion(const QJsonObject &job, const QJsonObject &command, const QString &step,
+                       const std::function<void()> &done);
     void finishJob(QJsonObject job);
     void stopJob(const QString &id, bool pauseScope);
     void runLocalVision(const QString &key, const QString &action, std::function<void(QString)> done);

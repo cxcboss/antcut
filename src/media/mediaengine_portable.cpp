@@ -117,11 +117,12 @@ QString scaledFilter(int edge) {
 }
 
 QImage readFrame(const QString &path, qint64 time, int edge,
-                 const std::shared_ptr<std::atomic_bool> &cancel = {}) {
+                 const std::shared_ptr<std::atomic_bool> &cancel = {}, bool alpha = false) {
     const auto result = run("ffmpeg", {"-nostdin", "-v", "error", "-ss", seconds(time), "-i", path,
                                        "-map", "0:v:0", "-vf", scaledFilter(edge), "-frames:v", "1", "-threads", "1",
-                                       "-c:v", "bmp", "-pix_fmt", "bgr24", "-f", "image2pipe", "pipe:1"}, 20000, cancel);
-    return QImage::fromData(result.output, "BMP");
+                                       "-c:v", alpha ? "png" : "bmp", "-pix_fmt", alpha ? "rgba" : "bgr24",
+                                       "-f", "image2pipe", "pipe:1"}, 20000, cancel);
+    return QImage::fromData(result.output, alpha ? "PNG" : "BMP");
 }
 
 QString identity(const QString &path) {
@@ -400,7 +401,7 @@ QImage compose(const QHash<QString, QImage> &frames, const Timeline &timeline, Q
 
 QString imagePath(const QJsonObject &asset, bool allowProxy) {
     const auto proxy = asset["proxyPath"].toString();
-    if (allowProxy && QFileInfo(proxy).isFile()) return proxy;
+    if (allowProxy && !asset["alpha"].toBool() && QFileInfo(proxy).isFile()) return proxy;
     return asset["path"].toString();
 }
 QImage decode(const Timeline &timeline, QSize size, qint64 position, bool allowProxy,
@@ -416,10 +417,11 @@ QImage decode(const Timeline &timeline, QSize size, qint64 position, bool allowP
         } else {
             const auto path = imagePath(asset, allowProxy);
             const auto time = qMin(sourceTime(clip, position), qMax<qint64>(0, asset["durationMs"].toInteger(LLONG_MAX) - 1));
-            source = readFrame(path, time, qMax(size.width(), size.height()), cancel);
+            const bool alpha = asset["alpha"].toBool();
+            source = readFrame(path, time, qMax(size.width(), size.height()), cancel, alpha);
             // Containers with variable frame times can end before their advertised duration.
             if (source.isNull() && time > 0 && !cancel->load())
-                source = readFrame(path, qMax<qint64>(0, time - 100), qMax(size.width(), size.height()), cancel);
+                source = readFrame(path, qMax<qint64>(0, time - 100), qMax(size.width(), size.height()), cancel, alpha);
         }
         if (cancel->load()) return {};
         frames.insert(clip["id"].toString(), source);
@@ -932,7 +934,11 @@ struct MediaEngine::Impl {
         QVideoSink sink;
         QMediaPlayer player;
         QImage frame;
+        QFutureWatcher<QImage> transparentFrame;
+        std::shared_ptr<std::atomic_bool> cancel = std::make_shared<std::atomic_bool>(false);
+        bool nativeAlpha = false;
         Picture() { player.setVideoSink(&sink); }
+        ~Picture() { cancel->store(true); }
     };
 
     QJsonObject document;
@@ -1007,7 +1013,7 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
     for (const auto &entry : doc["assets"].toArray()) {
         const auto asset = entry.toObject();
         sources.append(QJsonObject{{"id", asset["id"]}, {"path", asset["path"]}, {"proxyPath", asset["proxyPath"]},
-                                   {"hasAudio", asset["hasAudio"]}, {"kind", asset["kind"]},
+                                   {"hasAudio", asset["hasAudio"]}, {"kind", asset["kind"]}, {"alpha", asset["alpha"]},
                                    {"durationMs", asset["durationMs"]}});
     }
     QJsonArray mediaClips, captions;
@@ -1200,6 +1206,7 @@ void MediaEngine::tick() {
     for (const auto &clip : d->timeline.picturesAt(position)) {
         const auto id = clip["id"].toString();
         const auto asset = d->timeline.asset(clip);
+        const bool alpha = asset["alpha"].toBool();
         activePictures.insert(id);
         auto &picture = d->pictures[id];
         if (!picture) {
@@ -1208,9 +1215,21 @@ void MediaEngine::tick() {
             if (asset["kind"] == "image") {
                 stream->frame = readImage(asset["path"].toString());
             } else {
-                connect(&stream->sink, &QVideoSink::videoFrameChanged, &stream->player, [stream](const QVideoFrame &frame) {
-                    if (frame.isValid()) stream->frame = frame.toImage();
+                connect(&stream->sink, &QVideoSink::videoFrameChanged, &stream->player, [stream, alpha](const QVideoFrame &frame) {
+                    if (!frame.isValid()) return;
+                    const auto image = frame.toImage();
+                    // Some Qt video backends decode ProRes without its alpha plane.
+                    if (alpha && (!image.hasAlphaChannel() ||
+                        (qAlpha(image.pixel(0,0)) == 255 && qAlpha(image.pixel(image.width()-1,0)) == 255))) return;
+                    stream->nativeAlpha = alpha;
+                    stream->frame = image;
                 });
+                if (alpha) {
+                    connect(&stream->transparentFrame, &QFutureWatcher<QImage>::finished, &stream->player, [stream] {
+                        const auto image = stream->transparentFrame.result();
+                        if (!stream->nativeAlpha && !image.isNull()) stream->frame = image;
+                    });
+                }
                 connect(&stream->player, &QMediaPlayer::mediaStatusChanged, &stream->player,
                         [this, stream, clip](auto status) {
                     if (status == QMediaPlayer::LoadedMedia && d->playing && active(clip, d->position))
@@ -1222,7 +1241,15 @@ void MediaEngine::tick() {
                 stream->player.play();
             }
         }
-        if (picture->frame.isNull()) waiting = true;
+        if (alpha && !picture->nativeAlpha && !picture->transparentFrame.isRunning()) {
+            const auto path = asset["path"].toString();
+            const auto time = sourceTime(clip,position);
+            const auto cancel = picture->cancel;
+            picture->transparentFrame.setFuture(QtConcurrent::run([path,time,cancel] {
+                return readFrame(path,time,640,cancel,true);
+            }));
+        }
+        if (picture->frame.isNull()) waiting |= !alpha;
         else frames.insert(id, picture->frame);
     }
     std::erase_if(d->pictures, [&](const auto &entry) { return !activePictures.contains(entry.first); });

@@ -48,6 +48,7 @@ const QString managementRules = QStringLiteral(
     "projects 为明确指定/附加项目的 ID 列表，styleId 为 library.styles 的 ID，instruction 为本组剪辑要求，"
     "mode 为 separate 或 together。省略 videos 默认包含全部输入，多个视频默认分别剪辑；用户明确要求合并时用 together。"
     "可以把不同视频分配为不同命令。用户给出的风格名可近似匹配，例如‘儿童解说’可对应‘儿童手工’。"
+    "派发时保留各项目自己的风格、保留范围、配乐、声音和画面要求。动画图表、信息卡或章节片段的分派应写明叠加还是插入、文字或数据来自哪里。可由剪辑助手按素材确定未指定的版式。"
     "用户明确要求不同模型分工时，可对每条 delegateEdits 写 editorConnectionId，使用 library.connections 中的真实 ID。"
     "每个项目只能同时有一项写入，不同项目可并行。分派后要根据 jobs 或当前任务回执确认结果。"
 

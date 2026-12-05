@@ -20,7 +20,7 @@ void Studio::prepareProxies(QJsonObject &document) {
     bool changed = false;
     for (int i = 0; i < assets.size(); ++i) {
         auto asset = assets.at(i).toObject();
-        if (asset.value("kind") != "video")
+        if (asset.value("kind") != "video" || asset.value("alpha").toBool())
             continue;
         const QString source = asset.value("path").toString();
         const bool available = QFileInfo::exists(source);

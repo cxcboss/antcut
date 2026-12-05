@@ -47,6 +47,7 @@ drivers="$staged/Contents/PlugIns/sqldrivers"
 for plugin in qsqlmimer qsqlodbc qsqlpsql; do rm -f "$drivers/lib$plugin.dylib"; done
 python3 "$workspace/src/assistant/package_media.py" "$staged"
 python3 -B "$workspace/src/assistant/package_edge_speech.py" "$staged"
+python3 -B "$workspace/src/assistant/package_motion.py" "$staged"
 ditto --norsrc --noextattr "$workspace/mac/ThirdParty/Qt" "$staged/Contents/Resources/ThirdParty/Qt"
 /usr/bin/xattr -cr "$staged"
 /usr/bin/codesign --force --sign - --timestamp=none "$staged/Contents/Helpers/ffmpeg"

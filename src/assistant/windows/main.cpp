@@ -391,7 +391,7 @@ QJsonObject remotePlan(const QJsonObject &r, const QJsonObject &connection) {
     QJsonObject selected;
     for (const auto *key : {"prompt", "project", "analysis", "style", "memories", "library", "conversation",
                             "guidance", "playheadMs", "selectedClipId", "completedUntilMs", "remainingCommands",
-                            "managerBrief", "managerResults", "editorSkill", "planFeedback", "reviewRevision", "editingTargets"})
+                            "managerBrief", "managerResults", "editorSkill", "planFeedback", "reviewRevision", "editingTargets", "motionCuts", "manualContinuation", "manualEdits"})
         selected.insert(key, r[key]);
     auto project = selected["project"].toObject();
     QJsonArray assets;
@@ -429,6 +429,9 @@ QJsonObject remotePlan(const QJsonObject &r, const QJsonObject &connection) {
         "混音用 autoMixAudio 测量电平并自动压低配音段的背景，只有现场口播或人物对白为主体时设置 prioritizeDialogue:true。画面用 framePicture(clipId,mode) 适应 fit 或填满 fill；统一相邻镜头色调用 unifyPicture。"
         "音乐卡点用 alignMusicBeats，在编排和添加配乐后执行；原声口播去停顿和语气词用 cleanSpeech(clipId,removeFillers)。仅在用户要求重新配音时生成新的语音。"
         "缺素材可调用 createGraphic(graphic,startMs,durationMs)，kind 支持 label、badge、arrow、highlight、stat、progress、bar、line、donut，图表的 data 是 2 至 6 项 {label,value}，只使用已知数据。修改已有生成图形用 setSticker(clipId,graphic) 提供更新后的完整 graphic。也可用 generateSound(soundId,startMs,durationMs)，从 library.generatedSounds 选 ID 离线合成短音效。"
+        "动画图表、信息卡、章节卡用 createMotionGraphic(motion,atMs,durationMs)。kind 可用 bars、table、steps、metric、chapter、quote，title 和 subtitle 写用户的内容，条目用 items:[{label,value}]，数字不可编造。mode 取 overlay 透明叠层或 insert 独立主轨视频，插入须用 motionCuts 的安全切点或剪后切点并计入成片时长。已有动效用 createMotionGraphic(clipId,motion) 修改。结合画面选择 theme 为 documentary、editorial、technical、playful、cinematic、minimal，可设 placement 为 left、center、right，animation 为 rise、wipe、step，确保内容易读。"
+        "已有动效在项目素材中带 motion，修改它必须用 createMotionGraphic(clipId,motion)，只改标题时 motion 只给 title。bars 的 value 只给数字，单位写 motion.unit。需要图案的独立视频可选 motion.pattern 为 grid、lines、dots 或 none。"
+        "manualContinuation 表示用户暂停后手剪了项目，只继续 remainingCommands 仍适用的操作，保留手工修改并使用当前时间线。manualEdits 是用户的操作历史。"
         "editorSkill 按题材定义选材、节奏与验收条件，先尊重用户的明确要求。style 为空时按当轮指令处理。editingTargets 给出成片时长和点名的曲目；剪辑前核算 assembleVideo 各段 durationMs 之和，使用 namedMusic.audioId。素材不足以达到目标才需要确认。"
         "library.onlineAudio 是可搜索的在线库；library.audio 为空也可通过 query 添加。先完成画面再安排音频。"
         "从主轨原片重剪可用 assembleVideo，segments 按顺序列 {assetId,inMs,durationMs}，编号逐字使用 project.assets，时间均为源片毫秒；该命令连续摆放镜头。已有其他轨或标记就逐段剪。"
@@ -1607,7 +1610,7 @@ QJsonObject worker(const QJsonObject &r) {
         const auto data = QByteArray::fromBase64(r["frameSheet"].toString().toLatin1());
         const QList<QByteArray> images = data.isEmpty() ? QList<QByteArray>{} : QList<QByteArray>{data};
         const auto instructions = QStringLiteral(
-            "你是独立审片专家，看剪后画面抽样和时间线。按用户原始目标检查连续性、配乐、转场、可读性、叙事和节奏。"
+            "你是独立审片专家，看剪后画面抽样和时间线。有动效时检查入场后的可读性、数据与标签、留白、遮挡、节奏和前后镜头色调，指明该重渲染的片段。按用户原始目标检查连续性、配乐、转场、可读性、叙事和节奏。"
             "转场以 timeline.cuts 为准，要求一个转场时允许其他切点硬切。卡点看 measuredBeatAlignment 的 rhythmicOffsetMs，取节拍或半拍中的较小差值。"
             "音量只能查设置，不可声称试听。只对有证据的问题给最小返修要求，不要添加用户没要求的素材。"
             "返回 JSON 对象 {\"approved\":true 或 false,\"summary\":\"审片结论\",\"fix\":\"不合格时的返修指令\"}。");

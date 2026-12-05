@@ -25,6 +25,20 @@ QList<qint64> reviewTimes(const QJsonObject &document) {
         times.insert(qMin(end - 1, cut.at + qMax<qint64>(75, cut.after() / 2)));
         ++marked;
     }
+    QSet<QString> graphics;
+    for (const auto &entry : document["assets"].toArray()) {
+        const auto asset=entry.toObject();
+        if (asset["motion"].isObject()) graphics.insert(asset["id"].toString());
+    }
+    int motionSamples=0;
+    for (const auto &entry : document["clips"].toArray()) {
+        const auto clip=entry.toObject();
+        if (motionSamples>=6 || clip["disabled"].toBool() || !graphics.contains(clip["assetId"].toString())) continue;
+        const auto start=clip["startMs"].toInteger(), length=clip["durationMs"].toInteger();
+        times.insert(start+length/5);
+        times.insert(start+length*3/5);
+        motionSamples+=2;
+    }
     auto ordered = times.values();
     std::sort(ordered.begin(), ordered.end());
     return ordered;
@@ -37,7 +51,7 @@ QJsonObject storyboard(const QJsonObject &document, const QList<qint64> &times) 
     if (!count) return {};
     const int cols = count >= 4 ? 4 : count;
     const int rows = (count + cols - 1) / cols;
-    const QSize cell(230, 218);
+    const QSize cell(304, 286);
     QImage sheet(QSize(cols * cell.width(), rows * cell.height()), QImage::Format_RGB32);
     sheet.fill(QColor("#151d26"));
     QPainter painter(&sheet);
@@ -68,9 +82,11 @@ QJsonObject storyboard(const QJsonObject &document, const QList<qint64> &times) 
 
 QJsonObject reviewEvidence(const QJsonObject &document) {
     QHash<QString, QString> names;
+    QHash<QString,QJsonObject> designs;
     for (const auto &entry : document["assets"].toArray()) {
         const auto row = entry.toObject();
         names.insert(row["id"].toString(), row["name"].toString().left(130));
+        if (row["motion"].isObject()) designs.insert(row["id"].toString(),row["motion"].toObject());
     }
     QJsonArray timeline;
     for (const auto &entry : document["clips"].toArray()) {
@@ -83,6 +99,8 @@ QJsonObject reviewEvidence(const QJsonObject &document) {
         }
         if (c["text"].isString()) clip["text"] = c["text"].toString().left(250);
         if (names.contains(c["assetId"].toString())) clip["asset"] = names.value(c["assetId"].toString());
+        const auto assetId=c["assetId"].toString();
+        if (designs.contains(assetId)) clip["motion"]=designs.value(assetId);
         timeline.append(clip);
     }
     return {{"width", document["width"]}, {"height", document["height"]}, {"fps", document["fps"]},
@@ -118,6 +136,8 @@ void Studio::expertReview(QJsonObject job) {
                 if (entry.toString().contains("配乐尚未添加"))
                     instruction += "\n请为现有成片添加原始需求中指定的背景音乐。";
                 if (entry == "转场尚未添加") instruction += "\n请在合适的相邻镜头切点添加转场。";
+                if (entry == "动画叠层尚未添加") instruction += "\n按原始要求添加动画叠层。";
+                if (entry == "独立章节或过场尚未插入") instruction += "\n按原始要求在安全切点插入独立动效片段。";
             }
             instruction = instruction.trimmed();
         }

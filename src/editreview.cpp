@@ -60,26 +60,37 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
         const auto command = commands.at(i).toObject();
         if (EditPlan::pictureCommand(command, clips)) afterPicture = int(i) + 1;
         const auto type = command["type"].toString();
-        producesMaterial = producesMaterial || type == "createGraphic" || type == "generateSound" ||
+        producesMaterial = producesMaterial || type == "createGraphic" || type == "createMotionGraphic" || type == "generateSound" ||
                            type == "setTransition" || type == "addLibraryAudio";
         writesVoiceOrCaption = writesVoiceOrCaption || type == "narrate" || type == "readClip" || type == "subtitle";
     }
     const auto previous = job["editReview"].toObject();
-    if (afterPicture == 0 && !producesMaterial &&
-        (!writesVoiceOrCaption || Edit::videoTimelineRanges(document).isEmpty()) && previous.isEmpty()) return;
     const auto intent = editIntent(job);
     const auto [minDuration, maxDuration] = EditPlan::durationGoal(intent);
     const auto namedMusic = EditPlan::namedMusic(intent, audioCatalog->cached());
+    bool overlayRequested = false, insertRequested = false;
+    for (const auto &clause : intent.split(QRegularExpression(QStringLiteral("[。；;，,！？\\n]")),Qt::SkipEmptyParts)) {
+        if (containsAny(clause,{"不要","不用","删除","去掉","保留","怎么","如何","有哪些","查看"})) continue;
+        overlayRequested |= containsAny(clause,{"动画图表","动态图表","动画表格","动态数据表","动画信息卡"}) &&
+            containsAny(clause,{"叠","加","放","做","制作","生成"});
+        insertRequested |= containsAny(clause,{"章节卡","章节片段","独立过场","独立动效"}) &&
+            containsAny(clause,{"插","之间放","之间加"});
+    }
+    if (afterPicture == 0 && !producesMaterial && !overlayRequested && !insertRequested &&
+        (!writesVoiceOrCaption || Edit::videoTimelineRanges(document).isEmpty()) && previous.isEmpty()) return;
     const bool preserve = containsAny(intent, {"保留黑场", "保留黑屏", "保留空白", "留出空白", "保留间距", "保持时间线", "保持摆放位置",
                                               "不改变位置", "不移动", "不要移动", "保持现有剪辑"});
     const bool continuous = !preserve && (EditPlan::continuous(intent) ||
         (minDuration > 0 && containsAny(intent, {"剪出", "剪成", "剪一下", "精剪", "成片", "版本"})));
     const bool whole = continuous && (afterPicture > 0 || previous["continuous"].toBool());
-    const bool creative = EditPlan::montage(intent) || afterPicture > 0 &&
+    const bool creative = overlayRequested || insertRequested || EditPlan::montage(intent) || std::any_of(commands.begin(), commands.end(), [](const auto &value) {
+        return value.toObject()["type"] == "createMotionGraphic";
+    }) || afterPicture > 0 &&
         containsAny(intent, {"成片", "vlog", "探店", "教程", "短剧", "口播", "开箱", "按画面", "精彩", "风格", "剪好"});
     job["editReview"] = QJsonObject{{"continuous", whole}, {"preserve", preserve},
         {"expert", creative || previous["expert"].toBool()}, {"requested", previous["requested"].toBool()},
         {"musicRequired", EditPlan::requestsMusic(intent)}, {"transitionRequired", EditPlan::requestsTransition(intent)},
+        {"motionOverlayRequired",overlayRequested},{"motionInsertRequired",insertRequested},
         {"musicId", namedMusic["id"]}, {"musicTitle", namedMusic["title"]},
         {"preflightIndex", whole && afterPicture >= completed && afterPicture < commands.size() && writesVoiceOrCaption ? afterPicture : -1},
         {"minMs", whole ? minDuration : 0}, {"maxMs", whole ? maxDuration : 0},
@@ -154,7 +165,7 @@ void Studio::reviewEdit(QJsonObject job) {
     const auto clips = document["clips"].toArray();
     const auto assets = document["assets"].toArray();
     const auto before = review["originalGaps"].toArray();
-    bool musicPresent = false;
+    bool musicPresent = false, motionOverlay = false, motionInsert = false;
     if (ranges.isEmpty() && (repair || review["requested"].toBool())) issues << "时间线没有启用的画面";
     if (!review["preserve"].toBool()) {
         for (const auto &[from, to] : std::as_const(gaps)) {
@@ -182,6 +193,9 @@ void Studio::reviewEdit(QJsonObject job) {
             const auto index = indexOfId(assets, assetId);
             const auto asset = index >= 0 ? assets.at(index).toObject() : QJsonObject{};
             if (!QFileInfo(asset["path"].toString()).isFile()) missing.insert(assetId);
+            const auto mode = asset["motion"].toObject().value("mode").toString();
+            motionOverlay |= track == "video" && mode == "overlay";
+            motionInsert |= track == "video" && mode == "insert" && clip["videoLane"].toString().isEmpty();
         }
         if (final && (repair || review["requested"].toBool()) && !ranges.isEmpty() &&
             (track == "voice" || track == "subtitle") &&
@@ -210,6 +224,10 @@ void Studio::reviewEdit(QJsonObject job) {
         if (std::none_of(cutList.begin(), cutList.end(), [](const auto &cut) { return cut.kind != Transition::Kind::None; }))
             requestedMissing << "转场尚未添加";
     }
+    if (final && review["motionOverlayRequired"].toBool() && !motionOverlay)
+        requestedMissing << "动画叠层尚未添加";
+    if (final && review["motionInsertRequired"].toBool() && !motionInsert)
+        requestedMissing << "独立章节或过场尚未插入";
     report << requestedMissing;
     if (final && job["voiceSource"].isString()) report << QString("配音来源 %1").arg(job["voiceSource"].toString());
     review["report"] = report.join(QStringLiteral(" · "));

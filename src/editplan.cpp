@@ -1,7 +1,9 @@
 #include "editplan.h"
 #include "common.h"
 #include "core/edits.h"
+#include "core/store.h"
 #include "core/transitions.h"
+#include "media/motiongraphics.h"
 #include <algorithm>
 #include <limits>
 
@@ -324,6 +326,8 @@ bool continuous(const QString &intent) {
 bool pictureCommand(const QJsonObject &command, const QJsonArray &clips) {
     const auto type = command["type"].toString();
     if (type == "assembleVideo" || type == "closeVideoGaps" || type == "splitAll") return true;
+    if (type == "createMotionGraphic" && command["clipId"].toString().isEmpty())
+        return command["motion"].toObject()["mode"] == "insert";
     if (type == "addClip") return command["track"].toString("video") == "video";
     static const QSet<QString> edits{"trim", "trimLeft", "trimRight", "split", "move", "remove",
                                      "setSpeed", "setClipEnabled", "setTransform"};
@@ -380,6 +384,12 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         if (type == "assembleVideo" && allowEndAdjustment && montage(intent) &&
             !containsAny(intent, {"按我给的时间", "原片区间", "原片的第", "源片时间", "源时间"})) {
             command["segments"] = fitSourceRanges(doc, command.value("segments").toArray());
+        }
+        if (type == "createMotionGraphic") {
+            const auto draft = MotionGraphics::plan(doc,command);
+            const auto material = MotionGraphics::placeholder(doc,draft,newId());
+            Edit::apply(doc,"placeMotionClip",{{"command",command},{"asset",material}});
+            command["motion"]=draft["motion"];
         }
         if (checked.contains(type)) {
             if (Edit::applyTimelineAction(doc, type, command).isEmpty()) Edit::apply(doc, type, command);

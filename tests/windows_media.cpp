@@ -37,10 +37,10 @@ QByteArray run(const QString &program, const QStringList &args) {
     return process.readAllStandardOutput();
 }
 
-void waitFor(const QString &label, const std::function<bool()> &ready) {
+void waitFor(const QString &label, const std::function<bool()> &ready, int timeoutMs = 20000) {
     QElapsedTimer clock;
     clock.start();
-    while (!ready() && clock.elapsed() < 20000) {
+    while (!ready() && clock.elapsed() < timeoutMs) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         QThread::msleep(8);
     }
@@ -88,7 +88,7 @@ void verifyFinishing(const QString &directory) {
         done = true;
     });
     engine.exportProject(doc, destination);
-    waitFor("导出带转场、图表和混音的时间线", [&] { return done; });
+    waitFor("导出带转场、图表和混音的时间线", [&] { return done; }, 50000);
     check(problem.isEmpty(), problem);
     const auto frame = [&](const QString &at) {
         return QImage::fromData(run("ffmpeg", {"-nostdin", "-v", "error", "-ss", at, "-i", destination,

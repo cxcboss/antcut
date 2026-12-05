@@ -2,13 +2,13 @@ import Foundation
 
 func reviewEditor(_ r: Obj) throws -> Obj {
   let conn = r["connection"] as? Obj ?? [:]
-  let image = Data(base64Encoded: str(r, "frameSheet"))
+  let image = Data(base64Encoded: str(r, "frameSheet")).flatMap { $0.isEmpty ? nil : $0 }
   var evidence: Obj = [:]
   for key in ["intent", "skill", "timeline", "technicalReview", "frameTimesMs", "measuredBeatAlignment"] { evidence[key] = r[key] }
   let instructions = """
     你是独立于执行剪辑者的审片专家。只评价现有剪后证据是否达到用户原始要求和所选技能的检查项。
     如有抽样图，它是成片画面，左到右、上到下按标记时间排列。先查画面连续性、已要求的配乐与转场、字幕及图形的遮挡、节奏和叙事。时间线上的音量用于观察混音设置，不能声称已试听。数据不足的项目说明抽样范围。
-    只针对明确而可复现的实际问题判不合格。转场是否设置以 timeline.cuts 的 transitionId 和 durationMs 为准。用户只要求一个转场时，允许其它切点硬切。卡点使用 measuredBeatAlignment 的 rhythmicOffsetMs，这是切点距节拍或半拍中的较小毫秒差，允许部分有表现力的切点贴拍。不能用静态截图判定声音。指出剪后时间或片段以及应怎样修复。不得改变用户明确要求、补造事实或添加未要求的旁白。返修优先用现有素材和工具做最小改动。
+    有生成动效时查入场与稳定帧、字体可读性、画幅留白、数字与标签对应、单屏信息量，以及与前后镜头的色调和节奏。motion.mode=overlay 是叠加在原片上的动画，motion.mode=insert 是独立主轨画面，分开核对用户要求。指出具体片段 ID，可令原剪辑助手重新渲染同一动效。只针对明确而可复现的实际问题判不合格。如果没有画面抽样，不能声称看过成片或评价视觉。转场是否设置以 timeline.cuts 的 transitionId 和 durationMs 为准。用户只要求一个转场时，允许其它切点硬切。卡点使用 measuredBeatAlignment 的 rhythmicOffsetMs，这是切点距节拍或半拍中的较小毫秒差，允许部分有表现力的切点贴拍。不能用静态截图判定声音。指出剪后时间或片段以及应怎样修复。不得改变用户明确要求、补造事实或添加未要求的旁白。返修优先用现有素材和工具做最小改动。
     返回 JSON 对象 {"approved":true或false,"summary":"简短中文结论","fix":"仅不合格时的一条可执行返修要求"}。未通过时必须有 fix。
     """
   let json = String(decoding: try data(evidence), as: UTF8.self)

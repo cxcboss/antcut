@@ -4,6 +4,7 @@
 #include "media/audioeffects.h"
 #include "media/stickers.h"
 #include "media/generatedgraphics.h"
+#include "media/motiongraphics.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -799,6 +800,59 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         label = QStringLiteral("连续编排主轨镜头");
     } else if (type == "setTransition") {
         return Transition::apply(doc, args);
+    } else if (type == "placeMotionClip") {
+        const auto requested = MotionGraphics::plan(doc, args["command"].toObject());
+        const auto incoming = args["asset"].toObject();
+        const auto length = requested["durationMs"].toInteger();
+        const auto at = requested["startMs"].toInteger();
+        const auto spec = requested["motion"].toObject();
+        if (incoming["kind"] != "video" || incoming["durationMs"].toInteger() != length || incoming["motion"] != spec)
+            fail(QStringLiteral("动效素材与设计不匹配"));
+        bool added = false;
+        const auto asset = addAsset(doc, incoming, added);
+        const auto replacement = requested["clipId"].toString();
+        if (!replacement.isEmpty()) {
+            const auto index = indexOf(clips, replacement);
+            auto current = clips.at(index).toObject();
+            current["assetId"] = asset["id"];
+            clips[index] = current;
+            label = QStringLiteral("修改动效设计");
+        } else if (spec["mode"] == "insert") {
+            for (qsizetype i = 0; i < clips.size(); ++i) {
+                auto current = clips.at(i).toObject();
+                if (start(current) >= at) {
+                    current["startMs"] = start(current) + length;
+                    if (start(current) == at + length && current["track"] == "video" &&
+                        current["videoLane"].toString().isEmpty()) current.remove("transition");
+                } else if (current["track"] == "audio" && current["libraryAudioKind"] == "music" && end(current)>at) {
+                    const auto source = entity(doc["assets"].toArray(),current["assetId"].toString());
+                    const auto speed = current["speed"].toDouble(1);
+                    const auto span = sourceSpan(current);
+                    const auto wanted = qRound64(length*speed);
+                    if (current["inMs"].toInteger()+span+wanted <= source["durationMs"].toInteger()) {
+                        current["durationMs"] = end(current)-start(current)+length;
+                        if (current.contains("speed")) current["sourceDurationMs"] = span+wanted;
+                    }
+                }
+                clips[i] = current;
+            }
+            auto shift = [at,length](QJsonObject object, const QStringList &keys) {
+                for (const auto &key : keys)
+                    if (object[key].isDouble() && object[key].toInteger() >= at) object[key]=object[key].toInteger()+length;
+                return object;
+            };
+            auto markers=doc["markers"].toArray(), exports=doc["exportSegments"].toArray();
+            for (qsizetype i=0;i<markers.size();++i) markers[i]=shift(markers.at(i).toObject(),{"atMs"});
+            for (qsizetype i=0;i<exports.size();++i) exports[i]=shift(exports.at(i).toObject(),{"inMs","outMs"});
+            if (!markers.isEmpty()) doc["markers"]=markers;
+            if (!exports.isEmpty()) doc["exportSegments"]=exports;
+            if (doc["workRange"].isObject()) doc["workRange"]=shift(doc["workRange"].toObject(),{"inMs","outMs"});
+            addMedia(clips,asset,"video",{{"startMs",at},{"durationMs",length}});
+            label=QStringLiteral("插入动效片段");
+        } else {
+            addMedia(clips,asset,"video",{{"startMs",at},{"durationMs",length},{"newTrack",true}});
+            label=QStringLiteral("添加动画叠层");
+        }
     } else if (type == "placeLibraryAudio") {
         const auto incoming = args["asset"].toObject();
         const auto kind = args["kind"].toString();
