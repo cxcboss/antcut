@@ -240,6 +240,62 @@ QJsonArray resolveReferences(const QJsonObject &project, const QJsonArray &comma
     return result;
 }
 
+QJsonArray anchorGraphicsAndEffects(const QJsonObject &project, const QJsonArray &commands, const QString &intent) {
+    auto result = commands;
+    if (containsAny(intent, {"图表", "条形图", "柱状图", "折线图", "环形图", "角标", "贴纸", "信息卡"})) {
+        static const QRegularExpression range(QStringLiteral(
+            R"((?:^|[在从，。；\s])\s*(\d+(?:\.\d+)?)\s*(?:秒)?\s*(?:到|至|[-–~～])\s*(\d+(?:\.\d+)?)\s*秒)"));
+        const auto time = range.match(intent);
+        if (time.hasMatch()) {
+            const auto at = qRound64(time.captured(1).toDouble() * 1000);
+            const auto end = qRound64(time.captured(2).toDouble() * 1000);
+            qsizetype graphicAt = -1;
+            int count = 0;
+            for (qsizetype i = 0; i < result.size(); ++i) {
+                const auto command = result.at(i).toObject();
+                if (command["type"] != "createGraphic" && command["type"] != "addSticker") continue;
+                graphicAt = i;
+                ++count;
+            }
+            if (count == 1 && at >= 0 && end > at && end <= 12 * 60 * 60 * 1000) {
+                auto graphic = result.at(graphicAt).toObject();
+                graphic["startMs"] = at;
+                graphic["durationMs"] = end - at;
+                result[graphicAt] = graphic;
+            }
+        }
+    }
+    if (!containsAny(intent, {"图表出来", "图表出现", "图表弹出", "图表入场"}) ||
+        !containsAny(intent, {"音效", "提示音", "叮"})) return result;
+    const QSet<QString> chartKinds{"bar", "line", "donut", "stat", "progress"};
+    QList<qint64> charts;
+    for (const auto &entry : project["clips"].toArray()) {
+        const auto clip = entry.toObject();
+        if (clip["track"] == "sticker" && !clip["disabled"].toBool() &&
+            chartKinds.contains(clip["graphic"].toObject()["kind"].toString()))
+            charts.append(clip["startMs"].toInteger());
+    }
+    if (charts.size() != 1) return result;
+    qsizetype effectAt = -1;
+    int effects = 0;
+    for (qsizetype i = 0; i < result.size(); ++i) {
+        const auto command = result.at(i).toObject();
+        if (command["type"] != "generateSound" && !(command["type"] == "addLibraryAudio" && command["kind"] == "effect"))
+            continue;
+        effectAt = i;
+        ++effects;
+    }
+    if (effects == 1) {
+        auto effect = result.at(effectAt).toObject();
+        effect["startMs"] = charts.first();
+        result[effectAt] = effect;
+    } else if (effects == 0 && containsAny(intent, {"合成", "自己做", "自己生成"}) && intent.contains("提示音")) {
+        result.append(QJsonObject{{"type", "generateSound"}, {"soundId", "chime"}, {"startMs", charts.first()},
+                                   {"durationMs", 450}, {"volumeDb", -15}});
+    }
+    return result;
+}
+
 QJsonArray preferNamedMusic(const QJsonArray &commands, const QJsonObject &music) {
     if (music["id"].toString().isEmpty()) return commands;
     QJsonArray result;

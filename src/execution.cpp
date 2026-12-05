@@ -474,12 +474,12 @@ void Studio::planJob(QJsonObject j) {
         auto job = db.get("jobs", id);
         if (!err.isEmpty()) {
             if (!job.value("planFeedback").isString() && containsAny(err,
-                    {"不存在的片段", "不存在的素材", "非法源时间", "连续编排需要有效的源片区间"})) {
+                    {"不存在的片段", "不存在的素材", "非法源时间", "连续编排需要有效的源片区间", "剪辑指令时间或数值无效"})) {
                 job["planFeedback"] = err + "。使用素材和片段的短编号，按原片区间核对每个剪点。";
                 job["phase"] = "正在重新核对素材区间";
                 updateJob(job);
                 queueAdvance(id, 30);
-            } else failJob(id, err);
+            } else if (!keepReviewedDraft(job, err)) failJob(id, err);
             return;
         }
         const auto consultations = result["managerLookups"].toArray();
@@ -523,11 +523,29 @@ void Studio::planJob(QJsonObject j) {
         }
     });
 }
+bool Studio::keepReviewedDraft(QJsonObject job, const QString &reason) {
+    auto review = job.value("editReview").toObject();
+    if (!job.value("reviewRevision").isObject() || review.value("warning").toBool()) return false;
+    review["done"] = true;
+    job["editReview"] = review;
+    job["expertReview"] = QJsonObject{{"status", "needsChanges"},
+        {"summary", QStringLiteral("已保留通过时间线检查的草稿。返修方案未通过校验 · ") + reason.left(260)}};
+    job.remove("reviewRevision");
+    job.remove("planFeedback");
+    job["stage"] = "execute";
+    job["phase"] = "审片待处理";
+    job["wantsExport"] = false;
+    updateJob(job);
+    queueAdvance(job["id"].toString());
+    return true;
+}
+
 void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guiding) {
     auto id = j["id"].toString(), s = j["scope"].toString();
     auto old = j["commands"].toArray();
     auto commands = reply["commands"].toArray();
     bool plannedLibraryAudio = false;
+    bool setRequestedTiming = false;
     const bool localProvider = reply["usage"].toObject()["provider"] == "local";
     const bool emptyLocalPlan = localProvider && commands.isEmpty();
     if (localProvider) {
@@ -619,8 +637,12 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                     commands = withoutExtraMusic;
                 }
             } else {
-                if (!guiding)
+                if (!guiding) {
+                    const auto anchored = EditPlan::anchorGraphicsAndEffects(document, commands, instruction);
+                    setRequestedTiming = anchored != commands;
+                    commands = anchored;
                     commands = EditPlan::preferNamedMusic(commands, chosen);
+                }
                 commands = EditPlan::prepare(document, commands, instruction,
                                              reply["usage"].toObject()["provider"] != "local",
                                              j["playheadMs"].toInteger(), !guiding, j.value("planFeedback").isString());
@@ -632,20 +654,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                 j["phase"] = "正在校正未执行的剪辑方案";
                 updateJob(j);
                 queueAdvance(id, 30);
-            } else if (j.value("reviewRevision").isObject() && !j.value("editReview").toObject()["warning"].toBool()) {
-                auto review = j.value("editReview").toObject();
-                review["done"] = true;
-                j["editReview"] = review;
-                j["expertReview"] = QJsonObject{{"status", "needsChanges"},
-                    {"summary", QStringLiteral("已保留通过时间线检查的草稿。返修方案未通过校验 · ") + reason.left(260)}};
-                j.remove("reviewRevision");
-                j.remove("planFeedback");
-                j["stage"] = "execute";
-                j["phase"] = "审片待处理";
-                j["wantsExport"] = false;
-                updateJob(j);
-                queueAdvance(id);
-            } else {
+            } else if (!keepReviewedDraft(j, reason)) {
                 failJob(id, "方案校验未通过 · " + reason);
             }
             return;
@@ -714,7 +723,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     j["index"] = index;
     j["stage"] = "execute";
     j["phase"] = "准备执行";
-    j["reply"] = plannedLibraryAudio || (emptyLocalPlan && next.size() > index)
+    j["reply"] = plannedLibraryAudio || setRequestedTiming || (emptyLocalPlan && next.size() > index)
         ? QJsonValue(QStringLiteral("已处理本轮剪辑要求。")) : reply["reply"];
     j["planSummary"] = reply["planSummary"].toString().trimmed().left(360);
     j["suggestedProjectName"] = reply["suggestedProjectName"].toString().trimmed().left(48);

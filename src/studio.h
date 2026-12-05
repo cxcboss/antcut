@@ -453,5 +453,6 @@ class Studio : public QObject {
     void applyGuides(QJsonObject job);
     QString helperPath() const;
     void acceptCommands(QJsonObject job, const QJsonObject &reply, bool guiding);
+    bool keepReviewedDraft(QJsonObject job, const QString &reason);
     void beginAnalysis(QJsonObject job);
 };

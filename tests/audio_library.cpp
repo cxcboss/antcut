@@ -126,5 +126,15 @@ int main(int argc, char **argv) {
             "改变第一个镜头", true, 0, false, false, prompt);
     } catch (const std::exception &) { rejected = true; }
     if (!rejected || !Edit::videoGaps(reviewed).isEmpty()) return 18;
+    const QJsonArray scores{QJsonObject{{"label", "A"}, {"value", 8}}, QJsonObject{{"label", "B"}, {"value", 6}}};
+    const QJsonObject chartSpec{{"kind", "bar"}, {"title", "评分"}, {"data", scores}};
+    const QJsonObject bar{{"type", "createGraphic"}, {"startMs", 4200}, {"durationMs", 4000}, {"graphic", chartSpec}};
+    const auto anchored = EditPlan::anchorGraphicsAndEffects(reviewed, {bar}, "2 到 6 秒放一个条形图");
+    const auto chart = anchored.first().toObject();
+    if (chart["startMs"].toInt() != 2000 || chart["durationMs"].toInt() != 4000) return 19;
+    Edit::apply(reviewed, "createGraphic", chart);
+    const auto withSound = EditPlan::anchorGraphicsAndEffects(reviewed, {synth},
+        "图表出来时给一个合成的提示音");
+    if (withSound.first().toObject()["startMs"].toInt() != 2000) return 20;
     return 0;
 }
