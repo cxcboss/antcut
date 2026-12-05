@@ -648,7 +648,7 @@ void applyTransitions(QStringList &graph, QString &picture, const Timeline &time
             }
             const auto phase = QString("clip(1-abs(it-%1)/%2,0,1)").arg(cutTime, span);
             const auto eased = QString("if(gte(it,%1)*lt(it,%2),%3*%3*(3-2*%3),0)").arg(from, until, phase);
-            const auto motion = Transition::motion(cut.kind, outgoing);
+            const auto motion = Transition::motion(cut, outgoing);
             extend(zoom, motion.zoom, eased);
             extend(x, motion.x, eased);
             extend(y, motion.y, eased);

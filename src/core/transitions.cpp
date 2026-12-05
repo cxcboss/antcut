@@ -20,7 +20,8 @@ const QList<Preset> &presets() {
         {Kind::WhipLeft, "whip-left", "向左甩镜", "镜头", "衔接向左运动、快速换场", 250},
         {Kind::WhipRight, "whip-right", "向右甩镜", "镜头", "衔接向右运动、快速换场", 250},
         {Kind::WhipUp, "whip-up", "向上甩镜", "镜头", "竖屏场景切换、向上运动", 250},
-        {Kind::WhipDown, "whip-down", "向下甩镜", "镜头", "竖屏场景切换、向下运动", 250}
+        {Kind::WhipDown, "whip-down", "向下甩镜", "镜头", "竖屏场景切换、向下运动", 250},
+        {Kind::CameraMove, "camera-move", "自定义运镜", "镜头", "按两个镜头的运动方向设计平移和推拉", 320}
     };
     return values;
 }
@@ -38,6 +39,12 @@ qint64 maxDuration(const Cut &cut, Kind kind) {
 }
 qint64 minimum(const QJsonObject &document) {
     return qMax<qint64>(80, 2000 / qBound(1, document["fps"].toInt(30), 120) + 1);
+}
+Motion customMotion(const QJsonObject &values) {
+    const auto zoom = std::clamp(values["zoom"].toDouble(.30), .05, .65);
+    const auto limit = qMin(.24, zoom / 2);
+    return {zoom, std::clamp(values["x"].toDouble(.12), -limit, limit),
+                  std::clamp(values["y"].toDouble(-.07), -limit, limit)};
 }
 }
 
@@ -79,6 +86,7 @@ QList<Cut> cuts(const QJsonObject &document) {
             if (duration >= minimum(document)) {
                 cut.kind = preset->kind;
                 cut.duration = duration;
+                if (preset->kind == Kind::CameraMove) cut.camera = customMotion(saved["motion"].toObject());
             }
         }
         list.append(cut);
@@ -90,9 +98,12 @@ QJsonArray cutRows(const QJsonObject &doc) {
     QJsonArray result;
     for (const auto &cut : cuts(doc)) {
         const auto preset = find(cut.kind);
-        result.append(QJsonObject{{"atMs", cut.at}, {"leftClipId", cut.leftId}, {"rightClipId", cut.rightId},
+        QJsonObject row{{"atMs", cut.at}, {"leftClipId", cut.leftId}, {"rightClipId", cut.rightId},
                                   {"transitionId", preset ? preset->id : QString()},
-                                  {"name", preset ? preset->name : QString()}, {"durationMs", cut.duration}});
+                                  {"name", preset ? preset->name : QString()}, {"durationMs", cut.duration}};
+        if (cut.kind == Kind::CameraMove)
+            row["motion"] = QJsonObject{{"zoom", cut.camera.zoom}, {"x", cut.camera.x}, {"y", cut.camera.y}};
+        result.append(row);
     }
     return result;
 }
@@ -121,8 +132,21 @@ QString apply(QJsonObject &doc, const QJsonObject &args) {
         require(limit >= minimum(doc), "镜头太短，无法添加此转场");
         const auto requested = args.contains("durationMs") ? args["durationMs"].toInteger(-1) : preset->duration;
         require(requested > 0 && requested <= 1500, "转场时长无效");
-        clip["transition"] = QJsonObject{{"id", preset->id}, {"fromClipId", chosen->leftId},
-                                         {"durationMs", std::clamp(requested, minimum(doc), limit)}};
+        QJsonObject transition{{"id", preset->id}, {"fromClipId", chosen->leftId},
+                               {"durationMs", std::clamp(requested, minimum(doc), limit)}};
+        if (preset->kind == Kind::CameraMove) {
+            const auto settings = args.contains("motion") ? args["motion"] :
+                clip.value("transition").toObject().value("motion");
+            require(settings.isUndefined() || settings.isObject(), "自定义运镜参数无效");
+            const auto values = settings.toObject();
+            for (const auto *key : {"zoom", "x", "y"})
+                require(!values.contains(key) || values[key].isDouble(), "自定义运镜需要数值参数");
+            const auto move = customMotion(values);
+            transition["motion"] = QJsonObject{{"zoom", move.zoom}, {"x", move.x}, {"y", move.y}};
+        } else {
+            require(!args.contains("motion"), "运动参数适用于自定义运镜");
+        }
+        clip["transition"] = transition;
     }
     clips[index] = clip;
     doc["clips"] = clips;
@@ -136,6 +160,7 @@ QString preferred(const QString &intent) {
     if (containsAny(intent, {"左甩", "往左甩", "向左推", "左滑"})) return "whip-left";
     if (containsAny(intent, {"右甩", "往右甩", "向右推", "右滑"})) return "whip-right";
     if (containsAny(intent, {"闪白", "闪光"})) return "white-flash";
+    if (containsAny(intent, {"设计转场", "自定义转场", "原创转场"})) return "camera-move";
     if (containsAny(intent, {"快节奏", "运动", "卡点", "vlog", "滑雪"})) return "zoom-in";
     return "dissolve";
 }
@@ -172,14 +197,16 @@ QJsonArray renderClips(const QJsonObject &document, const QList<Cut> &list) {
     return rendered;
 }
 
-Motion motion(Kind kind, bool outgoing) {
-    switch (kind) {
+Motion motion(const Cut &cut, bool outgoing) {
+    switch (cut.kind) {
     case Kind::ZoomIn: return {outgoing ? .28 : .12, 0, 0};
     case Kind::ZoomOut: return {outgoing ? .12 : .30, 0, 0};
     case Kind::WhipLeft: return {.28, outgoing ? -.13 : .13, 0};
     case Kind::WhipRight: return {.28, outgoing ? .13 : -.13, 0};
     case Kind::WhipUp: return {.28, 0, outgoing ? -.13 : .13};
     case Kind::WhipDown: return {.28, 0, outgoing ? .13 : -.13};
+    case Kind::CameraMove: return {cut.camera.zoom, outgoing ? cut.camera.x : -cut.camera.x,
+                                  outgoing ? cut.camera.y : -cut.camera.y};
     default: return {};
     }
 }
@@ -192,7 +219,7 @@ Frame frame(const Cut &cut, double at) {
     if (cut.kind == Kind::WhiteFlash || cut.kind == Kind::BlackDip)
         return {1, 0, 0, amount, cut.kind == Kind::WhiteFlash};
     const auto ease = amount * amount * (3 - 2 * amount);
-    const auto move = motion(cut.kind, left);
+    const auto move = motion(cut, left);
     return {1 + move.zoom * ease, move.x * ease, move.y * ease};
 }
 } // namespace Transition

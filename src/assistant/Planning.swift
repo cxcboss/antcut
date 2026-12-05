@@ -156,6 +156,14 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     guard let keys = editorTools[type] else { throw Failure("收到未知编辑操作 " + type) }
     var cleaned: Obj = ["type": type]
     for k in keys + (optionalEditorFields[type] ?? []).filter({ c[$0] != nil }) {
+      if k == "motion" {
+        guard str(c, "transitionId") == "camera-move", let motion = c[k] as? Obj,
+          motion.keys.allSatisfy({ ["zoom", "x", "y"].contains($0) }),
+          motion.values.allSatisfy({ ($0 as? Double)?.isFinite == true })
+        else { throw Failure("自定义运镜需要数值形式的 zoom、x 或 y") }
+        cleaned[k] = motion
+        continue
+      }
       if k == "graphic" {
         guard let spec = c[k] as? Obj,
           ["label", "badge", "arrow", "highlight", "stat", "progress", "bar", "line", "donut"].contains(str(spec, "kind"))

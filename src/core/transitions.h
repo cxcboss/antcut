@@ -5,16 +5,17 @@
 #include <QString>
 
 namespace Transition {
-enum class Kind { None, Dissolve, BlackDip, WhiteFlash, ZoomIn, ZoomOut, WhipLeft, WhipRight, WhipUp, WhipDown };
+enum class Kind { None, Dissolve, BlackDip, WhiteFlash, ZoomIn, ZoomOut, WhipLeft, WhipRight, WhipUp, WhipDown, CameraMove };
+struct Motion {
+    double zoom = 0, x = 0, y = 0;
+};
 struct Cut {
     QString leftId, rightId;
     qint64 at = 0, leftLength = 0, rightLength = 0, duration = 0;
     Kind kind = Kind::None;
+    Motion camera;
     qint64 before() const { return kind == Kind::Dissolve ? 0 : duration / 2; }
     qint64 after() const { return duration - before(); }
-};
-struct Motion {
-    double zoom = 0, x = 0, y = 0;
 };
 struct Frame {
     double zoom = 1, x = 0, y = 0, matte = 0;
@@ -28,6 +29,6 @@ QJsonArray renderClips(const QJsonObject &document, const QList<Cut> &cuts);
 QString apply(QJsonObject &document, const QJsonObject &args);
 QString preferred(const QString &intent);
 QString label(Kind kind);
-Motion motion(Kind kind, bool outgoing);
+Motion motion(const Cut &cut, bool outgoing);
 Frame frame(const Cut &cut, double at);
 } // namespace Transition

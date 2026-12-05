@@ -432,7 +432,7 @@ QJsonObject remotePlan(const QJsonObject &r, const QJsonObject &connection) {
         "editorSkill 按题材定义选材、节奏与验收条件，先尊重用户的明确要求。style 为空时按当轮指令处理。editingTargets 给出成片时长和点名的曲目；剪辑前核算 assembleVideo 各段 durationMs 之和，使用 namedMusic.audioId。素材不足以达到目标才需要确认。"
         "library.onlineAudio 是可搜索的在线库；library.audio 为空也可通过 query 添加。先完成画面再安排音频。"
         "从主轨原片重剪可用 assembleVideo，segments 按顺序列 {assetId,inMs,durationMs}，编号逐字使用 project.assets，时间均为源片毫秒；该命令连续摆放镜头。已有其他轨或标记就逐段剪。"
-        "转场用 setTransition(transitionId,atMs,durationMs)，选择 library.transitions 的 ID，atMs 是剪后两个相邻镜头的交界。planFeedback 是需修复的校验错误，reviewRevision 是返修要求。"
+        "转场用 setTransition(transitionId,atMs,durationMs)，选择 library.transitions 的 ID，atMs 是剪后两个相邻镜头的交界。设计自定义运镜可选 camera-move，带 motion:{zoom,x,y}；zoom 为最大放大量 0.05 至 0.65，x/y 是出镜时相对画幅位移，正数向右和向下，入镜从相反方向回中。planFeedback 是需修复的校验错误，reviewRevision 是返修要求。"
         "需要配乐或素材音效时，用 addLibraryAudio(kind,startMs,query,durationMs,volumeDb)。kind 取 music 或 effect。根据 analysis 的画面、节奏和对白选择简短英文关键词 query，例如 calm instrumental、whoosh 或 footsteps。也可依据 library.audio 中的 title、scenes 和 tags 选择已缓存素材的 audioId ，省略 query。背景音乐优先纯乐并保持原声可听，瞬时音效对准动作和切点。只有当前要求或指定风格需要时才添加。"
         "保留同一素材的多个不连续区间时先 trim 原片，再用 addClip 复用 assetId。inMs 是原片入点，startMs 是剪后位置，durationMs 是保留长度，均使用毫秒。trim 不会移动其后的片段。连续成片需将每段接到上一段末尾，先排列画面，再安排旁白和字幕，并核对最后一帧与目标时长。除非用户指定系统音色，配音沿用所选风格。新片段 ID 由应用生成。用户明确给出的原片区间优先，画面分段边界仅表示抽帧范围。"
         "添加贴纸用 addSticker(stickerId,startMs,durationMs)，模板 ID 和文字编辑能力来自 library.stickers；修改用 setSticker(clipId)。支持 stickerText、stickerColor、stickerX、stickerY、stickerScale 和 stickerRotation。"

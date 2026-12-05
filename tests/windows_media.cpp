@@ -63,6 +63,9 @@ void verifyFinishing(const QString &directory) {
     const auto secondId = doc["clips"].toArray().at(1).toObject()["id"].toString();
     Edit::apply(doc, "setAdjustments", {{"clipId", secondId}, {"temperature", 55}});
     Edit::apply(doc, "setTransition", {{"atMs", 2000}, {"transitionId", "dissolve"}, {"durationMs", 500}});
+    Edit::apply(doc, "addClip", {{"assetId", "red"}, {"startMs", 4000}});
+    Edit::apply(doc, "setTransition", {{"atMs", 4000}, {"transitionId", "camera-move"}, {"durationMs", 320},
+        {"motion", QJsonObject{{"zoom", .25}, {"x", -.09}, {"y", -.06}}}});
     Edit::apply(doc, "createGraphic", {{"startMs", 3100}, {"durationMs", 600}, {"graphic",
         QJsonObject{{"kind", "bar"}, {"title", "Test"}, {"data", QJsonArray{
             QJsonObject{{"label", "A"}, {"value", 8}}, QJsonObject{{"label", "B"}, {"value", 6}}}}}}});
@@ -98,6 +101,8 @@ void verifyFinishing(const QString &directory) {
     check(!withChart.isNull() && !beforeChart.isNull() && withChart != beforeChart, "导出缺少图表画面");
     check(qRed(beforeChart.pixel(160, 90)) > 15 && qBlue(beforeChart.pixel(160, 90)) > 185,
           "导出没有应用色温调整");
+    const auto moving = frame("4.04");
+    check(!moving.isNull() && qRed(moving.pixel(160, 90)) > 180, "导出自定义运镜时出现黑场");
     const auto amplitude = [&](const QString &at) {
         const auto samples = run("ffmpeg", {"-nostdin", "-v", "error", "-ss", at, "-i", destination,
             "-t", "0.1", "-vn", "-ac", "1", "-f", "s16le", "pipe:1"});

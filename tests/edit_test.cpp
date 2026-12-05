@@ -1,4 +1,5 @@
 #include "edits.h"
+#include "core/transitions.h"
 #include <QDebug>
 #include <QTemporaryFile>
 #include <QTemporaryDir>
@@ -35,6 +36,13 @@ int main() {
         CHECK(montage["clips"].toArray().at(1).toObject()["startMs"] == 4050);
         CHECK(Edit::videoTimelineRanges(montage).last().second == 7000);
         CHECK(Edit::videoGaps(montage).isEmpty());
+        Edit::apply(montage, "setTransition", {{"atMs", 4050}, {"transitionId", "camera-move"}, {"durationMs", 320},
+            {"motion", QJsonObject{{"zoom", .22}, {"x", -.08}, {"y", -.06}}}});
+        const auto travel = Transition::cuts(montage).first();
+        CHECK(travel.kind == Transition::Kind::CameraMove && qAbs(travel.camera.x + .08) < .001);
+        const auto incoming = Transition::frame(travel, 4050);
+        CHECK(incoming.zoom > 1.2 && incoming.x > 0 && incoming.y > 0);
+        CHECK(Edit::videoTimelineRanges(montage).last().second == 7000);
         CHECK(Edit::replay(montage, Edit::diff(before, montage), true) == 0 && montage == before);
     }
     auto mixed = fresh;
