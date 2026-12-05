@@ -1,6 +1,7 @@
 #include "studio.h"
 #include "common.h"
 #include "core/edits.h"
+#include "core/managercontext.h"
 #include "core/transitions.h"
 #include "media/mediaengine.h"
 #include <QBuffer>
@@ -143,6 +144,7 @@ void Studio::expertReview(QJsonObject job) {
     const auto id = job["id"].toString(), pid = job["projectId"].toString();
     const auto document = db.get("documents", pid);
     const auto intent = editIntent(job);
+    const bool titleOnly = containsAny(intent, {"只改标题","只修改标题","只改图表标题"});
     const auto deterministic = job["editReview"].toObject();
     const auto epoch = epochs.value(id);
     const auto active = [this, id, epoch] { return epochs.value(id) == epoch && activeJobs.contains(id); };
@@ -155,7 +157,7 @@ void Studio::expertReview(QJsonObject job) {
     const auto capabilities = db.get("connections", connection["id"].toString())["visionModels"].toArray();
     const bool withImages = kind == "codex" || kind == "gemini" || connection["vision"].toBool() ||
                             capabilities.contains(model) || connection["visionModel"] == model;
-    const auto finish = [this, active, id, deterministic, intent](const QJsonObject &result, const QString &error) {
+    const auto finish = [this, active, id, deterministic, intent, titleOnly](const QJsonObject &result, const QString &error) {
         if (!active()) return;
         auto currentJob = db.get("jobs", id);
         const bool systemIssue = deterministic["warning"].toBool();
@@ -175,7 +177,8 @@ void Studio::expertReview(QJsonObject job) {
             instruction = instruction.trimmed();
         }
         const auto previousInstruction = currentJob.value("lastReviewInstruction").toString();
-        if (needsChanges && modelDone && !instruction.isEmpty() && currentJob["expertRevisionCount"].toInt() < 2 &&
+        if (needsChanges && modelDone && (!titleOnly || systemIssue) && !instruction.isEmpty() &&
+            currentJob["expertRevisionCount"].toInt() < 2 &&
             previousInstruction.simplified() != instruction.simplified()) {
             currentJob["expertRevisionCount"] = currentJob["expertRevisionCount"].toInt() + 1;
             currentJob["lastReviewInstruction"] = instruction;
@@ -221,6 +224,15 @@ void Studio::expertReview(QJsonObject job) {
     auto request = QJsonObject{{"op", "reviewEditor"}, {"intent", intent}, {"skill", skill},
                               {"timeline", reviewEvidence(document)}, {"technicalReview", deterministic},
                               {"connection", connection}};
+    const auto conversation = ManagerContext::projectConversation(db,pid,job);
+    QJsonArray earlierInstructions;
+    for (qsizetype i = conversation.size(); i > 0 && earlierInstructions.size() < 4; --i) {
+        const auto message = conversation.at(i-1).toObject();
+        if (message["role"] == "user")
+            earlierInstructions.prepend(message["text"].toString().left(1000));
+    }
+    if (!earlierInstructions.isEmpty()) request["earlierUserInstructions"] = earlierInstructions;
+    if (titleOnly) request["scope"] = "motionTitleOnly";
     if (job["measuredBeatAlignment"].isObject()) {
         auto alignment = job["measuredBeatAlignment"].toObject();
         QSet<qint64> currentCuts;

@@ -614,6 +614,19 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
             if (j["reviewRevision"].isObject()) {
                 const auto original = instruction;
                 instruction = j["reviewRevision"].toObject()["instruction"].toString(instruction);
+                QJsonArray refinements;
+                for (const auto &entry : commands) {
+                    auto command=entry.toObject();
+                    if (command["type"] == "createMotionGraphic" && !command["clipId"].toString().isEmpty()) {
+                        auto design=command["motion"].toObject();
+                        // An automatic review can restyle an existing composition without changing its source data.
+                        for (const auto *field : {"kind","mode","items","unit","value"}) design.remove(field);
+                        if (design.isEmpty()) continue;
+                        command["motion"]=design;
+                    }
+                    refinements.append(command);
+                }
+                commands=refinements;
                 const auto musicId = EditPlan::musicClip(document, chosen["id"].toString());
                 if (!musicId.isEmpty()) {
                     QJsonArray safe;

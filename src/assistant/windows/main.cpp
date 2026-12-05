@@ -1607,7 +1607,8 @@ QJsonObject worker(const QJsonObject &r) {
     if (op == "plan") return kind.isEmpty() || kind == "local" ? localPlan(r) : remotePlan(r, connection);
     if (op == "reviewEditor") {
         QJsonObject evidence;
-        for (const auto *key : {"intent", "skill", "timeline", "technicalReview", "frameTimesMs", "measuredBeatAlignment"}) evidence[key] = r[key];
+        for (const auto *key : {"intent", "skill", "timeline", "technicalReview", "frameTimesMs", "measuredBeatAlignment",
+                                "earlierUserInstructions","scope"}) evidence[key] = r[key];
         const auto data = QByteArray::fromBase64(r["frameSheet"].toString().toLatin1());
         QList<QByteArray> images = data.isEmpty() ? QList<QByteArray>{} : QList<QByteArray>{data};
         QJsonArray details;
@@ -1625,6 +1626,7 @@ QJsonObject worker(const QJsonObject &r) {
             : QStringLiteral("第一张图为剪后全片抽样。后续大图按 motionDetails 显示关键动效，评估图中文字时以大图为准。\n");
         const auto instructions = scope + QStringLiteral(
             "你是独立审片专家，看剪后画面抽样和时间线。有动效时检查入场后的可读性、数据与标签、留白、遮挡、节奏和前后镜头色调，指明该重渲染的片段。按用户原始目标检查连续性、配乐、转场、可读性、叙事和节奏。"
+            "earlierUserInstructions 提供历史要求，intent 是本轮要求并优先。用户直接给出的数字是有效来源。scope=motionTitleOnly 时只检查标题是否改对且易读，不重审原图表内容、配乐或转场。"
             "motion.mode=overlay 是叠层，motion.mode=insert 是独立主轨片段，分别核对。"
             "转场以 timeline.cuts 为准，要求一个转场时允许其他切点硬切。卡点看 measuredBeatAlignment 的 rhythmicOffsetMs，取节拍或半拍中的较小差值。"
             "音量只能查设置，不可声称试听。只对有证据的问题给最小返修要求，不要添加用户没要求的素材。"
