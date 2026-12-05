@@ -919,7 +919,8 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             assignLane(sticker, clips, args);
         }
         if (!adding && args.contains("graphic")) {
-            require(sticker["stickerId"] == "generated" && args["graphic"].isObject(), "请先选择生成的图形");
+            if (sticker["stickerId"] != "generated" || !args["graphic"].isObject())
+                fail(QStringLiteral("请先选择生成的图形"));
             sticker["graphic"] = GeneratedGraphics::validate(args["graphic"].toObject());
         }
         const auto artwork = Sticker::find(sticker["stickerId"].toString());
