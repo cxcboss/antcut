@@ -164,6 +164,18 @@ void Studio::expertReview(QJsonObject job) {
     auto request = QJsonObject{{"op", "reviewEditor"}, {"intent", intent}, {"skill", skill},
                               {"timeline", reviewEvidence(document)}, {"technicalReview", deterministic},
                               {"connection", connection}};
+    if (job["measuredBeatAlignment"].isObject()) {
+        auto alignment = job["measuredBeatAlignment"].toObject();
+        QSet<qint64> currentCuts;
+        for (const auto &cut : Transition::cuts(document)) currentCuts.insert(cut.at);
+        QJsonArray currentOffsets;
+        for (const auto &offset : alignment.value("offsets").toArray())
+            if (currentCuts.contains(offset.toObject()["cutMs"].toInteger())) currentOffsets.append(offset);
+        if (!currentOffsets.isEmpty()) {
+            alignment["offsets"] = currentOffsets;
+            request["measuredBeatAlignment"] = alignment;
+        }
+    }
     const auto run = [this, active, id, finish, job, request](const QJsonObject &sheet) {
         auto payload = request;
         if (!active()) return;

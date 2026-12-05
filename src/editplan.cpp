@@ -58,21 +58,35 @@ QJsonObject fitLastShot(const QJsonObject &original, const QJsonObject &projecte
     const auto in = last["inMs"].toInteger(), duration = last["durationMs"].toInteger();
     const auto at = last["startMs"].toInteger();
     const auto limit = std::clamp<qint64>((minimum + maximum) / 7, 500, 3000);
-    qint64 availableEnd = in + duration;
+    qint64 availableStart = in, availableEnd = in + duration;
     for (const auto &entry : original["clips"].toArray()) {
         const auto clip = entry.toObject();
         const auto sourceIn = clip["inMs"].toInteger();
         const auto sourceEnd = sourceIn + clip["sourceDurationMs"].toInteger(
             qRound64(clip["durationMs"].toInteger() * clip["speed"].toDouble(1)));
         if (clip["track"] == "video" && clip["assetId"] == last["assetId"] &&
-            !clip["disabled"].toBool() && sourceIn <= in && sourceEnd >= in + duration)
+            !clip["disabled"].toBool() && sourceIn <= in && sourceEnd >= in + duration &&
+            sourceEnd - sourceIn > availableEnd - availableStart) {
+            availableStart = sourceIn;
             availableEnd = qMax(availableEnd, sourceEnd);
+        }
+    }
+    for (const auto &entry : clips) {
+        const auto clip = entry.toObject();
+        if (clip["id"] == last["id"] || clip["assetId"] != last["assetId"] || clip["disabled"].toBool()) continue;
+        const auto otherIn = clip["inMs"].toInteger();
+        if (otherIn < in)
+            availableStart = qBound(availableStart, otherIn + clip["sourceDurationMs"].toInteger(
+                qRound64(clip["durationMs"].toInteger() * clip["speed"].toDouble(1))), in);
+        else
+            availableEnd = qBound(in + duration, otherIn, availableEnd);
     }
     const auto shortest = qMax(qMax(at + 400, measured - limit), minimum);
-    const auto longest = qMin(qMin(at + availableEnd - in, measured + limit), maximum);
+    const auto longest = qMin(qMin(at + availableEnd - availableStart, measured + limit), maximum);
     if (longest < shortest) return {};
     const auto target = qBound(shortest, (minimum + maximum) / 2, longest);
-    return {{"type", "trim"}, {"clipId", last["id"]}, {"inMs", in}, {"durationMs", target - at}};
+    return {{"type", "trim"}, {"clipId", last["id"]}, {"inMs", qMin(in, availableEnd - (target - at))},
+            {"durationMs", target - at}};
 }
 }
 
@@ -136,6 +150,40 @@ QString musicClip(const QJsonObject &doc, const QString &musicId) {
             return clip["id"].toString();
     }
     return {};
+}
+
+QJsonArray resolveReferences(const QJsonObject &project, const QJsonArray &commands) {
+    QHash<QString, QString> clipIds, assetIds;
+    for (const auto &entry : project["clips"].toArray()) {
+        const auto row = entry.toObject();
+        if (row["editRef"].isString()) clipIds.insert(row["editRef"].toString(), row["id"].toString());
+    }
+    for (const auto &entry : project["assets"].toArray()) {
+        const auto row = entry.toObject();
+        if (row["editRef"].isString()) assetIds.insert(row["editRef"].toString(), row["id"].toString());
+    }
+    const auto resolve = [](QJsonObject &object, const char *key, const auto &ids) {
+        const auto found = ids.constFind(object.value(key).toString().toUpper());
+        if (found != ids.cend()) object[key] = found.value();
+    };
+    QJsonArray result;
+    for (const auto &entry : commands) {
+        auto command = entry.toObject();
+        for (const auto *key : {"clipId", "leftClipId", "rightClipId"})
+            resolve(command, key, clipIds);
+        resolve(command, "assetId", assetIds);
+        if (command.value("segments").isArray()) {
+            QJsonArray segments;
+            for (const auto &value : command.value("segments").toArray()) {
+                auto segment = value.toObject();
+                resolve(segment, "assetId", assetIds);
+                segments.append(segment);
+            }
+            command["segments"] = segments;
+        }
+        result.append(command);
+    }
+    return result;
 }
 
 QJsonArray preferNamedMusic(const QJsonArray &commands, const QJsonObject &music) {
@@ -237,6 +285,20 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
             ? fitLastShot(original, doc, measured, minimum, maximum) : QJsonObject{};
         if (!adjustment.isEmpty()) {
             const auto clipId = adjustment["clipId"].toString();
+            auto previous = resolved.isEmpty() ? QJsonObject{} : resolved.last().toObject();
+            if (previous.value("type") == "assembleVideo") {
+                auto segments = previous.value("segments").toArray();
+                auto segment = segments.last().toObject();
+                segment["inMs"] = adjustment["inMs"];
+                segment["durationMs"] = adjustment["durationMs"];
+                segments[segments.size() - 1] = segment;
+                previous["segments"] = segments;
+                const auto position = resolved.size() - 1;
+                simulate(adjustment);
+                resolved.removeLast();
+                resolved[position] = previous;
+                return;
+            }
             if (indexOfId(start, clipId) >= 0) {
                 simulate(adjustment);
                 return;

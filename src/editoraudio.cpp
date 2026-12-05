@@ -1,6 +1,7 @@
 #include "studio.h"
 #include "common.h"
 #include "core/edits.h"
+#include "core/transitions.h"
 #include "media/audiotiming.h"
 #include <QFutureWatcher>
 #include <QtConcurrent>
@@ -92,7 +93,24 @@ void Studio::executeAudioTiming(const QJsonObject &job, const QJsonObject &comma
                     const auto start = clip["startMs"].toInteger();
                     const auto scale = clip["durationMs"].toInteger() / double(source["sourceDurationMs"].toInteger());
                     for (const auto &value : relative) beats.append(start + qRound64(value.toInteger() * scale));
-                    if (edit(pid, "alignBeatCuts", {{"beatsMs", beats}}, "AI", id, step))
+                    const bool adjusted = edit(pid, "alignBeatCuts", {{"beatsMs", beats}}, "AI", id, step);
+                    QJsonArray offsets;
+                    for (const auto &cut : Transition::cuts(db.get("documents", pid))) {
+                        if (offsets.size() >= 60 || cut.at < beats.first().toInteger() || cut.at > beats.last().toInteger()) continue;
+                        qint64 nearestBeat = 1000, nearestSubdivision = 1000;
+                        for (qsizetype i = 0; i < beats.size(); ++i) {
+                            nearestBeat = qMin(nearestBeat, qAbs(cut.at - beats.at(i).toInteger()));
+                            if (i > 0) nearestSubdivision = qMin(nearestSubdivision,
+                                qAbs(cut.at - (beats.at(i - 1).toInteger() + beats.at(i).toInteger()) / 2));
+                        }
+                        offsets.append(QJsonObject{{"cutMs", cut.at}, {"beatOffsetMs", nearestBeat},
+                            {"halfBeatOffsetMs", nearestSubdivision}});
+                    }
+                    auto updated = db.get("jobs", id);
+                    updated["measuredBeatAlignment"] = QJsonObject{{"bpm", result["bpm"]},
+                        {"adjustedCuts", adjusted}, {"offsets", offsets}};
+                    updateJob(updated);
+                    if (adjusted)
                         note(QStringLiteral("已按实测约 %1 BPM 的节拍微调切点").arg(qRound(result["bpm"].toDouble())));
                     else note(QStringLiteral("已测得约 %1 BPM，现有同步关系或切点已保留").arg(qRound(result["bpm"].toDouble())));
                 }

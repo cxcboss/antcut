@@ -56,6 +56,12 @@ int main() {
     auto clips = d["clips"].toArray();
     auto one = clips[0].toObject();
     auto two = clips[1].toObject();
+    auto reframed = d;
+    Edit::apply(reframed, "resize", {{"width", 1080}, {"height", 1080}});
+    Edit::apply(reframed, "framePicture", {{"clipId", one["id"]}, {"mode", "fill"}});
+    CHECK(reframed["clips"].toArray().first().toObject()["scaleX"].toDouble() > 1.7);
+    Edit::apply(reframed, "framePicture", {{"clipId", one["id"]}, {"mode", "fit"}});
+    CHECK(reframed["clips"].toArray().first().toObject()["scaleX"] == 1.);
     CHECK(two["startMs"] == 1000 && clips[2].toObject()["startMs"] == 0);
     Edit::apply(d, "move", {{"clipId", one["id"]}, {"startMs", 1000}});
     CHECK(d["clips"].toArray()[0].toObject()["startMs"] == 2000);

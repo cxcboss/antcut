@@ -303,10 +303,21 @@ void Studio::planJob(QJsonObject j) {
         attached.append(a);
     }
     QJsonArray assets;
-    for (auto v : doc["assets"].toArray())
-        assets.append(without(v.toObject(), {"thumbnail", "waveform", "filmstrip", "proxyPath", "size"}));
-    if (!doc.isEmpty())
+    for (auto v : doc["assets"].toArray()) {
+        auto asset = without(v.toObject(), {"thumbnail", "waveform", "filmstrip", "proxyPath", "size"});
+        asset["editRef"] = QString("A%1").arg(assets.size() + 1);
+        assets.append(asset);
+    }
+    if (!doc.isEmpty()) {
         doc["assets"] = assets;
+        QJsonArray clips;
+        for (const auto &entry : doc["clips"].toArray()) {
+            auto clip = entry.toObject();
+            clip["editRef"] = QString("C%1").arg(clips.size() + 1);
+            clips.append(clip);
+        }
+        doc["clips"] = clips;
+    }
     auto cmds = j["commands"].toArray();
     int idx = j["index"].toInt();
     QJsonArray remaining;
@@ -425,7 +436,7 @@ void Studio::planJob(QJsonObject j) {
         }
     }
     req["conversation"] = ManagerContext::projectConversation(db, pid, j);
-    if (j["planFeedback"].isString()) req["planFeedback"] = j["planFeedback"];
+    if (j.value("planFeedback").isString()) req["planFeedback"] = j["planFeedback"];
     if (j["reviewRevision"].isObject()) req["reviewRevision"] = j["reviewRevision"];
     const auto supervisor = db.get("jobs", j["homeManagerId"].toString());
     if (!supervisor.isEmpty())
@@ -456,7 +467,7 @@ void Studio::planJob(QJsonObject j) {
     const QJsonObject route{{"id", id}, {"connectionId", connCfg["id"]}, {"connectionName", connCfg["name"]},
                             {"model", connCfg["model"]}, {"projectId", pid}};
     req["progressToken"] = newId();
-    launchWorker(id, req, [this, id, epoch, guiding, route](QJsonObject result, QString err) {
+    launchWorker(id, req, [this, id, epoch, guiding, route, doc](QJsonObject result, QString err) {
         logUsage(result, route, guiding ? "guidance" : "plan");
         if (epochs.value(id) != epoch || !activeJobs.contains(id))
             return;
@@ -487,6 +498,8 @@ void Studio::planJob(QJsonObject j) {
             queueAdvance(id);
             return;
         }
+        if (result.value("commands").isArray())
+            result["commands"] = EditPlan::resolveReferences(doc, result.value("commands").toArray());
         acceptCommands(job, result, guiding);
     }, [this, id, epoch](const QString &event) {
         if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
@@ -509,7 +522,9 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     auto old = j["commands"].toArray();
     auto commands = reply["commands"].toArray();
     bool plannedLibraryAudio = false;
-    if (reply["usage"].toObject()["provider"] == "local") {
+    const bool localProvider = reply["usage"].toObject()["provider"] == "local";
+    const bool emptyLocalPlan = localProvider && commands.isEmpty();
+    if (localProvider) {
         auto request = j["prompt"].toString();
         auto playhead = j["playheadMs"].toInteger();
         auto selected = j["selectedClipId"].toString();
@@ -590,11 +605,11 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                     commands = EditPlan::preferNamedMusic(commands, chosen);
                 commands = EditPlan::prepare(document, commands, instruction,
                                              reply["usage"].toObject()["provider"] != "local",
-                                             j["playheadMs"].toInteger(), !guiding, j["planFeedback"].isString());
+                                             j["playheadMs"].toInteger(), !guiding, j.value("planFeedback").isString());
             }
         } catch (const std::exception &exception) {
             const auto reason = QString::fromUtf8(exception.what());
-            if (j["planFeedback"].isUndefined() && reply["usage"].toObject()["provider"] != "local") {
+            if (!j.value("planFeedback").isString() && !localProvider) {
                 j["planFeedback"] = reason;
                 j["phase"] = "正在校正未执行的剪辑方案";
                 updateJob(j);
@@ -668,7 +683,8 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     j["index"] = index;
     j["stage"] = "execute";
     j["phase"] = "准备执行";
-    j["reply"] = plannedLibraryAudio ? QJsonValue(QStringLiteral("本地助手已处理本轮剪辑要求。")) : reply["reply"];
+    j["reply"] = plannedLibraryAudio || (emptyLocalPlan && next.size() > index)
+        ? QJsonValue(QStringLiteral("已处理本轮剪辑要求。")) : reply["reply"];
     j["planSummary"] = reply["planSummary"].toString().trimmed().left(360);
     j["suggestedProjectName"] = reply["suggestedProjectName"].toString().trimmed().left(48);
     j.remove("reviewRevision");

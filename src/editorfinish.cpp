@@ -45,11 +45,15 @@ QJsonArray pictureMatch(const QJsonObject &document, bool fill) {
     if (!fill) {
         for (const auto &entry : document["clips"].toArray()) {
             const auto clip = entry.toObject();
-            if (clips.size() >= 24) break;
             if (clip["track"] != "video" || !clip["videoLane"].toString().isEmpty() || clip["disabled"].toBool()) continue;
             clips.append(clip);
-            times.append(clip["startMs"].toInteger() + clip["durationMs"].toInteger() / 2);
         }
+        std::stable_sort(clips.begin(), clips.end(), [](const auto &left, const auto &right) {
+            return left["startMs"].toInteger() < right["startMs"].toInteger();
+        });
+        if (clips.size() > 24) clips.resize(24);
+        for (const auto &clip : clips)
+            times.append(clip["startMs"].toInteger() + clip["durationMs"].toInteger() / 2);
         const auto frames = MediaEngine::reviewFrames(document, times);
         for (qsizetype i = 1; i < frames.size() && i < clips.size(); ++i) {
             const auto current = sample(frames[i]);

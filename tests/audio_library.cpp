@@ -83,8 +83,7 @@ int main(int argc, char **argv) {
         return 12;
     }
     const auto fitted = EditPlan::prepare(timeline, {arrange(9300)}, prompt, true, 0, true, true);
-    if (fitted.size() < 2 || fitted[1].toObject()["type"] != "trim" ||
-        fitted[1].toObject()["durationMs"].toInteger() != 11000) return 15;
+    if (fitted.first().toObject() != arrange(11000)) return 15;
 
     const QJsonObject audioDoc{{"assets", QJsonArray{QJsonObject{{"id", "media"}, {"kind", "video"}, {"hasAudio", true}}}},
         {"clips", QJsonArray{QJsonObject{{"id", "original"}, {"assetId", "media"}, {"track", "video"},

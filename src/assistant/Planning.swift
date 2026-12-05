@@ -131,14 +131,27 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     raw.count <= 1000
   else { throw Failure("模型没有返回有效剪辑指令") }
   let project = r["project"] as? Obj ?? [:]
-  let clips = Set((project["clips"] as? [Obj] ?? []).map { str($0, "id") })
-  let assets = Set((project["assets"] as? [Obj] ?? []).map { str($0, "id") })
+  let clipRows = project["clips"] as? [Obj] ?? []
+  let assetRows = project["assets"] as? [Obj] ?? []
+  let clips = Set(clipRows.map { str($0, "id") })
+  let assets = Set(assetRows.map { str($0, "id") })
+  func shortReference(_ value: String, in rows: [Obj]) -> String {
+    guard !value.isEmpty,
+      let row = rows.first(where: { str($0, "editRef") == value.uppercased() })
+    else { return value }
+    return str(row, "id")
+  }
   let attachments = (r["attachments"] as? [Any] ?? []).map {
     ($0 as? String) ?? str($0 as? Obj ?? [:], "path")
   }
   let paths = Set(attachments + (project["assets"] as? [Obj] ?? []).map { str($0, "path") })
   var commands = [Obj]()
-  for c in raw {
+  for proposal in raw {
+    var c = proposal
+    for key in ["clipId", "leftClipId", "rightClipId"] where c[key] is String {
+      c[key] = shortReference(str(c, key), in: clipRows)
+    }
+    if c["assetId"] is String { c["assetId"] = shortReference(str(c, "assetId"), in: assetRows) }
     let type = str(c, "type")
     guard let keys = editorTools[type] else { throw Failure("收到未知编辑操作 " + type) }
     var cleaned: Obj = ["type": type]
@@ -153,7 +166,7 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
       if k == "segments" {
         guard let parts = c[k] as? [Obj], (1...120).contains(parts.count) else { throw Failure("连续编排需要有效的源片区间") }
         cleaned[k] = try parts.map { part -> Obj in
-          let id = str(part, "assetId")
+          let id = shortReference(str(part, "assetId"), in: assetRows)
           guard assets.contains(id), let start = part["inMs"] as? Int, start >= 0,
             let duration = part["durationMs"] as? Int, duration > 0,
             duration <= Int(Int32.max), start <= Int(Int32.max) - duration

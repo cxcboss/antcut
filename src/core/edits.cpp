@@ -1060,6 +1060,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             c["scaleY"] = scale;
             c["positionX"] = 0;
             c["positionY"] = 0;
+            clips[i] = c;
             label = mode == "fill" ? QStringLiteral("填满画布") : QStringLiteral("适应画布");
         } else if (type == "setTransform" || type == "setAdjustments") {
             if (c["track"] != "video")

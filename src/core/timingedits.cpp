@@ -32,13 +32,20 @@ QString Edit::alignBeatCuts(QJsonObject &doc, const QJsonObject &args) {
         const auto a = indexOfId(clips, cut.leftId), b = indexOfId(clips, cut.rightId);
         auto left = clips.at(a).toObject(), right = clips.at(b).toObject();
         const auto leftDuration = left["durationMs"].toInteger(), rightDuration = right["durationMs"].toInteger();
+        const auto limit = qMin(maxNudge, qRound64(qMin(cut.leftLength, cut.rightLength) * .075));
         qint64 delta = maxNudge + 1;
         for (const auto &beat : beats) {
             const auto proposed = beat.toInteger(-2000) - cut.at;
             if (qAbs(proposed) < qAbs(delta)) delta = proposed;
         }
-        if (qAbs(delta) < 12 || qAbs(delta) > maxNudge ||
-            qAbs(delta) > qMin(cut.leftLength, cut.rightLength) * .075) continue;
+        if (qAbs(delta) > limit)
+            for (qsizetype i = 1; i < beats.size(); ++i) {
+                const auto previous = beats.at(i - 1).toInteger(), next = beats.at(i).toInteger();
+                if (next <= previous || next - previous > 1100) continue;
+                const auto proposed = (previous + next) / 2 - cut.at;
+                if (qAbs(proposed) < qAbs(delta)) delta = proposed;
+            }
+        if (qAbs(delta) < 12 || qAbs(delta) > limit) continue;
         const auto adjust = [](QJsonObject c, qint64 duration) {
             const auto source = sourceLength(c);
             c["durationMs"] = duration;

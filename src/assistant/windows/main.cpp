@@ -418,7 +418,7 @@ QJsonObject remotePlan(const QJsonObject &r, const QJsonObject &connection) {
         "conversation 是当前项目之前的对话。managerBrief 是主管理助手分派的任务。"
         "需要查询当前项目记录与长期偏好时，返回 managerLookups（最多两项，kind 为 memories、project、jobs、edits、videoAssets、videoAnalysis 或 messages），"
         "commands 留空，等待 managerResults 后再执行用户当前要求。"
-        "用实际的 clips ID 和毫秒时间。指令是对象，包含 type 和对应字段。"
+        "用 project.assets 中的 editRef（如 A1）作为 assetId，用 project.clips 中的 editRef（如 C1）作为 clipId。指令使用毫秒时间，是包含 type 和对应字段的对象。"
         "可用 rename(name)、newProject(name)、addFolder(name)、openProject(projectId)、listProjects、"
         "split(clipId,atMs)、trim(clipId,inMs,durationMs)、move(clipId,startMs)、remove(clipId)、"
         "setSpeed(clipId,speed)、setTransform(clipId,positionX,positionY,scaleX,scaleY,rotation,opacity,flipX)、"
@@ -1603,11 +1603,12 @@ QJsonObject worker(const QJsonObject &r) {
     if (op == "plan") return kind.isEmpty() || kind == "local" ? localPlan(r) : remotePlan(r, connection);
     if (op == "reviewEditor") {
         QJsonObject evidence;
-        for (const auto *key : {"intent", "skill", "timeline", "technicalReview", "frameTimesMs"}) evidence[key] = r[key];
+        for (const auto *key : {"intent", "skill", "timeline", "technicalReview", "frameTimesMs", "measuredBeatAlignment"}) evidence[key] = r[key];
         const auto data = QByteArray::fromBase64(r["frameSheet"].toString().toLatin1());
         const QList<QByteArray> images = data.isEmpty() ? QList<QByteArray>{} : QList<QByteArray>{data};
         const auto instructions = QStringLiteral(
             "你是独立审片专家，看剪后画面抽样和时间线。按用户原始目标检查连续性、配乐、转场、可读性、叙事和节奏。"
+            "转场以 timeline.cuts 为准，要求一个转场时允许其他切点硬切。卡点以 measuredBeatAlignment 数据为准。"
             "音量只能查设置，不可声称试听。只对有证据的问题给最小返修要求，不要添加用户没要求的素材。"
             "返回 JSON 对象 {\"approved\":true 或 false,\"summary\":\"审片结论\",\"fix\":\"不合格时的返修指令\"}。");
         const auto [message, usage] = chat(connection, instructions, QString::fromUtf8(QJsonDocument(evidence).toJson(QJsonDocument::Compact)),
