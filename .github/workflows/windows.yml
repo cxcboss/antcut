@@ -36,7 +36,25 @@ jobs:
       - name: Build, test and package
         shell: pwsh
         timeout-minutes: 18
+        env:
+          QT_FORCE_STDERR_LOGGING: "1"
         run: ./scripts/build-windows.ps1 -Test -Package
+      - name: Report Windows playback failure
+        if: failure()
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $exe = Get-ChildItem build-windows -Recurse -Filter windows_media.exe | Select-Object -First 1
+          if (!$exe) { exit 0 }
+          $ffmpeg = Get-ChildItem build-windows -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $env:PATH = "$env:QT_ROOT_DIR\bin;$($ffmpeg.DirectoryName);$env:PATH"
+          $env:QT_FORCE_STDERR_LOGGING = "1"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:QT_QUICK_BACKEND = "software"
+          & $exe.FullName
+          Write-Host "windows_media exit code: $LASTEXITCODE"
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue |
+            Where-Object {$_.Message -like "*windows_media.exe*"} | Select-Object -First 3 -ExpandProperty Message
       - name: Upload portable ZIP
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
