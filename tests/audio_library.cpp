@@ -102,5 +102,11 @@ int main(int argc, char **argv) {
     const auto adjusted = corrections[1].toObject();
     if (AudioMix::duck(adjusted, 1300) != 1 || AudioMix::duck(adjusted, 1700) > .41 ||
         AudioMix::duck(adjusted, 3000) != 1) return 14;
+    const auto revision = QStringLiteral("图表出现时自己合成一个轻提示音，不要额外下载音效，保留原来的配乐。");
+    const QJsonObject synth{{"type", "generateSound"}, {"soundId", "chime"}, {"startMs", 900}};
+    if (EditPlan::requestsMusic(revision) || EditPlan::prepare(document, {synth,
+            QJsonObject{{"type", "addLibraryAudio"}, {"kind", "music"}, {"query", "other track"}},
+            QJsonObject{{"type", "addLibraryAudio"}, {"kind", "effect"}, {"query", "other effect"}}},
+            revision, true, 0) != QJsonArray{synth}) return 16;
     return 0;
 }

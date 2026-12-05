@@ -10,14 +10,21 @@ bool keepsTiming(const QString &intent) {
     return containsAny(intent, {"保留黑场", "保留黑屏", "保留空白", "留出空白", "保留间距", "保持时间线",
                                 "保持摆放位置", "不改变位置", "不移动", "不要移动", "只加转场", "只加音乐"});
 }
+bool keepsMusic(const QString &intent) {
+    static const QRegularExpression keep(QStringLiteral(
+        R"((?:保留|别动|不动|不要动|保持|不改|不要改|别改)[^。；，,\n]{0,12}(?:配乐|音乐|BGM)|(?:配乐|音乐|BGM)[^。；，,\n]{0,6}(?:保留|不变|不动))"),
+        QRegularExpression::CaseInsensitiveOption);
+    return keep.match(intent).hasMatch();
+}
 } // namespace
 
 bool requestsMusic(const QString &intent) {
     static const QRegularExpression action(QStringLiteral(
-        R"((?:配乐|(?:加|配|选|用|找|挑|铺|补)[^。；，、\n]{0,18}(?:音乐|背景音|BGM)|音乐库[^。；，\n]{0,12}(?:添加|选|找)))"),
+        R"((?:配乐|(?:加|配|选|用|找|挑|铺|补|换)[^。；，、\n]{0,18}(?:音乐|背景音|BGM)|音乐库[^。；，\n]{0,12}(?:添加|选|找)))"),
         QRegularExpression::CaseInsensitiveOption);
     for (const auto &clause : intent.split(QRegularExpression(QStringLiteral("[，,；;。！？\\n]")), Qt::SkipEmptyParts)) {
-        if (!containsAny(clause, {"不要", "不用", "不加", "别加", "去掉", "删除", "移除", "音量", "静音", "没有找到", "如果没有"}) &&
+        if (!keepsMusic(clause) &&
+            !containsAny(clause, {"不要", "不用", "不加", "别加", "去掉", "删除", "移除", "音量", "静音", "没有找到", "如果没有"}) &&
             action.match(clause).hasMatch()) return true;
     }
     return false;
@@ -229,6 +236,17 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
     const bool connect = continuous(intent) && hasPicture;
     const bool music = requestsMusic(intent);
     const bool transition = requestsTransition(intent);
+    const bool preserveMusic = !music && (keepsMusic(intent) ||
+        containsAny(intent, {"其他不动", "其它不动", "其他内容保持", "其他保持", "其他都留着", "不改其他内容"}));
+    QSet<QString> protectedMusicClips, protectedMusicAssets;
+    if (preserveMusic)
+        for (const auto &entry : start) {
+            const auto clip = entry.toObject();
+            if (clip["track"] != "audio" || clip["libraryAudioKind"] != "music" || clip["disabled"].toBool()) continue;
+            protectedMusicClips.insert(clip["id"].toString());
+            protectedMusicAssets.insert(clip["assetId"].toString());
+        }
+    const bool noDownloadedEffects = containsAny(intent, {"不要下载音效", "不要额外下载音效", "只用合成音效", "不下载音效"});
     const auto original = doc;
     QJsonArray resolved, deferred;
     QJsonObject beatAlignment;
@@ -311,6 +329,11 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
     for (qsizetype index = 0; index < commands.size(); ++index) {
         const auto command = commands.at(index).toObject();
         const auto type = command["type"].toString();
+        if (type == "addLibraryAudio" && ((preserveMusic && command["kind"] == "music") ||
+                                         (noDownloadedEffects && command["kind"] == "effect"))) continue;
+        if (type == "addClip" && protectedMusicAssets.contains(command["assetId"].toString())) continue;
+        if (protectedMusicClips.contains(command["clipId"].toString()) &&
+            (type == "remove" || type == "setClipEnabled" || type == "move" || type == "trim" || type == "setSpeed")) continue;
         if (type == "alignMusicBeats") beatAlignment = command;
         else if (index <= lastPicture && (type == "addLibraryAudio" || type == "setTransition")) deferred.append(command);
         else simulate(command);

@@ -121,8 +121,11 @@ void Studio::expertReview(QJsonObject job) {
             }
             instruction = instruction.trimmed();
         }
-        if (needsChanges && modelDone && !instruction.isEmpty() && currentJob["expertRevisionCount"].toInt() < 1) {
+        const auto previousInstruction = currentJob.value("lastReviewInstruction").toString();
+        if (needsChanges && modelDone && !instruction.isEmpty() && currentJob["expertRevisionCount"].toInt() < 2 &&
+            previousInstruction.simplified() != instruction.simplified()) {
             currentJob["expertRevisionCount"] = currentJob["expertRevisionCount"].toInt() + 1;
+            currentJob["lastReviewInstruction"] = instruction;
             currentJob["reviewRevision"] = QJsonObject{{"instruction", instruction}, {"originalIntent", intent},
                                                        {"reason", result["summary"].toString().left(300)}};
             currentJob["stage"] = "plan";

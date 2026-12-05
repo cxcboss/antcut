@@ -591,6 +591,17 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                 commands = EditPlan::prepare(document, commands, instruction,
                                              reply["usage"].toObject()["provider"] != "local",
                                              j["playheadMs"].toInteger(), false, false);
+                if (j.value("measuredBeatAlignment").isObject()) {
+                    const auto clips = document["clips"].toArray();
+                    bool revisesCuts = false, checksBeats = false;
+                    for (const auto &entry : commands) {
+                        const auto command = entry.toObject();
+                        checksBeats |= command["type"] == "alignMusicBeats";
+                        revisesCuts |= command["type"] != "setTransform" && EditPlan::pictureCommand(command, clips);
+                    }
+                    if (revisesCuts && !checksBeats)
+                        commands.append(QJsonObject{{"type", "alignMusicBeats"}});
+                }
                 if (!musicId.isEmpty()) {
                     QJsonArray withoutExtraMusic;
                     for (const auto &entry : commands) {

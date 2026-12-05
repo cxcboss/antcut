@@ -1608,7 +1608,7 @@ QJsonObject worker(const QJsonObject &r) {
         const QList<QByteArray> images = data.isEmpty() ? QList<QByteArray>{} : QList<QByteArray>{data};
         const auto instructions = QStringLiteral(
             "你是独立审片专家，看剪后画面抽样和时间线。按用户原始目标检查连续性、配乐、转场、可读性、叙事和节奏。"
-            "转场以 timeline.cuts 为准，要求一个转场时允许其他切点硬切。卡点以 measuredBeatAlignment 数据为准。"
+            "转场以 timeline.cuts 为准，要求一个转场时允许其他切点硬切。卡点看 measuredBeatAlignment 的 rhythmicOffsetMs，取节拍或半拍中的较小差值。"
             "音量只能查设置，不可声称试听。只对有证据的问题给最小返修要求，不要添加用户没要求的素材。"
             "返回 JSON 对象 {\"approved\":true 或 false,\"summary\":\"审片结论\",\"fix\":\"不合格时的返修指令\"}。");
         const auto [message, usage] = chat(connection, instructions, QString::fromUtf8(QJsonDocument(evidence).toJson(QJsonDocument::Compact)),

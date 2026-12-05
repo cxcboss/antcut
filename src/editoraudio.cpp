@@ -104,7 +104,8 @@ void Studio::executeAudioTiming(const QJsonObject &job, const QJsonObject &comma
                                 qAbs(cut.at - (beats.at(i - 1).toInteger() + beats.at(i).toInteger()) / 2));
                         }
                         offsets.append(QJsonObject{{"cutMs", cut.at}, {"beatOffsetMs", nearestBeat},
-                            {"halfBeatOffsetMs", nearestSubdivision}});
+                            {"halfBeatOffsetMs", nearestSubdivision},
+                            {"rhythmicOffsetMs", qMin(nearestBeat, nearestSubdivision)}});
                     }
                     auto updated = db.get("jobs", id);
                     updated["measuredBeatAlignment"] = QJsonObject{{"bpm", result["bpm"]},

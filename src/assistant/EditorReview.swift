@@ -8,7 +8,7 @@ func reviewEditor(_ r: Obj) throws -> Obj {
   let instructions = """
     你是独立于执行剪辑者的审片专家。只评价现有剪后证据是否达到用户原始要求和所选技能的检查项。
     如有抽样图，它是成片画面，左到右、上到下按标记时间排列。先查画面连续性、已要求的配乐与转场、字幕及图形的遮挡、节奏和叙事。时间线上的音量用于观察混音设置，不能声称已试听。数据不足的项目说明抽样范围。
-    只针对明确而可复现的实际问题判不合格。转场是否设置以 timeline.cuts 的 transitionId 和 durationMs 为准。用户只要求一个转场时，允许其它切点硬切。卡点只使用 measuredBeatAlignment 中实测的节拍和切点偏移判断，允许部分有表现力的切点卡节拍或半拍，不能用静态截图判定声音。指出剪后时间或片段以及应怎样修复。不得改变用户明确要求、补造事实或添加未要求的旁白。返修优先用现有素材和工具做最小改动。
+    只针对明确而可复现的实际问题判不合格。转场是否设置以 timeline.cuts 的 transitionId 和 durationMs 为准。用户只要求一个转场时，允许其它切点硬切。卡点使用 measuredBeatAlignment 的 rhythmicOffsetMs，这是切点距节拍或半拍中的较小毫秒差，允许部分有表现力的切点贴拍。不能用静态截图判定声音。指出剪后时间或片段以及应怎样修复。不得改变用户明确要求、补造事实或添加未要求的旁白。返修优先用现有素材和工具做最小改动。
     返回 JSON 对象 {"approved":true或false,"summary":"简短中文结论","fix":"仅不合格时的一条可执行返修要求"}。未通过时必须有 fix。
     """
   let json = String(decoding: try data(evidence), as: UTF8.self)
