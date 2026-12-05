@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import QtQuick.Dialogs as Native
+import "JobState.js" as JobState
 
 Item {
     id: root
@@ -49,19 +50,6 @@ Item {
     property string jobFilter: "全部"
     property string memoryFilter: "全部"
     property string searchMemory: ""
-    property var phases: ({
-            "queued": "排队中",
-            "pending": "等待中",
-            "running": "进行中",
-            "paused": "已暂停",
-            "done": "已完成",
-            "completed": "已完成",
-            "failed": "失败",
-            "error": "失败",
-            "cancelled": "已取消",
-            "canceled": "已取消",
-            "stopped": "已停止"
-        })
     function referenceAudio(style) {
         return (style.features || {}).referenceAudio || style.referenceAudio || ""
     }
@@ -80,7 +68,8 @@ Item {
     function canPreview(presetId, style) {
         if (!presetId)
             return false
-        return presetId === "system" || presetId.startsWith("fish:") || presetId.startsWith("azure:") || !!studio.voiceModel.installed || !!style.cloneModel
+        return presetId === "system" || presetId.startsWith("fish:") || presetId.startsWith("azure:") ||
+            (Qt.platform.os !== "windows" && (!!studio.voiceModel.installed || !!style.cloneModel))
     }
     function auditionFor(style) {
         if (!style.ttsConnectionId)
@@ -94,8 +83,11 @@ Item {
         const source = voiceSource(style)
         if (source !== style)
             return "随「" + source.name + "」"
-        if (style.ttsConnectionId)
-            return (studio.connections.find(c => c.id === style.ttsConnectionId) || {}).name || "配音服务已移除"
+        if (style.ttsConnectionId) {
+            const service = studio.connections.find(c => c.id === style.ttsConnectionId)
+            const learned = studio.voiceOptions.find(v => v.id === style.voicePreset && v.backend === "learned")
+            return service ? (learned ? learned.name : service.name) : "配音服务已移除"
+        }
         return ""
     }
     function stopPreview() {
@@ -103,7 +95,7 @@ Item {
             studio.stopVoicePreview()
         previewSlot = ""
     }
-    function togglePreview(slot, presetId, styleId) {
+    function togglePreview(slot, presetId, styleId, draftReferencePreset) {
         if (!presetId)
             return
         if (previewSlot === slot && studio.previewVoiceId === presetId) {
@@ -111,7 +103,7 @@ Item {
             return
         }
         previewSlot = slot
-        studio.previewVoice(presetId, styleId)
+        studio.previewVoice(presetId, styleId, draftReferencePreset || "")
     }
     onVisibleChanged: {
         ++viewRevision
@@ -252,14 +244,13 @@ Item {
         current = record
         confirmDelete.open()
     }
-    function status(s) {
-        return phases[s] || s || ""
-    }
     function prog(j) {
         let p = Number(j.progress || 0)
         return Math.max(0, Math.min(1, p > 1 ? p / 100 : p))
     }
-    property var filteredJobs: studio.jobs.filter(j => j.batchId && (jobFilter === "全部" || status(j.status) === jobFilter))
+    readonly property var taskJobs: section === "批量任务"
+        ? studio.jobs.filter(j => j.batchId || JobState.isProjectEdit(j)) : []
+    readonly property var filteredJobs: taskJobs.filter(j => jobFilter === "全部" || JobState.label(j.status) === jobFilter)
     property var groups: {
         let byId = {}, out = []
         for (let j of filteredJobs) {
@@ -267,6 +258,7 @@ Item {
             if (!byId[id]) {
                 byId[id] = {
                     id: id,
+                    batchId: j.batchId || "",
                     items: []
                 }
                 out.push(byId[id])
@@ -308,11 +300,11 @@ Item {
                 Layout.fillWidth: true
                 font.pixelSize: 12
                 color: Theme.secondary
-                text: root.section === "素材目录" ? studio.sources.length + " 个目录" : root.section === "批量任务" ? studio.jobs.filter(j => j.batchId).length + " 个任务" : root.section === "本地记忆" ? studio.memories.length + " 条记忆" : root.section === "剪辑风格" ? studio.styles.length + " 个风格" : root.section === "模型连接" ? studio.connections.length + " 个连接" : studio.history.length + " 条记录"
+                text: root.section === "素材目录" ? studio.sources.length + " 个目录" : root.section === "批量任务" ? root.taskJobs.length + " 个任务" : root.section === "本地记忆" ? studio.memories.length + " 条记忆" : root.section === "剪辑风格" ? studio.styles.length + " 个风格" : root.section === "模型连接" ? studio.connections.length + " 个连接" : studio.history.length + " 条记录"
             }
             AntComboBox {
                 visible: root.section === "批量任务"
-                model: ["全部", "排队中", "进行中", "已完成", "已暂停", "失败", "已取消"]
+                model: ["全部", "排队中", "处理中", "已完成", "已暂停", "失败", "已取消"]
                 onActivated: root.jobFilter = currentText
             }
             AntField {
@@ -439,7 +431,7 @@ Item {
             LabelText {
                 anchors.centerIn: parent
                 visible: list.count === 0
-                text: root.section === "批量任务" ? "暂无批量任务" : root.section === "本地记忆" ? "暂无记忆" : "暂无记录"
+                text: root.section === "批量任务" ? "暂无任务" : root.section === "本地记忆" ? "暂无记忆" : "暂无记录"
                 color: Theme.muted
             }
             ScrollBar.vertical: ScrollBar {}
@@ -509,6 +501,7 @@ Item {
                         spacing: 6
                         LabelText {
                             id: styleName
+                            visible: root.section !== "批量任务" || !!card.record.batchId
                             objectName: card.isStyle ? "styleName_" + card.record.id : ""
                             Layout.fillWidth: !card.isStyle
                             Layout.maximumWidth: content.width
@@ -600,14 +593,15 @@ Item {
                                         text: modelData.name || "任务"
                                         Layout.fillWidth: true
                                     }
-                                    LabelText {
-                                        text: root.status(modelData.status)
-                                        font.pixelSize: 11
+                                    JobStatusLabel {
+                                        objectName: "libraryJobStatus-" + modelData.id
+                                        job: modelData
                                     }
                                 }
                                 AntProgressBar {
                                     Layout.fillWidth: true
                                     value: root.prog(modelData)
+                                    indeterminate: modelData.status === "running" && modelData.stage === "plan"
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
@@ -808,7 +802,8 @@ Item {
                 AntTextArea {
                     id: learnedWriting
                     objectName: "styleLearnedWriting"
-                    visible: root.section === "剪辑风格" && (!!root.current.learnedWritingExample || !!root.current.editNotes)
+                    visible: root.section === "剪辑风格" && (!!root.current.learnedWritingExample ||
+                             (!root.current.builtIn && !!root.current.editNotes))
                     Layout.fillWidth: true
                     Layout.preferredHeight: 84
                     padding: 9
@@ -816,9 +811,10 @@ Item {
                     wrapMode: TextEdit.Wrap
                     Accessible.name: "已学习的文案"
                 }
-                LabelText { visible: learnedNotes.visible; text: "已学习的剪辑特点" }
+                LabelText { visible: learnedNotes.visible; text: learnedNotes.title }
                 AntTextArea {
                     id: learnedNotes
+                    readonly property string title: root.current.builtIn ? "剪辑规则" : "已学习的剪辑特点"
                     objectName: "styleLearnedNotes"
                     visible: root.section === "剪辑风格" && !!root.current.editNotes
                     Layout.fillWidth: true
@@ -826,7 +822,36 @@ Item {
                     padding: 9
                     selectByMouse: true
                     wrapMode: TextEdit.Wrap
-                    Accessible.name: "已学习的剪辑特点"
+                    Accessible.name: title
+                }
+                LabelText { visible: studyNotes.visible; text: "画面与台词分析" }
+                AntTextArea {
+                    id: studyNotes
+                    objectName: "styleSceneStudy"
+                    readonly property var study: root.current.referenceStudy || ({})
+                    visible: root.section === "剪辑风格" && !!study.summary
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: TextEdit.Wrap
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(230, Math.max(92, implicitHeight))
+                    Accessible.name: "画面与台词分析"
+                    text: {
+                        if (!study.summary) return ""
+                        const lines = [study.summary]
+                        if (study.sampledFrames > 0 && study.matchedFrames !== undefined) {
+                            const source = {timedSubtitle: "样片字幕", localAsr: "本地语音转写"}[study.speechSource]
+                            lines.push("画面附近有时间码的台词 " + study.matchedFrames + "/" + study.sampledFrames + " 帧" +
+                                       (source ? " · " + source : ""))
+                        }
+                        if (study.writingRules?.length) lines.push("文案规则\n" + study.writingRules.join("\n"))
+                        if (study.editingRules?.length) lines.push("剪辑规则\n" + study.editingRules.join("\n"))
+                        for (const example of study.examples || []) {
+                            const title = (Number(example.atMs) / 1000).toFixed(1) + " 秒 · " + example.scene
+                            lines.push([title, example.line, example.reason, example.edit].filter(Boolean).join("\n"))
+                        }
+                        return lines.join("\n\n")
+                    }
                 }
                 AntComboBox {
                     id: scope
@@ -978,7 +1003,7 @@ Item {
                         cloudPreview: /^(fish|azure):/.test(auditionPreset)
                         canPreview: root.canPreview(auditionPreset, source)
                         previewing: root.previewSlot === "editor" && !!auditionPreset && studio.previewVoiceId === auditionPreset
-                        onPreviewRequested: root.togglePreview("editor", auditionPreset, source.id || "")
+                        onPreviewRequested: root.togglePreview("editor", auditionPreset, source.id || "", source.voicePreset)
                         onChosen: id => {
                             root.stopPreview()
                             root.draftPreset = id
@@ -1026,7 +1051,7 @@ Item {
                         root.stopPreview()
                         root.draftTtsConnection = model[index].id
                         root.styleMix = Object.assign({}, root.styleMix, {voiceStyleId: ""})
-                        if (root.draftTtsConnection)
+                        if (root.draftTtsConnection && !root.draftPreset.startsWith("learned:"))
                             root.draftPreset = "reference"
                         else if (root.draftPreset === "reference" && !root.referenceAudio(root.current))
                             root.draftPreset = (studio.voiceOptions[0] || {}).id || ""
@@ -1117,12 +1142,30 @@ Item {
         property string styleId: ""
         anchors.centerIn: Overlay.overlay
         modal: true
-        acceptEnabled: writing.checked || pace.checked || voice.checked || captionLook.checked
-        width: 330
+        acceptEnabled: (sceneStudy.checked || writing.checked || pace.checked || voice.checked || captionLook.checked)
+            && (learningModel.currentValue?.connectionId !== "custom" || !!learningConnection.currentValue && !!learningModelId.text.trim())
+        width: 390
         objectName: "learnVideoStyleDialog"
         title: styleId ? "追加学习" : "从视频学习风格"
         standardButtons: Dialog.Ok | Dialog.Cancel
-        onOpened: standardButton(Dialog.Ok).text = "选择样片…"
+        readonly property var providers: studio.connections.filter(row => ["api", "gemini"].includes(row.kind) ||
+                (Qt.platform.os !== "windows" && row.kind === "codex"))
+        readonly property var models: {
+            const rows = [{title: "自动选用可看图模型", route: {connectionId:"", model:""}},
+                          {title: "本地学习", route: {connectionId:"offline", model:""}}]
+            for (const connection of providers) {
+                const names = new Set([...(connection.visionModels || []), connection.visionModel])
+                if (connection.kind !== "api" || connection.vision) names.add(connection.model)
+                for (const model of names)
+                    if (model) rows.push({title: connection.name + " · " + model, route: {connectionId:connection.id, model:model}})
+            }
+            if (providers.length) rows.push({title:"自定义模型", route:{connectionId:"custom", model:""}})
+            return rows
+        }
+        onOpened: {
+            standardButton(Dialog.Ok).text = "选择样片…"
+            learningModel.currentIndex = 0
+        }
         ColumnLayout {
             AntField {
                 id: sampleName
@@ -1132,11 +1175,43 @@ Item {
                 placeholderText: "风格名称（可留空，使用文件名）"
                 Accessible.name: "新风格名称"
             }
+            AntComboBox {
+                id: learningModel
+                objectName: "referenceLearningModel"
+                Layout.fillWidth: true
+                model: learn.models
+                textRole: "title"
+                valueRole: "route"
+                Accessible.name: "学习模型"
+            }
+            AntComboBox {
+                id: learningConnection
+                Layout.fillWidth: true
+                visible: learningModel.currentValue?.connectionId === "custom"
+                model: learn.providers
+                textRole: "name"
+                valueRole: "id"
+                Accessible.name: "学习模型连接"
+            }
+            AntField {
+                id: learningModelId
+                visible: learningConnection.visible
+                Layout.fillWidth: true
+                maximumLength: 256
+                placeholderText: "支持图片的模型 ID"
+                Accessible.name: "学习模型 ID"
+            }
             LabelText {
                 Layout.fillWidth: true
-                text: "学习完成后保存在「剪辑风格」。"
+                visible: learningModel.currentValue?.connectionId !== "offline"
+                text: "在线学习会发送抽样画面及参考文案。"
                 color: Theme.secondary
                 font.pixelSize: 12
+            }
+            AntCheckBox {
+                id: sceneStudy
+                text: "画面、台词与剪辑动机"
+                checked: true
             }
             AntCheckBox {
                 id: writing
@@ -1161,6 +1236,8 @@ Item {
         }
         onAccepted: {
             let d = []
+            if (sceneStudy.checked)
+                d.push("scene")
             if (writing.checked)
                 d.push("writing")
             if (pace.checked)
@@ -1169,8 +1246,11 @@ Item {
                 d.push("voice")
             if (captionLook.checked)
                 d.push("caption")
+            const route = learningModel.currentValue || {connectionId:"", model:""}
             if (d.length)
-                root.host.learn(learn.styleId, d, sampleName.text)
+                root.host.learn(learn.styleId, d, sampleName.text,
+                    route.connectionId === "custom" ? learningConnection.currentValue : route.connectionId,
+                    route.connectionId === "custom" ? learningModelId.text.trim() : route.model)
         }
     }
     AntDialog {

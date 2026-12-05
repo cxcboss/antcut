@@ -1,5 +1,6 @@
 #include "media/mediaengine.h"
 #include "studio.h"
+#include <QDateTime>
 #include <QFile>
 #include <QGuiApplication>
 #include <QImage>
@@ -71,6 +72,27 @@ class InspectorTest final : public QObject {
     }
 
   public:
+    Q_INVOKABLE void setEditJobStatus(const QString &jobId, const QString &projectId, const QString &status) {
+        Store store(sandbox.path());
+        if (status.isEmpty()) {
+            store.erase("jobHeads", jobId);
+            store.erase("jobs", jobId);
+        } else {
+            auto job = store.get("jobHeads", jobId);
+            if (job.isEmpty()) {
+                job = {{"id", jobId}, {"projectId", projectId}, {"scope", projectId},
+                       {"name", "剪辑状态验收"}, {"prompt", "编辑当前草稿"},
+                       {"stage", "plan"},
+                       {"createdAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
+            }
+            job["status"] = status;
+            job["phase"] = status == "running" ? "等待模型生成剪辑计划" : QString();
+            job["error"] = status == "failed" ? "模型响应超时" : QString();
+            store.put("jobs", jobId, job);
+            store.put("jobHeads", jobId, job);
+        }
+        emit studio->jobsChanged();
+    }
     Q_INVOKABLE void seedChatStartupHistory(int count) {
         Store store(sandbox.path());
         store.transaction([&] {

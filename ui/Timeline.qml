@@ -104,11 +104,19 @@ Panel {
             ids.sort((a, b) => (matching.find(c => (c.videoLane || "") === a)?.videoLaneOrder || 0) -
                               (matching.find(c => (c.videoLane || "") === b)?.videoLaneOrder || 0))
             if (!["audio", "voice"].includes(track)) ids.reverse()
-            ids.forEach((id, i) => rows.push({
-                key: track + "/" + id, trackType: track, laneId: id,
-                title: ids.length <= 1 ? title : track === "video" && !id ? "主视频" : title + " " + (i + 1),
-                shown: matching.some(c => (c.videoLane || "") === id && !c.disabled)
-            }))
+            const libraryLanes = {music: 0, effect: 0}
+            ids.forEach((id, i) => {
+                const members = matching.filter(c => (c.videoLane || "") === id)
+                const kind = members[0].libraryAudioKind
+                let name = ids.length <= 1 ? title : track === "video" && !id ? "主视频" : title + " " + (i + 1)
+                if (track === "audio" && (kind === "music" || kind === "effect") &&
+                    members.every(c => c.libraryAudioKind === kind)) {
+                    const index = ++libraryLanes[kind]
+                    name = (kind === "music" ? "音乐" : "音效") + (index > 1 ? " " + index : "")
+                }
+                rows.push({key: track + "/" + id, trackType: track, laneId: id, title: name,
+                           shown: members.some(c => !c.disabled)})
+            })
         }
         for (let i = lanes.count - 1; i >= 0; --i)
             if (!rows.some(row => row.key === lanes.get(i).key)) lanes.remove(i)
@@ -1119,7 +1127,7 @@ Panel {
                                         property real trimOffset: 0
                                         readonly property bool moving: Math.abs(shift) > 3
                                         readonly property string clipName: modelData.track === "sticker"
-                                            ? (modelData.stickerText || StickerCatalog.templates.find(art => art.id === modelData.stickerId)?.name || "贴纸")
+                                            ? (modelData.graphic?.title || modelData.stickerText || StickerCatalog.templates.find(art => art.id === modelData.stickerId)?.name || "贴纸")
                                             : modelData.text || asset.name || "片段"
                                         z: moving || trimGrip.pressed ? 5 : root.selection === modelData.id ? 2 : 1
                                         x: displayedStart * root.scale + shift +
@@ -1211,7 +1219,7 @@ Panel {
                                             parent: lane
                                             z: 4
                                             visible: block.moving && block.enabled && lane.visible
-                                            x: root.snapPosition(block.modelData.startMs + block.shift / root.scale, block.modelData) * root.scale
+                                            x: visible ? root.snapPosition(block.modelData.startMs + block.shift / root.scale, block.modelData) * root.scale : 0
                                             width: 2
                                             height: lane.height
                                             color: Theme.focus

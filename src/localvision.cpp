@@ -23,12 +23,12 @@ void Studio::runLocalVision(const QString &key, const QString &action, std::func
         done("安装包缺少本机画面模型启动器");
         return;
     }
-    if (workers.contains(key)) {
+    if (cliWorkers.contains(key) || workers.contains(key)) {
         done("本机画面模型正在处理请求");
         return;
     }
     auto proc = new QProcess(this);
-    workers.insert(key, proc);
+    cliWorkers.insert(key, proc);
     proc->setProgram("/bin/bash");
     proc->setArguments({executable, action});
     auto env = QProcessEnvironment::systemEnvironment();
@@ -48,8 +48,8 @@ void Studio::runLocalVision(const QString &key, const QString &action, std::func
         if (*delivered)
             return;
         *delivered = true;
-        if (workers.value(key) == proc)
-            workers.remove(key);
+        if (cliWorkers.value(key) == proc)
+            cliWorkers.remove(key);
         proc->deleteLater();
         if (!shuttingDown)
             safe([&] { done(error); });
@@ -83,7 +83,7 @@ void Studio::installLocalVision() {
     failure("Windows 版可在模型连接中使用支持图片的 API 模型");
 #else
     safe([&] {
-        require(!workers.contains("vision/install"), "本机画面模型正在安装");
+        require(!cliWorkers.contains("vision/install"), "本机画面模型正在安装");
         feedback("正在准备本机画面模型，首次下载约 1.9 GB");
         runLocalVision("vision/install", "install", [this](QString error) {
             if (!error.isEmpty()) {

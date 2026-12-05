@@ -24,6 +24,9 @@ if body.get("prompt") == "把选中片段的音量调到35%。":
 else:
     commands = [{"type":"subtitle","startMs":0,"durationMs":500,"text":"出发"}]
 reply = {"reply":"收到", "commands":commands}
+if body.get("prompt") == "重试不完整的剪辑指令" and sum(
+        json.loads(line).get("prompt") == body["prompt"] for line in journal.read_text().splitlines()) == 1:
+    reply["commands"] = {"type":"subtitle"}
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps(reply))
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":8,"output_tokens":12}}))
 """)
@@ -105,6 +108,9 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"cached_in
             record["plan"]["commands"] = [{"type": "notAnEditorCommand"}]
             path.write_text(json.dumps(record))
     assert hit(general, False) == subtitle
+    repaired = run(dict(general, prompt="重试不完整的剪辑指令", planRequestId="repair-1"))
+    assert repaired["commands"] == subtitle and repaired["usage"]["remoteRequests"] == 2, repaired
+    assert repaired["usage"]["input"] == 200 and repaired["usage"]["output"] == 24, repaired
     print("Codex 规划缓存通过：目标、切点、历史、参考、参数、跨任务、并发和命中复验。")
 
 

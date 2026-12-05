@@ -152,8 +152,8 @@ QString Studio::chatModel(const QString &id, bool management, const QString &pro
     return choices[id].toString(db.get("connections", id)["model"].toString());
 }
 QJsonObject Studio::styleConfig(QString id) const {
-    if (id.isEmpty())
-        id = activeStyleId();
+    if (id.isEmpty()) id = activeStyleId();
+    if (id == "none") return {};
     auto style = db.get("styles", id);
     if (style.isEmpty())
         style = db.get("styles", "plain");
@@ -166,7 +166,7 @@ QJsonObject Studio::styleConfig(QString id) const {
     }
     return style;
 }
-QJsonObject Studio::learnProjectStyle(const QString &projectId, const QString &requestedName) {
+QJsonObject Studio::learnProjectStyle(const QString &projectId, const QString &requestedName, bool save) {
     const auto document = db.get("documents", projectId);
     require(!document.isEmpty(), "找不到要学习的项目");
     const auto metadata = db.get("projects", projectId);
@@ -356,8 +356,10 @@ QJsonObject Studio::learnProjectStyle(const QString &projectId, const QString &r
         QStringLiteral("记录了%1。").arg(summary.join("、"));
     style["version"] = 1;
     style["updatedAt"] = nowISO();
-    db.put("styles", style["id"].toString(), style);
-    emit settingsChanged();
+    if (save) {
+        db.put("styles", style["id"].toString(), style);
+        emit settingsChanged();
+    }
     return style;
 }
 QString Studio::mentionedStyleId(const QString &prompt) const {
@@ -619,6 +621,12 @@ void Studio::testConnection(const QString &id) {
                          auto c = db.get("connections", id);
                          if (c.isEmpty())
                              return;
+                         if (c["kind"] == "api") {
+                             if (error == "模型服务返回 HTTP 401")
+                                 error = "模型服务未通过身份验证（HTTP 401），请核对 API Key 和服务地址";
+                             else if (error == "模型服务返回 HTTP 403")
+                                 error = "模型服务拒绝访问（HTTP 403），请检查模型权限和套餐适用范围";
+                         }
                          c["lastTest"] = nowISO();
                          c["lastError"] = error;
                          c["lastReply"] = error.isEmpty() ? result["reply"].toString() : QString();
@@ -642,11 +650,11 @@ void Studio::authorizeConnection(const QString &id) {
         const bool codex = c["kind"] == "codex";
         require(codex || c["kind"] == "gemini", "此连接使用 API 密钥");
         const QString key = "authorize/" + id;
-        require(!workers.contains(key) && !workers.contains(key + "/find"), "此连接正在授权");
+        require(!cliWorkers.contains(key) && !workers.contains(key + "/find"), "此连接正在授权");
         auto login = [this, key, codex](const QString &exe, const QString &path) {
             require(QFileInfo(exe).isExecutable(), "未找到官方登录工具");
             auto p = new QProcess(this);
-            workers.insert(key, p);
+            cliWorkers.insert(key, p);
             auto env = QProcessEnvironment::systemEnvironment();
             env.insert("PATH", path);
             p->setProcessEnvironment(env);
@@ -660,13 +668,13 @@ void Studio::authorizeConnection(const QString &id) {
                     feedback(m.trimmed().left(500));
             });
             connect(p, &QProcess::finished, this, [this, p, key](int code) {
-                workers.remove(key);
+                cliWorkers.remove(key);
                 feedback(code == 0 ? "官方授权已完成" : "授权流程已结束，请检查连接");
                 p->deleteLater();
             });
             connect(p, &QProcess::errorOccurred, this, [this, p, key](QProcess::ProcessError error) {
                 if (error == QProcess::FailedToStart) {
-                    workers.remove(key);
+                    cliWorkers.remove(key);
                     failure(p->errorString());
                     p->deleteLater();
                 }
@@ -796,29 +804,80 @@ void Studio::learnStyle(const QString &id, const QUrl &url, const QVariantList &
 QString Studio::learnNewStyle(const QString &name, const QUrl &url, const QVariantList &dimensions) {
     return learnNewStyleFiles(name, {url}, dimensions);
 }
-void Studio::learnStyleFiles(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions) {
-    learnReference(id, urls, dimensions, false);
+QJsonObject Studio::learningConnection(const QString &connectionId, const QString &model) const {
+    if (connectionId == "offline") return {};
+    auto choose = [&](const QJsonObject &row, QString name, bool explicitChoice) -> QJsonObject {
+        const auto kind = row["kind"].toString();
+        const auto id = row["id"].toString();
+        bool supported = kind == "api" || kind == "gemini";
+#ifndef Q_OS_WIN
+        supported = supported || kind == "codex";
+#endif
+        if (!supported || id.isEmpty()) return {};
+        if (name.isEmpty()) name = chatModel(id, false);
+        const auto knownVision = row["visionModels"].toArray();
+        if (!explicitChoice && kind == "api" && !knownVision.contains(name)) {
+            const auto visual = row["visionModel"].toString();
+            if (!visual.isEmpty()) name = visual;
+            else if (!knownVision.isEmpty()) name = knownVision.first().toString();
+            else if (!row["vision"].toBool()) return {};
+        }
+        if (name.isEmpty() || name.size() > 256) return {};
+        auto connection = connectionConfig(id);
+#ifdef Q_OS_WIN
+        if (kind == "gemini" && connection["apiKey"].toString().isEmpty()) return {};
+#endif
+        connection["model"] = name;
+        connection["vision"] = true;
+        connection.remove("visionModel");
+        return connection;
+    };
+    if (!connectionId.isEmpty()) {
+        const auto selected = choose(db.get("connections", connectionId), model.trimmed(), !model.trimmed().isEmpty());
+        require(!selected.isEmpty(), "请选择可用于学习的模型，或选择本地学习");
+        return selected;
+    }
+    for (const auto &id : {activeConnectionId(), prefs["managerConnectionId"].toString()}) {
+        try {
+            if (const auto selected = choose(db.get("connections", id), {}, false); !selected.isEmpty()) return selected;
+        } catch (const std::exception &) { continue; }
+    }
+    for (const auto &entry : db.list("connections")) {
+        const auto row = entry.toObject();
+        if (row["kind"] != "api" && row["kind"] != "gemini") continue;
+        try {
+            if (const auto selected = choose(row, {}, false); !selected.isEmpty()) return selected;
+        } catch (const std::exception &) { continue; }
+    }
+    return {};
 }
-QString Studio::learnNewStyleFiles(const QString &name, const QList<QUrl> &urls, const QVariantList &dimensions) {
+void Studio::learnStyleFiles(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions,
+                             const QString &connectionId, const QString &model) {
+    learnReference(id, urls, dimensions, false, connectionId, model);
+}
+QString Studio::learnNewStyleFiles(const QString &name, const QList<QUrl> &urls, const QVariantList &dimensions,
+                                  const QString &connectionId, const QString &model) {
     QString created;
     safe([&] {
         require(!urls.isEmpty(), "请选择参考视频");
         const QFileInfo file(urls.first().toLocalFile());
         require(file.isFile(), "参考视频不存在");
         require(!dimensions.isEmpty(), "请选择学习维度");
+        if (!connectionId.isEmpty()) learningConnection(connectionId, model);
         const QString id = newId();
         saveStyle({{"id", id}, {"name", name.trimmed().isEmpty() ? file.completeBaseName() : name.trimmed()}});
         if (db.get("styles", id).isEmpty())
             return;
         created = id;
-        learnStyleFiles(id, urls, dimensions);
+        learnStyleFiles(id, urls, dimensions, connectionId, model);
     });
     return created;
 }
 void Studio::importVoiceReference(const QString &id, const QUrl &url) {
     learnReference(id, {url}, {QStringLiteral("voice")}, true);
 }
-void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions, bool useForCloning) {
+void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions, bool useForCloning,
+                            const QString &connectionId, const QString &model) {
     const auto key = "learn/" + id;
     if (referenceStates.value(id).toMap().value("status") == "running" || workers.contains(key)) {
         feedback("这个风格正在学习，请等本次完成");
@@ -854,29 +913,13 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
                             {"paths", paths}, {"style", style},
                             {"dimensions", QJsonArray::fromVariantList(dimensions)}, {"cacheDir", directory + "/analysis"}};
         QJsonObject route;
-#ifdef Q_OS_WIN
-        const bool visualLearning = !useForCloning &&
-            (dimensions.contains(QStringLiteral("caption")) || dimensions.contains(QStringLiteral("writing")) ||
-             dimensions.contains(QStringLiteral("pace")));
-        const auto selected = db.get("connections", activeConnectionId());
-        if (visualLearning && (selected["kind"] == "api" || selected["kind"] == "gemini")) {
-            auto connection = connectionConfig(selected["id"].toString());
-            const auto chosen = chatModel(selected["id"].toString(), false);
-            const bool chosenVisual = selected["visionModels"].toArray().contains(chosen) ||
-                (selected["vision"].toBool() && selected["visionModel"].toString().isEmpty());
-            if (chosenVisual)
-                connection["model"] = chosen;
-            else
-                connection["model"] = connection["visionModel"];
-            if (!connection["model"].toString().isEmpty() &&
-                (connection["kind"] == "api" || !connection["apiKey"].toString().isEmpty())) {
-                connection["vision"] = true;
-                request["connection"] = connection;
-                route = {{"id", taskId}, {"connectionId", connection["id"]}, {"connectionName", connection["name"]},
-                         {"model", connection["model"]}};
-            }
+        const auto connection = useForCloning ? QJsonObject{} : learningConnection(connectionId, model);
+        if (!connection.isEmpty()) {
+            request["connection"] = connection;
+            request["requireOnlineStudy"] = !connectionId.isEmpty() && connectionId != "offline";
+            route = {{"id", taskId}, {"connectionId", connection["id"]}, {"connectionName", connection["name"]},
+                     {"model", connection["model"]}};
         }
-#endif
         launchWorker(key, request,
                      [this, id, taskId, style, useForCloning, update, fail, route](QJsonObject res, QString err) {
                          if (referenceStates.value(id).toMap().value("taskId") != taskId)
@@ -904,6 +947,7 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
                                  learned["id"] = id;
                                  learned["version"] = style["version"].toInt() + 1;
                                  learned["updatedAt"] = nowISO();
+                                 if (useForCloning || res["learnedVoice"].toBool()) registerLearnedVoice(learned);
                                  db.put("styles", id, learned);
                              });
                          } catch (const StoreError &e) {
@@ -928,7 +972,8 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
                              {"read", {"正在读取参考文件", 8}}, {"audio", {"正在准备参考音轨", 22}},
                              {"ocr", {"正在识别画面文字", 32}}, {"text", {"正在读取参考文案", 32}},
                              {"transcribe", {"正在转写参考人声", 46}}, {"analyze", {"正在分析参考特征", 62}},
-                             {"profile", {"正在提取说话人音色", 76}}, {"combine", {"正在整合参考特征", 88}}};
+                             {"profile", {"正在提取说话人音色", 76}}, {"study", {"模型正在对照画面和台词", 84}},
+                             {"combine", {"正在整合参考特征", 90}}};
                          const auto entry = stages.constFind(stage);
                          const auto task = referenceStates.value(id).toMap();
                          if (entry != stages.cend() && task.value("taskId") == taskId &&
@@ -1044,27 +1089,24 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         done({}, "找不到应用内置的 AI 助手");
         return;
     }
-    if (workers.contains(key)) {
+    if (workers.contains(key) || cliWorkers.contains(key)) {
         done({}, "操作已经在进行");
         return;
     }
-    auto p = new QProcess(this);
+    auto p = new AssistantProcess(this);
     workers.insert(key, p);
     if (request["op"] == "speak" || request["op"] == "separateVocals")
         request["speechMode"] = speechMode();
     auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
-    p->setProgram(exe);
     auto env = QProcessEnvironment::systemEnvironment();
 #ifndef Q_OS_WIN
     env.insert("PATH",
                QDir::homePath() + "/.local/bin:" + QDir::homePath() +
                    "/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:" + env.value("PATH", "/usr/bin:/bin"));
 #endif
-    p->setProcessEnvironment(env);
     auto delivered = std::make_shared<bool>(false);
     std::function<void()> drainStages;
     if (onStage) {
-        p->setReadChannel(QProcess::StandardError);
         const auto token = request["progressToken"].toString();
         struct StageBuffer {
             QByteArray line;
@@ -1073,27 +1115,24 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         auto pending = std::make_shared<StageBuffer>();
         drainStages = [p, token, onStage, pending] {
             auto &[line, discard] = *pending;
-            char chunk[4096];
-            qint64 count;
-            while ((count = p->read(chunk, sizeof(chunk))) > 0) {
-                for (qint64 i = 0; i < count; ++i) {
-                    if (chunk[i] == '\n') {
-                        if (!discard && !line.isEmpty()) {
-                            const auto event = QJsonDocument::fromJson(line).object();
-                            if (event["event"] == "workerStage" && event["token"] == token)
-                                onStage(event["stage"].toString());
-                        }
-                        line.clear();
-                        discard = false;
-                    } else if (line.size() < 512) {
-                        line.append(chunk[i]);
-                    } else {
-                        discard = true;
+            const auto chunk = p->readAllStandardError();
+            for (const auto byte : chunk) {
+                if (byte == '\n') {
+                    if (!discard && !line.isEmpty()) {
+                        const auto event = QJsonDocument::fromJson(line).object();
+                        if (event["event"] == "workerStage" && event["token"] == token)
+                            onStage(event["stage"].toString());
                     }
+                    line.clear();
+                    discard = false;
+                } else if (line.size() < 512) {
+                    line.append(byte);
+                } else {
+                    discard = true;
                 }
             }
         };
-        connect(p, &QProcess::readyReadStandardError, this, drainStages);
+        connect(p, &AssistantProcess::readyReadStandardError, this, drainStages);
     }
     auto finish = [this, key, p, done, delivered, drainStages](QString err) {
         if (*delivered)
@@ -1109,7 +1148,6 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
             err = json["error"].toString();
         if (err.isEmpty() && json.isEmpty())
             err = "AI 助手没有返回可读结果";
-        p->deleteLater();
         if (!shuttingDown) {
             try {
                 done(json, err);
@@ -1121,26 +1159,57 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
             }
         }
     };
-    connect(p, &QProcess::started, this, [p, bytes] {
+#ifdef Q_OS_MAC
+    connect(p, &AssistantProcess::failedToStart, this, [finish, p](const QString &error) {
+        p->deleteLater();
+        finish(error);
+    });
+#else
+    p->setProgram(exe);
+    p->setProcessEnvironment(env);
+    connect(p, &AssistantProcess::started, this, [p, bytes] {
         p->write(bytes);
         p->closeWriteChannel();
     });
-    connect(p, &QProcess::errorOccurred, this, [finish, p](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart)
+    connect(p, &AssistantProcess::errorOccurred, this, [finish, p](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) {
+            p->deleteLater();
             finish(p->errorString());
+        }
     });
-    connect(p, &QProcess::finished, this, [finish](int exit, QProcess::ExitStatus status) {
+#endif
+    connect(p, &AssistantProcess::finished, this, [finish, p](int, QProcess::ExitStatus status) {
+        p->deleteLater();
         finish(status == QProcess::CrashExit ? "助手进程已停止" : QString());
-        Q_UNUSED(exit);
     });
     auto timeout = new QTimer(p);
     timeout->setSingleShot(true);
-    const bool separates = request["op"] == "separateVocals";
-    timeout->setInterval((separates ? 24 * 60 : key == "voiceModel/install" ? 60 : 15) * 60 * 1000);
-    connect(timeout, &QTimer::timeout, p, [p, finish] {
+    const auto operation = request["op"].toString();
+    const auto connection = request["connection"].toObject();
+    const bool httpConnection = connection["kind"] == "api" ||
+        (connection["kind"] == "gemini" && !connection["apiKey"].toString().isEmpty());
+    const bool apiTest = operation == "test" && httpConnection;
+    const bool apiPlan = operation == "plan" && httpConnection;
+    const bool apiModels = operation == "models" && connection["kind"] == "api";
+    int seconds = 15 * 60;
+    if (apiTest) seconds = 25;
+    else if (apiPlan) seconds = 125;
+    else if (apiModels) seconds = 75;
+    else if (key == "voiceModel/install") seconds = 60 * 60;
+    else if (operation == "separateVocals") seconds = 24 * 60 * 60;
+    timeout->setInterval(seconds * 1000);
+    connect(timeout, &QTimer::timeout, p, [p, finish, apiTest, apiModels, apiPlan] {
+        auto message = QStringLiteral("AI 助手超时，可以重试本步");
+        if (apiTest) message = QStringLiteral("连接测试超时，请检查网络和服务地址后重试");
+        if (apiModels) message = QStringLiteral("获取模型超时，可以重试或手动填写模型 ID");
+        if (apiPlan) message = QStringLiteral("生成剪辑计划超时，模型未及时返回完整结果，可重试");
         p->kill();
-        finish("AI 助手超时，可以重试本步");
+        finish(message);
     });
     timeout->start();
+#ifdef Q_OS_MAC
+    p->start(exe, env, bytes);
+#else
     p->start();
+#endif
 }

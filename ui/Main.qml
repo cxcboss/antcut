@@ -33,10 +33,13 @@ ApplicationWindow {
     readonly property var managerPanel: managerLoader.item
     property bool attaching: false
     property string promptTitle: ""
+    property bool optionalPrompt: false
     property var applyPrompt
     property string learnId: ""
     property var learnDimensions: []
     property string learnName: ""
+    property string learnConnectionId: ""
+    property string learnModel: ""
     function showSettings() { settingsDialog.open() }
     Shortcut {
         sequences: [StandardKey.Preferences]
@@ -46,8 +49,9 @@ ApplicationWindow {
         onActivated: app.showSettings()
     }
     function showShortcuts() { editorKeys.open() }
-    function prompt(title, value, cb) {
+    function prompt(title, value, cb, optional = false) {
         promptTitle = title
+        optionalPrompt = optional
         applyPrompt = cb
         promptField.text = value
         nameDialog.open()
@@ -84,10 +88,12 @@ ApplicationWindow {
             path: selectedFile
         })
     }
-    function learn(id, dims, name) {
+    function learn(id, dims, name, connectionId, model) {
         learnId = id
         learnName = name || ""
         learnDimensions = dims
+        learnConnectionId = connectionId || ""
+        learnModel = model || ""
         sample.open()
     }
     function learnFromVideo() {
@@ -100,9 +106,9 @@ ApplicationWindow {
         managementDialog.close()
     }
     function showManager(name) {
-        if (name === "用量统计" && !editing && workspaceLoader.item) {
+        if (name === "用量统计" && !editing) {
             managementDialog.close()
-            workspaceLoader.item.enter(name)
+            projectLibrary.enter(name)
             return
         }
         management = name
@@ -113,17 +119,17 @@ ApplicationWindow {
         let s = Math.floor(Math.max(0, ms || 0) / 1000)
         return Math.floor(s / 60).toString().padStart(2, "0") + ":" + (s % 60).toString().padStart(2, "0")
     }
+    readonly property real timecodeFps: Math.max(1, Number(studio.project.fps) || 30)
     function formatTimecode(ms) {
-        const fps = Math.max(1, Number(studio.project.fps) || 30)
+        const fps = timecodeFps
         const nominal = Math.round(fps)
         const frame = Math.floor((Math.max(0, ms || 0) + .5) * fps / 1000)
         const seconds = Math.floor(frame / nominal)
         return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60, frame % nominal]
             .map(n => String(n).padStart(2, "0")).join(":")
     }
-    function assetFor(id) {
-        return studio.assets.find(x => x.id === id) || {}
-    }
+    readonly property var assetsById: new Map(studio.assets.map(asset => [asset.id, asset]))
+    function assetFor(id) { return assetsById.get(id) || {} }
     property bool onlyRegisterSource: false
     function pickFolder(registerOnly = false) {
         onlyRegisterSource = registerOnly
@@ -151,7 +157,7 @@ ApplicationWindow {
         onAccepted: studio.perform("setOutputDirectory", {path: selectedFolder})
     }
     function newProject() {
-        prompt("新建项目", "未命名项目", name => studio.newProject(name))
+        prompt("新建项目", "", name => studio.newProject(name), true)
     }
     function exportFile() {
         output.currentFile = fileUrl(studio.suggestedExportFile())
@@ -170,9 +176,9 @@ ApplicationWindow {
         fileMode: FileDialog.OpenFiles
         nameFilters: ["视频、音频和文案 (*.mp4 *.mov *.m4v *.mkv *.webm *.mp3 *.wav *.m4a *.aiff *.srt *.vtt *.txt *.md)", "所有文件 (*)"]
         onAccepted: {
-            if (app.learnId) studio.learnStyleFiles(app.learnId, selectedFiles, app.learnDimensions)
+            if (app.learnId) studio.learnStyleFiles(app.learnId, selectedFiles, app.learnDimensions, app.learnConnectionId, app.learnModel)
             else {
-                const style = studio.learnNewStyleFiles(app.learnName, selectedFiles, app.learnDimensions)
+                const style = studio.learnNewStyleFiles(app.learnName, selectedFiles, app.learnDimensions, app.learnConnectionId, app.learnModel)
                 if (style) managerPanel?.revealStyle(style)
             }
         }
@@ -229,7 +235,7 @@ ApplicationWindow {
         id: nameDialog
         anchors.centerIn: parent
         modal: true
-        acceptEnabled: !!promptField.text.trim()
+        acceptEnabled: app.optionalPrompt || !!promptField.text.trim()
         title: app.promptTitle
         width: 320
         standardButtons: Dialog.Ok | Dialog.Cancel
@@ -237,9 +243,10 @@ ApplicationWindow {
             id: promptField
             width: parent.width
             maximumLength: 128
+            placeholderText: app.optionalPrompt ? "未命名项目" : ""
             onAccepted: if (nameDialog.acceptEnabled) nameDialog.accept()
         }
-        onAccepted: if (promptField.text.trim())
+        onAccepted: if (nameDialog.acceptEnabled)
             app.applyPrompt(promptField.text.trim())
     }
     AntDialog {
@@ -437,6 +444,7 @@ ApplicationWindow {
                 font.weight: Font.DemiBold
             }
             ActionButton {
+                objectName: "backToProjectLibrary"
                 anchors.left: parent.left
                 anchors.leftMargin: app.macTitleBar ? 82 : 12
                 anchors.verticalCenter: parent.verticalCenter
@@ -512,23 +520,30 @@ ApplicationWindow {
                 }
             }
         }
-        Loader {
-            id: workspaceLoader
+        Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.margins: 8
-            sourceComponent: app.editing ? editor : library
+            Library {
+                id: projectLibrary
+                objectName: "projectLibrary"
+                anchors.fill: parent
+                visible: !app.editing
+                enabled: visible
+                host: app
+            }
+            Loader {
+                id: workspaceLoader
+                anchors.fill: parent
+                active: app.editing
+                visible: app.editing
+                sourceComponent: editor
+            }
         }
     }
     Component {
         id: editor
         Editor {
-            host: app
-        }
-    }
-    Component {
-        id: library
-        Library {
             host: app
         }
     }

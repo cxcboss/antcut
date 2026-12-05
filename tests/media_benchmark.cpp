@@ -1,8 +1,10 @@
 #include "mediaengine.h"
 
 #include <QElapsedTimer>
+#include <QFile>
 #include <QGuiApplication>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
@@ -18,6 +20,7 @@
 // Run each input in a fresh process: media_benchmark source.mp4 [screenshot.png].
 // Set ANT_BENCH_PROXY_CACHE to an app-owned directory to measure the all-intra proxy.
 // Set ANT_BENCH_CAPTIONS to vary the number of captions on the same timeline (default: 1).
+// Set ANT_BENCH_TIMELINE to a local project JSON covering the first 11 seconds of the benchmark.
 // Reproduce the two 12-second inputs (use FPS/SIZE of 60/1920:1080 and 30/3840:2160):
 // ffmpeg -f lavfi -i testsrc2=size=960x540:rate=FPS:duration=12 -vf scale=SIZE:flags=fast_bilinear
 //        -c:v libx264 -preset ultrafast -g 240 -keyint_min 240 -sc_threshold 0 -threads 4 output.mp4
@@ -92,6 +95,14 @@ int main(int argc, char **argv) {
                         {"fps", fps},
                         {"assets", QJsonArray{a}},
                         {"clips", clips}};
+        const auto timelineFile = qEnvironmentVariable("ANT_BENCH_TIMELINE");
+        if (!timelineFile.isEmpty()) {
+            QFile file(timelineFile);
+            check(file.open(QIODevice::ReadOnly), "cannot open benchmark timeline");
+            doc = QJsonDocument::fromJson(file.readAll()).object();
+            check(doc["clips"].isArray() && doc["assets"].isArray(), "invalid benchmark timeline");
+            fps = doc["fps"].toInt(fps);
+        }
         QQmlEngine qml;
         qml.rootContext()->setContextProperty("backend", &media);
         QQmlComponent component(&qml);
@@ -106,7 +117,12 @@ int main(int argc, char **argv) {
         window.setColor(Qt::black);
         surface->setParentItem(window.contentItem());
         int swaps = 0;
-        QObject::connect(&window, &QQuickWindow::frameSwapped, &app, [&] { ++swaps; }, Qt::QueuedConnection);
+        QList<qint64> playbackGaps;
+        QElapsedTimer swapClock;
+        QObject::connect(&window, &QQuickWindow::frameSwapped, &app, [&] {
+            ++swaps;
+            if (swapClock.isValid()) playbackGaps.append(swapClock.restart());
+        }, Qt::QueuedConnection);
         window.show();
         until([&] { return swaps > 0; }, "window presentation");
         int delivered = 0;
@@ -137,12 +153,17 @@ int main(int argc, char **argv) {
         const double initialCpu = cpuSeconds();
         int firstFrame = delivered, firstSwap = swaps;
         timer.restart();
+        swapClock.start();
         media.playPause();
         until([&] {
             peak = std::max(peak, footprintMiB());
             return media.positionMs() >= 4000;
         }, "playback clock");
         double wall = timer.elapsed() / 1000.0, cpu = (cpuSeconds() - initialCpu) / wall * 100;
+        swapClock.invalidate();
+        check(!playbackGaps.isEmpty(), "no window updates during playback");
+        qInfo() << "playback frame gap P95/max ms" << percentile(playbackGaps, .95)
+                << *std::max_element(playbackGaps.begin(), playbackGaps.end());
         int frames = delivered - firstFrame, presents = swaps - firstSwap;
         const bool metalDuringPlayback = surface->property("nativeTextureActive").toBool();
         media.playPause();
@@ -202,7 +223,7 @@ int main(int argc, char **argv) {
         until([&] { return delivered > firstFrame; }, "precise frame after releasing drag");
         qInfo().noquote() << QString("continuous scrub: 40 moves @ 10 ms, %1 preview frames / %2 scene swaps, final frame %3 ms")
             .arg(imagesDuringDrag).arg(swapsDuringDrag).arg(timer.elapsed());
-        if (captionCount > 0) {
+        if (timelineFile.isEmpty() && captionCount > 0) {
             auto edited = doc;
             auto parkedClips = clips;
             const qsizetype index = 1 + media.positionMs() * captionCount / 11000;
@@ -220,9 +241,30 @@ int main(int argc, char **argv) {
             }
             qInfo().noquote() << QString("caption edit P50/P95 %1/%2 ms (n=12)")
                 .arg(percentile(edits, .5)).arg(percentile(edits, .95));
+        } else if (!timelineFile.isEmpty()) {
+            auto edited = doc;
+            auto editedClips = doc["clips"].toArray();
+            auto picture = editedClips.at(0).toObject();
+            QList<qint64> edits, results;
+            for (int i = 0; i < 5; ++i) {
+                picture["brightness"] = 10 + i * 2;
+                editedClips.replace(0, picture);
+                edited["clips"] = editedClips;
+                const int previous = delivered;
+                timer.restart();
+                media.setTimeline(edited, true);
+                edits.append(timer.elapsed());
+                until([&] { return delivered > previous; }, "adjustment preview");
+                results.append(timer.elapsed());
+            }
+            qInfo() << "adjustment synchronous P50/P95 ms" << percentile(edits, .5) << percentile(edits, .95)
+                    << "frame latency P50/P95 ms" << percentile(results, .5) << percentile(results, .95);
         }
+        const auto finalClips = doc["clips"].toArray();
         qInfo().noquote() << QString("captions %1, timeline setup %2 ms, hover P50/P95 %3/%4 ms")
-            .arg(captionCount).arg(setup).arg(percentile(hover, .5)).arg(percentile(hover, .95));
+            .arg(std::count_if(finalClips.constBegin(), finalClips.constEnd(),
+                              [](const auto &entry) { return entry.toObject()["track"] == "subtitle"; }))
+            .arg(setup).arg(percentile(hover, .5)).arg(percentile(hover, .95));
         qInfo().noquote()
             << QString(
                    "input %1×%2 @%3, first decoded/present ms %4/%5, playback %6 delivered / %7 scene swaps "

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
+import "JobState.js" as JobState
 
 RowLayout {
     id: root
@@ -18,6 +19,17 @@ RowLayout {
     property bool trash: area === "最近删除"
     readonly property bool canReorder: showProjects && !trash
     readonly property string sortMode: studio.projectSortMode
+    readonly property var projectJobStates: {
+        const byProject = {}
+        if (!showProjects || trash) return byProject
+        for (const job of studio.jobs) {
+            if (!JobState.isProjectEdit(job)) continue
+            const current = byProject[job.projectId]
+            if (!current || JobState.priority(job.status) > JobState.priority(current.status))
+                byProject[job.projectId] = job
+        }
+        return byProject
+    }
     readonly property var projectRows: {
         const query = search.text.toLowerCase()
         const rows = studio.projects.filter(p => (!!p.trashedAt === trash)
@@ -838,6 +850,7 @@ RowLayout {
                     required property var modelData
                     required property int index
                     objectName: "libraryProject-" + modelData.id
+                    readonly property var editJob: root.projectJobStates[modelData.id] || ({})
                     readonly property string thumbnail: modelData.thumbnail || ""
                     readonly property bool selected: root.selectionKeys.includes("project/" + modelData.id)
                     readonly property bool optionsOpen: opts.opened
@@ -928,6 +941,14 @@ RowLayout {
                                 font.pixelSize: 10
                                 color: Theme.secondary
                             }
+                        }
+                        JobStatusLabel {
+                            objectName: "libraryProjectStatus-" + row.modelData.id
+                            job: row.editJob
+                            readonly property string detail: job.error || job.phase || ""
+                            ToolTip.visible: statusHover.hovered && !!detail && detail !== text
+                            ToolTip.text: detail
+                            HoverHandler { id: statusHover }
                         }
                         LabelText {
                             text: root.folderName(row.modelData.folderId)

@@ -1,0 +1,144 @@
+#include "studio.h"
+#include "common.h"
+#include "core/edits.h"
+#include "media/audiomix.h"
+#include "media/audiotiming.h"
+#include "media/mediaengine.h"
+#include <QFutureWatcher>
+#include <QtConcurrent>
+#include <algorithm>
+
+namespace {
+struct PictureSample {
+    double light = 0, warmth = 0, tint = 0;
+};
+PictureSample sample(const QImage &image) {
+    const auto small = image.convertToFormat(QImage::Format_RGB32).scaled(44, 44, Qt::KeepAspectRatio);
+    QList<double> levels, redBlue, green;
+    for (int y = small.height() / 8; y < small.height() * 7 / 8; ++y) {
+        const auto *row = reinterpret_cast<const QRgb *>(small.constScanLine(y));
+        for (int x = small.width() / 8; x < small.width() * 7 / 8; ++x) {
+            const auto rgb = row[x];
+            const auto r = qRed(rgb) / 255., g = qGreen(rgb) / 255., b = qBlue(rgb) / 255.;
+            const auto y = .2126 * r + .7152 * g + .0722 * b;
+            if (y < .045 || y > .98) continue;
+            levels.append(y);
+            if (qMax(r, qMax(g, b)) - qMin(r, qMin(g, b)) < .26) {
+                redBlue.append(r - b);
+                green.append(g - (r + b) / 2);
+            }
+        }
+    }
+    const auto middle = [](QList<double> values) {
+        if (values.isEmpty()) return 0.;
+        auto mid = values.begin() + values.size() / 2;
+        std::nth_element(values.begin(), mid, values.end());
+        return *mid;
+    };
+    return {middle(levels), middle(redBlue), middle(green)};
+}
+
+QJsonArray pictureMatch(const QJsonObject &document, bool fill) {
+    QJsonArray result;
+    QList<QJsonObject> clips;
+    QList<qint64> times;
+    if (!fill) {
+        for (const auto &entry : document["clips"].toArray()) {
+            const auto clip = entry.toObject();
+            if (clips.size() >= 24) break;
+            if (clip["track"] != "video" || !clip["videoLane"].toString().isEmpty() || clip["disabled"].toBool()) continue;
+            clips.append(clip);
+            times.append(clip["startMs"].toInteger() + clip["durationMs"].toInteger() / 2);
+        }
+        const auto frames = MediaEngine::reviewFrames(document, times);
+        for (qsizetype i = 1; i < frames.size() && i < clips.size(); ++i) {
+            const auto current = sample(frames[i]);
+            const auto neighbor = sample(frames[i - 1]);
+            if (current.light <= 0 || neighbor.light <= 0 || qAbs(current.light - neighbor.light) > .28) continue;
+            auto clip = clips[i];
+            const auto delta = [](double difference, double sensitivity, int limit) {
+                return qBound(-limit, qRound(difference * sensitivity), limit);
+            };
+            const auto brightness = delta(neighbor.light - current.light, 85, 12);
+            const auto temperature = delta(neighbor.warmth - current.warmth, 62, 10);
+            const auto tint = delta(neighbor.tint - current.tint, 52, 8);
+            if (brightness == 0 && temperature == 0 && tint == 0) continue;
+            result.append(QJsonObject{{"type", "setAdjustments"}, {"clipId", clip["id"]},
+                {"brightness", qBound(-100, clip["brightness"].toInt() + brightness, 100)},
+                {"temperature", qBound(-100, clip["temperature"].toInt() + temperature, 100)},
+                {"tint", qBound(-100, clip["tint"].toInt() + tint, 100)}});
+        }
+    } else {
+        for (const auto &entry : document["clips"].toArray()) {
+            const auto clip = entry.toObject();
+            if (clip["track"] == "video" && clip["videoLane"].toString().isEmpty() && !clip["disabled"].toBool())
+                result.append(QJsonObject{{"type", "framePicture"}, {"clipId", clip["id"]}, {"mode", "fill"}});
+        }
+    }
+    return result;
+}
+}
+
+void Studio::technicalEdit(const QString &type) {
+    safe([&] {
+        require(QStringList{"autoMixAudio", "unifyPicture"}.contains(type), "找不到这个处理工具");
+        guardManual();
+        const auto id = newId(), pid = scope(), label = type == "autoMixAudio" ? QStringLiteral("平衡全片声音") : QStringLiteral("匹配画面色调");
+        const auto message = newId();
+        recordMessage(pid, {{"id", message}, {"text", label}, {"role", "user"},
+                            {"status", "running"}, {"createdAt", nowISO()}});
+        QJsonObject job{{"id", id}, {"projectId", pid}, {"scope", pid}, {"messageId", message}, {"prompt", label},
+            {"status", "queued"}, {"stage", "execute"}, {"index", 0}, {"name", current["name"]}, {"phase", label},
+            {"connectionId", "local"}, {"manualTechnical", true}, {"createdAt", nowISO()},
+            {"commands", QJsonArray{QJsonObject{{"type", type}, {"stepId", newId()}}}}};
+        updateJob(job);
+        pump();
+    });
+}
+
+void Studio::executeFinishing(const QJsonObject &job, const QJsonObject &command, const QString &step,
+                              const std::function<void()> &done) {
+    const auto id = job["id"].toString(), pid = job["projectId"].toString();
+    const auto actor = job["manualTechnical"].toBool() ? QStringLiteral("用户") : QStringLiteral("AI");
+    const bool mixing = command["type"] == "autoMixAudio";
+    const auto doc = db.get("documents", pid);
+    require(!doc.isEmpty(), "找不到要处理的草稿");
+    const auto epoch = epochs.value(id);
+    auto watcher = new QFutureWatcher<QJsonArray>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [=, this] {
+        watcher->deleteLater();
+        if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
+        try {
+            const auto values = watcher->result();
+            const bool changed = !values.isEmpty() &&
+                edit(pid, mixing ? "applyAudioMix" : "applyPictureMatch", {{"changes", values}}, actor, id, step);
+            if (!db.applied(step)) db.markApplied(step);
+            auto result = db.get("jobs", id);
+            auto details = result["audioNotices"].toArray();
+            details.append(changed ? (mixing ? QStringLiteral("已校准各轨音量，配音段自动压低配乐和原声")
+                                             : QStringLiteral("已匹配相邻镜头的画面"))
+                                   : (mixing ? QStringLiteral("没有需要再调整的音轨") : QStringLiteral("未发现需匹配的相邻镜头")));
+            result["audioNotices"] = details;
+            updateJob(result);
+            done();
+        } catch (const std::exception &error) {
+            failJob(id, QString::fromUtf8(error.what()));
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([doc, mixing, command] {
+        if (!mixing) return pictureMatch(doc, command["mode"] == "fill");
+        QJsonObject measurements;
+        for (const auto &entry : doc["clips"].toArray()) {
+            if (measurements.size() >= 24) break;
+            const auto clip = entry.toObject();
+            const auto track = clip["track"].toString(), id = clip["id"].toString();
+            if (clip["disabled"].toBool() || (track != "video" && track != "audio" && track != "voice")) continue;
+            try {
+                const auto source = Edit::transcriptionSource(doc, id);
+                const auto values = AudioTiming::measure(source);
+                if (!values.isEmpty()) measurements[id] = values;
+            } catch (const std::exception &) {}
+        }
+        return AudioMix::layout(doc, measurements);
+    }));
+}

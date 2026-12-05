@@ -44,6 +44,50 @@ Item {
             mouseMove(app.contentItem, x, y, 30, Qt.LeftButton)
             tryCompare(item("libraryDragPreview"), "visible", true)
         }
+        function test_editorJobStatusInLibrary() {
+            studio.newProject("剪辑状态验收")
+            const pid = studio.project.id
+            const jobId = "standalone-editor-job"
+            inspectorFixture.setEditJobStatus(jobId, pid, "running")
+            try {
+                studio.goHome()
+                mouseClick(item("libraryNav-全部项目"))
+                search("剪辑状态验收")
+                tryCompare(item("libraryProjectStatus-" + pid), "text", "处理中")
+                mouseClick(item("libraryNav-批量任务"))
+                tryCompare(item("libraryJobStatus-" + jobId), "text", "处理中")
+                inspectorFixture.setEditJobStatus(jobId, pid, "failed")
+                tryCompare(item("libraryJobStatus-" + jobId), "text", "失败")
+                mouseClick(item("libraryNav-全部项目"))
+                search("剪辑状态验收")
+                tryCompare(item("libraryProjectStatus-" + pid), "text", "失败")
+                inspectorFixture.setEditJobStatus(jobId, pid, "completed")
+                tryCompare(item("libraryProjectStatus-" + pid), "text", "已完成")
+            } finally {
+                inspectorFixture.setEditJobStatus(jobId, pid, "")
+            }
+        }
+        function test_editorModelSettingsAndFastReturn() {
+            const library = item("projectLibrary")
+            studio.newProject("模型设置与返回验收")
+            const pid = studio.project.id
+            const settings = item("editorModelSettings")
+            tryCompare(settings, "visible", true)
+            app.requestActivate()
+            waitForPolish(app.contentItem)
+            verify(waitForRendering(settings))
+            mouseClick(settings)
+            tryCompare(item("managementDialog"), "title", "模型设置")
+            tryVerify(() => item("addConnection").visible)
+            app.closeManager()
+            tryCompare(item("managementDialog"), "visible", false)
+            mouseClick(item("backToProjectLibrary"))
+            tryCompare(library, "visible", true)
+            compare(item("projectLibrary"), library)
+            mouseClick(item("libraryNav-全部项目"))
+            search("模型设置与返回验收")
+            verify(row(pid).visible)
+        }
         function test_deleteFolderWithProjects() {
             studio.perform("addFolder", {name: "右键删除验收"})
             const folder = studio.folders.find(f => f.name === "右键删除验收").id

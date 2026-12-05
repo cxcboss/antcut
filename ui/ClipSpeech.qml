@@ -16,7 +16,9 @@ ColumnLayout {
     readonly property string defaultStyle: studio.project.voiceStyleId || studio.activeStyleId || "plain"
     readonly property var options: {
         const styles = studio.styles
-        const items = studio.voiceOptions.map(v => ({id:v.id, name:v.name, detail:v.detail || "", cloud:v.backend === "edge" || v.backend === "azure"}))
+        const items = studio.voiceOptions.filter(v => v.id !== "reference" || root.savedChoice === "reference").map(v => ({
+            id: v.id, name: v.name, detail: v.detail || "", cloud: v.backend === "edge" || v.backend === "azure"
+        }))
         for (const s of styles) {
             const source = styles.find(other => other.id === s.voiceStyleId) || s
             items.push({id:"style:" + s.id, name:"风格 · " + s.name,

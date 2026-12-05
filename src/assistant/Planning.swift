@@ -2,6 +2,12 @@ import Foundation
 
 let editorTools: [String: [String]] = [
   "rename": ["name"], "subtitle": [],
+  "addLibraryAudio": ["kind", "startMs"],
+  "assembleVideo": ["segments"], "setTransition": ["transitionId"], "closeVideoGaps": [],
+  "createGraphic": ["graphic", "startMs", "durationMs"], "generateSound": ["soundId", "startMs"],
+  "cleanSpeech": ["clipId"], "alignMusicBeats": [],
+  "autoMixAudio": [], "unifyPicture": [], "framePicture": ["clipId", "mode"],
+  "addSticker": ["stickerId", "startMs", "durationMs"], "setSticker": ["clipId"],
   "readClip": ["clipId"], "narrate": ["startMs", "durationMs", "text"], "split": ["clipId", "atMs"],
   "trim": ["clipId", "inMs", "durationMs"], "move": ["clipId", "startMs"], "remove": ["clipId"],
   "setTransform": ["clipId"], "setSpeed": ["clipId", "speed"], "setAdjustments": ["clipId"],
@@ -126,6 +132,7 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
   else { throw Failure("模型没有返回有效剪辑指令") }
   let project = r["project"] as? Obj ?? [:]
   let clips = Set((project["clips"] as? [Obj] ?? []).map { str($0, "id") })
+  let assets = Set((project["assets"] as? [Obj] ?? []).map { str($0, "id") })
   let attachments = (r["attachments"] as? [Any] ?? []).map {
     ($0 as? String) ?? str($0 as? Obj ?? [:], "path")
   }
@@ -136,6 +143,25 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     guard let keys = editorTools[type] else { throw Failure("收到未知编辑操作 " + type) }
     var cleaned: Obj = ["type": type]
     for k in keys + (optionalEditorFields[type] ?? []).filter({ c[$0] != nil }) {
+      if k == "graphic" {
+        guard let spec = c[k] as? Obj,
+          ["label", "badge", "arrow", "highlight", "stat", "progress", "bar", "line", "donut"].contains(str(spec, "kind"))
+        else { throw Failure("请选择支持的贴纸、信息卡或图表形态") }
+        cleaned[k] = spec.filter { ["kind", "title", "detail", "value", "unit", "data"].contains($0.key) }
+        continue
+      }
+      if k == "segments" {
+        guard let parts = c[k] as? [Obj], (1...120).contains(parts.count) else { throw Failure("连续编排需要有效的源片区间") }
+        cleaned[k] = try parts.map { part -> Obj in
+          let id = str(part, "assetId")
+          guard assets.contains(id), let start = part["inMs"] as? Int, start >= 0,
+            let duration = part["durationMs"] as? Int, duration > 0,
+            duration <= Int(Int32.max), start <= Int(Int32.max) - duration
+          else { throw Failure("连续编排有不存在的素材或非法源时间") }
+          return ["assetId": id, "inMs": start, "durationMs": duration]
+        }
+        continue
+      }
       if k == "voicePreset" {
         let library = r["library"] as? Obj ?? [:]
         let options = library["voices"] as? [Obj] ?? []
@@ -171,7 +197,7 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
         cleaned[k] = value
         continue
       }
-      if k == "caption" || k == "enabled" || k == "flipX" || k == "bold" || k == "backplate" || k == "italic" || k == "underline" || k == "outlineEnabled" {
+      if k == "caption" || k == "removeFillers" || k == "enabled" || k == "flipX" || k == "bold" || k == "backplate" || k == "italic" || k == "underline" || k == "outlineEnabled" {
         guard let v = c[k] as? Bool else { throw Failure("字幕开关格式无效") }
         cleaned[k] = v
         continue
@@ -187,7 +213,7 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
         cleaned[k] = n
       } else {
         let v = str(c, k)
-        guard !v.isEmpty || (type == "setOutputDirectory" && k == "path" && c[k] is String),
+        guard !v.isEmpty || ((type == "setOutputDirectory" && k == "path") || k == "stickerText") && c[k] is String,
           v.count <= 8192
         else { throw Failure("剪辑指令缺少 " + k) }
         cleaned[k] = v
@@ -195,6 +221,30 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     }
     if ["setLook", "setFade", "setAdjustments", "setAudioFade", "setAudioEffects", "setTransform", "volume"].contains(type), cleaned.count < 3 {
       throw Failure("缺少具体片段参数")
+    }
+    if type == "generateSound" {
+      let available = (r["library"] as? Obj)?["generatedSounds"] as? [Obj] ?? []
+      guard available.contains(where: { str($0, "id") == str(cleaned, "soundId") }),
+        cleaned["durationMs"] == nil || (70...4000).contains(num(cleaned, "durationMs"))
+      else { throw Failure("请选择内置音效及 70 至 4000 毫秒的合成时长") }
+    }
+    if type == "setTransition" {
+      let id = str(cleaned, "transitionId")
+      let catalog = (r["library"] as? Obj)?["transitions"] as? [Obj] ?? []
+      guard id == "none" || catalog.contains(where: { str($0, "id") == id })
+      else { throw Failure("请选择转场库中的 ID") }
+      guard cleaned["atMs"] != nil || clips.contains(str(cleaned, "rightClipId"))
+      else { throw Failure("请给出剪后切点 atMs 或相邻右侧主轨片段 ID") }
+    }
+    if type == "addClip" && !assets.contains(str(cleaned, "assetId")) {
+      throw Failure("addClip 引用了不存在的素材 ID，请逐字使用 project.assets 中的 ID")
+    }
+    if type == "addLibraryAudio" {
+      let audioKind = str(cleaned, "kind"), query = str(cleaned, "query"), id = str(cleaned, "audioId")
+      let catalog = (r["library"] as? Obj)?["audio"] as? [Obj] ?? []
+      guard ["music", "effect"].contains(audioKind), query.count <= 160,
+        id.isEmpty ? !query.isEmpty : catalog.contains(where: { str($0, "id") == id && str($0, "kind") == audioKind })
+      else { throw Failure("库音频需要音乐或音效类型，以及场景关键词或有效缓存 ID") }
     }
     if let keep = cleaned["keep"] as? String, !["both", "vocals", "backing"].contains(keep) {
       throw Failure("请选择要保留的人声或背景声")
@@ -215,6 +265,21 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
               cleaned.count > 2 else { throw Failure("字幕修改需要已有的字幕片段和具体修改") }
       } else if str(cleaned, "text").isEmpty || cleaned["startMs"] == nil || cleaned["durationMs"] == nil {
         throw Failure("新字幕需要文字、开始时间和时长")
+      }
+    }
+    if type == "addSticker" || type == "setSticker" {
+      let catalog = (r["library"] as? Obj)?["stickers"] as? [Obj] ?? []
+      let existing = (project["clips"] as? [Obj] ?? []).first { str($0, "id") == str(c, "clipId") }
+      let id = type == "addSticker" ? str(c, "stickerId") : str(existing ?? [:], "stickerId")
+      guard let sticker = catalog.first(where: { str($0, "id") == id }),
+            type == "addSticker" || (str(existing ?? [:], "track") == "sticker" && cleaned.count > 2)
+      else { throw Failure("找不到贴纸或缺少具体的贴纸修改") }
+      if let title = c["stickerText"] as? String,
+         sticker["editableText"] as? Bool != true || title.unicodeScalars.count > 16 || title.contains(where: \.isNewline) {
+        throw Failure("贴纸文字必须使用支持文字的模板并保持一行，最多 16 个字")
+      }
+      if let color = c["stickerColor"] as? String, color.range(of: #"^#[0-9a-fA-F]{6}$"#, options: .regularExpression) == nil {
+        throw Failure("贴纸颜色格式无效")
       }
     }
     if type == "subtitle" || type == "narrate" {
@@ -250,6 +315,9 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
   var result: Obj = ["reply": message, "commands": commands]
   if let summary = reply["planSummary"] as? String, !summary.isEmpty {
     result["planSummary"] = String(summary.prefix(360))
+  }
+  if let name = reply["suggestedProjectName"] as? String, !name.isEmpty {
+    result["suggestedProjectName"] = String(name.prefix(48))
   }
   return result
 }

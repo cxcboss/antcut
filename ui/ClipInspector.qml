@@ -244,6 +244,14 @@ Panel {
             }
             ActionButton {
                 visible: root.activeTab === "调节"
+                text: "匹配全片色调"
+                enabled: !studio.busy
+                plain: true
+                implicitHeight: 24
+                onClicked: studio.technicalEdit("unifyPicture")
+            }
+            ActionButton {
+                visible: root.activeTab === "调节"
                 text: "重置调节"
                 plain: true
                 implicitHeight: 24
@@ -302,6 +310,11 @@ Panel {
                             root.proportional = true
                             root.apply("setTransform", {scaleX:1, scaleY:1, positionX:0, positionY:0, rotation:0, flipX:false})
                         }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        ActionButton { text: "适应画布"; enabled: !studio.busy; onClicked: root.apply("framePicture", {mode: "fit"}) }
+                        ActionButton { text: "填满画布"; enabled: !studio.busy; onClicked: root.apply("framePicture", {mode: "fill"}) }
                     }
                     InspectorSlider {
                         objectName: "scaleX"
@@ -482,6 +495,21 @@ Panel {
                         clip: root.clip
                         timbrePage: root.audioPage === "换音色"
                         onApply: fields => root.apply("setAudioEffects", fields)
+                    }
+                    RowLayout {
+                        visible: root.audioPage === "基础"
+                        Layout.fillWidth: true
+                        ActionButton {
+                            text: "平衡全片声音"
+                            enabled: !studio.busy
+                            onClicked: studio.technicalEdit("autoMixAudio")
+                        }
+                        LabelText {
+                            visible: Math.abs(root.clip.mixDb || 0) > .05
+                            text: "补偿 " + Number(root.clip.mixDb || 0).toFixed(1) + " dB"
+                            font.pixelSize: 10
+                            color: Theme.secondary
+                        }
                     }
                     InspectorSlider {
                         objectName:"volumeDb"

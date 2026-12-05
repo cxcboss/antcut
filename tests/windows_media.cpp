@@ -1,4 +1,5 @@
 #include "media/mediaengine.h"
+#include "core/edits.h"
 #include "studio.h"
 #include "sticker_media_fixture.h"
 
@@ -16,6 +17,7 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QtEndian>
 #include <cmath>
 #include <stdexcept>
 
@@ -43,6 +45,65 @@ void waitFor(const QString &label, const std::function<bool()> &ready) {
         QThread::msleep(8);
     }
     check(ready(), "等待超时：" + label);
+}
+
+void verifyFinishing(const QString &directory) {
+    const auto mediaPath = [&](const QString &color) {
+        const auto path = directory + "/" + color + ".mp4";
+        run("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=" + color + ":s=320x180:r=25:d=2", "-f", "lavfi", "-i",
+            "sine=f=500:sample_rate=48000:duration=2", "-c:v", "mpeg4", "-c:a", "aac", path});
+        return path;
+    };
+    auto doc = Edit::newDocument("Finishing");
+    auto red = MediaEngine::probe(mediaPath("red")), blue = MediaEngine::probe(mediaPath("blue"));
+    red["id"] = "red";
+    blue["id"] = "blue";
+    Edit::apply(doc, "importAssets", {{"assets", QJsonArray{red, blue}}});
+    Edit::apply(doc, "setTransition", {{"atMs", 2000}, {"transitionId", "dissolve"}, {"durationMs", 500}});
+    Edit::apply(doc, "createGraphic", {{"startMs", 3100}, {"durationMs", 600}, {"graphic",
+        QJsonObject{{"kind", "bar"}, {"title", "Test"}, {"data", QJsonArray{
+            QJsonObject{{"label", "A"}, {"value", 8}}, QJsonObject{{"label", "B"}, {"value", 6}}}}}}});
+    auto clips = doc["clips"].toArray();
+    auto first = clips.first().toObject();
+    first["mixDb"] = 0;
+    QJsonArray curve;
+    for (const auto &[at, db] : {qMakePair(0, 0), qMakePair(500, 0), qMakePair(700, -12),
+                                 qMakePair(1300, -12), qMakePair(1650, 0), qMakePair(2000, 0)})
+        curve.append(QJsonObject{{"atMs", at}, {"db", db}});
+    first["mixEnvelope"] = curve;
+    clips[0] = first;
+    doc["clips"] = clips;
+    MediaEngine engine;
+    bool done = false;
+    QString problem;
+    const auto destination = directory + "/finished.mp4";
+    QObject::connect(&engine, &MediaEngine::exportFinished, &engine, [&](const QString &, const QString &error) {
+        problem = error;
+        done = true;
+    });
+    engine.exportProject(doc, destination);
+    waitFor("导出带转场、图表和混音的时间线", [&] { return done; });
+    check(problem.isEmpty(), problem);
+    const auto frame = [&](const QString &at) {
+        return QImage::fromData(run("ffmpeg", {"-nostdin", "-v", "error", "-ss", at, "-i", destination,
+                     "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"}), "PNG");
+    };
+    const auto transition = frame("2.24");
+    check(!transition.isNull() && qRed(transition.pixel(160, 90)) > 65 && qBlue(transition.pixel(160, 90)) > 65,
+          "叠化没有混合切点两侧的画面");
+    const auto withChart = frame("3.4"), beforeChart = frame("3.02");
+    check(!withChart.isNull() && !beforeChart.isNull() && withChart != beforeChart, "导出缺少图表画面");
+    const auto amplitude = [&](const QString &at) {
+        const auto samples = run("ffmpeg", {"-nostdin", "-v", "error", "-ss", at, "-i", destination,
+            "-t", "0.1", "-vn", "-ac", "1", "-f", "s16le", "pipe:1"});
+        double sum = 0;
+        for (qsizetype i = 0; i + 1 < samples.size(); i += 2)
+            sum += qAbs(int(qFromLittleEndian<qint16>(samples.constData() + i)));
+        return sum / qMax<qsizetype>(1, samples.size() / 2);
+    };
+    check(amplitude("0.25") > 500 && amplitude("0.9") < amplitude("0.25") * .45,
+          "导出的混音没有按时间线压低声音");
 }
 
 #ifdef Q_OS_WIN
@@ -235,6 +296,7 @@ int main(int argc, char **argv) {
             check(reopened.project().value("name") == "剪辑验收" && reopened.assets().size() == 1,
                   "重开应用未恢复草稿和素材");
         }
+        verifyFinishing(directory);
         qInfo("Unicode import, trim, caption, preview, H.264/AAC export, and draft reopen passed");
     } catch (const std::exception &error) {
         qCritical("%s", error.what());

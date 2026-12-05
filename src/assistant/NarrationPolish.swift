@@ -106,6 +106,7 @@ func polishNarration(_ commands: [Obj], _ r: Obj) -> ([Obj], Obj) {
     let payload: Obj = [
       "segments": rows, "writing": str(style, "writing"), "pace": str(style, "pace"),
       "request": str(r, "prompt"), "writingExample": str(style, "writingExample"),
+      "writingRules": (style["referenceStudy"] as? Obj)?["writingRules"] ?? [],
       "learnedWritingExample": str(style, "learnedWritingExample"),
     ]
     if let bytes = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),

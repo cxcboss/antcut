@@ -14,6 +14,7 @@ Item {
     property string observedProject: ""
     property string highlightedAsset: ""
     readonly property bool transitionBin: studio.panel === "转场"
+    readonly property bool audioLibraryVisible: studio.panel === "音频" && audioLibrary.mode !== "project"
     readonly property bool canShowEdit: visible && host.editing && !host.editorObscured && !playerFocused && !douyinPreview.visible &&
                                          !canvasDialog.visible && !trim.visible
     readonly property var readingSources: new Map()
@@ -515,6 +516,14 @@ Item {
                 height: 1
                 color: Theme.line
             }
+            AudioLibrary {
+                id: audioLibrary
+                objectName: "audioLibrary"
+                visible: studio.panel === "音频"
+                Layout.fillWidth: true
+                Layout.fillHeight: root.audioLibraryVisible
+                canInsert: !root.interactionLocked && !studio.busy
+            }
             StickerBin {
                 objectName: "stickerLibrary"
                 visible: studio.panel === "贴纸"
@@ -524,33 +533,15 @@ Item {
                 dragProxy: assetDrag
                 onInsert: templateId => root.insertSticker(templateId, media.positionMs)
             }
-            ColumnLayout {
+            TransitionBin {
                 visible: root.transitionBin
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Repeater {
-                    model: [["淡入", "In"], ["淡出", "Out"]]
-                    ActionButton {
-                        required property var modelData
-                        text: modelData[0]
-                        enabled: ["video", "audio", "voice"].includes(timeline.selected.track) && !studio.busy
-                        onClicked: {
-                            const clip = timeline.selected
-                            const audio = clip.track !== "video"
-                            const prefix = audio ? "audioFade" : "fade"
-                            const other = prefix + (modelData[1] === "In" ? "Out" : "In") + "Ms"
-                            const current = prefix + modelData[1] + "Ms"
-                            const args = {clipId: clip.id}
-                            args[current] = Math.max(0, Math.min(350, clip.durationMs - (clip[other] || 0)))
-                            studio.perform(audio ? "setAudioFade" : "setFade", args)
-                            inspector.tab = "转场"
-                        }
-                    }
-                }
-                Item { Layout.fillHeight: true }
+                host: root.host
+                canEdit: !root.interactionLocked && !studio.busy
             }
             RowLayout {
-                visible: !root.transitionBin && studio.panel !== "贴纸"
+                visible: !root.transitionBin && studio.panel !== "贴纸" && !root.audioLibraryVisible
                 Layout.fillWidth: true
                 ActionButton {
                     id: binAction
@@ -571,13 +562,13 @@ Item {
                 }
             }
             LabelText {
-                visible: !root.transitionBin && studio.panel !== "贴纸"
+                visible: !root.transitionBin && studio.panel !== "贴纸" && !root.audioLibraryVisible
                 text: studio.panel === "字幕" ? "时间线字幕" : studio.panel === "音频" ? "音频素材" : "全部素材  ·  " + studio.assets.length
                 font.pixelSize: 11
                 color: Theme.secondary
             }
             ImportFeedback {
-                visible: studio.panel !== "贴纸"
+                visible: studio.panel !== "贴纸" && !root.audioLibraryVisible
                 Layout.fillWidth: true
                 projectId: studio.project.id || ""
                 onLocate: assetId => {
@@ -594,7 +585,7 @@ Item {
             GridView {
                 id: bin
                 objectName: "assetBin"
-                visible: !root.transitionBin && !["字幕", "贴纸"].includes(studio.panel)
+                visible: !root.transitionBin && !root.audioLibraryVisible && !["字幕", "贴纸"].includes(studio.panel)
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
@@ -763,6 +754,11 @@ Item {
                         AntMenuItem {
                             text: "重新关联原片…"
                             onTriggered: root.host.relink(modelData.id)
+                        }
+                        AntMenuItem {
+                            text: "复制音频署名"
+                            visible: !!modelData.audioLibrary
+                            onTriggered: studio.copyLibraryAudioCredit(modelData.audioLibrary.id)
                         }
                         AntMenuItem {
                             text: "显示文件位置"

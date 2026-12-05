@@ -1,5 +1,6 @@
 #include "common.h"
 #include "core/connectionkeys.h"
+#include "core/managercontext.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include <QElapsedTimer>
@@ -27,6 +28,47 @@ QJsonObject json(const QByteArray &bytes) {
     return QJsonDocument::fromJson(bytes).object();
 }
 
+void verifyProjectGrounding(const QString &directory) {
+    Store records(directory);
+    const QJsonArray projects{
+        QJsonObject{{"id", "first"}, {"name", "蓝色纸船"}, {"folderId", "folder"}},
+        QJsonObject{{"id", "second"}, {"name", "蓝色纸船的雨夜"}, {"folderId", "folder"}},
+        QJsonObject{{"id", "third"}, {"name", "露营花絮"}}
+    };
+    auto put = [&](const QString &id, const QString &text, const QJsonArray &attachments = {}) {
+        records.put("chat/home", id, {{"id", id}, {"text", text}, {"role", "user"}, {"attachments", attachments}});
+    };
+    auto focus = [&](const QString &id, const QString &text, const QJsonArray &attachments = {}) {
+        put(id, text, attachments);
+        return ManagerContext::dialogue(records, {{"messageId", id}, {"prompt", text}, {"attachments", attachments}},
+                                        projects);
+    };
+    const QJsonObject second{{"kind", "project"}, {"name", "发送时旧名"}, {"projectId", "second"}};
+    const QJsonObject first{{"kind", "project"}, {"name", "蓝色纸船"}, {"projectId", "first"}};
+    put("original", "先看看这两个", {second, first});
+    const auto ordinal = focus("ordinal", "打开后一个项目");
+    require(ordinal.projects.size() == 1 && ordinal.projects.first().toObject()["id"] == "first",
+            "‘后一个项目’没有按历史附件顺序找到项目");
+    const auto formerName = focus("former-name", "请收藏发送时旧名");
+    require(formerName.projects.size() == 1 && formerName.projects.first().toObject()["id"] == "second" &&
+                formerName.projects.first().toObject()["name"] == "蓝色纸船的雨夜",
+            "项目旧名没有通过历史附件找到当前项目");
+    const auto named = focus("named", "蓝色纸船的雨夜剪过了吗？");
+    require(named.projects.size() == 1 && named.projects.first().toObject()["id"] == "second",
+            "重叠的项目名没有识别出完整标题");
+    const QJsonObject folder{{"kind", "folder"}, {"name", "展示文件夹"}, {"folderId", "folder"}};
+    put("folder-turn", "查看这个文件夹", {folder});
+    const auto followFolder = focus("follow-folder", "把它们都导出");
+    require(followFolder.projects.size() == 2 && followFolder.messages.last().toObject()["attachments"].toArray().size() == 1,
+            "追问时没有承接上条消息的文件夹项目和附件");
+    const QJsonObject media{{"kind", "video"}, {"name", "单独素材.mp4"}, {"path", "/Users/local/private.mov"}};
+    put("file-only", "看看这段素材", {media});
+    const auto newTopic = focus("new-topic", "这个项目叫什么？");
+    require(newTopic.projects.isEmpty() && newTopic.messages.last().toObject()["attachments"].toArray().first().toObject()["name"] == "单独素材.mp4" &&
+                !QJsonDocument(newTopic.messages).toJson().contains("private.mov"),
+            "只有新素材时应保留附件信息并避免误用更早的项目");
+}
+
 class Endpoint {
   public:
     QTcpServer server;
@@ -36,6 +78,8 @@ class Endpoint {
     int recordLookups = 0;
     QString inspectedProject;
     QString freshProject, freshAsset;
+    QString secondReferenceProject;
+    int groundedFollowups = 0;
     int delegatedAnalyses = 0, projectConsultations = 0, isolatedConversations = 0;
     bool holdEdits = true;
     static constexpr auto testKey = "synthetic-fixture-apikey-local-only";
@@ -89,12 +133,54 @@ class Endpoint {
                     answer(socket, {{"reply", ""}, {"commands", QJsonArray{
                         QJsonObject{{"type", "renameProject"}, {"name", "蓝色背景与浅色方块"}}
                     }}});
+                } else if (system.contains("给剪辑蚁未归档的项目按题材")) {
+                    const auto projects = json(client.toString().toUtf8())["library"].toObject()["projects"].toArray();
+                    QJsonArray references;
+                    for (const auto &entry : projects) {
+                        const auto project = entry.toObject();
+                        if (project["name"] == "桂林山水" || project["name"] == "洱海日落") references.append(project["id"]);
+                        if (project["name"] == "保留位置" || project["name"] == "已删除的样本")
+                            violations << "整理候选包含已收纳或已删除的项目";
+                    }
+                    if (references.size() != 2) violations << "全库整理被本轮附件缩小了范围";
+                    answer(socket, {{"reply", ""}, {"commands", QJsonArray{QJsonObject{{"type", "organizeProjects"},
+                        {"groups", QJsonArray{QJsonObject{{"name", "旅行"}, {"projects", references}}}}}}}});
                 } else if (system.contains("首页的项目助手")) {
                     managers << model;
                     const auto payload = json(client.toString().toUtf8());
                     const auto prompt = payload["prompt"].toString();
                     if (client.toString().contains(testKey))
                         violations << "管理上下文包含凭据";
+                    if (prompt == "学习这个视频的风格") {
+                        const auto attachments = payload["attachments"].toArray();
+                        if (attachments.size() != 1 || attachments.first().toObject()["role"] != "auto")
+                            violations << "普通拖入的视频没有到达项目助手";
+                        answer(socket, {{"reply", "学习参考样片"}, {"commands", QJsonArray{QJsonObject{
+                            {"type", "learnStyle"}, {"name", "拖入样片验收"}, {"referenceOnly", true}}}}});
+                        return;
+                    }
+                    if (prompt == "核对两张项目卡" || prompt.startsWith("列出项目并记录附件")) {
+                        answer(socket, {{"reply", "已收到附件"}, {"commands", QJsonArray{}}});
+                        return;
+                    }
+                    if (prompt == "把后一个收藏起来") {
+                        const auto focus = payload["focusProjects"].toArray();
+                        const auto conversation = payload["conversation"].toArray();
+                        QJsonArray original;
+                        for (const auto &entry : conversation)
+                            if (entry.toObject()["text"] == "核对两张项目卡")
+                                original = entry.toObject()["attachments"].toArray();
+                        if (!payload["attachments"].toArray().isEmpty() || focus.size() != 1 ||
+                            focus.first().toObject()["id"] != secondReferenceProject ||
+                            focus.first().toObject()["name"] != "改名后的附件项目" || original.size() != 2 ||
+                            original.last().toObject()["name"] != "新导入待分析项目")
+                            violations << "模型没有收到历史附件、稳定项目 ID 和最新项目名称";
+                        ++groundedFollowups;
+                        answer(socket, {{"reply", "已收藏相应项目"}, {"commands", QJsonArray{
+                            QJsonObject{{"type", "favorite"}, {"projectId", secondReferenceProject}, {"enabled", true}}
+                        }}});
+                        return;
+                    }
                     if (prompt == "看看这个项目的视频画面") {
                         const auto results = payload["lookupResults"].toArray();
                         if (results.isEmpty()) {
@@ -262,6 +348,7 @@ int main(int argc, char **argv) {
     try {
         QTemporaryDir area;
         require(area.isValid(), "无法创建临时资料库");
+        verifyProjectGrounding(area.filePath("project-grounding"));
         const auto source = area.filePath("合成片段.mp4");
 #ifdef Q_OS_WIN
         const QString encoder = "libopenh264";
@@ -408,6 +495,36 @@ int main(int argc, char **argv) {
             require(after["clips"] == beforeAnalysis["clips"] && after["revision"] == beforeAnalysis["revision"],
                     "只分析画面时修改了草稿");
         }
+        studio.attachProject(unnamed.first());
+        studio.attachProject(endpoint.freshProject);
+        studio.send("核对两张项目卡");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "保存两张项目卡");
+        studio.openProject(endpoint.freshProject);
+        studio.perform("rename", {{"name", "改名后的附件项目"}});
+        studio.goHome();
+        {
+            MediaEngine reopenedMedia;
+            Studio reopened(area.filePath("library"), &reopenedMedia);
+            endpoint.secondReferenceProject = endpoint.freshProject;
+            reopened.send("把后一个收藏起来");
+            waitFor([&] { return endpoint.groundedFollowups == 1 && reopened.homePlans().isEmpty(); }, "重启后按历史附件顺序收藏");
+            const Store current(area.filePath("library"), Store::Access::ReadOnly);
+            require(current.get("projects", endpoint.freshProject)["favorite"].toBool() &&
+                        !current.get("projects", unnamed.first())["favorite"].toBool() && endpoint.violations.isEmpty(),
+                    QStringLiteral("没有执行到唯一指定的项目：") + endpoint.violations.join("、"));
+#ifndef Q_OS_WIN
+            const auto manualPathMessage = QString("列出项目并记录附件「%1」").arg(source);
+            reopened.send(manualPathMessage);
+            waitFor([&] { return reopened.homePlans().isEmpty(); }, "手输路径转为消息附件");
+            const auto chat = Store(area.filePath("library"), Store::Access::ReadOnly).list("chat/home");
+            QJsonArray typedAttachments;
+            for (const auto &entry : chat)
+                if (entry.toObject()["text"] == manualPathMessage)
+                    typedAttachments = entry.toObject()["attachments"].toArray();
+            require(typedAttachments.size() == 1 && typedAttachments.first().toObject()["name"] == QFileInfo(source).fileName(),
+                    "手输文件路径没有保存为消息附件");
+#endif
+        }
 
         studio.openProject(unnamed.first());
         require(studio.selectChatModel("fixture", "fixture-editor-study", false), studio.error());
@@ -494,6 +611,63 @@ int main(int argc, char **argv) {
         studio.send("导出这个项目");
         const auto preferredFile = QDir(delivery).filePath(cleanFilename("习惯_" + projectName) + ".mp4");
         waitFor([&] { return studio.homePlans().isEmpty() && QFileInfo(preferredFile).isFile(); }, "按保存的导出习惯交付成品");
+        require(studio.saveConnection({{"id", "fixture-text"}, {"name", "文字模型验收"}, {"kind", "api"},
+            {"model", "fixture-manager"}, {"visionAuto", false}, {"endpoint", endpoint.url()}}), studio.error());
+        studio.selectChatConnection("fixture-text", true);
+        require(studio.managerConnectionId() == "fixture-text", studio.error());
+        const auto samplePath = area.filePath("学习参考.mp4");
+        require(QFile::copy(source, samplePath), "无法生成参考样片");
+        QFile sampleCaptions(area.filePath("学习参考.srt"));
+        require(sampleCaptions.open(QIODevice::WriteOnly) &&
+                sampleCaptions.write(QStringLiteral("1\n00:00:00,000 --> 00:00:01,500\n先看看这个蓝色的方块。\n").toUtf8()) > 0,
+                "无法生成参考样片的字幕");
+        sampleCaptions.close();
+        studio.attachUrls({QUrl::fromLocalFile(samplePath)});
+        studio.send("学习这个视频的风格");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "学习普通拖入的视频");
+        const auto learned = studio.styles();
+        require(std::any_of(learned.cbegin(), learned.cend(), [](const QVariant &entry) {
+            return entry.toMap()["name"] == "拖入样片验收";
+        }), studio.messages().last().toMap()["text"].toString());
+        studio.perform("addFolder", {{"name", "已有分类"}});
+        const auto existing = studio.folders().last().toMap()["id"].toString();
+        studio.newProject("保留位置");
+        const auto filed = studio.project()["id"].toString();
+        studio.perform("moveProject", {{"projectId", filed}, {"folderId", existing}});
+        studio.newProject("桂林山水");
+        const auto guilin = studio.project()["id"].toString();
+        studio.newProject("洱海日落");
+        const auto erhai = studio.project()["id"].toString();
+        studio.newProject("已删除的样本");
+        const auto removed = studio.project()["id"].toString();
+        studio.goHome();
+        studio.perform("trashProject", {{"projectId", removed}});
+        studio.attachProject(guilin);
+        studio.send("把全部项目整理一下");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "按题材整理整个项目库");
+        const Store organizedLibrary(area.filePath("library"), Store::Access::ReadOnly);
+        const auto trips = organizedLibrary.get("projects", guilin)["folderId"].toString();
+        const auto tripFolder = organizedLibrary.get("folders", trips)["name"].toString();
+        require(tripFolder == "旅行", QStringLiteral("期望旅行文件夹，实际为「%1」。%2")
+                .arg(tripFolder, studio.messages().last().toMap()["text"].toString()));
+        require(organizedLibrary.get("projects", erhai)["folderId"] == trips, "同一题材的项目被分到了不同文件夹");
+        require(organizedLibrary.get("projects", filed)["folderId"] == existing, "已归类项目被移动");
+        require(organizedLibrary.get("projects", removed)["folderId"].toString().isEmpty(), "最近删除项目被移动");
+        require(endpoint.violations.isEmpty(), endpoint.violations.join("、"));
+        for (const auto &entry : organizedLibrary.list("projects")) {
+            const auto item = entry.toObject();
+            require(!item["trashedAt"].toString().isEmpty() || !item["folderId"].toString().isEmpty(), "全库整理漏掉了项目");
+        }
+        studio.selectChatConnection("local", true);
+        studio.perform("addFolder", {{"name", "测试"}});
+        const auto testFolder = studio.folders().last().toMap()["id"].toString();
+        studio.newProject("验收 · 快捷键");
+        const auto testProject = studio.project()["id"].toString();
+        studio.goHome();
+        studio.send("整理所有视频，分类存好；测试的作为测试，分文件夹管理");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "理解所有视频和单独归类测试项目");
+        const Store testLibrary(area.filePath("library"), Store::Access::ReadOnly);
+        require(testLibrary.get("projects", testProject)["folderId"] == testFolder, "没有复用测试文件夹");
         qInfo("Home manager routes, two overlapping batches, frame-first editing, task plan visibility and credential setup verified.");
     } catch (const std::exception &error) {
         qCritical("%s", error.what());

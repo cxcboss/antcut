@@ -2,6 +2,7 @@
 #include "exportselection.h"
 #include "store.h"
 #include "common.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -99,11 +100,40 @@ QJsonObject Edit::transcriptionSource(const QJsonObject &doc, const QString &cli
     const auto sourceDuration = clip["sourceDurationMs"].toInteger(qRound64(duration * clip["speed"].toDouble(1)));
     require(duration > 0 && in >= 0 && sourceDuration > 0 && sourceDuration <= std::numeric_limits<qint32>::max(),
             "片段源区间无效");
-    return {{"assetId", assetId}, {"path", asset["path"]}, {"track", track}, {"inMs", in},
+    return {{"assetId", assetId}, {"path", asset["path"]}, {"audioStream", asset["audioStream"]}, {"track", track}, {"inMs", in},
             {"durationMs", duration}, {"sourceDurationMs", sourceDuration}};
 }
 
 QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const QJsonObject &args) {
+    if (type == "applyAudioMix") {
+        auto clips = doc["clips"].toArray();
+        for (const auto &entry : args["changes"].toArray()) {
+            const auto item = entry.toObject();
+            const auto index = indexOfId(clips, item["clipId"].toString());
+            require(index >= 0, "混音时片段已变更");
+            auto clip = clips.at(index).toObject();
+            require(QStringList{"video", "audio", "voice"}.contains(clip["track"].toString()), "此片段不含音轨");
+            clip["mixDb"] = std::clamp(item["mixDb"].toDouble(), -24., 8.);
+            clip["mixEnvelope"] = item["mixEnvelope"].toArray();
+            clip["mixMeasures"] = item["mixMeasures"].toObject();
+            clips[index] = clip;
+        }
+        doc["clips"] = clips;
+        return QStringLiteral("平衡全片音量");
+    }
+    if (type == "applyPictureMatch") {
+        auto updated = doc;
+        for (const auto &entry : args["changes"].toArray()) {
+            const auto change = entry.toObject();
+            const auto action = change["type"].toString();
+            require(action == "setAdjustments" || action == "framePicture", "画面匹配操作无效");
+            Edit::apply(updated, action, change);
+        }
+        doc = updated;
+        return QStringLiteral("统一主轨画面");
+    }
+    if (type == "alignBeatCuts") return alignBeatCuts(doc, args);
+    if (type == "cleanSpeechRanges") return cleanSpeechRanges(doc, args);
     if (type == "addExportSegment" || type == "removeExportSegment" || type == "clearExportSegments") {
         auto segments = doc["exportSegments"].toArray();
         if (type == "addExportSegment") {
@@ -228,6 +258,55 @@ QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const Q
         }
         doc["clips"] = clips;
         return QStringLiteral("应用到全部字幕");
+    }
+    if (type == "closeVideoGaps") {
+        const auto gaps = videoGaps(doc);
+        const auto video = videoTimelineRanges(doc);
+        if (gaps.isEmpty() || video.isEmpty()) return QStringLiteral("检查画面连续性");
+        require(doc["workRange"].toObject().isEmpty() && doc["exportSegments"].toArray().isEmpty() &&
+                    doc["markers"].toArray().isEmpty(), "时间线有标记或指定导出区间，保留了原位置，请核对空白段");
+        const auto compact = [&gaps](qint64 at) {
+            qint64 removed = 0;
+            for (const auto &[from, to] : gaps)
+                removed += qBound<qint64>(0, at - from, to - from);
+            return at - removed;
+        };
+        const auto videoEnd = compact(video.last().second);
+        const auto original = clips;
+        for (qsizetype i = 0; i < clips.size(); ++i) {
+            auto clip = clips.at(i).toObject();
+            const auto from = clip["startMs"].toInteger();
+            const auto to = from + clip["durationMs"].toInteger();
+            auto newStart = compact(from);
+            const bool intersects = std::any_of(gaps.cbegin(), gaps.cend(), [from, to](const auto &gap) {
+                return (from < gap.second && to > gap.first);
+            });
+            if (intersects && !clip["disabled"].toBool() && clip["track"] != "video") {
+                const bool inGap = std::any_of(gaps.cbegin(), gaps.cend(), [from](const auto &gap) {
+                    return from >= gap.first && from < gap.second;
+                });
+                require(inGap && to <= videoEnd, "有声音或字幕横跨空白段，收拢会改变已有内容的同步，请核对空白段");
+                newStart = from;
+            }
+            clip["startMs"] = newStart;
+            clips[i] = clip;
+        }
+        const auto overlap = [](const QJsonObject &a, const QJsonObject &b) {
+            const auto first = a["startMs"].toInteger(), second = b["startMs"].toInteger();
+            return first < second + b["durationMs"].toInteger() && second < first + a["durationMs"].toInteger();
+        };
+        for (qsizetype i = 0; i < clips.size(); ++i) {
+            const auto a = clips.at(i).toObject();
+            if (a["disabled"].toBool() || a["track"] == "video") continue;
+            for (qsizetype k = 0; k < i; ++k) {
+                const auto b = clips.at(k).toObject();
+                if (a["track"] != b["track"] || a["videoLane"] != b["videoLane"] || b["disabled"].toBool()) continue;
+                require(!overlap(a, b) || overlap(original.at(i).toObject(), original.at(k).toObject()),
+                        "收拢会让同一轨道上的片段重叠，请核对空白段");
+            }
+        }
+        doc["clips"] = clips;
+        return QStringLiteral("收拢无画面空白");
     }
     if (type != "trimLeft" && type != "trimRight" && type != "pasteAttributes" && type != "setClipEnabled" &&
         !(type == "remove" && args["ripple"].toBool()))

@@ -16,6 +16,23 @@ QJsonObject asset(QString id, QString kind, int n) {
 int main() {
     auto fresh = Edit::newDocument("草稿"), d = fresh;
     auto v = asset("v", "video", 1000), w = asset("w", "video", 2000), a = asset("a", "audio", 3000);
+    {
+        auto montage = fresh;
+        auto first = asset("first", "video", 75000);
+        auto second = asset("second", "video", 72000);
+        Edit::apply(montage, "importAssets", {{"assets", QJsonArray{first, second}}});
+        const auto before = montage;
+        const QJsonArray cuts{QJsonObject{{"assetId", "first"}, {"inMs", 15000}, {"durationMs", 4000}},
+                              QJsonObject{{"assetId", "second"}, {"inMs", 34000}, {"durationMs", 3000}}};
+        Edit::apply(montage, "assembleVideo", {{"segments", cuts}});
+        CHECK(Edit::videoGaps(montage).isEmpty());
+        const auto shots = montage["clips"].toArray();
+        CHECK(shots.size() == 2 && shots.at(1).toObject()["startMs"].toInt() == 4000);
+        Edit::apply(montage, "setTransition", {{"atMs", 4000}, {"transitionId", "dissolve"}, {"durationMs", 320}});
+        CHECK(montage["clips"].toArray().at(1).toObject()["transition"].toObject()["id"] == "dissolve");
+        CHECK(Edit::videoTimelineRanges(montage).last().second == 7000);
+        CHECK(Edit::replay(montage, Edit::diff(before, montage), true) == 0 && montage == before);
+    }
     auto mixed = fresh;
     auto high = asset("high", "video", 2000);
     high["fps"] = 60;

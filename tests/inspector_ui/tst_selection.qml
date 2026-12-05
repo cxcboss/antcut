@@ -108,9 +108,13 @@ Item {
             studio.learnStyle("parallel-style", script, ["writing"])
             tryVerify(() => task().status === "saved", 25000, studio.error)
             recordingStages = false
-            compare(observedStages.join(","), "0,8,22,32,62,76,88,95")
+            compare(observedStages.join(","), "0,8,22,32,62,76,90,95")
             compare(style().version, initialVersion + 1)
-            compare(style().voicePreset, "reference")
+            const voiceId = style().voicePreset
+            verify(voiceId.startsWith("learned:"))
+            const voiceOption = studio.voiceOptions.find(option => option.id === voiceId)
+            verify(!!voiceOption && !!voiceOption.name)
+            tryCompare(control("styleVoice_plainChoice"), "displayText", voiceOption.name)
             compare(studio.activeStyleId, selected)
             tryCompare(referenceSaved, "count", 2, 10000)
             tryVerify(() => flight() && (flight().travelling || flight().haloOpacity > 0))
@@ -167,6 +171,16 @@ Item {
             app.closeManager()
             studio.deleteStyle("parallel-style")
             studio.deleteStyle("new-style-during-learning")
+            studio.newProject("学习音色在朗读中可选")
+            tryVerify(() => studio.project.name === "学习音色在朗读中可选")
+            verify(studio.addCaption("试一试刚学习的音色。", 0))
+            clickTab("朗读")
+            const picker = item("captionSpeechPickerChoice")
+            const optionIndex = picker.model.findIndex(option => option.id === voiceId)
+            verify(optionIndex >= 0)
+            picker.activated(optionIndex)
+            compare(picker.displayText, voiceOption.name)
+            studio.goHome()
         }
         function test_newStyleFromVideo() {
             let id = ""

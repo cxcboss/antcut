@@ -1,6 +1,18 @@
 import Foundation
 
 func inspectorRange(_ command: String, _ field: String) -> ClosedRange<Double>? {
+  if command == "addLibraryAudio" || command == "generateSound" {
+    if field == "volumeDb" { return -60...6 }
+    if field == "intensity" { return 0.1...1 }
+  }
+  if command == "addSticker" || command == "setSticker" || command == "createGraphic" {
+    switch field {
+    case "stickerX", "stickerY": return 0...1
+    case "stickerScale": return 0.1...4
+    case "stickerRotation": return -180...180
+    default: return nil
+    }
+  }
   if command == "setAdjustments", (optionalEditorFields[command] ?? []).contains(field) {
     return ["sharpness", "vignette"].contains(field) ? 0...100 : -100...100
   }

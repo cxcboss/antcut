@@ -1,4 +1,6 @@
 #include "mediaengine.h"
+#include "audiomix.h"
+#include "core/transitions.h"
 #include "audioeffects.h"
 #include "stickers.h"
 
@@ -148,6 +150,7 @@ struct Timeline {
     qint64 duration = 0;
     QHash<QString, QJsonObject> assets;
     QList<QJsonObject> clips;
+    QList<Transition::Cut> cuts;
 
     explicit Timeline(const QJsonObject &doc = {}) {
         size = QSize(std::clamp(doc["width"].toInt(1920), 2, 8192) & ~1,
@@ -157,7 +160,8 @@ struct Timeline {
             const auto asset = entry.toObject();
             assets.insert(asset["id"].toString(), asset);
         }
-        for (const auto &entry : doc["clips"].toArray()) {
+        cuts = Transition::cuts(doc);
+        for (const auto &entry : Transition::renderClips(doc, cuts)) {
             const auto clip = entry.toObject();
             duration = qMax(duration, endOf(clip));
             if (lengthOf(clip) && !clip["disabled"].toBool())
@@ -352,6 +356,26 @@ QImage compose(const QHash<QString, QImage> &frames, const Timeline &timeline, Q
         painter.drawImage(QRectF(-fit.width() / 2., -fit.height() / 2., fit.width(), fit.height()), frame);
         painter.restore();
     }
+    for (const auto &cut : timeline.cuts) {
+        if (cut.kind == Transition::Kind::None || cut.kind == Transition::Kind::Dissolve ||
+            position < cut.at - cut.before() || position >= cut.at + cut.after()) continue;
+        const auto effect = Transition::frame(cut, position);
+        if (effect.zoom != 1) {
+            painter.end();
+            const auto picture = canvas.copy();
+            painter.begin(&canvas);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(QRectF((1 - effect.zoom) * size.width() / 2 + effect.x * size.width(),
+                                     (1 - effect.zoom) * size.height() / 2 + effect.y * size.height(),
+                                     size.width() * effect.zoom, size.height() * effect.zoom), picture);
+        }
+        if (effect.matte > 0) {
+            QColor matte(effect.white ? Qt::white : Qt::black);
+            matte.setAlphaF(effect.matte);
+            painter.fillRect(canvas.rect(), matte);
+        }
+        break;
+    }
     for (const auto &sticker : timeline.clips)
         if (sticker["track"] == "sticker" && active(sticker, position))
             Sticker::paint(painter, sticker, size, position);
@@ -543,8 +567,15 @@ void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, con
         filters << QString("fps=%1").arg(fps) << "tpad=stop_mode=clone:stop_duration=" + seconds(length)
                 << "trim=duration=" + seconds(length) << "setpts=PTS-STARTPTS";
     } else {
-        filters << QString("trim=start=%1:duration=%2").arg(seconds(source), seconds(qRound64(length * rate)))
-                << "setpts=(PTS-STARTPTS)/" + decimal(rate) << QString("fps=%1").arg(fps);
+        if (clip["transitionHold"].toBool()) {
+            filters << QString("trim=start=%1:duration=%2").arg(seconds(source), seconds(clip["sourceDurationMs"].toInteger()))
+                    << "setpts=PTS-STARTPTS" << QString("fps=%1").arg(fps)
+                    << "tpad=stop_mode=clone:stop_duration=" + seconds(length)
+                    << "trim=duration=" + seconds(length);
+        } else {
+            filters << QString("trim=start=%1:duration=%2").arg(seconds(source), seconds(qRound64(length * rate)))
+                    << "setpts=(PTS-STARTPTS)/" + decimal(rate) << QString("fps=%1").arg(fps);
+        }
     }
     const auto look = adjustment(clip);
     if (look.saturation != 1 || look.brightness != 0 || look.contrast != 1)
@@ -577,7 +608,49 @@ void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, con
     picture = next;
 }
 
-QString addAudio(QStringList &graph, const QJsonObject &clip, int input) {
+void applyTransitions(QStringList &graph, QString &picture, const Timeline &timeline) {
+    QStringList zoom, x, y;
+    const auto extend = [](QStringList &parts, double amount, const QString &eased) {
+        if (amount != 0) parts << decimal(amount) + "*" + eased;
+    };
+    auto addFilter = [&](const QString &filter) {
+        const auto next = "transition" + QString::number(graph.size());
+        graph << QString("[%1]%2[%3]").arg(picture, filter, next);
+        picture = next;
+    };
+    for (const auto &cut : timeline.cuts) {
+        if (cut.kind == Transition::Kind::None || cut.kind == Transition::Kind::Dissolve) continue;
+        const auto cutTime = seconds(cut.at);
+        for (const bool outgoing : {true, false}) {
+            const auto from = seconds(outgoing ? cut.at - cut.before() : cut.at);
+            const auto until = seconds(outgoing ? cut.at : cut.at + cut.after());
+            const auto span = seconds(outgoing ? cut.before() : cut.after());
+            if (cut.kind == Transition::Kind::BlackDip || cut.kind == Transition::Kind::WhiteFlash) {
+                const auto color = cut.kind == Transition::Kind::WhiteFlash ? "white" : "black";
+                addFilter(QString("fade=t=%1:st=%2:d=%3:color=%4:enable='%5'")
+                              .arg(outgoing ? "out" : "in", from, span, color,
+                                   rangeExpression(outgoing ? cut.at - cut.before() : cut.at,
+                                                   outgoing ? cut.at : cut.at + cut.after())));
+                continue;
+            }
+            const auto phase = QString("clip(1-abs(it-%1)/%2,0,1)").arg(cutTime, span);
+            const auto eased = QString("if(gte(it,%1)*lt(it,%2),%3*%3*(3-2*%3),0)").arg(from, until, phase);
+            const auto motion = Transition::motion(cut.kind, outgoing);
+            extend(zoom, motion.zoom, eased);
+            extend(x, motion.x, eased);
+            extend(y, motion.y, eased);
+        }
+    }
+    if (!zoom.isEmpty()) {
+        const auto dx = x.isEmpty() ? QString("0") : x.join("+");
+        const auto dy = y.isEmpty() ? QString("0") : y.join("+");
+        addFilter(QString("zoompan=z='1+%1':x='(iw-iw/zoom)/2-(%2)*iw/zoom':y='(ih-ih/zoom)/2-(%3)*ih/zoom':"
+                          "d=1:s=%4x%5:fps=%6")
+                      .arg(zoom.join("+"), dx, dy).arg(timeline.size.width()).arg(timeline.size.height()).arg(timeline.fps));
+    }
+}
+
+QString addAudio(QStringList &graph, const QJsonObject &clip, int input, int stream) {
     const auto start = startOf(clip), length = lengthOf(clip);
     const auto source = qMax<qint64>(0, clip["inMs"].toInteger());
     const auto rate = rateOf(clip);
@@ -586,7 +659,7 @@ QString addAudio(QStringList &graph, const QJsonObject &clip, int input) {
         "asetpts=PTS-STARTPTS"};
     if (rate != 1) filters << tempo(rate);
     audioEffects(filters, clip);
-    filters << "volume=" + decimal(std::clamp(clip["volume"].toDouble(1), 0., 4.))
+    filters << "volume='" + AudioMix::expression(clip) + "':eval=frame"
             << "atrim=duration=" + seconds(length);
     const auto fadeIn = qBound<qint64>(0, clip["audioFadeInMs"].toInteger(clip["fadeInMs"].toInteger()), length);
     const auto fadeOut = qBound<qint64>(0, clip["audioFadeOutMs"].toInteger(clip["fadeOutMs"].toInteger()), length - fadeIn);
@@ -594,7 +667,7 @@ QString addAudio(QStringList &graph, const QJsonObject &clip, int input) {
     if (fadeOut) filters << "afade=out:st=" + seconds(length - fadeOut) + ":d=" + seconds(fadeOut);
     filters << "adelay=" + QString::number(start) + ":all=1" << "aresample=48000";
     const auto output = "audio" + QString::number(graph.size());
-    graph << QString("[%1:a:0]%2[%3]").arg(input).arg(filters.join(','), output);
+    graph << QString("[%1:a:%2]%3[%4]").arg(input).arg(stream).arg(filters.join(','), output);
     return "[" + output + "]";
 }
 
@@ -612,7 +685,7 @@ QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &
                  .arg(timeline.size.width()).arg(timeline.size.height()).arg(timeline.fps).arg(seconds(timeline.duration));
     QString picture = "base";
     QStringList audio;
-    QHash<QString, bool> audioStreams;
+    QHash<QString, int> audioStreams;
     for (const auto &clip : timeline.clips) {
         if (cancel->load()) return QStringLiteral("导出已取消");
         const auto track = clip["track"].toString();
@@ -623,11 +696,14 @@ QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &
         const int input = inputs.input(path);
         if (track == "video") addVideo(graph, picture, clip, asset, timeline.size, timeline.fps, input);
         if (asset["kind"] != "image" && (track != "video" || !clip["audioDetached"].toBool())) {
-            if (asset["hasAudio"].isBool()) audioStreams.insert(path, asset["hasAudio"].toBool());
-            if (!audioStreams.contains(path)) audioStreams.insert(path, MediaEngine::probe(path)["hasAudio"].toBool());
-            if (audioStreams.value(path)) audio << addAudio(graph, clip, input);
+            if (!audioStreams.contains(path)) {
+                if (asset["hasAudio"].isBool() && !asset["hasAudio"].toBool()) audioStreams.insert(path, -1);
+                else audioStreams.insert(path, MediaEngine::probe(path)["audioStream"].toInt(-1));
+            }
+            if (audioStreams.value(path) >= 0) audio << addAudio(graph, clip, input, audioStreams.value(path));
         }
     }
+    applyTransitions(graph, picture, timeline);
     for (const auto &clip : timeline.clips) {
         if (clip["track"] == "sticker" && startOf(clip) < last && endOf(clip) > first &&
             !addSticker(graph, picture, inputs, work, timeline, clip, cancel))
@@ -673,6 +749,7 @@ QJsonObject MediaEngine::probe(const QString &path) {
     qint64 duration = 0;
     double fps = 0;
     bool hasAudio = false;
+    int selectedAudioStream = -1;
     const auto suffix = file.suffix().toLower();
     const QStringList stillTypes{"jpg", "jpeg", "png", "webp", "bmp", "tiff", "tif", "heic", "heif", "avif", "gif"};
     if (QStringList{"srt", "vtt", "ass", "ssa"}.contains(suffix)) kind = "subtitle";
@@ -686,9 +763,17 @@ QJsonObject MediaEngine::probe(const QString &path) {
             const auto result = run("ffprobe", {"-v", "error", "-show_streams", "-show_format", "-of", "json", path}, 15000);
             const auto info = QJsonDocument::fromJson(result.output).object();
             QJsonObject video;
+            int audioStream = 0;
             for (const auto &item : info["streams"].toArray()) {
                 const auto stream = item.toObject();
-                if (stream["codec_type"] == "audio") hasAudio = true;
+                if (stream["codec_type"] == "audio") {
+                    const auto codec = stream["codec_name"].toString();
+                    if (selectedAudioStream < 0 && !codec.isEmpty() && codec != "unknown" && codec != "none") {
+                        selectedAudioStream = audioStream;
+                        hasAudio = true;
+                    }
+                    ++audioStream;
+                }
                 if (stream["codec_type"] == "video" && video.isEmpty() &&
                     stream["disposition"].toObject()["attached_pic"].toInt() == 0)
                     video = stream;
@@ -710,9 +795,17 @@ QJsonObject MediaEngine::probe(const QString &path) {
         }
     }
     return {{"name", file.fileName()}, {"path", file.absoluteFilePath()}, {"kind", kind}, {"hasAudio", hasAudio},
-            {"durationMs", duration}, {"fps", fps}, {"width", qMax(0, size.width())}, {"height", qMax(0, size.height())}};
+            {"durationMs", duration}, {"audioStream", selectedAudioStream}, {"fps", fps}, {"width", qMax(0, size.width())}, {"height", qMax(0, size.height())}};
 }
 
+QList<QImage> MediaEngine::reviewFrames(const QJsonObject &document, const QList<qint64> &times) {
+    const Timeline timeline(document);
+    const auto size = timeline.size.scaled(QSize(320, 320), Qt::KeepAspectRatio);
+    QList<QImage> frames;
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    for (const auto at : times) frames.append(decode(timeline, size, at, true, cancel));
+    return frames;
+}
 bool MediaEngine::thumbnail(const QString &path, const QString &destination) {
     auto image = readImage(path);
     if (image.isNull()) image = readFrame(path, 0, 480);
@@ -781,7 +874,8 @@ QJsonObject MediaEngine::timelineArtwork(const QString &path, const QString &cac
     QJsonArray wave, strip;
     if (media["hasAudio"].toBool()) {
         const int rate = duration <= 30000 ? 4000 : 1200;
-        const auto sound = run("ffmpeg", {"-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
+        const auto sound = run("ffmpeg", {"-nostdin", "-v", "error", "-i", path, "-map",
+                                              "0:a:" + QString::number(qMax(0, probe(path)["audioStream"].toInt())),
                         "-t", "600", "-ac", "1", "-ar", QString::number(rate), "-f", "s16le", "pipe:1"}, 25000);
         const int count = duration <= 30000 ? qBound(12, int((duration + 62) / 63), 200) : 64;
         const auto samples = sound.output.size() / 2;
@@ -1150,16 +1244,19 @@ void MediaEngine::tick() {
         if (!stream) {
             stream = std::make_unique<Impl::Audio>();
             auto *player = &stream->player;
-            connect(player, &QMediaPlayer::mediaStatusChanged, this, [this, player, sound](auto status) {
-                if (status == QMediaPlayer::LoadedMedia && d->playing && active(sound, d->position))
+            connect(player, &QMediaPlayer::mediaStatusChanged, this, [this, player, sound, source](auto status) {
+                if (status == QMediaPlayer::LoadedMedia && d->playing && active(sound, d->position)) {
+                    const auto ordinal = source["audioStream"].toInt(-1);
+                    if (ordinal >= 0 && ordinal < player->audioTracks().size()) player->setActiveAudioTrack(ordinal);
                     player->setPosition(sourceTime(sound, d->position));
+                }
             });
             player->setSource(QUrl::fromLocalFile(source["path"].toString()));
             player->setPlaybackRate(rateOf(sound));
             player->setPosition(sourceTime(sound, position));
             player->play();
         }
-        stream->output.setVolume(float(std::clamp(sound["volume"].toDouble(1) * fadeMultiplier(sound, position, true), 0., 1.)));
+        stream->output.setVolume(float(std::clamp(AudioMix::gain(sound) * AudioMix::duck(sound, position - startOf(sound)) * fadeMultiplier(sound, position, true), 0., 1.)));
     }
     std::erase_if(d->audio, [&](const auto &entry) { return !activeAudio.contains(entry.first); });
 }

@@ -1,7 +1,9 @@
 #include "edits.h"
+#include "transitions.h"
 #include "store.h"
 #include "media/audioeffects.h"
 #include "media/stickers.h"
+#include "media/generatedgraphics.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -729,6 +731,108 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             cursors[track] = end(clips.last().toObject());
         }
         label = QStringLiteral("导入素材");
+    } else if (type == "assembleVideo") {
+        const auto segments = args["segments"].toArray();
+        if (segments.isEmpty() || segments.size() > 120)
+            fail(QStringLiteral("连续剪辑需要 1 至 120 个源片区间"));
+        if (!doc["markers"].toArray().isEmpty() || !doc["workRange"].toObject().isEmpty() ||
+            !doc["exportSegments"].toArray().isEmpty())
+            fail(QStringLiteral("时间线上已有标记或导出区间，请按已有时间线逐段编辑"));
+        const auto assets = doc["assets"].toArray();
+        QJsonArray remaining;
+        QHash<QString, QList<QJsonObject>> originals;
+        for (const auto &entry : clips) {
+            const auto current = entry.toObject();
+            const bool primary = current["track"] == "video" && current["videoLane"].toString().isEmpty();
+            if (primary && !current["disabled"].toBool() && current["opacity"].toDouble(1) > 0) {
+                if (current["audioDetached"].toBool())
+                    fail(QStringLiteral("主轨已有分离的原声，请按已有时间线逐段编辑"));
+                originals[current["assetId"].toString()].append(current);
+            } else {
+                if (!current["disabled"].toBool())
+                    fail(QStringLiteral("草稿已有叠轨、音频或字幕，请按已有时间线逐段编辑"));
+                remaining.append(entry);
+            }
+        }
+        QJsonArray assembled;
+        QSet<QString> reused;
+        qint64 at = 0;
+        for (const auto &entry : segments) {
+            const auto request = entry.toObject();
+            const auto assetId = requiredText(request, "assetId");
+            const auto media = entity(assets, assetId);
+            const auto in = number(request, "inMs");
+            const auto length = number(request, "durationMs");
+            if (length <= 0 || at + length > std::numeric_limits<qint32>::max() ||
+                (media["kind"] != "video" && media["kind"] != "image"))
+                fail(QStringLiteral("连续剪辑包含无效的画面区间"));
+            QJsonObject selected;
+            for (const auto &original : originals.value(assetId)) {
+                const auto source = original["inMs"].toInteger();
+                if (media["kind"] == "image" || (source <= in && in + length <= source + sourceSpan(original))) {
+                    selected = original;
+                    break;
+                }
+            }
+            if (selected.isEmpty() || (media["kind"] != "image" && in + length > media["durationMs"].toInteger()))
+                fail(QStringLiteral("连续剪辑超出启用的原片区间，请核对素材和源时间"));
+            auto id = selected["id"].toString();
+            if (reused.contains(id)) id = newId();
+            reused.insert(id);
+            selected["id"] = id;
+            selected["startMs"] = at;
+            selected["inMs"] = in;
+            selected["durationMs"] = length;
+            selected.remove("transition");
+            selected.remove("sourceDurationMs");
+            selected.remove("speed");
+            if (selected.contains("fadeInMs") || selected.contains("fadeOutMs")) {
+                selected["fadeInMs"] = qMin(length, selected["fadeInMs"].toInteger());
+                selected["fadeOutMs"] = qMin(length - selected["fadeInMs"].toInteger(), selected["fadeOutMs"].toInteger());
+            }
+            clampFades(selected, length);
+            assembled.append(selected);
+            at += length;
+        }
+        for (const auto &entry : remaining) assembled.append(entry);
+        clips = assembled;
+        label = QStringLiteral("连续编排主轨镜头");
+    } else if (type == "setTransition") {
+        return Transition::apply(doc, args);
+    } else if (type == "placeLibraryAudio") {
+        const auto incoming = args["asset"].toObject();
+        const auto kind = args["kind"].toString();
+        if (incoming["kind"] != "audio" || (kind != "music" && kind != "effect"))
+            fail(QStringLiteral("找不到可用的库音频"));
+        const auto at = number(args, "startMs", 0);
+        const auto available = number(incoming, "durationMs");
+        const auto duration = std::min(available, number(args, "durationMs", available));
+        if (duration <= 0) fail(QStringLiteral("库音频时长无效"));
+        const auto gainDb = args.contains("volumeDb") ? bounded(args, "volumeDb", -60, 6)
+                                                     : (kind == "music" ? -18.0 : -8.0);
+        bool added = false;
+        const auto asset = addAsset(doc, incoming, added);
+        auto audio = clip(asset["id"].toString(), "audio", duration);
+        audio["volume"] = std::pow(10.0, gainDb / 20.0);
+        audio["libraryAudioKind"] = kind;
+        if (kind == "music") {
+            audio["audioFadeInMs"] = std::min<qint64>(250, duration / 5);
+            audio["audioFadeOutMs"] = std::min<qint64>(700, duration / 3);
+        }
+        QStringList lanes;
+        QSet<QString> occupied;
+        for (const auto &entry : clips) {
+            const auto other = entry.toObject();
+            const auto lane = other["videoLane"].toString();
+            if (other["track"] != "audio" || lane.isEmpty()) continue;
+            if (other["libraryAudioKind"] == kind && !lanes.contains(lane)) lanes.append(lane);
+            if (start(other) < at + duration && end(other) > at) occupied.insert(lane);
+        }
+        lanes.removeIf([&](const QString &lane) { return occupied.contains(lane); });
+        assignLane(audio, clips, lanes.isEmpty() ? QJsonObject{{"newTrack", true}}
+                                                : QJsonObject{{"videoLane", lanes.first()}});
+        place(clips, audio, at);
+        label = kind == "music" ? QStringLiteral("添加音乐") : QStringLiteral("添加音效");
     } else if (type == "addClip") {
         auto a = entity(doc["assets"].toArray(), requiredText(args, "assetId"));
         QString track = args["track"].toString(a["kind"] == "audio" ? "audio" : "video");
@@ -797,14 +901,21 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         upsertVoice(clips, doc["assets"].toArray(), a, args);
         label =
             args["committingCaption"].toBool() ? QStringLiteral("添加同步字幕") : QStringLiteral("添加配音");
-    } else if (type == "addSticker" || type == "setSticker") {
-        const bool adding = type == "addSticker";
+    } else if (type == "addSticker" || type == "setSticker" || type == "createGraphic") {
+        const bool generated = type == "createGraphic";
+        const bool adding = type != "setSticker";
         auto sticker = adding ? clip({}, "sticker", 2200)
                               : entity(clips, requiredText(args, "clipId"));
         if (sticker["track"] != "sticker")
             fail(QStringLiteral("请先选择贴纸片段"));
         if (adding) {
-            sticker["stickerId"] = requiredText(args, "stickerId");
+            sticker["stickerId"] = generated ? QStringLiteral("generated") : requiredText(args, "stickerId");
+            if (generated) {
+                sticker["graphic"] = GeneratedGraphics::validate(args["graphic"].toObject());
+                sticker["stickerY"] = 0.73;
+            } else if (sticker["stickerId"] == "generated") {
+                fail(QStringLiteral("请提供要生成的图形内容"));
+            }
             assignLane(sticker, clips, args);
         }
         const auto artwork = Sticker::find(sticker["stickerId"].toString());
@@ -835,7 +946,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         if (sticker["durationMs"].toInteger() <= 0)
             fail(QStringLiteral("贴纸时长必须大于零"));
         place(clips, sticker, number(args, "startMs", start(sticker)));
-        label = adding ? QStringLiteral("添加贴纸") : QStringLiteral("调整贴纸");
+        label = generated ? QStringLiteral("生成图形") : adding ? QStringLiteral("添加贴纸") : QStringLiteral("调整贴纸");
     } else if (type == "subtitle") {
         QString id = args["clipId"].toString();
         QJsonObject c;
@@ -928,7 +1039,24 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         if (i < 0)
             fail(QStringLiteral("找不到指定片段"));
         auto c = clips.at(i).toObject();
-        if (type == "setTransform" || type == "setAdjustments") {
+        if (type == "framePicture") {
+            if (c["track"] != "video") fail(QStringLiteral("请先选择画面片段"));
+            const auto mode = args["mode"].toString();
+            if (mode != "fit" && mode != "fill") fail(QStringLiteral("请选择适应或填满画布"));
+            const auto media = entity(doc["assets"].toArray(), c["assetId"].toString());
+            double scale = 1;
+            if (mode == "fill") {
+                const double target = doc["width"].toInt(1920) / double(qMax(1, doc["height"].toInt(1080)));
+                const double source = media["width"].toInt() / double(qMax(1, media["height"].toInt()));
+                if (source <= 0) fail(QStringLiteral("无法读取画面尺寸"));
+                scale = std::clamp(qMax(source / target, target / source), 1., 10.);
+            }
+            c["scaleX"] = scale;
+            c["scaleY"] = scale;
+            c["positionX"] = 0;
+            c["positionY"] = 0;
+            label = mode == "fill" ? QStringLiteral("填满画布") : QStringLiteral("适应画布");
+        } else if (type == "setTransform" || type == "setAdjustments") {
             if (c["track"] != "video")
                 fail(QStringLiteral("请选择视频或图片片段"));
             auto field = [&](const QString &key, double lo, double hi) {
@@ -1175,7 +1303,7 @@ QJsonObject Edit::videoSourceRanges(const QJsonObject &doc) {
     return result;
 }
 
-qint64 Edit::videoCueDuration(const QJsonObject &doc, qint64 start, qint64 duration) {
+QList<QPair<qint64, qint64>> Edit::videoTimelineRanges(const QJsonObject &doc) {
     QList<QPair<qint64, qint64>> ranges;
     for (const auto value : doc["clips"].toArray()) {
         const auto clip = value.toObject();
@@ -1183,12 +1311,33 @@ qint64 Edit::videoCueDuration(const QJsonObject &doc, qint64 start, qint64 durat
             continue;
         const auto first = clip["startMs"].toInteger();
         const auto end = first + clip["durationMs"].toInteger();
-        if (end > start)
+        if (end > first)
             ranges.append({first, end});
     }
     std::sort(ranges.begin(), ranges.end());
+    QList<QPair<qint64, qint64>> merged;
+    for (const auto &range : std::as_const(ranges)) {
+        if (merged.isEmpty() || range.first > merged.last().second)
+            merged.append(range);
+        else
+            merged.last().second = qMax(merged.last().second, range.second);
+    }
+    return merged;
+}
+
+QList<QPair<qint64, qint64>> Edit::videoGaps(const QJsonObject &doc) {
+    QList<QPair<qint64, qint64>> gaps;
+    qint64 end = 0;
+    for (const auto &[first, last] : videoTimelineRanges(doc)) {
+        if (first > end) gaps.append({end, first});
+        end = last;
+    }
+    return gaps;
+}
+
+qint64 Edit::videoCueDuration(const QJsonObject &doc, qint64 start, qint64 duration) {
     qint64 end = start;
-    for (const auto &[first, last] : ranges) {
+    for (const auto &[first, last] : videoTimelineRanges(doc)) {
         if (first > end)
             break;
         end = qMax(end, last);

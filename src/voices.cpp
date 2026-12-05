@@ -8,20 +8,134 @@
 #include <QFile>
 
 namespace {
+constexpr auto learnedVoiceSpace = "learnedVoices";
+constexpr auto learnedVoicePrefix = "learned:";
+constexpr auto referenceVoiceFeatures = {"referenceAudio", "referenceText", "referenceSamples", "voiceProfile"};
+constexpr qsizetype maxVoiceNameLength = 12;
+
 // Reject bursts that a speech model can return for a mismatched reference
 // transcript. Even short cues must contain more than a click of audio.
 bool usableSpeech(const QString &line, qint64 duration) {
     return duration >= std::min<qint64>(400, 35 * line.toUcs4().size());
 }
+
+QString shortVoiceName(const QString &name, qsizetype limit = maxVoiceNameLength) {
+    const auto characters = name.toStdU32String();
+    return QString::fromUcs4(characters.data(), qMin(limit, qsizetype(characters.size()))).trimmed();
+}
+
+QString cleanVoiceName(QString name) {
+    static const QRegularExpression label(QStringLiteral(R"(^\s*(?:音色名称|音色名|名称)\s*[:：]\s*)"));
+    static const QRegularExpression unwanted(QStringLiteral(R"([^\p{L}\p{M}\p{N}\s-]+)"));
+    static const QRegularExpression meaningful(QStringLiteral(R"([\p{L}\p{N}])"));
+    name = name.trimmed().section(u'\n', 0, 0).normalized(QString::NormalizationForm_KC);
+    name.remove(label).remove(unwanted);
+    return meaningful.match(name).hasMatch() ? shortVoiceName(name.simplified()) : QString{};
+}
+
+QString voiceNameKey(const QString &name) {
+    static const QRegularExpression spaces(QStringLiteral(R"(\s+)"));
+    return name.normalized(QString::NormalizationForm_KC).toCaseFolded().remove(spaces);
+}
+
+QVariantMap learnedVoiceOption(const QJsonObject &voice) {
+    if (voice.isEmpty())
+        return {};
+#ifdef Q_OS_WIN
+    const auto detail = QStringLiteral("已学习 · 需在剪辑风格设置 Fish Audio");
+#else
+    const auto detail = QStringLiteral("已学习 · 本地配音");
+#endif
+    return {{"id", voice["id"].toString()}, {"name", voice["name"].toString()},
+            {"detail", detail}, {"backend", "learned"}};
+}
 } // namespace
 
+QVariantList Studio::voiceOptions() const {
+    auto options = voices;
+    for (const auto &entry : db.list(learnedVoiceSpace))
+        options.append(learnedVoiceOption(entry.toObject()));
+    return options;
+}
+
 QVariantMap Studio::voiceOption(const QString &id) const {
+    if (id.startsWith(learnedVoicePrefix))
+        return learnedVoiceOption(db.get(learnedVoiceSpace, id));
     for (const auto &entry : voices) {
         auto option = entry.toMap();
         if (option.value("id").toString() == id)
             return option;
     }
     return {};
+}
+
+void Studio::registerLearnedVoice(QJsonObject &style) {
+    // Call only inside the style-save transaction: another learning job must
+    // see this name before it can reserve a name of its own.
+    auto features = style["features"].toObject();
+    require(QFileInfo(features["referenceAudio"].toString()).isFile(), "未取得可用的参考人声");
+    auto baseName = cleanVoiceName(features.take("suggestedVoiceName").toString());
+    if (baseName.isEmpty()) {
+        const auto pitch = features["voiceProfile"].toObject()["pitchHz"].toDouble();
+        baseName = pitch >= 185 ? QStringLiteral("清亮旁白")
+                  : pitch > 0 ? QStringLiteral("沉稳旁白") : QStringLiteral("参考配音");
+    }
+    QSet<QString> usedNames;
+    for (const auto &entry : voiceOptions())
+        usedNames.insert(voiceNameKey(entry.toMap()["name"].toString()));
+    auto name = baseName;
+    for (int number = 2; usedNames.contains(voiceNameKey(name)); ++number) {
+        const auto suffix = QStringLiteral(" %1").arg(number);
+        name = shortVoiceName(baseName, maxVoiceNameLength - suffix.size()) + suffix;
+    }
+    const auto id = learnedVoicePrefix + newId();
+    QJsonObject voiceFeatures;
+    for (const auto key : referenceVoiceFeatures)
+        if (features.contains(key))
+            voiceFeatures[key] = features[key];
+    db.put(learnedVoiceSpace, id, {{"id", id}, {"name", name}, {"features", voiceFeatures}});
+    style["features"] = features;
+    style.remove("voiceStyleId");
+    style["voicePreset"] = id;
+    style["voice"] = name;
+}
+
+void Studio::initializeLearnedVoices() {
+    db.transaction([&] {
+        QSet<QString> registeredPaths;
+        for (const auto &entry : db.list(learnedVoiceSpace))
+            registeredPaths.insert(entry.toObject()["features"].toObject()["referenceAudio"].toString());
+        for (const auto &entry : db.list("styles")) {
+            auto style = entry.toObject();
+            const auto preset = style["voicePreset"].toString();
+            if (!preset.isEmpty() && preset != "reference")
+                continue;
+            const auto path = style["features"].toObject()["referenceAudio"].toString();
+            if (registeredPaths.contains(path) || !QFileInfo(path).isFile())
+                continue;
+            // Keep legacy style links unchanged while making their voice reusable.
+            registerLearnedVoice(style);
+            registeredPaths.insert(path);
+        }
+    });
+}
+
+void Studio::applyLearnedVoice(QJsonObject &style) const {
+    const auto id = style["voicePreset"].toString();
+    if (!id.startsWith(learnedVoicePrefix))
+        return;
+    const auto voice = db.get(learnedVoiceSpace, id);
+    require(!voice.isEmpty(), "所选学习音色已不可用，请重新选择");
+    const auto reference = voice["features"].toObject();
+    require(QFileInfo(reference["referenceAudio"].toString()).isFile(), "已学习的参考录音已移动或删除，请重新添加");
+    auto features = style["features"].toObject();
+    for (const auto key : referenceVoiceFeatures) {
+        features.remove(key);
+        if (reference.contains(key))
+            features[key] = reference[key];
+    }
+    style["features"] = features;
+    style["voicePreset"] = "reference";
 }
 
 void Studio::initializeVoices() {
@@ -47,42 +161,6 @@ void Studio::initializeVoices() {
     }
     if (voices.isEmpty())
         voices.append(QVariantMap{{"id", "system"}, {"name", "macOS 系统语音"}, {"backend", "system"}});
-    auto st = db.get("styles", "plain");
-    const bool initial = st.isEmpty();
-    const bool factoryVoice = st["version"].toInt() == 1 && !st.contains("voicePreset") &&
-                              st["systemVoice"] == "Tingting" && st["voice"] == "普通话 · 婷婷" &&
-                              st["voiceStyleId"].toString().isEmpty() && st["ttsConnectionId"].toString().isEmpty() &&
-                              st["cloneModel"].toString().isEmpty() && st["features"].toObject().isEmpty();
-    if (initial || factoryVoice) {
-        if (initial)
-            st = {{"id", "plain"}, {"name", "自然解说"}, {"writing", "如实描述画面，使用简短自然的中文。"},
-                  {"pace", "自然，给动作留白"}, {"systemVoice", "Tingting"}};
-        const auto option = voices.first().toMap();
-        st["voicePreset"] = option.value("id").toString();
-        st["voice"] = option.value("name").toString();
-        st["version"] = st["version"].toInt() + 1;
-        db.put("styles", "plain", st);
-    }
-    auto saveBuiltIn = [this](QString id, QString name, QString writing, QString example, QString pace,
-                              QString preset, int rate, QString color, int size, QString position) {
-        if (!db.get("styles", id).isEmpty())
-            return;
-        if (voiceOption(preset).isEmpty())
-            preset = "system";
-        db.put("styles", id,
-               {{"id", id}, {"name", name}, {"builtIn", true}, {"version", 1},
-                {"writing", writing}, {"writingExample", example}, {"pace", pace},
-                {"voicePreset", preset}, {"voice", voiceOption(preset).value("name").toString()},
-                {"features", QJsonObject{{"rateWPM", rate}}},
-                {"captionStyle", QJsonObject{{"fontSize", size}, {"color", color}, {"verticalAlign", position},
-                                             {"bold", true}, {"backplate", false}, {"outlineEnabled", true}}}});
-    };
-    saveBuiltIn("kids-craft", "儿童手工", "面向小朋友，用活泼短句邀请一起观察。按画面动作讲步骤，揭晓成品时呼应开场。遇到剪刀等工具时可提醒请大人帮忙。",
-                "猜猜这张纸会变成什么？先给小叶子涂上颜色。沿着边剪下来，看，小叶子从纸上跳出来啦！",
-                "活泼，关键操作和成品展示留白", "antbot:xiaojiejie", 175, "#ffe063", 54, "bottom");
-    saveBuiltIn("shop-visit", "探店剪辑", "用第一人称口语，先给画面里最有记忆点的细节，再说进店、环境、出品和可见体验。价格、位置和口味有明确依据时才讲。",
-                "一进门，我先注意到了这整面开放式吧台。镜头往近一点，刚出炉的面包还在冒热气。",
-                "开场利落，环境略过，出品特写留白", "antbot:narrator-shuai", 208, "#ffffff", 46, "bottom");
 }
 
 void Studio::refreshVoiceModel() {
@@ -100,7 +178,7 @@ void Studio::refreshVoiceModel() {
 
 void Studio::stopVoicePreview() {
     ++auditionRevision;
-    if (auto p = workers.value(auditionWorker); p && p->state() != QProcess::NotRunning)
+    if (auto p = workers.value(auditionWorker))
         p->kill();
     if (auditionPlayer)
         auditionPlayer->stop();
@@ -118,10 +196,16 @@ QJsonObject Studio::speechConnection(const QJsonObject &style) const {
         return connectionConfig("azure-speech");
     }
     const auto id = style["ttsConnectionId"].toString();
-    return id.isEmpty() ? QJsonObject{{"id", "local"}, {"kind", "local"}} : connectionConfig(id);
+    const auto service = id.isEmpty() ? QJsonObject{{"id", "local"}, {"kind", "local"}} : connectionConfig(id);
+#ifdef Q_OS_WIN
+    if (style["voicePreset"] == "reference")
+        require(service["kind"] == "fish", "Windows 未提供本地克隆音色，请在剪辑风格选择 Fish Audio 配音服务");
+#endif
+    return service;
 }
 
-void Studio::previewVoice(const QString &presetId, const QString &styleId) {
+void Studio::previewVoice(const QString &presetId, const QString &styleId, const QString &draftReferencePreset) {
+    stopLibraryAudio();
     stopVoicePreview();
     safe([&] {
         const bool external = presetId.startsWith("fish:");
@@ -133,11 +217,15 @@ void Studio::previewVoice(const QString &presetId, const QString &styleId) {
         if (external) {
             service = connectionConfig(presetId.mid(5));
             require(service["kind"] == "fish", "请选择现有的配音服务");
+            if (draftReferencePreset.startsWith(learnedVoicePrefix))
+                style["voicePreset"] = draftReferencePreset;
+            applyLearnedVoice(style);
             style["voicePreset"] = "reference";
         } else {
             require(!voiceOption(presetId).isEmpty(), "找不到所选音色");
             style["voicePreset"] = presetId;
             style.remove("ttsConnectionId");
+            applyLearnedVoice(style);
             service = speechConnection(style);
         }
         startVoicePreview(presetId, "先听听这个声音。准备好了，我们就出发。", style, service);
@@ -258,7 +346,7 @@ void Studio::readClip(const QString &clipId, const QString &choice, bool auditio
 }
 
 void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString choice, bool audition,
-                            const QString &round, const QString &step, std::function<void()> done) {
+                            const QString &round, const QString &step, std::function<void()> done, qint64 pictureSlot) {
     const auto doc = db.get("documents", pid);
     const auto pair = Edit::speechClips(doc, clipId);
     const auto caption = pair["caption"].toObject(), voice = pair["voice"].toObject();
@@ -276,6 +364,7 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
         style["voicePreset"] = choice;
         style.remove("ttsConnectionId");
     }
+    applyLearnedVoice(style);
     auto service = speechConnection(style);
     if (service["kind"] == "fish")
         style["voicePreset"] = "reference";
@@ -307,8 +396,8 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
     const auto epoch = epochs.value(round);
     launchWorker(round.isEmpty() ? "speech/" + taskId : round,
                  {{"op", "speak"}, {"text", line}, {"style", style}, {"connection", service},
-                  {"output", tmp}, {"cacheDir", directory + "/analysis"}},
-                 [this, pid, ids, clipId, choice, pair, line, staging, tmp, file, charge, round, epoch, step, done]
+                  {"output", tmp}, {"cacheDir", directory + "/analysis"}, {"durationMs", pictureSlot}},
+                 [this, pid, ids, clipId, choice, pair, line, staging, tmp, file, charge, round, epoch, step, done, pictureSlot]
                  (const QJsonObject &result, const QString &error) {
         const auto release = qScopeGuard([&] {
             for (const auto &id : ids) readingClips.remove(id);
@@ -322,6 +411,8 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
         auto asset = MediaEngine::probe(tmp);
         require(usableSpeech(line, asset["durationMs"].toInteger()),
                 "生成的配音太短，请更换音色或检查参考录音后重试");
+        require(pictureSlot <= 0 || asset["durationMs"].toInteger() <= pictureSlot,
+                "新配音会超出对应的画面或撞到下一句。原配音已保留，请缩短该句后重试");
         asset["id"] = newId();
         asset["path"] = file;
         asset["kind"] = "audio";
@@ -333,6 +424,11 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
                                {"expectedPair", pair}, {"source", result["source"]}},
              round.isEmpty() ? "用户" : "AI", round, step);
         discard.dismiss();
+        if (!round.isEmpty() && result["source"].isString()) {
+            auto job = db.get("jobs", round);
+            job["voiceSource"] = result["source"];
+            updateJob(job);
+        }
         if (done) done();
     });
 }

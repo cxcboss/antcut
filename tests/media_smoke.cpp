@@ -271,6 +271,18 @@ int main(int argc, char **argv) {
                   !engine.previewFrame().isNull() && engine.previewFrame().cacheKey() != before,
               "editing captions did not update the paused frame in place");
         engine.setTimeline(doc, true);
+        auto graded = doc;
+        auto gradedClips = clips;
+        auto basePicture = gradedClips.first().toObject();
+        basePicture["opacity"] = .35;
+        gradedClips.replace(0, basePicture);
+        graded["clips"] = gradedClips;
+        engine.setTimeline(graded);
+        check(!engine.previewFrame().isNull() && engine.positionMs() == 400,
+              "changing a visual effect cleared the paused preview or moved the playhead");
+        waitFor([&] { return qGray(engine.previewFrame().pixel(90, 160)) < 210; });
+        engine.setTimeline(doc);
+        waitFor([&] { return qGray(engine.previewFrame().pixel(90, 160)) > 230; });
         qint64 otherSeek = seekFrame(1600);
         auto widePreview = engine.previewFrame().copy();
         auto wideSource = frameAt(landscape, .6, {180, 320});

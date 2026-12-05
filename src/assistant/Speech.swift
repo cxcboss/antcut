@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 
 func mediaMs(_ file: URL) throws -> Int {
@@ -101,35 +102,136 @@ func speak(_ r: Obj, voice: SpeechVoice) throws -> (Obj, Data) {
                      "remoteRequests": isRemote ? 1 : 0]
   return (result, try Data(contentsOf: finished))
 }
+struct ReferenceSpeech {
+  var cues = [Obj]()
+  var source = "none"
+  var windowsRead = 0
+  var windowsPlanned = 0
+}
+
+private func extractReferenceWave(_ input: URL, _ output: URL, _ window: Range<Int>) throws {
+  _ = try run("ffmpeg", ["-nostdin", "-loglevel", "error", "-ss", String(Double(window.lowerBound) / 1000),
+    "-i", input.path, "-map", "0:a:0", "-t", String(Double(window.count) / 1000), "-vn", "-ar", "16000",
+    "-ac", "1", "-c:a", "pcm_s16le", output.path])
+}
+
+private struct LearningRecognizer {
+  let model: URL
+  let cli: URL
+  let cache: URL
+
+  init(cache: URL) throws {
+    let environment = ProcessInfo.processInfo.environment
+    model = environment["ANT_WHISPER_MODEL"].map { url($0) } ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(
+      "Library/Application Support/whisper.cpp/models/ggml-tiny.bin")
+    guard fm.fileExists(atPath: model.path) else { throw Failure("缺少本地 Whisper 语音模型") }
+    cli = try binary(environment["ANT_WHISPER_CLI"] ?? "whisper-cli")
+    let signature = try [model, cli].map { file -> String in
+      let values = try file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+      return "\(file.path)|\(values.fileSize ?? 0)|\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+    }.joined(separator: "\n")
+    let fingerprint = SHA256.hash(data: Data(signature.utf8)).map { String(format: "%02x", $0) }.joined()
+    self.cache = cache.appendingPathComponent("speech-windows-v1").appendingPathComponent(fingerprint)
+    try fm.createDirectory(at: self.cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+  }
+
+  func read(_ file: URL, temp: URL, window: Range<Int>, preparedWave: URL? = nil) throws -> [Obj] {
+    let name = "\(window.lowerBound)-\(window.upperBound)"
+    let record = cache.appendingPathComponent(name + ".json")
+    if let bytes = try? Data(contentsOf: record), let saved = try? object(bytes),
+      num(saved, "startMs") == window.lowerBound, num(saved, "endMs") == window.upperBound,
+      let cues = saved["cues"] as? [Obj], cues.allSatisfy({ cue in
+        let start = num(cue, "startMs"), end = num(cue, "endMs")
+        return window.contains(start) && end > start && end <= window.upperBound && !str(cue, "text").isEmpty
+      }) {
+      return cues
+    }
+    let output = temp.appendingPathComponent("cues-" + name)
+    let wave = preparedWave ?? temp.appendingPathComponent("slice-" + name + ".wav")
+    if preparedWave == nil { try extractReferenceWave(file, wave, window) }
+    _ = try run(cli.path, ["-m", model.path, "-f", wave.path, "-l", "auto", "-oj", "-of", output.path, "-nt"], supervise: true)
+    let result = try object(Data(contentsOf: output.appendingPathExtension("json")))
+    guard let items = result["transcription"] as? [Obj] else { throw Failure("缺少带时间码的本地转写结果") }
+    let cues: [Obj] = items.compactMap { item in
+      guard let offsets = item["offsets"] as? Obj, let from = offsets["from"] as? Int,
+        let to = offsets["to"] as? Int, from >= 0, from < window.count, to > from else { return nil }
+      let line = str(item, "text").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard line.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+      let simplified = line.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? line
+      return ["startMs": from + window.lowerBound, "endMs": min(to, window.count) + window.lowerBound,
+        "text": String(simplified.prefix(200))]
+    }
+    // Only completed results can satisfy a future window. An empty recognition is retried.
+    if !cues.isEmpty {
+      try? data(["startMs": window.lowerBound, "endMs": window.upperBound, "cues": cues]).write(to: record, options: .atomic)
+    }
+    return cues.sorted { num($0, "startMs") < num($1, "startMs") }
+  }
+}
+
+private func subtitleTranscript(_ text: String) -> [Obj] {
+  let pattern = #"(?m)^((?:\d+:)?\d{2}:\d{2}[.,]\d{3})\s+-->\s+((?:\d+:)?\d{2}:\d{2}[.,]\d{3})[^\n]*\n((?:(?!\n\s*\n)[\s\S])+)"#
+  guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+  func time(_ timestamp: String) -> Int {
+    let fields = timestamp.replacingOccurrences(of: ",", with: ".").split(separator: ":")
+    return Int((fields.reduce(0.0) { $0 * 60 + (Double($1) ?? 0) } * 1000).rounded())
+  }
+  return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).prefix(1000).compactMap { match in
+    guard let from = Range(match.range(at: 1), in: text), let to = Range(match.range(at: 2), in: text),
+      let body = Range(match.range(at: 3), in: text) else { return nil }
+    let start = time(String(text[from])), end = time(String(text[to]))
+    guard start < end else { return nil }
+    return ["startMs": start, "endMs": end, "text": String(text[body].trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))]
+  }
+}
+
+private func addLearningUsage(_ source: Obj, to combined: inout Obj) {
+  for (key, value) in source {
+    combined[key] = value is NSNumber ? num(combined, key) + num(source, key) : value
+  }
+}
+
 func learnSamples(_ r: Obj) throws -> Obj {
-  guard let paths = r["paths"] as? [String], paths.count > 1 else { return try learn(r) }
+  let paths = r["paths"] as? [String] ?? [str(r, "path")]
+  let scopes = r["sourceRangesByPath"] as? [String: [Obj]] ?? [:]
+  if paths.count == 1 && scopes.isEmpty { return try learn(r) }
   var style = r["style"] as? Obj ?? [:]
   var errors = [String]()
   var learned = 0
+  var usage = Obj(), learnedVoice = false
   for path in paths {
     var sample = r
     sample["path"] = path
+    sample["sourceRanges"] = scopes[path]
     sample["style"] = style
     do {
       let result = try learn(sample)
       style = result["style"] as? Obj ?? style
+      learnedVoice = learnedVoice || result["learnedVoice"] as? Bool == true
+      addLearningUsage(result["usage"] as? Obj ?? [:], to: &usage)
       let notice = str(result, "notice")
       if !notice.isEmpty { errors.append(url(path).lastPathComponent + " · " + notice) }
       learned += 1
     } catch {
+      addLearningUsage((error as? Failure)?.usage ?? [:], to: &usage)
       errors.append(url(path).lastPathComponent + " · " + error.localizedDescription)
     }
   }
-  guard learned > 0 else { throw Failure(errors.joined(separator: "；")) }
+  guard learned > 0 else { throw Failure(errors.joined(separator: "；"), usage: usage) }
   let count = "已处理 \(learned)/\(paths.count) 个样片"
-  return ["style": style, "notice": ([count] + errors).joined(separator: "；")]
+  return ["style": style, "notice": ([count] + errors).joined(separator: "；"), "learnedVoice": learnedVoice, "usage": usage]
 }
 
 func learn(_ r: Obj) throws -> Obj {
   func report(_ stage: String) { reportWorkerStage(r, stage) }
   report("read")
   let file = url(str(r, "path"))
-  let hash = try digest(file)
+  let mediaHash = try digest(file)
+  let scope = r["sourceRanges"] as? [Obj]
+  let hash = scope.map { ranges in
+    let fingerprint = mediaHash + ranges.map { "|\(num($0, "startMs")):\(num($0, "endMs"))" }.joined()
+    return SHA256.hash(data: Data(fingerprint.utf8)).map { String(format: "%02x", $0) }.joined()
+  } ?? mediaHash
   let cache = str(r, "cacheDir")
   guard !cache.isEmpty else { throw Failure("缺少参考缓存目录") }
   let dir = url(cache).appendingPathComponent("reference-v3").appendingPathComponent(hash)
@@ -138,19 +240,38 @@ func learn(_ r: Obj) throws -> Obj {
   let temp = try speechTemp()
   defer { try? fm.removeItem(at: temp) }
   let dims = Set(r["dimensions"] as? [String] ?? ["writing", "pace", "voice"])
+  let connection = r["connection"] as? Obj ?? [:]
+  let online = connection["vision"] as? Bool == true && !str(connection, "model").isEmpty
   var style = r["style"] as? Obj ?? [:]
   var features = style["features"] as? Obj ?? [:]
-  let wav = dir.appendingPathComponent("reference.wav")
   let transcript = dir.appendingPathComponent("transcript.txt")
   var usedTranscription = false
   var sourceText = ""
+  var speech = ReferenceSpeech(), usage = Obj(), onlineNotice = ""
   let textFile = ["txt", "srt", "vtt", "md"].contains(file.pathExtension.lowercased())
   let asset = AVURLAsset(url: file)
+  let ranges = textFile ? [] : referenceSourceRanges(asset, scope: scope)
   let hasAudio = !textFile && !asset.tracks(withMediaType: .audio).isEmpty
   var captionNotice = ""
   var captionLines = [String]()
   var learnedCaptions = false
-  if dims.contains("caption") {
+  let side = file.deletingPathExtension().appendingPathExtension("txt")
+  let subtitle = file.deletingPathExtension().appendingPathExtension("srt")
+  let webSubtitle = file.deletingPathExtension().appendingPathExtension("vtt")
+  if !textFile {
+    for path in [subtitle, webSubtitle] {
+      guard let text = try? String(contentsOf: path, encoding: .utf8) else { continue }
+      let selected = subtitleTranscript(text).filter { cue in
+        ranges.contains { num(cue, "startMs") >= $0.lowerBound && num(cue, "endMs") <= $0.upperBound }
+      }
+      if !selected.isEmpty {
+        speech.cues = selected
+        speech.source = "timedSubtitle"
+        break
+      }
+    }
+  }
+  if dims.contains("caption") && scope == nil {
     report("ocr")
     let learned = referenceCaptionLook(asset)
     captionLines = learned.lines
@@ -167,60 +288,100 @@ func learn(_ r: Obj) throws -> Obj {
       captionNotice = "已学习字幕" + findings.joined(separator: "、")
     }
   }
-  if dims == ["caption"] {
+  if dims == ["caption"] && !online {
     guard learnedCaptions else { throw Failure(captionNotice + "，请选有清晰字幕的样片。") }
     return ["style": style, "notice": captionNotice]
   }
+  let pictures = online ? referencePictures(asset, ranges: ranges) : []
+  let timedSidecar = speech.cues.map { str($0, "text") }.joined(separator: "\n")
+  // The 12 frame windows need at most 72 seconds, leaving up to 50 seconds for pace and voice.
+  let primaryLimit = !pictures.isEmpty && timedSidecar.isEmpty ? 50000 : 90000
+  let primary = ranges.first.map { $0.lowerBound..<min($0.upperBound, $0.lowerBound + primaryLimit) }
+  let waveName = primary.map { "reference-\($0.lowerBound)-\($0.upperBound).wav" } ?? "reference.wav"
+  let wav = dir.appendingPathComponent(waveName)
+  var hasPrimaryWave = false
+  var primaryText = ""
   if !textFile && !hasAudio {
-    if !dims.contains("writing") && learnedCaptions {
+    if !online && !dims.contains("writing") && learnedCaptions {
       return ["style": style, "notice": captionNotice + "。样片没有音轨。"]
     }
-    guard dims.contains("writing") else { throw Failure("参考素材没有音轨，无法学习语速或音色。") }
+    guard online || dims.contains("writing") else { throw Failure("参考素材没有音轨，无法学习语速或音色。") }
     report("ocr")
-    sourceText = captionLines.joined(separator: "\n")
-    if sourceText.isEmpty {
+    sourceText = timedSidecar.isEmpty ? captionLines.joined(separator: "\n") : timedSidecar
+    if sourceText.isEmpty && !online && scope == nil {
       let analysis = (try analyze(r))["analysis"] as? Obj ?? [:]
       var seen = Set<String>()
       sourceText = (analysis["segments"] as? [Obj] ?? []).flatMap { $0["ocr"] as? [String] ?? [] }
         .filter { seen.insert($0).inserted }.joined(separator: "\n")
     }
-    guard !sourceText.isEmpty else { throw Failure("参考没有音轨，抽帧也没有识别到可供学习的文字。") }
+    guard online || !sourceText.isEmpty else { throw Failure("参考没有音轨，抽帧也没有识别到可供学习的文字。") }
   } else if textFile {
-    guard dims.contains("writing") else { throw Failure("学习语速或音色需要带有人声的录音或视频。") }
+    guard online || dims.contains("writing") else { throw Failure("学习语速或音色需要带有人声的录音或视频。") }
     report("text")
     sourceText = try String(contentsOf: file, encoding: .utf8)
+    speech.cues = subtitleTranscript(sourceText)
+    if !speech.cues.isEmpty { speech.source = "timedSubtitle" }
   } else {
-    report("audio")
-    if !fm.fileExists(atPath: wav.path) {
-      let extracted = temp.appendingPathComponent("reference.wav")
-      _ = try run(
-        "ffmpeg",
-        [
-          "-nostdin", "-loglevel", "error", "-i", file.path, "-t", "90", "-vn", "-ar", "16000",
-          "-ac", "1", "-c:a", "pcm_s16le", extracted.path,
-        ])
-      try Data(contentsOf: extracted).write(to: wav, options: .atomic)
-    }
-    let side = file.deletingPathExtension().appendingPathExtension("txt")
-    report("text")
-    if let exact = try? String(contentsOf: side, encoding: .utf8) {
+    if scope == nil, let exact = try? String(contentsOf: side, encoding: .utf8),
+      !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       sourceText = exact
-    } else if let saved = try? String(contentsOf: transcript, encoding: .utf8) {
+    } else if !timedSidecar.isEmpty {
+      sourceText = timedSidecar
+    } else if !online, let saved = try? String(contentsOf: transcript, encoding: .utf8) {
       sourceText = saved
       usedTranscription = true
-    } else {
-      let model = fm.homeDirectoryForCurrentUser.appendingPathComponent(
-        "Library/Application Support/whisper.cpp/models/ggml-tiny.bin")
-      if fm.fileExists(atPath: model.path), (try? binary("whisper-cli")) != nil {
-        report("transcribe")
-        let path = temp.appendingPathComponent("transcribed")
-        _ = try run(
-          "whisper-cli",
-          ["-m", model.path, "-f", wav.path, "-l", "auto", "-otxt", "-of", path.path, "-nt"])
-        sourceText = try String(contentsOf: path.appendingPathExtension("txt"), encoding: .utf8)
-        usedTranscription = true
-        if !sourceText.isEmpty { try Data(sourceText.utf8).write(to: transcript, options: .atomic) }
+    }
+    let recognizer = try? LearningRecognizer(cache: dir)
+    let needsPrimaryText = pictures.isEmpty && (sourceText.isEmpty || (online && speech.cues.isEmpty))
+    if let window = primary, needsPrimaryText || dims.contains("pace") || dims.contains("voice") {
+      report("audio")
+      do {
+        if !fm.fileExists(atPath: wav.path) {
+          let extracted = temp.appendingPathComponent("reference.wav")
+          try extractReferenceWave(file, extracted, window)
+          try Data(contentsOf: extracted).write(to: wav, options: .atomic)
+        }
+        hasPrimaryWave = true
+        report("text")
+        if !timedSidecar.isEmpty {
+          primaryText = speech.cues.filter { num($0, "startMs") >= window.lowerBound && num($0, "endMs") <= window.upperBound }
+            .map { str($0, "text") }.joined(separator: "\n")
+        } else if needsPrimaryText || sourceText.isEmpty || (online && dims.contains("pace")) {
+          report("transcribe")
+          let primary = (try? recognizer?.read(file, temp: temp, window: window, preparedWave: wav)) ?? []
+          primaryText = primary.map { str($0, "text") }.joined(separator: "\n")
+          if pictures.isEmpty && speech.cues.isEmpty && !primary.isEmpty {
+            speech.cues = primary
+            speech.source = "localAsr"
+          }
+        } else {
+          primaryText = sourceText
+        }
+      } catch {
+        guard online else { throw error }
+        onlineNotice = "未能读取参考音轨。"
       }
+    } else {
+      report("text")
+    }
+    if online && speech.cues.isEmpty && !pictures.isEmpty {
+      let windows = mergedReferenceRanges(pictures.map(\.speechWindow))
+      speech.windowsPlanned = windows.count
+      if let recognizer {
+        report("transcribe")
+        for window in windows {
+          if let extracted = try? recognizer.read(file, temp: temp, window: window) {
+            speech.cues += extracted
+            speech.windowsRead += 1
+          }
+        }
+        if !speech.cues.isEmpty { speech.source = "localAsr" }
+      }
+    }
+    if sourceText.isEmpty {
+      sourceText = pictures.isEmpty || speech.cues.isEmpty ? primaryText : speech.cues.map { str($0, "text") }.joined(separator: "\n")
+      usedTranscription = !sourceText.isEmpty
+      if !online && usedTranscription { try Data(sourceText.utf8).write(to: transcript, options: .atomic) }
     }
   }
   if sourceText.isEmpty && dims.contains("writing") {
@@ -251,15 +412,15 @@ func learn(_ r: Obj) throws -> Obj {
     ref["exclamationCount"] = clean.filter { "！!".contains($0) }.count
     ref["addressCount"] = clean.components(separatedBy: "你").count - 1
   }
-  if dims.contains("pace"), hasAudio, !clean.isEmpty {
+  if dims.contains("pace"), hasPrimaryWave, !primaryText.isEmpty {
     ref["durationMs"] = try mediaMs(wav)
-    ref["spokenCharacters"] = clean.filter { $0.isLetter || $0.isNumber }.count
+    ref["spokenCharacters"] = primaryText.filter { $0.isLetter || $0.isNumber }.count
   }
   var learnedVoice = false
   if dims.contains("voice"), hasAudio {
     do {
-      guard try mediaMs(wav) >= 1000 else { throw Failure("参考录音太短，请至少提供一秒清晰的单人人声。") }
-      let (snippet, spokenText) = try voiceExcerpt(wav, clean, dir, temp)
+      guard hasPrimaryWave, try mediaMs(wav) >= 1000 else { throw Failure("参考录音太短，请至少提供一秒清晰的单人人声。") }
+      let (snippet, spokenText) = try voiceExcerpt(wav, primaryText, dir, temp)
       report("profile")
       let profile = try acousticProfile(snippet)
       guard !profile.isEmpty else {
@@ -279,9 +440,43 @@ func learn(_ r: Obj) throws -> Obj {
         .map { $0 + file.lastPathComponent } ?? ("已保存参考音频 · " + file.lastPathComponent)
       learnedVoice = true
     } catch {
-      guard learnedCaptions || (dims.contains("writing") && !clean.isEmpty) else { throw error }
+      guard online || learnedCaptions || (dims.contains("writing") && !clean.isEmpty) else { throw error }
       captionNotice = [captionNotice, "缺少可学习的清晰单人配音"].filter { !$0.isEmpty }.joined(separator: "。")
     }
+  }
+  var studied = false
+  if learnedVoice { features.removeValue(forKey: "suggestedVoiceName") }
+  if online {
+    report("study")
+    do {
+      let (profile, voiceName, counts) = try referenceStudy(r, pictures: pictures, text: clean, speech: speech,
+                                                          previous: style["referenceStudy"] as? Obj ?? [:])
+      addLearningUsage(counts, to: &usage)
+      ref["study"] = profile
+      style["referenceStudy"] = profile
+      if learnedVoice && !voiceName.isEmpty { features["suggestedVoiceName"] = voiceName }
+      studied = true
+      if let count = profile["sampledFrames"] as? Int, count > 0 {
+        let matched = num(profile, "matchedFrames")
+        if matched > 0 {
+          let source = speech.source == "timedSubtitle" ? "样片字幕" : "本地语音转写"
+          onlineNotice += "抽取 \(count) 帧，其中 \(matched) 帧附近有\(source)。"
+        } else {
+          onlineNotice += "抽取 \(count) 帧，画面附近未取得带时间码的台词。"
+        }
+      } else {
+        onlineNotice += "已分析参考文案。"
+      }
+      if speech.windowsRead < speech.windowsPlanned {
+        onlineNotice += "本地语音转写完成 \(speech.windowsRead)/\(speech.windowsPlanned) 段。"
+      }
+    } catch {
+      addLearningUsage((error as? Failure)?.usage ?? [:], to: &usage)
+      if r["requireOnlineStudy"] as? Bool == true { throw Failure(error.localizedDescription, usage: usage) }
+      onlineNotice += "在线风格分析未完成 · " + error.localizedDescription
+    }
+  } else if dims.contains("scene") {
+    onlineNotice = "本次为本地学习，画面与台词的深度分析需要支持图片的在线模型。"
   }
   report("combine")
   refs.removeAll { str($0, "hash") == hash }
@@ -315,7 +510,11 @@ func learn(_ r: Obj) throws -> Obj {
       .filter { !$0.isEmpty }.joined(separator: "\n")
     let measured = (chars / max(1, count) < 16 ? "短句" : "长句") + "，参考片平均每句约 "
       + String(chars / max(1, count)) + " 字。"
-    if str(style, "writing").isEmpty { style["writing"] = measured }
+    let previous = str(style, "writing")
+    let measuredFormat = #"^(短句|长句)，参考片平均每句约 [0-9]+ 字。$"#
+    if previous.isEmpty || previous.range(of: measuredFormat, options: .regularExpression) != nil {
+      style["writing"] = measured
+    }
   }
   if dims.contains("pace"), num(ref, "durationMs") > 0 {
     let chars = refs.reduce(0) { $0 + num($1, "spokenCharacters") }
@@ -324,14 +523,15 @@ func learn(_ r: Obj) throws -> Obj {
     features["rateWPM"] = min(300, max(100, Int(rate * 54)))
     style["pace"] = String(format: "每秒约 %.1f 字（含停顿）", rate)
   }
-  guard !clean.isEmpty || learnedVoice || learnedCaptions else {
+  guard studied || !clean.isEmpty || learnedVoice || learnedCaptions else {
     throw Failure("未取得参考文案。可提供同名 TXT 或安装 whisper.cpp 及本地模型。")
   }
-  features["references"] = refs
+  features["references"] = Array(refs.suffix(24))
   style["features"] = features
   if str(style, "name").isEmpty { style["name"] = file.deletingPathExtension().lastPathComponent }
   return [
     "style": style, "transcribed": usedTranscription, "transcript": String(clean.prefix(4000)),
-    "source": "本地参考分析", "notice": captionNotice,
+    "source": studied ? "在线风格分析" : "本地参考分析", "notice": [captionNotice, onlineNotice].filter { !$0.isEmpty }.joined(separator: "。"),
+    "learnedVoice": learnedVoice, "usage": usage,
   ]
 }

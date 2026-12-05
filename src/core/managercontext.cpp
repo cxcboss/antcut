@@ -39,19 +39,18 @@ int projectOrdinal(const QString &value) {
     return prefix * 10 + (tens + 1 == value.size() ? 0 : digit(value.back()));
 }
 
-QJsonArray mentionedProjects(const QJsonArray &projects, const QJsonObject &message) {
-    const auto prompt = message["text"].toString();
-    const bool untitled = containsAny(prompt, {"未命名项目", "未命名的项目", "未命名草稿", "未命名的草稿"});
+void addProject(QJsonArray &targets, const QJsonObject &project, bool includeTrashed, bool prepend = false) {
+    const auto id = project["id"].toString();
+    if (id.isEmpty() || (!includeTrashed && !project["trashedAt"].toString().isEmpty())) return;
+    const QJsonObject row{{"id", id}, {"name", project["name"]}, {"folderId", project["folderId"]}};
+    if (targets.contains(row)) return;
+    if (prepend) targets.prepend(row);
+    else targets.append(row);
+}
+
+QJsonArray attachedProjects(const QJsonArray &projects, const QJsonArray &items, bool includeTrashed) {
     QJsonArray targets;
-    QSet<QString> selected;
-    auto add = [&](const QJsonObject &row) {
-        const auto id = row["id"].toString();
-        if (!id.isEmpty() && !selected.contains(id) && row["trashedAt"].toString().isEmpty()) {
-            selected.insert(id);
-            targets.append(QJsonObject{{"id", id}, {"name", row["name"]}, {"folderId", row["folderId"]}});
-        }
-    };
-    for (const auto &value : message["attachments"].toArray()) {
+    for (const auto &value : items) {
         const auto attachment = value.toObject();
         if (attachment["role"] == "reference") continue;
         for (const auto &entry : projects) {
@@ -59,23 +58,62 @@ QJsonArray mentionedProjects(const QJsonArray &projects, const QJsonObject &mess
             if ((attachment["kind"] == "project" && attachment["projectId"] == row["id"]) ||
                 (attachment["kind"] == "folder" && !attachment["folderId"].toString().isEmpty() &&
                  attachment["folderId"] == row["folderId"]))
-                add(row);
+                addProject(targets, row, includeTrashed);
         }
     }
-    if (!targets.isEmpty())
-        return targets;
+    return targets;
+}
+
+QJsonArray namedProjects(const QJsonArray &projects, QString prompt, const QJsonArray &conversation, bool includeTrashed) {
+    // A destination or a proposed new title might already be another project's name.
+    static const QRegularExpression changeDestination(QStringLiteral(R"(命名为|改名为|改成|改为|更名为)"));
+    static const QRegularExpression titleDestination(QStringLiteral(R"(叫作|叫做|名称为)"));
+    auto destination = changeDestination.match(prompt);
+    if (!destination.hasMatch() && isRename(prompt)) destination = titleDestination.match(prompt);
+    if (destination.hasMatch()) prompt.truncate(destination.capturedStart());
+    const bool untitled = containsAny(prompt, {"未命名项目", "未命名的项目", "未命名草稿", "未命名的草稿"});
+    QHash<QString, QStringList> aliases;
+    for (const auto &message : conversation) {
+        for (const auto &value : message.toObject()["attachments"].toArray()) {
+            const auto row = value.toObject();
+            if (row["kind"] == "project" && row["name"] != "未命名项目")
+                aliases[row["projectId"].toString()].append(row["name"].toString());
+        }
+    }
+    struct Match {
+        QJsonObject project;
+        qsizetype start, end;
+        bool formerName;
+    };
+    QList<Match> matches;
+    QJsonArray targets;
     for (const auto &entry : projects) {
         const auto row = entry.toObject();
         const auto name = row["name"].toString();
         const auto id = row["id"].toString();
-        const bool named = !untitled && name.size() >= 2 && (prompt.contains("「" + name + "」") ||
-            prompt.contains("“" + name + "”") || prompt.contains("把" + name) || prompt.contains("给" + name) ||
-            prompt.contains("将" + name) || prompt.contains("项目" + name) || prompt.contains("打开" + name) ||
-            prompt.contains("查看" + name) || prompt.contains("恢复" + name) || prompt.contains("删除" + name) ||
-            prompt.contains("在" + name) || prompt.contains(name + "这个项目") ||
-            name == prompt || (!id.isEmpty() && prompt.contains(id)));
-        if ((untitled && name == "未命名项目") || named)
-            add(row);
+        if (id.isEmpty() || (!includeTrashed && !row["trashedAt"].toString().isEmpty())) continue;
+        if (prompt.contains(id) || (untitled && name == "未命名项目")) {
+            addProject(targets, row, includeTrashed);
+            continue;
+        }
+        auto names = aliases.value(id);
+        names.prepend(name);
+        names.removeDuplicates();
+        for (const auto &candidate : names) {
+            if (candidate.isEmpty() || candidate == "未命名项目") continue;
+            if (candidate.size() == 1 && candidate != prompt && !prompt.contains("「" + candidate + "」") &&
+                !prompt.contains("“" + candidate + "”")) continue;
+            const auto start = prompt.indexOf(candidate, 0, Qt::CaseInsensitive);
+            if (start >= 0) matches.append({row, start, start + candidate.size(), candidate != name});
+        }
+    }
+    std::stable_sort(matches.begin(), matches.end(), [](const Match &a, const Match &b) { return a.start < b.start; });
+    for (const auto &match : matches) {
+        const bool superseded = std::any_of(matches.cbegin(), matches.cend(), [&](const Match &other) {
+            return other.start <= match.start && other.end >= match.end &&
+                   (other.end - other.start > match.end - match.start || (match.formerName && !other.formerName));
+        });
+        if (!superseded) addProject(targets, match.project, includeTrashed);
     }
     return targets;
 }
@@ -328,7 +366,7 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
 
 QString ManagerContext::safeText(QString text, int limit) {
     static const QRegularExpression sensitive(QStringLiteral(
-        R"rx((?:bearer\s+|(?:api[ _-]?key|x-api-key|密钥|authorization|api[ _-]?token)\s*["']?\s*[:=：]\s*["']?)[^\s"'\x60。；，]+|\b(?:sk-|tp-|ttp-|AIza)[A-Za-z0-9._-]{12,}|(?:file://|/Users/|/home/|[A-Z]:\\)[^\n"'\x60。；，]+)rx"),
+        R"rx((?:bearer\s+|(?:api[ _-]?key|x-api-key|密钥|authorization|api[ _-]?token)\s*["']?\s*[:=：]\s*["']?)[^\s"'\x60。；，]+|\b(?:sk-|tp-|ttp-|AIza)[A-Za-z0-9._-]{12,}|(?:file://|/Users/|/home/|/Volumes/|/(?:private/)?var/folders/|[A-Z]:\\)[^\n"'\x60。；，]+)rx"),
         QRegularExpression::CaseInsensitiveOption);
     text.replace(sensitive, QStringLiteral("[已隐藏]"));
     return text.left(limit);
@@ -370,34 +408,80 @@ ManagerContext::Dialogue ManagerContext::dialogue(const Store &store, const QJso
                                                    const QJsonArray &projects) {
     Dialogue result;
     const auto prompt = job["prompt"].toString().trimmed();
-    result.projects = mentionedProjects(projects, {{"text", prompt}, {"attachments", job["attachments"]}});
+    const auto items = job["attachments"].toArray();
+    const bool includeTrashed = containsAny(prompt, {"恢复", "最近删除", "回收站"});
     const auto compact = prompt.simplified().remove(QRegularExpression(QStringLiteral("[\\s。！!？?，,]+")));
     const bool confirms = QStringList{"全部", "都要", "全都", "都", "这些都要", "全部都要", "是", "是的", "好", "好的",
                                      "可以", "就这些", "照做", "就这么做", "继续", "按这个做"}.contains(compact);
     static const QRegularExpression ordinal(QStringLiteral(R"(第\s*([0-9一二三四五六七八九十两]+)\s*[个条项])"));
-    const bool refersBack = confirms || containsAny(prompt, {"这些", "那些", "这个项目", "那个项目", "那几个",
-        "前面", "刚才", "上面", "之前", "上一", "同样", "继续"}) || ordinal.match(prompt).hasMatch() ||
+    const bool refersBack = confirms || containsAny(prompt, {"这个", "这些", "那个", "那些", "这几个", "那几个", "它", "该项目",
+        "这段", "那段", "这份", "那份", "这批", "那批", "这组", "那组", "刚拖",
+        "前面", "前一个", "后一个", "最后一个", "刚才", "刚刚", "上面", "之前", "上一", "同样", "继续"}) || ordinal.match(prompt).hasMatch() ||
         (isRename(prompt) && compact.size() <= 24);
     const bool handoff = refersBack && !beginsNewTask(prompt) && job["sourcePaths"].toArray().isEmpty();
-    const bool inheritsSelection = handoff && result.projects.isEmpty() && job["attachments"].toArray().isEmpty();
 
     const auto history = store.list("chat/home");
     qsizetype current = 0;
     for (; current < history.size(); ++current)
         if (history.at(current).toObject()["id"] == job["messageId"]) break;
     if (current == history.size()) current = 0;
+    result.messages = transcript(history, current, 10);
+    result.projects = attachedProjects(projects, items, includeTrashed);
+    if (result.projects.isEmpty()) result.projects = namedProjects(projects, prompt, result.messages, includeTrashed);
+    const bool explicitlySelected = !result.projects.isEmpty();
+
+    QSet<QString> turnIds;
+    for (const auto &value : result.messages)
+        if (value.toObject()["role"] == "user") turnIds.insert(value.toObject()["id"].toString());
+    QHash<QString, QJsonArray> savedFocus, producedProjects;
+    QSet<QString> groundedTurns;
+    if (!turnIds.isEmpty()) store.visitNewest("jobHeads", [&](const QString &id, const QJsonObject &head) {
+        const auto turn = head["messageId"].toString();
+        if (!turnIds.contains(turn) || head["scope"] != "home") return true;
+        if (head["manager"].toBool()) {
+            if (savedFocus.contains(turn)) return true;
+            const auto historical = store.get("jobs", id).value("focusProjects");
+            if (historical.isArray()) {
+                const auto saved = historical.toArray();
+                if (!saved.isEmpty()) groundedTurns.insert(turn);
+                auto &targets = savedFocus[turn];
+                for (const auto &value : saved) {
+                    const auto projectId = value.toObject()["id"].toString();
+                    addProject(targets, store.get("projects", projectId), includeTrashed);
+                }
+            }
+        } else if (!head["analysisOnly"].toBool() && !head["exportOnly"].toBool() &&
+                   head["projectId"].isString()) {
+            const auto project = store.get("projects", head["projectId"].toString());
+            addProject(producedProjects[turn], project, includeTrashed, true);
+        }
+        return true;
+    });
+    auto previousProjects = [&](const QJsonObject &prior) {
+        const auto turn = prior["id"].toString();
+        if (savedFocus.contains(turn))
+            return groundedTurns.contains(turn) ? savedFocus.value(turn) : producedProjects.value(turn);
+        auto targets = attachedProjects(projects, prior["attachments"].toArray(), includeTrashed);
+        if (targets.isEmpty()) targets = namedProjects(projects, prior["text"].toString(), {}, includeTrashed);
+        if (targets.isEmpty()) targets = producedProjects.value(turn);
+        return targets;
+    };
 
     qsizetype first = current;
     bool priorRename = false, priorContent = false, carryIntent = handoff;
+    bool inheritsSelection = handoff && result.projects.isEmpty() && items.isEmpty();
     for (int previousUsers = 0; first > 0 && previousUsers < 10;) {
         --first;
         const auto prior = history.at(first).toObject();
         if (prior["role"] != "user" || prior["credentialSetup"].toBool()) continue;
         ++previousUsers;
-        if (!carryIntent) continue;
         const auto previousText = prior["text"].toString();
-        if (inheritsSelection && result.projects.isEmpty())
-            result.projects = mentionedProjects(projects, prior);
+        if (inheritsSelection) {
+            result.projects = previousProjects(prior);
+            inheritsSelection = result.projects.isEmpty() && prior["attachments"].toArray().isEmpty() &&
+                !groundedTurns.contains(prior["id"].toString()) && !beginsNewTask(previousText);
+        }
+        if (!carryIntent) continue;
         // Stop carrying action intent across a distinct user request. The past text
         // remains available for the model to answer questions about it.
         if (beginsNewTask(previousText) || (!isRename(previousText) &&
@@ -409,10 +493,19 @@ ManagerContext::Dialogue ManagerContext::dialogue(const Store &store, const QJso
         priorContent |= byContent(previousText) || asksAssistantToName(previousText);
     }
 
-    result.messages = transcript(history, current, 10);
     QString latestAnswer;
-    for (const auto &entry : result.messages)
-        if (entry.toObject()["role"] == "assistant") latestAnswer = entry.toObject()["text"].toString();
+    for (qsizetype i = 0; i < result.messages.size(); ++i) {
+        auto message = result.messages.at(i).toObject();
+        if (message["role"] == "assistant") {
+            latestAnswer = message["text"].toString();
+        } else {
+            const auto targets = previousProjects(message);
+            if (!targets.isEmpty()) {
+                message["focusProjects"] = targets;
+                result.messages.replace(i, message);
+            }
+        }
+    }
 
     auto positions = ordinal.globalMatch(prompt);
     if (positions.hasNext()) {
@@ -427,6 +520,15 @@ ManagerContext::Dialogue ManagerContext::dialogue(const Store &store, const QJso
             if (!selected.contains(project)) selected.append(project);
         }
         result.projects = selected;
+    } else if (containsAny(prompt, {"前一个", "后一个", "最后一个"})) {
+        if (result.projects.size() == 2 || (prompt.contains("最后一个") && !result.projects.isEmpty())) {
+            const auto target = prompt.contains("前一个") ? result.projects.first() : result.projects.last();
+            result.projects = {target};
+        } else result.projects = {};
+    } else if (handoff && !explicitlySelected && result.projects.size() > 1 &&
+               containsAny(prompt, {"这个项目", "那个项目", "该项目", "这一个", "那一个"}) &&
+               !containsAny(prompt, {"这些", "那些", "它们", "两个", "全部"})) {
+        result.projects = {};
     }
     static const QRegularExpression decline(QStringLiteral(
         R"((?:不要|不需要|不用|别|先不|取消|停止|禁止)[^，。；！？,;!?]{0,16}(?:命名|改名|更名|取名|起名))"));

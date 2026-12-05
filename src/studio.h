@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include "platform/assistantprocess.h"
 #include <QSet>
 #include <QQueue>
 #include <QThreadPool>
@@ -13,6 +14,7 @@
 #include <memory>
 class MediaEngine;
 class VoicePlayer;
+class AudioCatalog;
 
 class Studio : public QObject {
     Q_OBJECT
@@ -23,6 +25,15 @@ class Studio : public QObject {
     Q_PROPERTY(QVariantMap proxyEncoding READ proxyEncoding NOTIFY proxyEncodingChanged)
     Q_PROPERTY(QVariantList importActivity READ importActivity NOTIFY importActivityChanged)
     Q_PROPERTY(QVariantList assets READ assets NOTIFY projectChanged)
+    Q_PROPERTY(QVariantList transitions READ transitions CONSTANT)
+    Q_PROPERTY(QVariantList transitionCuts READ transitionCuts NOTIFY projectChanged)
+    Q_PROPERTY(QVariantList libraryAudioRows READ libraryAudioRows NOTIFY libraryAudioChanged)
+    Q_PROPERTY(QVariantList cachedLibraryAudio READ cachedLibraryAudio NOTIFY libraryAudioChanged)
+    Q_PROPERTY(QString libraryAudioStatus READ libraryAudioStatus NOTIFY libraryAudioChanged)
+    Q_PROPERTY(bool libraryAudioSearching READ libraryAudioSearching NOTIFY libraryAudioChanged)
+    Q_PROPERTY(bool libraryAudioHasMore READ libraryAudioHasMore NOTIFY libraryAudioChanged)
+    Q_PROPERTY(QString libraryAudioPreviewId READ libraryAudioPreviewId NOTIFY libraryAudioChanged)
+    Q_PROPERTY(QStringList libraryAudioAdding READ libraryAudioAdding NOTIFY libraryAudioChanged)
     Q_PROPERTY(QVariantMap project READ project NOTIFY projectChanged)
     Q_PROPERTY(QVariantList messages READ messages NOTIFY conversationChanged)
     Q_PROPERTY(QVariantList activeAssistantMessages READ activeAssistantMessages NOTIFY jobsChanged)
@@ -36,7 +47,7 @@ class Studio : public QObject {
     Q_PROPERTY(QVariantMap transcriptionTasks READ transcriptionTasks NOTIFY transcriptionTasksChanged)
     Q_PROPERTY(bool stemModelReady READ stemModelReady NOTIFY stemTasksChanged)
     Q_PROPERTY(QVariantList connections READ connections NOTIFY settingsChanged)
-    Q_PROPERTY(QVariantList voiceOptions READ voiceOptions CONSTANT)
+    Q_PROPERTY(QVariantList voiceOptions READ voiceOptions NOTIFY settingsChanged)
     Q_PROPERTY(QStringList speakingClipIds READ speakingClipIds NOTIFY clipSpeechChanged)
     Q_PROPERTY(QVariantMap voiceModel READ voiceModel NOTIFY voiceModelChanged)
     Q_PROPERTY(QString previewVoiceId READ previewVoiceId NOTIFY voicePreviewChanged)
@@ -56,6 +67,8 @@ class Studio : public QObject {
     Q_PROPERTY(bool autoMemory READ autoMemory NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList sources READ sources NOTIFY settingsChanged)
     Q_PROPERTY(QString outputDirectory READ outputDirectory WRITE setOutputDirectory NOTIFY settingsChanged)
+    Q_PROPERTY(QVariantList editorSkills READ editorSkills CONSTANT)
+    Q_PROPERTY(QString activeSkillId READ activeSkillId WRITE setActiveSkillId NOTIFY settingsChanged)
     Q_PROPERTY(QString activeStyleId READ activeStyleId WRITE setActiveStyleId NOTIFY settingsChanged)
     Q_PROPERTY(
         QString activeConnectionId READ activeConnectionId WRITE setActiveConnectionId NOTIFY settingsChanged)
@@ -82,6 +95,8 @@ class Studio : public QObject {
     QVariantList assets() const {
         return current["assets"].toArray().toVariantList();
     }
+    QVariantList transitions() const;
+    QVariantList transitionCuts() const;
     QVariantList messages() const;
     QVariantList activeAssistantMessages() const;
     QVariantList attachments() const;
@@ -94,7 +109,7 @@ class Studio : public QObject {
     QVariantMap transcriptionTasks() const { return transcriptionStates; }
     bool stemModelReady() const;
     QVariantList connections() const;
-    QVariantList voiceOptions() const { return voices; }
+    QVariantList voiceOptions() const;
     QStringList speakingClipIds() const { return readingClips.values(); }
     QVariantMap voiceModel() const { return modelState; }
     QString previewVoiceId() const { return auditionId; }
@@ -132,6 +147,9 @@ class Studio : public QObject {
     QVariantMap editorModelChoices() const;
     QVariantMap managerModelChoices() const { return prefs["managerModelChoices"].toObject().toVariantMap(); }
     void setActiveStyleId(const QString &);
+    QVariantList editorSkills() const;
+    QString activeSkillId() const { return prefs["editorSkillId"].toString("auto"); }
+    void setActiveSkillId(const QString &id);
     void setActiveConnectionId(const QString &);
     QString selectedClipId() const {
         return selection;
@@ -149,6 +167,18 @@ class Studio : public QObject {
     Q_INVOKABLE void dropTimelineUrls(const QVariantList &urls, qint64 at, const QVariantMap &placement = {});
     Q_INVOKABLE void dropTimelineAsset(const QString &assetId, qint64 at, const QVariantMap &placement = {});
     Q_INVOKABLE void retryProxy(const QString &assetId);
+    QVariantList libraryAudioRows() const { return audioRows.toVariantList(); }
+    QVariantList cachedLibraryAudio() const;
+    QString libraryAudioStatus() const { return audioStatus; }
+    bool libraryAudioSearching() const { return audioSearching; }
+    bool libraryAudioHasMore() const { return audioHasMore; }
+    QString libraryAudioPreviewId() const { return audioPreviewId; }
+    QStringList libraryAudioAdding() const { return audioAdding.values(); }
+    Q_INVOKABLE void searchLibraryAudio(const QString &kind, const QString &query, bool more = false);
+    Q_INVOKABLE void previewLibraryAudio(const QString &id);
+    Q_INVOKABLE void stopLibraryAudio();
+    Q_INVOKABLE void addLibraryAudio(const QString &id, qint64 at);
+    Q_INVOKABLE void copyLibraryAudioCredit(const QString &id);
     Q_INVOKABLE void attachUrls(const QVariantList &urls);
     Q_INVOKABLE void attachProject(const QString &id);
     Q_INVOKABLE void attachFolder(const QString &id);
@@ -156,6 +186,7 @@ class Studio : public QObject {
     Q_INVOKABLE void setAttachmentRole(const QString &id, const QString &role);
     Q_INVOKABLE void removeAttachment(const QString &id);
     Q_INVOKABLE void send(const QString &text);
+    Q_INVOKABLE void technicalEdit(const QString &type);
     Q_INVOKABLE void steer(const QString &messageId);
     Q_INVOKABLE void stopTask();
     Q_INVOKABLE void resumeQueue();
@@ -186,14 +217,16 @@ class Studio : public QObject {
     Q_INVOKABLE void saveStyle(const QVariantMap &map);
     Q_INVOKABLE void learnStyle(const QString &id, const QUrl &url, const QVariantList &dimensions);
     Q_INVOKABLE QString learnNewStyle(const QString &name, const QUrl &url, const QVariantList &dimensions);
-    Q_INVOKABLE void learnStyleFiles(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions);
-    Q_INVOKABLE QString learnNewStyleFiles(const QString &name, const QList<QUrl> &urls, const QVariantList &dimensions);
+    Q_INVOKABLE void learnStyleFiles(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions,
+                                     const QString &connectionId = {}, const QString &model = {});
+    Q_INVOKABLE QString learnNewStyleFiles(const QString &name, const QList<QUrl> &urls, const QVariantList &dimensions,
+                                           const QString &connectionId = {}, const QString &model = {});
     Q_INVOKABLE void importVoiceReference(const QString &styleId, const QUrl &url);
     Q_INVOKABLE void separateVocals(const QString &clipId, const QString &keep = "both");
     Q_INVOKABLE void cancelStemSeparation(const QString &clipId);
     Q_INVOKABLE void generateCaptions(const QString &clipId);
     Q_INVOKABLE void cancelCaptions(const QString &clipId);
-    Q_INVOKABLE void previewVoice(const QString &presetId, const QString &styleId);
+    Q_INVOKABLE void previewVoice(const QString &presetId, const QString &styleId, const QString &draftReferencePreset = {});
     Q_INVOKABLE void stopVoicePreview();
     Q_INVOKABLE bool addCaption(const QString &text, qint64 at);
     Q_INVOKABLE void readClip(const QString &clipId, const QString &choice, bool audition = false);
@@ -205,6 +238,7 @@ class Studio : public QObject {
     Q_INVOKABLE void deleteMemory(const QString &id);
     Q_INVOKABLE void retryJob(const QString &id);
     Q_INVOKABLE void cancelJob(const QString &id);
+    Q_INVOKABLE void resolveProjectTitle(const QString &messageId, bool adopt);
     Q_INVOKABLE void showFile(const QString &path);
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void setDraft(const QString &text);
@@ -215,6 +249,7 @@ class Studio : public QObject {
     void importActivityChanged();
     void assetsArrived(QString projectId, QString assetId, int count);
     void libraryChanged();
+    void libraryAudioChanged();
     void projectOrderingChanged();
     void projectChanged();
     void connectionSaved(QString id);
@@ -251,6 +286,20 @@ class Studio : public QObject {
     QString directory;
     Store db;
     MediaEngine *media;
+    AudioCatalog *audioCatalog = nullptr;
+    VoicePlayer *audioPlayer = nullptr;
+    QJsonArray audioRows;
+    QVariantList audioCachedRows;
+    QString audioStatus, audioPreviewId;
+    QSet<QString> audioAdding;
+    int audioSearchRevision = 0, audioPage = 0;
+    quint64 audioPreviewRevision = 0;
+    bool audioSearching = false, audioHasMore = false;
+    void initializeAudioLibrary();
+    void refreshAudioCache();
+    QJsonObject findLibraryAudio(const QString &id) const;
+    void executeLibraryAudio(const QJsonObject &job, const QJsonObject &command, const QString &step,
+                             const std::function<void()> &done);
     QJsonObject current, prefs, projectOrdering;
     QStringList completeManualProjectOrder(QVariantList projectHeads) const;
     void saveProjectOrdering(const QString &mode, const QStringList &ids);
@@ -279,7 +328,8 @@ class Studio : public QObject {
     QString selection;
     QString statusText = QStringLiteral("已保存"), errorText, activePanel = QStringLiteral("素材");
     bool persisted = true;
-    QHash<QString, QPointer<QProcess>> workers;
+    QHash<QString, QPointer<AssistantProcess>> workers;
+    QHash<QString, QPointer<QProcess>> cliWorkers;
     QSet<QString> activeJobs, dispatching, imports;
     QHash<QString, quint64> epochs;
     QHash<QString, QPointer<MediaEngine>> renderers;
@@ -304,26 +354,43 @@ class Studio : public QObject {
     void feedback(const QString &text);
     void failure(const QString &text);
     void persistPrefs();
-    QString createDocument(const QString &name);
+    QString createDocument(const QString &name, bool manualName = false);
+    void suggestProjectTitle(QJsonObject &job, bool allowAutomaticName);
+    QString editIntent(const QJsonObject &job) const;
+    void configureEditReview(QJsonObject &job, const QJsonArray &commands, int completed);
+    bool prepareRequestedEditReview(QJsonObject &job);
+    void reviewEdit(QJsonObject job);
+    void expertReview(QJsonObject job);
+    void executeFinishing(const QJsonObject &job, const QJsonObject &command, const QString &step,
+                          const std::function<void()> &done);
+    void executeAudioTiming(const QJsonObject &job, const QJsonObject &command, const QString &step,
+                            const std::function<void()> &done);
     void refreshProject(const QString &id, bool mediaChanged = true);
     void attach(QJsonObject value);
     QJsonObject connectionConfig(QString id) const;
+    QJsonObject learningConnection(const QString &connectionId = {}, const QString &model = {}) const;
     QString chatModel(const QString &id, bool management, const QString &projectId = {}) const;
     QString editorConnectionFor(const QString &projectId, const QString &fallback) const;
     bool configureChatModel(const QString &id, const QString &model, bool management, const QString &projectId);
     QJsonObject speechConnection(const QJsonObject &style) const;
     QJsonObject styleConfig(QString id) const;
-    QJsonObject learnProjectStyle(const QString &projectId, const QString &requestedName);
+    QJsonObject learnProjectStyle(const QString &projectId, const QString &requestedName, bool save = true);
     QString mentionedStyleId(const QString &prompt) const;
     QVariantMap voiceOption(const QString &id) const;
     void initializeVoices();
+    void initializeBuiltInStyles();
+    void initializeLearnedVoices();
+    void registerLearnedVoice(QJsonObject &style);
+    void applyLearnedVoice(QJsonObject &style) const;
     void reportTimelineEdit(const QString &projectId, const QString &operation, const QString &clipId,
                             bool assistant, const QJsonArray &patch);
     void synthesizeClip(const QString &pid, const QString &clipId, QString choice, bool audition,
-                        const QString &round = {}, const QString &step = {}, std::function<void()> done = {});
+                        const QString &round = {}, const QString &step = {}, std::function<void()> done = {},
+                        qint64 pictureSlot = 0);
     void startVoicePreview(const QString &key, const QString &line, const QJsonObject &style,
                           const QJsonObject &service);
-    void learnReference(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions, bool useForCloning);
+    void learnReference(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions, bool useForCloning,
+                        const QString &connectionId = {}, const QString &model = {});
     void runStemSeparation(const QString &pid, const QString &clipId, const QString &actor,
                            const QString &round, const QString &step, std::function<void(QString)> done,
                            const QString &keep = "both");
@@ -349,6 +416,8 @@ class Studio : public QObject {
     void dispatchMessage(const QString &scope, QJsonObject message);
     void createHomeJob(QJsonObject message, const QStringList &files);
     void planHomeJob(QJsonObject job);
+    void planProjectOrganization(QJsonObject job);
+    void organizeProjects(QJsonObject job, const QJsonObject &command, const QString &step);
     void continueHomeAnalysis(QJsonObject job);
     void planVideoTitle(QJsonObject job, const QJsonArray &analysis);
     bool executeHomeCommand(const QJsonObject &job, const QJsonObject &command, const QString &step,

@@ -24,6 +24,76 @@ private struct CaptionInk {
   var fill: CaptionColor
   var stroke: CaptionColor?
   var strokePixels: Double
+  var glyphHeight: Double? = nil
+}
+
+private struct CaptionObservation {
+  var line: String
+  var bounds: CGRect
+  var sample: Int
+  var confidence: Double
+}
+
+private func captionLane(_ a: CGRect, _ b: CGRect) -> Bool {
+  abs(a.midY - b.midY) <= 0.036 && abs(a.height - b.height) <= max(0.012, min(a.height, b.height) * 0.42) &&
+    min(abs(a.midX - b.midX), abs(a.minX - b.minX), abs(a.maxX - b.maxX)) <= 0.06
+}
+
+private func captionTextKey(_ line: String) -> [Character] {
+  Array(line.precomposedStringWithCompatibilityMapping.lowercased().filter(\.isLetter).prefix(72))
+}
+
+private func sameCaptionText(_ a: [Character], _ b: [Character]) -> Bool {
+  if a == b { return true }
+  let tolerance = min(a.count, b.count) <= 4 ? 1 : min(2, min(a.count, b.count) / 6 + 1)
+  guard abs(a.count - b.count) <= tolerance else { return false }
+  var row = Array(0...b.count)
+  for (i, letter) in a.enumerated() {
+    var diagonal = row[0]
+    row[0] = i + 1
+    for (j, other) in b.enumerated() {
+      let previous = row[j + 1]
+      row[j + 1] = min(previous + 1, row[j] + 1, diagonal + (letter == other ? 0 : 1))
+      diagonal = previous
+    }
+  }
+  return (row.last ?? 0) <= tolerance
+}
+
+private func dialogueGroup(_ found: [CaptionObservation]) -> [CaptionObservation] {
+  var candidates = [(score: Double, bounds: CGRect, lines: [CaptionObservation])]()
+  for anchor in found {
+    var perFrame = [Int: CaptionObservation]()
+    for observation in found where captionLane(observation.bounds, anchor.bounds) {
+      let known = perFrame[observation.sample].map { $0.bounds.width * $0.confidence } ?? 0
+      if observation.bounds.width * observation.confidence > known {
+        perFrame[observation.sample] = observation
+      }
+    }
+    let lines = perFrame.values.sorted { $0.sample < $1.sample }
+    guard lines.count >= 2 else { continue }
+    var phrases = [(key: [Character], count: Int)]()
+    for line in lines {
+      let key = captionTextKey(line.line)
+      guard key.count >= 2 else { continue }
+      if let index = phrases.firstIndex(where: { sameCaptionText(key, $0.key) }) {
+        phrases[index].count += 1
+      } else {
+        phrases.append((key, 1))
+      }
+    }
+    let dominant = phrases.map(\.count).max() ?? 0
+    guard phrases.count >= 2, lines.count <= 4 || dominant * 4 < lines.count * 3 else { continue }
+    let middle = Double(lines.filter { abs($0.bounds.midX - 0.5) < 0.17 }.count)
+    let confidence = lines.map(\.confidence).reduce(0, +) / Double(lines.count)
+    let score = Double(lines.count) + Double(phrases.count) * 2 + middle * 0.65 + confidence
+    candidates.append((score, anchor.bounds, lines))
+  }
+  guard let best = candidates.max(by: { $0.score < $1.score }) else { return [] }
+  if candidates.contains(where: { !captionLane(best.bounds, $0.bounds) && $0.score >= best.score * 0.94 }) {
+    return []
+  }
+  return best.lines
 }
 
 // Score colors concentrated around the OCR box against the surrounding pixels.
@@ -71,33 +141,77 @@ private func captionInk(_ image: CGImage, _ bounds: CGRect) -> CaptionInk? {
   func support(_ entry: CaptionPaletteEntry) -> Double {
     Double(entry.inside) - Double(entry.outside) * ratio * 1.6
   }
-  let candidates = palette.values.filter { support($0) >= max(12, Double(insideArea) * 0.012) }
+  let candidates = palette.values.filter { support($0) >= max(12, Double(insideArea) * 0.004) }
     .sorted { support($0) == support($1) ? $0.rgb.hex < $1.rgb.hex : support($0) > support($1) }
-  let backdrop = palette.filter { $0.value.outside > 0 }
-    .sorted { $0.value.outside > $1.value.outside }.prefix(5).map { $0.key }
-  func edgeContact(_ color: CaptionColor) -> Double {
-    guard !backdrop.isEmpty else { return 0 }
-    let neighbors = [(3, 0), (-3, 0), (0, 3), (0, -3)]
-    var matching = 0
-    var edge = 0
-    for i in pixels.indices where pixels[i].distance(to: color) <= 25 {
-      let x = i % width, y = i / width
-      matching += 1
-      if neighbors.contains(where: { dx, dy in
-        guard (0..<width).contains(x + dx), (0..<height).contains(y + dy) else { return false }
-        let nearby = pixels[(y + dy) * width + x + dx]
-        let key = (nearby.r >> 4) * 256 + (nearby.g >> 4) * 16 + (nearby.b >> 4)
-        return backdrop.contains(key)
-      }) { edge += 1 }
+  var colors = [CaptionColor]()
+  for candidate in candidates where colors.allSatisfy({ $0.distance(to: candidate.rgb) > 32 }) {
+    let color = candidate.rgb
+    var estimate = (inside: 0, outside: 0)
+    for (key, entry) in palette {
+      let center = CaptionColor(r: (key >> 8) * 16 + 8, g: ((key >> 4) & 15) * 16 + 8, b: (key & 15) * 16 + 8)
+      if color.distance(to: center) <= 30 {
+        estimate.inside += entry.inside
+        estimate.outside += entry.outside
+      }
     }
-    return Double(edge) / Double(max(1, matching))
+    guard Double(estimate.outside) * ratio < Double(estimate.inside) * 0.50 else { continue }
+    colors.append(color)
+    if colors.count == 16 { break }
   }
-  // Fill usually has more solid interior pixels. A thick stroke can dominate the
-  // histogram, so also check which candidate is enclosed by the other color.
-  guard let first = candidates.first else { return nil }
-  func strokeAgainst(_ fill: CaptionColor) -> (CaptionColor, Double)? {
+  guard let leadingColor = colors.first else { return nil }
+  let labels = pixels.map { pixel -> Int in
+    var closest = -1, distance = 26
+    for (index, color) in colors.enumerated() {
+      let difference = pixel.distance(to: color)
+      if difference < distance { closest = index; distance = difference }
+    }
+    return closest
+  }
+
+  // At the edge of a filled glyph, short rays mostly meet its outline.
+  // At the edge of the outline, many rays instead meet the background.
+  let rayLength = min(6, max(3, Int(box.height * 0.13)))
+  let directions = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+  var boundaries = Array(repeating: 0, count: colors.count)
+  var contacts = Array(repeating: Array(repeating: 0, count: colors.count), count: colors.count)
+  for (index, label) in labels.enumerated() where label >= 0 {
+    let x = index % width, y = index / width
+    for (dx, dy) in directions {
+      let nextX = x + dx, nextY = y + dy
+      guard (0..<width).contains(nextX), (0..<height).contains(nextY),
+            labels[nextY * width + nextX] != label else { continue }
+      boundaries[label] += 1
+      var seen = 0
+      for step in 1...rayLength {
+        let targetX = x + dx * step, targetY = y + dy * step
+        guard (0..<width).contains(targetX), (0..<height).contains(targetY) else { break }
+        let target = labels[targetY * width + targetX]
+        if target == label { break }
+        if target >= 0 {
+          let bit = 1 << target
+          if seen & bit == 0 { contacts[label][target] += 1 }
+          seen |= bit
+        }
+      }
+    }
+  }
+
+  var enclosed: (fill: Int, stroke: Int, score: Double)?
+  for fill in colors.indices where boundaries[fill] >= 24 {
+    for stroke in colors.indices where contacts[fill][stroke] >= 24 && colors[fill].distance(to: colors[stroke]) > 54 {
+      let inward = Double(contacts[fill][stroke]) / Double(boundaries[fill])
+      let outward = Double(contacts[stroke][fill]) / Double(max(1, boundaries[stroke]))
+      guard inward >= 0.46, inward - outward >= 0.14 else { continue }
+      let contrast = Double(colors[fill].distance(to: colors[stroke])) / 255
+      let score = (inward - outward) * sqrt(Double(contacts[fill][stroke])) * contrast
+      if score > (enclosed?.score ?? 0) { enclosed = (fill, stroke, score) }
+    }
+  }
+  guard let enclosed else { return CaptionInk(fill: leadingColor, stroke: nil, strokePixels: 0) }
+
+  func inkMetrics(fill: Int, stroke: Int) -> (strokeWidth: Double, glyphHeight: Double?) {
     let far = Double(width + height)
-    var distances = pixels.map { $0.distance(to: fill) <= 24 ? 0.0 : far }
+    var distances = labels.map { $0 == fill ? 0.0 : far }
     // Eight-neighbor distance transform measured in frame pixels.
     for y in 0..<height {
       for x in 0..<width {
@@ -121,33 +235,30 @@ private func captionInk(_ image: CGImage, _ bounds: CGRect) -> CaptionInk? {
         }
       }
     }
-    let maxWidth = max(2, box.height * 0.22)
-    var best: (CaptionColor, [Double])?
-    for sample in candidates.prefix(16) where sample.rgb.distance(to: fill) > 54 {
-      let color = sample.rgb
-      var close = [Double](), total = 0
-      for i in pixels.indices where pixels[i].distance(to: color) <= 23 {
-        total += 1
-        if distances[i] > 0, distances[i] <= maxWidth { close.append(distances[i]) }
+    let limit = max(2, box.height * 0.24)
+    var glyphRows = Array(repeating: 0, count: height)
+    let nearby = distances.indices.compactMap { index -> Double? in
+      if labels[index] == fill { glyphRows[index / width] += 1 }
+      guard labels[index] == stroke, distances[index] <= limit else { return nil }
+      return distances[index]
+    }.sorted()
+    let glyphPixels = glyphRows.reduce(0, +)
+    let trimming = max(1, glyphPixels / 25)
+    func edge<T: Sequence>(_ rows: T) -> Int where T.Element == Int {
+      var pixels = 0
+      for (index, count) in rows.enumerated() {
+        pixels += count
+        if pixels >= trimming { return index }
       }
-      if close.count < 14 || Double(close.count) < Double(total) * 0.6 { continue }
-      if close.count > (best?.1.count ?? 0) { best = (color, close) }
+      return height
     }
-    guard let (stroke, distances) = best else { return nil }
-    let sorted = distances.sorted()
-    return (stroke, sorted[Int(Double(sorted.count - 1) * 0.85)])
+    let glyphHeight = height - edge(glyphRows) - edge(glyphRows.reversed())
+    return (nearby.isEmpty ? 0 : nearby[Int(Double(nearby.count - 1) * 0.85)],
+            glyphHeight > 0 ? Double(glyphHeight) : nil)
   }
-  var fill = first.rgb
-  var stroke = strokeAgainst(fill)
-  if let border = stroke,
-    let reversed = strokeAgainst(border.0), reversed.0.distance(to: fill) < 34,
-    edgeContact(fill) > edgeContact(border.0) + 0.08 {
-    // A thick border can top the histogram. The outside color should touch
-    // the surrounding frame more often than the enclosed fill.
-    fill = border.0
-    stroke = reversed
-  }
-  return CaptionInk(fill: fill, stroke: stroke?.0, strokePixels: stroke?.1 ?? 0)
+  let metrics = inkMetrics(fill: enclosed.fill, stroke: enclosed.stroke)
+  return CaptionInk(fill: colors[enclosed.fill], stroke: colors[enclosed.stroke],
+                    strokePixels: metrics.strokeWidth, glyphHeight: metrics.glyphHeight)
 }
 
 func referenceCaptionLook(_ asset: AVURLAsset) -> (style: Obj, lines: [String]) {
@@ -162,50 +273,33 @@ func referenceCaptionLook(_ asset: AVURLAsset) -> (style: Obj, lines: [String]) 
   frames.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 10)
   frames.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 10)
   let count = min(20, max(5, Int(min(length, 40) / 1.3)))
-  struct Observation {
-    var line: String
-    var bounds: CGRect
-    var sample: Int
-  }
-  var found = [Observation]()
+  var found = [CaptionObservation]()
   var samples = [Int: CGImage]()
   for i in 0..<count {
     let at = CMTime(seconds: length * (Double(i) + 0.5) / Double(count), preferredTimescale: 600)
     guard let frame = try? frames.copyCGImage(at: at, actualTime: nil) else { continue }
     let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .fast
-    request.recognitionLanguages = ["en-US", "zh-Hans"]
+    request.recognitionLevel = .accurate
+    request.recognitionLanguages = ["zh-Hans", "en-US"]
+    request.usesLanguageCorrection = true
     guard (try? VNImageRequestHandler(cgImage: frame).perform([request])) != nil else { continue }
     for line in request.results ?? [] {
+      let box = line.boundingBox
+      let aspect = box.width * Double(frame.width) / max(1, box.height * Double(frame.height))
       guard let candidate = line.topCandidates(1).first, candidate.confidence >= 0.4,
-        candidate.string.filter({ $0.isLetter || $0.isNumber }).count >= 2,
-        line.boundingBox.height >= 0.009, line.boundingBox.height <= 0.24
+        captionTextKey(candidate.string).count >= 2,
+        box.height >= 0.009, box.height <= 0.18, box.width >= 0.055, aspect >= 1.7,
+        (0.14...0.86).contains(box.midX) || box.width >= 0.22
       else { continue }
-      found.append(Observation(line: candidate.string, bounds: line.boundingBox, sample: i))
+      found.append(CaptionObservation(line: candidate.string, bounds: box, sample: i,
+                                      confidence: Double(candidate.confidence)))
       samples[i] = frame
     }
   }
-  var group = [Observation]()
-  var rank = 0.0
-  for item in found {
-    var perFrame = [Int: Observation]()
-    for observation in found where abs(observation.bounds.midY - item.bounds.midY) <= 0.035 &&
-      abs(observation.bounds.height - item.bounds.height) <= 0.03 &&
-      min(abs(observation.bounds.midX - item.bounds.midX), abs(observation.bounds.minX - item.bounds.minX),
-          abs(observation.bounds.maxX - item.bounds.maxX)) <= 0.055 {
-      if observation.bounds.width > (perFrame[observation.sample]?.bounds.width ?? 0) {
-        perFrame[observation.sample] = observation
-      }
-    }
-    let lines = Array(perFrame.values)
-    let variants = Set(lines.map { $0.line }).count
-    guard lines.count >= 2, variants >= 2 else { continue }
-    let score = Double(lines.count) + Double(variants) + lines.map { $0.bounds.width }.reduce(0, +) / Double(lines.count)
-    if score > rank { group = lines.sorted { $0.sample < $1.sample }; rank = score }
-  }
+  let group = dialogueGroup(found)
+  guard !group.isEmpty else { return ([:], []) }
   var seen = Set<String>()
-  let lines = (group.isEmpty ? found : group).map { $0.line }.filter { seen.insert($0).inserted }
-  guard !group.isEmpty else { return ([:], lines) }
+  let lines = group.map { $0.line }.filter { seen.insert($0).inserted }
   func median(_ values: [Double]) -> Double {
     let sorted = values.sorted()
     return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
@@ -224,12 +318,13 @@ func referenceCaptionLook(_ asset: AVURLAsset) -> (style: Obj, lines: [String]) 
   func stableColor(_ values: [CaptionColor]) -> CaptionColor? {
     guard !values.isEmpty else { return nil }
     let peers = values.map { color in values.filter { $0.distance(to: color) <= 28 } }
-    guard let group = peers.max(by: { $0.count < $1.count }), group.count * 2 >= max(2, measured.count) else { return nil }
+    guard let group = peers.max(by: { $0.count < $1.count }), group.count >= 2, group.count * 2 >= measured.count else { return nil }
     return CaptionColor(r: Int(median(group.map { Double($0.r) })),
                         g: Int(median(group.map { Double($0.g) })),
                         b: Int(median(group.map { Double($0.b) })))
   }
-  if let color = stableColor(measured.map { $0.0.fill }) { look["color"] = color.hex }
+  let surroundedFills = measured.compactMap { $0.0.stroke == nil ? nil : $0.0.fill }
+  if let color = stableColor(surroundedFills) ?? stableColor(measured.map { $0.0.fill }) { look["color"] = color.hex }
   var strokeWidth = 0.0
   if let color = stableColor(measured.compactMap { $0.0.stroke }) {
     let matches = measured.filter { ($0.0.stroke?.distance(to: color) ?? 255) <= 28 }
@@ -242,7 +337,9 @@ func referenceCaptionLook(_ asset: AVURLAsset) -> (style: Obj, lines: [String]) 
   } else if measured.count * 2 >= group.count && measured.allSatisfy({ $0.0.stroke == nil }) {
     look["outlineEnabled"] = false
   }
-  let fontSize = max(inkHeight * 0.65, inkHeight - 2 * strokeWidth) / 0.74
+  let rawFontSize = max(inkHeight * 0.65, inkHeight - 2 * strokeWidth) / 0.74
+  let glyphSizes = measured.compactMap { ink, scale in ink.glyphHeight.map { $0 * scale / 0.74 } }
+  let fontSize = glyphSizes.count >= 2 ? min(rawFontSize, max(rawFontSize * 0.68, median(glyphSizes))) : rawFontSize
   look["fontSize"] = min(512, max(8, Int(fontSize.rounded())))
   look["fontSizeRatio"] = fontSize / shortEdge
   return (look, lines)

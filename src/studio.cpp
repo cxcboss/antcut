@@ -1,4 +1,7 @@
 #include "studio.h"
+#include "audiocatalog.h"
+#include "core/transitions.h"
+#include "editorskills.h"
 #include "platform/motion.h"
 #include "common.h"
 #include "core/edits.h"
@@ -101,6 +104,9 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
                {{"id", "codex-official"}, {"name", "Codex"}, {"kind", "codex"}, {"builtIn", true}});
 #endif
     initializeVoices();
+    initializeAudioLibrary();
+    initializeBuiltInStyles();
+    initializeLearnedVoices();
     proxyPool.setMaxThreadCount(1);
     proxyPool.setThreadPriority(QThread::LowPriority);
     proxyPool.setServiceLevel(QThread::QualityOfService::Eco);
@@ -124,6 +130,7 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
 }
 Studio::~Studio() {
     shuttingDown = true;
+    delete audioCatalog;
     stopProxy->store(true);
     for (auto p : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
         p->disconnect(this);
@@ -261,9 +268,23 @@ void Studio::persistPrefs() {
     db.put("app", "preferences", prefs);
     emit settingsChanged();
 }
+QVariantList Studio::editorSkills() const { return EditorSkills::catalog().toVariantList(); }
+
+void Studio::setActiveSkillId(const QString &id) {
+    safe([&] {
+        require(EditorSkills::valid(id), "找不到剪辑技能");
+        if (activeSkillId() == id) return;
+        prefs["editorSkillId"] = id;
+        persistPrefs();
+    });
+}
+
+QVariantList Studio::transitions() const { return Transition::catalog().toVariantList(); }
+QVariantList Studio::transitionCuts() const { return Transition::cutRows(current).toVariantList(); }
+
 void Studio::setActiveStyleId(const QString &id) {
     safe([&] {
-        require(!db.get("styles", id).isEmpty(), "找不到风格");
+        require(id == "none" || !db.get("styles", id).isEmpty(), "找不到风格");
         prefs["activeStyleId"] = id;
         persistPrefs();
     });
@@ -297,6 +318,7 @@ void Studio::setSelectedClipId(const QString &id) {
 }
 void Studio::setPanel(const QString &p) {
     if (activePanel != p) {
+        if (activePanel == "音频") stopLibraryAudio();
         activePanel = p;
         emit panelChanged();
     }
@@ -335,8 +357,10 @@ void Studio::setDraft(const QString &text) {
 QString Studio::draft() const {
     return db.get("draftText", scope())["text"].toString();
 }
-QString Studio::createDocument(const QString &name) {
-    auto doc = Edit::newDocument(name.trimmed().isEmpty() ? "未命名项目" : name.trimmed());
+QString Studio::createDocument(const QString &name, bool manualName) {
+    const auto entered = name.trimmed();
+    auto doc = Edit::newDocument(entered.isEmpty() ? "未命名项目" : entered);
+    doc["nameManual"] = manualName && !entered.isEmpty();
     doc["openedAt"] = nowISO();
     db.saveDocument(doc);
     return doc["id"].toString();
@@ -344,7 +368,7 @@ QString Studio::createDocument(const QString &name) {
 void Studio::newProject(const QString &name) {
     safe([&] {
         QString id;
-        db.transaction([&] { id = createDocument(name); });
+        db.transaction([&] { id = createDocument(name, true); });
         openProject(id);
         emit libraryChanged();
     });
@@ -353,6 +377,7 @@ void Studio::openProject(const QString &id) {
     safe([&] {
         auto d = db.get("documents", id);
         require(!d.isEmpty(), "找不到这个草稿");
+        stopLibraryAudio();
         require(d["trashedAt"].toString().isEmpty(), "请先在最近删除中恢复这个项目");
         d["openedAt"] = nowISO();
         db.transaction([&] { db.saveDocument(d); });
@@ -373,15 +398,20 @@ void Studio::openProject(const QString &id) {
 }
 void Studio::goHome() {
     safe([&] {
+        stopLibraryAudio();
         setSelectedClipId({});
         current = {};
         proxyTimelinePending = false;
-        media->setTimeline({});
+        if (media->playing()) media->playPause();
         prefs.remove("lastProject");
-        persistPrefs();
         emit projectChanged();
         emit conversationChanged();
         emit jobsChanged();
+        persistPrefs();
+        // Let the project library render before releasing the previous AV composition.
+        QTimer::singleShot(24, this, [this] {
+            if (current.isEmpty()) media->setTimeline({});
+        });
     });
 }
 void Studio::refreshProject(const QString &id, bool mediaChanged) {
@@ -391,7 +421,7 @@ void Studio::refreshProject(const QString &id, bool mediaChanged) {
         if (indexOfId(current["clips"].toArray(), selection) < 0)
             setSelectedClipId({});
         if (mediaChanged)
-            media->setTimeline(current);
+            media->setTimeline(current, true);
         emit projectChanged();
     }
     emit libraryChanged();

@@ -44,6 +44,7 @@ class MediaEngine final : public QObject {
                              const std::shared_ptr<std::atomic_bool> &cancel = {}, bool *sourceHasAudio = nullptr,
                              const std::function<void(int)> &progress = {});
     static QJsonObject timelineArtwork(const QString &path, const QString &cacheDir);
+    static QList<QImage> reviewFrames(const QJsonObject &document, const QList<qint64> &times);
     static bool thumbnail(const QString &path, const QString &destination);
     void exportProject(const QJsonObject &, const QString &outputPath);
     // CPU access is lazy. The Qt Quick Metal surface samples the native buffer directly.

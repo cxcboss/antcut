@@ -120,29 +120,35 @@ func codexEditorPlan(_ r: Obj, _ connection: Obj, system: String, payload: Obj) 
   }
   let user = String(decoding: try data(input), as: UTF8.self)
   func generate() throws -> Obj {
+    var counts = Obj()
+    func validated(_ text: String) throws -> Obj {
+      let result = try checkedPlan(parsedMessage(text), r)
+      guard !oversizedSceneNarration(result, r) else {
+        throw Failure("每条旁白需要对应一个短句，长度应和朗读时间相符")
+      }
+      return result
+    }
     let (text, initialCounts) = try codexText(instructions, connection, user: user)
-    var counts = initialCounts
-    var requests = 1
+    counts = initialCounts
+    counts["remoteRequests"] = 1
     var result: Obj
     do {
-      result = try checkedPlan(parsedMessage(text), r)
-      if oversizedSceneNarration(result, r) {
-        let correction = "上一轮把旁白挤进同一段。请从当前 analysis 重新安排独立的短句，每条最多 25 个汉字、6 秒，startMs 对准对应画面。"
+      result = try validated(text)
+    } catch {
+      let correction = "上一个结果未通过校验。只输出一个完整 JSON 对象，reply 必须是字符串，commands 必须是数组，每项是含 type 的剪辑操作对象。使用原项目中的 ID，时间用毫秒，每条旁白单独一句短句。"
+      do {
         let (revised, used) = try codexText(instructions + "\n" + correction, connection, user: user)
         for key in ["input", "output", "cached"] where used[key] != nil {
           counts[key] = num(counts, key) + num(used, key)
         }
-        requests += 1
-        result = try checkedPlan(parsedMessage(revised), r)
-        guard !oversizedSceneNarration(result, r) else { throw Failure("旁白时间过长，请重试。") }
-      }
-    } catch { throw Failure(error.localizedDescription, usage: counts) }
+        counts["remoteRequests"] = 2
+        result = try validated(revised)
+      } catch { throw Failure(error.localizedDescription, usage: counts) }
+    }
     guard matchesSelectedVolume(result, volume) else {
       throw Failure("Codex 返回的片段或音量与本次明确指令不一致，请重试。", usage: counts)
     }
-    var usage = counts
-    usage["remoteRequests"] = requests
-    result["usage"] = usage
+    result["usage"] = counts
     result["cached"] = false
     return result
   }

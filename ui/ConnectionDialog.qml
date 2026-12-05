@@ -15,6 +15,7 @@ AntDialog {
     signal deleteRequested(var record)
     property string savedId: ""
     readonly property var savedRecord: studio.connections.find(c => c.id === record.id) || ({})
+    readonly property bool testing: studio.testingConnections.includes(record.id)
     readonly property var providers: [
         {id:"generic", kind:"api", name:"通用 API · Chat Completions"},
         {id:"mimo", kind:"api", name:"小米 MiMo · 按量 API", endpoint:"https://api.xiaomimimo.com/v1", model:"mimo-v2.6-pro"},
@@ -182,8 +183,8 @@ AntDialog {
                 Layout.fillWidth: true
                 ActionButton {
                     objectName: "test_" + sheet.record.id
-                    text: studio.testingConnections.includes(sheet.record.id) ? "测试中…" : "测试连接"
-                    enabled: sheet.complete && !studio.testingConnections.includes(sheet.record.id)
+                    text: sheet.testing ? "测试中…" : "测试连接"
+                    enabled: sheet.complete && !sheet.testing
                     onClicked: if (sheet.commit(false)) studio.testConnection(sheet.record.id)
                 }
                 ActionButton {
@@ -204,29 +205,37 @@ AntDialog {
                     onClicked: sheet.deleteRequested(sheet.record)
                 }
             }
-            LabelText {
-                visible: !!sheet.savedRecord.lastTest
-                Layout.fillWidth: true
-                text: sheet.savedRecord.lastError || "连接测试通过"
-                color: sheet.savedRecord.lastError ? Theme.danger : Theme.secondary
-                wrapMode: Text.Wrap
-                font.pixelSize: 12
-            }
             LabelText { visible: !!sheet.saveError; text: sheet.saveError; color: Theme.danger; wrapMode: Text.Wrap; Layout.fillWidth: true }
         }
     }
-    footer: RowLayout {
-        spacing: 8
-        Item { Layout.fillWidth: true }
-        ActionButton { text: "取消"; Layout.bottomMargin: 16; onClicked: sheet.reject() }
-        ActionButton {
-            objectName: "saveConnection"
-            text: "保存连接"
-            primary: true
-            enabled: sheet.complete
+    footer: ColumnLayout {
+        LabelText {
+            objectName: "connectionTestResult"
+            visible: !sheet.testing && !!sheet.savedRecord.lastTest
+            Layout.fillWidth: true
+            Layout.leftMargin: 20
             Layout.rightMargin: 20
-            Layout.bottomMargin: 16
-            onClicked: sheet.commit()
+            text: sheet.savedRecord.lastError || "连接测试通过"
+            color: sheet.savedRecord.lastError ? Theme.danger : Theme.secondary
+            wrapMode: Text.Wrap
+            font.pixelSize: 12
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+        RowLayout {
+            spacing: 8
+            Layout.fillWidth: true
+            Item { Layout.fillWidth: true }
+            ActionButton { text: "取消"; Layout.bottomMargin: 16; onClicked: sheet.reject() }
+            ActionButton {
+                objectName: "saveConnection"
+                text: "保存连接"
+                primary: true
+                enabled: sheet.complete
+                Layout.rightMargin: 20
+                Layout.bottomMargin: 16
+                onClicked: sheet.commit()
+            }
         }
     }
 }

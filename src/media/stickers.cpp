@@ -1,4 +1,5 @@
 #include "stickers.h"
+#include "generatedgraphics.h"
 
 #include <QColor>
 #include <QFontMetricsF>
@@ -279,6 +280,8 @@ private:
 }
 
 const Sticker::Template *Sticker::find(const QString &id) {
+    static const Template generated{"generated", "生成图形", "图形", "", "#65d9c1", nullptr, T::Tag};
+    if (id == "generated") return &generated;
     for (const auto &art : templates)
         if (id == QLatin1String(art.id)) return &art;
     return nullptr;
@@ -304,7 +307,9 @@ bool Sticker::animated(const QJsonObject &clip) { return periodMs(clip) != 0; }
 QRect Sticker::bounds(const QJsonObject &clip, QSize canvas) {
     if (canvas.isEmpty() || !find(clip["stickerId"].toString())) return {};
     const qreal radius = animated(clip) ? 67 : 50;
-    return placement(clip, canvas).mapRect(QRectF(-radius, -radius, radius * 2, radius * 2))
+    const auto content = clip["stickerId"] == "generated" ? GeneratedGraphics::bounds(clip["graphic"].toObject())
+                                                         : QRectF(-radius, -radius, radius * 2, radius * 2);
+    return placement(clip, canvas).mapRect(content)
         .adjusted(-2, -2, 2, 2).toAlignedRect().intersected(QRect(QPoint(), canvas));
 }
 
@@ -346,7 +351,8 @@ void Sticker::paint(QPainter &painter, const QJsonObject &clip, QSize canvas, qi
     case T::Still:
         break;
     }
-    drawArt(painter, *art, ink, clip["stickerText"].toString(QString::fromUtf8(art->text)));
+    if (clip["stickerId"] == "generated") GeneratedGraphics::paint(painter, clip["graphic"].toObject(), ink);
+    else drawArt(painter, *art, ink, clip["stickerText"].toString(QString::fromUtf8(art->text)));
     painter.restore();
 }
 

@@ -1,0 +1,187 @@
+#include "studio.h"
+#include "common.h"
+#include "core/edits.h"
+#include "core/transitions.h"
+#include "media/mediaengine.h"
+#include <QBuffer>
+#include <QFutureWatcher>
+#include <QPainter>
+#include <QtConcurrent>
+#include <algorithm>
+
+namespace {
+QList<qint64> reviewTimes(const QJsonObject &document) {
+    const auto picture = Edit::videoTimelineRanges(document);
+    if (picture.isEmpty()) return {};
+    const auto first = picture.first().first, end = picture.last().second;
+    const auto length = end - first;
+    QSet<qint64> times;
+    for (int i = 0; i < 6; ++i) times.insert(first + qMin(length - 1, length * i / 5));
+    const auto edits = Transition::cuts(document);
+    int marked = 0;
+    for (const auto &cut : edits) {
+        if (marked >= 2) break;
+        if (cut.kind == Transition::Kind::None) continue;
+        times.insert(qMin(end - 1, cut.at + qMax<qint64>(75, cut.after() / 2)));
+        ++marked;
+    }
+    auto ordered = times.values();
+    std::sort(ordered.begin(), ordered.end());
+    return ordered;
+}
+
+QJsonObject storyboard(const QJsonObject &document, const QList<qint64> &times) {
+    const auto frames = MediaEngine::reviewFrames(document, times);
+    int count = 0;
+    for (const auto &image : frames) if (!image.isNull()) ++count;
+    if (!count) return {};
+    const int cols = count >= 4 ? 4 : count;
+    const int rows = (count + cols - 1) / cols;
+    const QSize cell(230, 218);
+    QImage sheet(QSize(cols * cell.width(), rows * cell.height()), QImage::Format_RGB32);
+    sheet.fill(QColor("#151d26"));
+    QPainter painter(&sheet);
+    QFont font;
+    font.setPixelSize(13);
+    painter.setFont(font);
+    painter.setPen(QColor("#eef5fc"));
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    QJsonArray actual;
+    for (qsizetype i = 0; i < frames.size() && i < times.size(); ++i) {
+        if (frames[i].isNull()) continue;
+        const auto n = actual.size();
+        const auto scaled = frames[i].size().scaled(cell - QSize(12, 28), Qt::KeepAspectRatio);
+        const int x = int(n % cols) * cell.width() + (cell.width() - scaled.width()) / 2;
+        const int y = int(n / cols) * cell.height() + 5;
+        painter.drawImage(QRect(QPoint(x, y), scaled), frames[i]);
+        painter.drawText(QRect(x, y + cell.height() - 25, scaled.width(), 17), Qt::AlignCenter,
+                         QString::number(times[i] / 1000., 'f', 2) + " s");
+        actual.append(times[i]);
+    }
+    painter.end();
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    if (!sheet.save(&buffer, "JPEG", 82)) return {};
+    return {{"image", QString::fromLatin1(bytes.toBase64())}, {"timesMs", actual}};
+}
+
+QJsonObject reviewEvidence(const QJsonObject &document) {
+    QHash<QString, QString> names;
+    for (const auto &entry : document["assets"].toArray()) {
+        const auto row = entry.toObject();
+        names.insert(row["id"].toString(), row["name"].toString().left(130));
+    }
+    QJsonArray timeline;
+    for (const auto &entry : document["clips"].toArray()) {
+        const auto c = entry.toObject();
+        if (c["disabled"].toBool() || timeline.size() >= 220) continue;
+        QJsonObject clip;
+        for (const auto *key : {"id", "track", "startMs", "inMs", "durationMs", "volume", "libraryAudioKind",
+                                "audioDetached", "text", "graphic", "stickerId", "speed", "mixDb", "mixMeasures"}) {
+            if (c.contains(key)) clip[key] = c[key];
+        }
+        if (c["text"].isString()) clip["text"] = c["text"].toString().left(250);
+        if (names.contains(c["assetId"].toString())) clip["asset"] = names.value(c["assetId"].toString());
+        timeline.append(clip);
+    }
+    return {{"width", document["width"]}, {"height", document["height"]}, {"fps", document["fps"]},
+            {"durationMs", endOf(document["clips"].toArray())}, {"timeline", timeline},
+            {"cuts", Transition::cutRows(document)}};
+}
+}
+
+void Studio::expertReview(QJsonObject job) {
+    const auto id = job["id"].toString(), pid = job["projectId"].toString();
+    const auto document = db.get("documents", pid);
+    const auto intent = editIntent(job);
+    const auto deterministic = job["editReview"].toObject();
+    const auto epoch = epochs.value(id);
+    const auto active = [this, id, epoch] { return epochs.value(id) == epoch && activeJobs.contains(id); };
+    auto connection = connectionConfig(job["connectionId"].toString());
+    if (job["model"].isString()) connection["model"] = job["model"];
+    const auto kind = connection["kind"].toString();
+    const auto model = connection["model"].toString();
+    const auto capabilities = db.get("connections", connection["id"].toString())["visionModels"].toArray();
+    const bool withImages = kind == "codex" || kind == "gemini" || connection["vision"].toBool() ||
+                            capabilities.contains(model) || connection["visionModel"] == model;
+    const auto finish = [this, active, id, deterministic, intent](const QJsonObject &result, const QString &error) {
+        if (!active()) return;
+        auto currentJob = db.get("jobs", id);
+        const bool systemIssue = deterministic["warning"].toBool();
+        const bool modelDone = error.isEmpty() && result["approved"].isBool();
+        const bool needsChanges = systemIssue || (modelDone && !result["approved"].toBool());
+        auto instruction = result["fix"].toString().trimmed().left(1500);
+        if (systemIssue) {
+            const auto warnings = deterministic["missingRequirements"].toArray();
+            for (const auto &entry : warnings) {
+                if (entry == "配乐尚未添加") instruction += "\n请为现有成片添加合适的背景音乐。";
+                if (entry == "转场尚未添加") instruction += "\n请在合适的相邻镜头切点添加转场。";
+            }
+            instruction = instruction.trimmed();
+        }
+        if (needsChanges && modelDone && !instruction.isEmpty() && currentJob["expertRevisionCount"].toInt() < 1) {
+            currentJob["expertRevisionCount"] = currentJob["expertRevisionCount"].toInt() + 1;
+            currentJob["reviewRevision"] = QJsonObject{{"instruction", instruction}, {"originalIntent", intent},
+                                                       {"reason", result["summary"].toString().left(300)}};
+            currentJob["stage"] = "plan";
+            currentJob["phase"] = "正在按审片意见返修";
+            auto review = deterministic;
+            review["done"] = false;
+            currentJob["editReview"] = review;
+            updateJob(currentJob);
+            queueAdvance(id, 35);
+            return;
+        }
+        QString status = modelDone ? QStringLiteral("passed") : QStringLiteral("local");
+        QString summary = modelDone ? result["summary"].toString().trimmed().left(450)
+                       : error.isEmpty() ? QStringLiteral("已完成本机时间线检查")
+                                         : QStringLiteral("模型审片未完成，已执行本机检查 · ") + error.left(160);
+        if (needsChanges) {
+            status = "needsChanges";
+            if (summary.isEmpty()) summary = "仍有需要调整的地方";
+            if (systemIssue) summary += " · " + deterministic["report"].toString().left(360);
+            currentJob["wantsExport"] = false;
+        } else if (result["visual"].toBool()) {
+            summary = "已查看剪后画面抽样 · " + summary;
+        }
+        currentJob["expertReview"] = QJsonObject{{"status", status}, {"summary", summary},
+                                                  {"visual", result["visual"].toBool()}};
+        currentJob["stage"] = "execute";
+        currentJob["phase"] = needsChanges ? "审片待处理" : "审片完成";
+        updateJob(currentJob);
+        if (needsChanges && deterministic["technicalIssue"].toBool()) {
+            failJob(id, QStringLiteral("审片未通过，草稿已保留 · ") + summary);
+            return;
+        }
+        queueAdvance(id);
+    };
+    if (kind.isEmpty() || kind == "local") { finish({}, {}); return; }
+
+    const auto skill = job["editorSkill"].toObject();
+    auto request = QJsonObject{{"op", "reviewEditor"}, {"intent", intent}, {"skill", skill},
+                              {"timeline", reviewEvidence(document)}, {"technicalReview", deterministic},
+                              {"connection", connection}};
+    const auto run = [this, active, id, finish, job, request](const QJsonObject &sheet) {
+        auto payload = request;
+        if (!active()) return;
+        if (!sheet.isEmpty()) {
+            payload["frameSheet"] = sheet["image"];
+            payload["frameTimesMs"] = sheet["timesMs"];
+        }
+        launchWorker(id, payload, [this, active, finish, job](QJsonObject result, QString error) {
+            if (!active()) return;
+            logUsage(result, job, "review");
+            finish(result, error);
+        });
+    };
+    if (!withImages) { run({}); return; }
+    const auto times = reviewTimes(document);
+    if (times.isEmpty()) { run({}); return; }
+    auto watcher = new QFutureWatcher<QJsonObject>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [watcher, run]() mutable {
+        watcher->deleteLater();
+        run(watcher->result());
+    });
+    watcher->setFuture(QtConcurrent::run([document, times] { return storyboard(document, times); }));
+}

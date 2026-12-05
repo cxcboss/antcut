@@ -34,6 +34,7 @@ func plannerPayload(_ r: Obj) -> Obj {
     "conversation", "selection", "selectedClipId", "playheadMs", "prompt", "library",
     "completedUntilMs", "remainingCommands", "guidance", "analysis", "project",
     "style", "memories", "history", "manualEdits", "attachments", "managerBrief", "managerResults",
+    "planFeedback", "reviewRevision", "editorSkill", "editingTargets",
   ] { payload[key] = r[key] }
   if var library = payload["library"] as? Obj, let connections = library["connections"] as? [Obj] {
     library["connections"] = connections.map {
@@ -48,7 +49,7 @@ func plannerPayload(_ r: Obj) -> Obj {
       }
     }
     payload["style"] = style.filter {
-      ["id", "name", "writing", "writingExample", "learnedWritingExample", "pace", "voice", "features", "editNotes"].contains($0.key)
+      ["id", "name", "writing", "writingExample", "learnedWritingExample", "pace", "voice", "features", "editNotes", "referenceStudy"].contains($0.key)
     }
   }
   if var library = payload["library"] as? Obj, let styles = library["styles"] as? [Obj] {
@@ -77,21 +78,37 @@ func remotePlan(_ r: Obj, _ conn: Obj) throws -> Obj {
     catalog = "指令 type 对应必需字段：" + tools + "；可选字段：" + optional + "。"
   }
   let system = instruction + "\n" + managerConsultation + "\n" + separateExports + "\n" + catalog
+    + "。仅在画面分析或保留的字幕能确定主题时，可用 suggestedProjectName 提供一个 24 字内的项目标题。标题依据剪辑后仍保留的内容。除非用户明确要求改名，不要输出 rename 指令。"
     + "。新建字幕传 text、startMs、durationMs。修改已有字幕传 clipId 和改动项。朗读已有字幕或更换已有旁白的发音人调用 readClip，传字幕或配音 clipId，可指定 library.voices 的 voicePreset 或 library.styles 的 styleId。"
     + "detachAudio 分离视频的原声到独立音轨。separateVocals 使用本机模型进行人声分离，keep 取 both、vocals、backing 表示分成两轨、仅留人声、仅留背景声。"
+    + "用 autoMixAudio 测量音轨的有效电平和峰值，压低配音期间的配乐和原声，保持旁白居前。可依据已经测量的 mixMeasures 读音量数据，不能从截图判断实际响度。单轨精调用 volume、setAudioFade、setAudioEffects，用户给出精确值优先。画面构图用 framePicture(mode:fit或fill) 和 setTransform 调缩放与位置；请求统一色调时用 unifyPicture，相邻镜头按实际画面亮度和偏色微调，明确要填满全片时可用 mode:fill。"
+    + "要求按音乐卡点时，先选好镜头并用 addLibraryAudio 放入音乐，再调用 alignMusicBeats，按实测节拍轻调已相邻的主轨切点。口播原声需要精简、去长停顿或去独立语气词时调用 cleanSpeech(clipId,removeFillers)，保持原发言和声音。修改已有口播字幕可用 subtitle，用户明确要求重写并重新生成配音时沿用 readClip/narrate；不要把实拍原声重新合成成未经要求的旁白。"
+    + "缺图形素材时用 createGraphic。graphic.kind 取 label、badge、arrow、highlight、stat、progress、bar、line、donut；graphic 可带 title、detail、unit。stat/progress 用 value（progress 0 到 100）；图表用 2 至 6 项 data[{label,value}]，没有明确数据时可做文字标签或箭头，不能编数字。用 startMs/durationMs 标定显示时段，stickerX/Y 是画面比例，避免挡住人脸、操作区和字幕。缺短音效时用 generateSound，soundId 从 library.generatedSounds 选择，按场景选掠过、提示、轻击或环境风。它合成可编辑音轨，可以离线用。"
+    + "editorSkill 是适配当前视频题材的流程和验收条件。按原始要求与画面证据应用其中的选材、节奏、转场、字幕、配乐和音量规则。style 为空时按照用户本轮明确要求决定表现。"
+    + "library.onlineAudio.online 为 true 时，音乐和音效可以在线搜索。library.audio 只列已缓存项目，空列表表示尚未缓存。用户明确要求音乐时用 addLibraryAudio，优先库里的场景关键词，继续完成视频，不等用户上传曲目。仅在用户明确要求或剪辑任务确实需要时加素材。"
+    + "整片重剪时先按画面证据选内容，镜头排到成片时间轴，处理好开头、推进、结果和收尾，避免同一画面重复。只有主轨有画面且没有已编排的其他轨时，优先一条 assembleVideo，segments 按片中顺序写 [{assetId,inMs,durationMs}]；素材编号逐字复制，inMs 和 durationMs 用源片毫秒，本工具从零连续摆片。已有字幕、配音、叠轨或标记时，用逐段编辑保留对应关系。连续成片不要落空，必要时 closeVideoGaps。"
+    + "需要转场时先完成镜头编排，再用 setTransition(transitionId,atMs,durationMs)，ID 从 library.transitions 选择，atMs 对准剪后两个相邻主轨镜头的交界。多数剪点用干净的切换，转场用来推动动作或场景变化。转场不改变片长。淡黑仅在确实需要段落结束时用。"
+    + "editingTargets 是用户给的成片时长范围和点名的曲目。用 assembleVideo 剪片时先核算各段 durationMs 之和，使用已指明的 namedMusic.audioId。素材不足以达到目标才需要确认。planFeedback 是上一个方案的真实校验错误，重新给出能执行的方案。reviewRevision 是审片对原任务的返修意见，基于已经生效的时间线做最小改动，禁止重复添加已有配乐、转场、字幕。"
+    + "用户要求用音乐或素材音效时，调用 addLibraryAudio。kind 为 music（配乐）或 effect（声音素材），startMs 使用剪完后的时间。结合 analysis 里的画面、节奏、对白和事件选情绪或声响。已缓存曲目可根据 library.audio 的 title、scenes、tags 和 durationMs 选择 audioId；否则用简短英文关键词 query，例如 upbeat instrumental、tense cinematic、whoosh、footsteps。背景音乐优先无歌词，用 durationMs 控制覆盖长度，默认约 -18 dB，保留原声和旁白；瞬时音效卡在事件或切点。用户要求换现有配乐时先定位旧音轨。只在当前要求或指定的剪辑风格需要时添加，禁止编造素材 ID、URL 或把素材音效写成 setAudioEffects。"
     + "setAudioEffects 用于已有音轨、配音或视频原声。audioTimbre 原声/低沉/花栗鼠/机器人对应 original/deep/chipmunk/robot。audioEffects 为完整数组，延迟回声/房间混响/电话音/颤音/水下对应 echo/room/phone/tremolo/underwater。新增时保留已有项，清除效果传空数组。"
     + "remainingCommands 存在时，只返回完整更新后的剩余队列，保留没有被引导改变的指令，不重复已提交的步骤。滤镜 preset 限 original/mono/warm/cool，brightness -0.3 到 0.3，contrast 0.5 到 1.5，saturation 0 到 2。指定选段时优先 selection 或播放头下的片段。语速用 narrate.rateWPM，范围 95 到 330。"
     + "style.writingExample 与 learnedWritingExample 是文案样例。模仿句长、语气、开头和叙事方式，使用当前画面的对象和动作，样例中的原句与事实不能直接沿用。有 audio/字幕/文案设定时优先按用户明确说的做。需要配音用 narrate，和字幕配套时只发 narrate，选定风格的音色及字幕样式由应用自动应用；只有用户明确指定另一种音色或字幕样式时才写覆盖字段。仅要求旁白、字幕或配音时保留画面。要求剪短或去除某段时才调整片段，根据选段和时间线算剪后旁白时间。"
     + "用户要求按选定风格剪辑时，参考 style.editNotes 中学习到的镜头跨度、留白、字幕节奏和混音方式。快节奏通过选段、切点和留白表达，只有用户明确要求加速或慢放才使用 setSpeed。样片的精确时间和段数只作为参考。"
+    + "style.referenceStudy 是参考样片的观察和剪辑规则。先从 analysis 识别当前素材的主体、动作发生与结果出现的时间，再匹配同类的叙事作用，例如铺垫、揭晓、反转、步骤交接或原声留白。用当前真实画面确定切点、保留范围、台词和原声位置。样片台词、梗、时间、人物与事实是研究材料，不能照搬到当前视频。画面证据不足时，保留可验证的情节，不补造梗或细节。"
+    + "保留同一素材的多个不连续区间时，可先 trim 原片，再用 addClip 复用 assetId。inMs 是原片入点，durationMs 是保留长度，startMs 是剪后摆放位置，全部以毫秒计。trim 不会移动其后的片段。连续成片要用剪后时间把每段接到上一段结尾，先排列画面，再安排字幕和旁白，并核对最后一帧与用户要求的时长。除非用户指定系统音色，配音沿用所选风格。新片段的 ID 由应用生成。用户给出的原片区间采用用户的时间；抽帧分段边界仅表示采样范围，不能当成动作发生的精确边界。加贴纸时用 addSticker，从 library.stickers 查贴纸 ID 和可编辑文字能力；修改已有贴纸用 setSticker。"
     + "画面解说必须按秒分为若干独立的 narrate，给每句单独的 startMs 和 durationMs。每段只说一句短话，通常 12–25 个汉字、3–6 秒；不要把几句话或全片文案塞进一条字幕。每条旁白对准实际发生的动作。像 75 秒的手工视频，可在上色、剪贴、组装、展示等时刻分别放一条，动作之间可以留白。画面解说按源时间顺序串起关键步骤、变化和结果。同物体的相邻描述互有出入时，用可验证的共同细节，不把单帧猜测当事实。在视频开头、中段和结尾选可验证的关键节点，给画面留适当空白，短句要在给定时长内说完。"
   let payload = plannerPayload(r)
   if kind == "codex" { return try codexEditorPlan(r, conn, system: system, payload: payload) }
   let user = String(decoding: try data(payload), as: UTF8.self)
+  let deadline = DispatchTime.now() + .seconds(120)
   func request(_ instructions: String) throws -> (String, Obj) {
     if kind == "gemini" && str(conn, "apiKey").isEmpty { return try acpText(instructions + "\n" + user, conn) }
-    if kind == "gemini" || kind == "api" { return try apiText(instructions, user, conn) }
+    if kind == "gemini" || kind == "api" {
+      return try apiText(instructions, user, conn, planDeadline: deadline)
+    }
     throw Failure("不支持的 AI 连接")
   }
+  reportWorkerStage(r, "plan-waiting")
   let (message, firstUsage) = try request(system)
   var usage = firstUsage
   func validated(_ answer: String) throws -> Obj {
@@ -102,16 +119,19 @@ func remotePlan(_ r: Obj, _ conn: Obj) throws -> Obj {
     return result
   }
   do {
+    reportWorkerStage(r, "plan-checking")
     var result = try validated(message)
     result["usage"] = usage
     return result
   } catch {
     do {
+      reportWorkerStage(r, "plan-retrying")
       let repair = "\n上次结果未通过校验。"
       let (revised, used) = try request(system + repair + "\n重新生成。只输出完整 JSON，时间用毫秒，旁白每条一句短句。")
       for key in ["input", "output", "cached", "remoteRequests"] where used[key] != nil {
         usage[key] = num(usage, key) + num(used, key)
       }
+      reportWorkerStage(r, "plan-checking")
       var result = try validated(revised)
       result["usage"] = usage
       return result
@@ -127,7 +147,7 @@ final class RejectRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
     completionHandler: @escaping (URLRequest?) -> Void
   ) { completionHandler(nil) }
 }
-func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = []) throws -> (
+func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = [], planDeadline: DispatchTime? = nil) throws -> (
   String, Obj
 ) {
   let gem = str(c, "kind") == "gemini"
@@ -157,6 +177,13 @@ func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = []) th
   var req = URLRequest(url: endpoint)
   req.httpMethod = "POST"
   req.timeoutInterval = num(c, "probeTimeout") > 0 ? TimeInterval(num(c, "probeTimeout")) : 180
+  let timeoutMessage = "生成剪辑计划超时，模型未及时返回完整结果，可重试"
+  if let planDeadline {
+    let now = DispatchTime.now().uptimeNanoseconds
+    guard now < planDeadline.uptimeNanoseconds else { throw Failure(timeoutMessage) }
+    let remaining = Double(planDeadline.uptimeNanoseconds - now) / 1_000_000_000
+    req.timeoutInterval = min(req.timeoutInterval, remaining)
+  }
   req.setValue("application/json", forHTTPHeaderField: "Content-Type")
   if gem {
     guard !key.isEmpty else { throw Failure("需要 Gemini API 密钥") }
@@ -186,12 +213,24 @@ func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = []) th
         ]
       }
     let content: Any = images.isEmpty ? user as Any : parts as Any
-    req.httpBody = try data([
+    var payload: Obj = [
       "model": model, "stream": false,
       "messages": [["role": "system", "content": system], ["role": "user", "content": content]],
-    ])
+    ]
+    let mimoHosts = ["api.xiaomimimo.com", "token-plan-cn.xiaomimimo.com",
+                     "token-plan-sgp.xiaomimimo.com", "token-plan-ams.xiaomimimo.com"]
+    if planDeadline != nil, model.lowercased() == "mimo-v2.6-flash", mimoHosts.contains(host.lowercased()) {
+      payload["thinking"] = ["type": "disabled"]
+      payload["max_completion_tokens"] = 12288
+    }
+    req.httpBody = try data(payload)
   }
-  let d = try httpData(req)
+  let d: Data
+  do {
+    d = try httpData(req, totalTimeout: planDeadline == nil ? nil : req.timeoutInterval)
+  } catch let error as URLError where planDeadline != nil && error.code == .timedOut {
+    throw Failure(timeoutMessage)
+  }
   let result = try completionResponse(d, gemini: gem)
   var usage: Obj = ["provider": gem ? "gemini" : "api", "model": result[gem ? "modelVersion" : "model"] as? String ?? model, "remoteRequests": 1]
   if gem {
@@ -397,7 +436,7 @@ func connectionTest(_ r: Obj) throws -> Obj {
   }
 }
 
-func httpData(_ req: URLRequest) throws -> Data {
+func httpData(_ req: URLRequest, totalTimeout: TimeInterval? = nil) throws -> Data {
   let sem = DispatchSemaphore(value: 0)
   let session = URLSession(
     configuration: .ephemeral, delegate: RejectRedirect(), delegateQueue: nil)
@@ -413,7 +452,11 @@ func httpData(_ req: URLRequest) throws -> Data {
     box.status = (resp as? HTTPURLResponse)?.statusCode ?? 0
     sem.signal()
   }.resume()
-  sem.wait()
+  let deadline = totalTimeout.map { DispatchTime.now() + $0 } ?? .distantFuture
+  guard sem.wait(timeout: deadline) == .success else {
+    session.invalidateAndCancel()
+    throw URLError(.timedOut)
+  }
   session.finishTasksAndInvalidate()
   if let e = box.error { throw e }
   guard (200..<300).contains(box.status), let d = box.data else {

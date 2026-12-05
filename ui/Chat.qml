@@ -7,10 +7,12 @@ Panel {
     required property var host
     readonly property alias resultAnchor: assistantIcon
     property bool projectChat: host.editing
+    readonly property bool activeScope: projectChat === host.editing
     property var pausedJob: studio.jobs.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
     property string scopeKey: studio.project.id || "home"
-    property var expandedMessages: new Set()
-    readonly property var history: studio.messages
+    property var expandedMessages: ({})
+    property double currentClock: Date.now()
+    readonly property var history: activeScope ? studio.messages : []
     readonly property int historyCount: history.length
     readonly property int historyPageSize: 30
     property int historyLimit: historyPageSize
@@ -22,6 +24,8 @@ Panel {
         clip.track === "video" && !clip.disabled && (clip.opacity ?? 1) > 0) || studio.attachments.some(attachment =>
         attachment.role !== "reference" && (attachment.kind === "video" || attachment.kind === "directory")))
     readonly property var plans: projectChat ? [] : studio.homePlans
+    readonly property var attachmentRoles: [["auto", "自动识别"], ["source", "主素材"], ["reference", "参考"],
+        ["music", "音乐"], ["subtitles", "字幕"], ["script", "文案"]]
     property bool plansExpanded: true
     property bool mentionDismissed: false
     readonly property var mention: projectChat || mentionDismissed ? null :
@@ -44,21 +48,32 @@ Panel {
         id: scopeReset
         interval: 0
         onTriggered: {
-            root.expandedMessages = new Set()
+            root.expandedMessages = ({})
             root.historyLimit = root.historyPageSize
             conversation.showLatest()
-            draft.text = studio.draft()
+            if (root.activeScope) draft.text = studio.draft()
         }
     }
     function setExpanded(id, expanded) {
-        const next = new Set(expandedMessages)
-        if (expanded)
-            next.add(id)
-        else
-            next.delete(id)
-        expandedMessages = next
+        expandedMessages = Object.assign({}, expandedMessages, {[id]: expanded})
+    }
+    Timer {
+        interval: 1000
+        running: root.visible && root.liveMessages.some(message => message.planning)
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: root.currentClock = Date.now()
     }
     function focusDraft() { draft.forceActiveFocus() }
+    function attachmentLabel(attachment) {
+        const kind = ({
+            "project": "项目", "folder": "文件夹", "video": "视频", "audio": "音频",
+            "image": "图片", "directory": "文件夹", "subtitle": "字幕", "text": "文档"
+        })[attachment.kind] || "文件"
+        const role = attachment.role && attachment.role !== "auto"
+            ? (attachmentRoles.find(entry => entry[0] === attachment.role)?.[1] || "") : ""
+        return kind + (attachment.name ? " · " + attachment.name : "") + (role ? " · " + role : "")
+    }
     function insertStyle(style) {
         if (!style || !mention) return
         const end = draft.cursorPosition
@@ -91,10 +106,14 @@ Panel {
         id: row
         required property var message
         readonly property bool fromUser: message.role === "user"
+        readonly property var attachments: message.attachments || []
         readonly property var execution: message.execution || ({})
+        readonly property var titleSuggestion: message.titleSuggestion || ({})
         readonly property bool hasExecution: !fromUser && (execution.steps || []).length > 0
-        readonly property bool expanded: root.expandedMessages.has(message.id)
         readonly property bool live: message.progress !== undefined
+        readonly property bool expanded: root.expandedMessages[message.id] ?? row.live
+        readonly property int elapsed: message.createdAt ? Math.max(0,
+            Math.floor((root.currentClock - Date.parse(message.createdAt)) / 1000)) : 0
         readonly property string styleName: root.projectChat && fromUser && message.text === root.styleStarterPrompt
             ? (studio.styles.find(style => style.id === message.styleId)?.name || "") : ""
         readonly property string statusText: ({
@@ -109,7 +128,7 @@ Panel {
             anchors.left: row.fromUser ? undefined : parent.left
             anchors.right: row.fromUser ? parent.right : undefined
             width: Math.min(row.width * (row.fromUser ? .84 : .94),
-                Math.max(row.hasExecution ? 248 : 56, measure.implicitWidth + 24))
+                Math.max(row.hasExecution ? 248 : 56, row.attachments.length ? 234 : 0, measure.implicitWidth + 24))
             height: contents.implicitHeight + 18
             radius: 10
             color: row.fromUser ? Theme.selected : Theme.inset
@@ -140,11 +159,79 @@ Panel {
                     textFormat: TextEdit.PlainText
                     TextActions { target: body; pointerArea: bubble; copyWhole: true }
                 }
+                Flow {
+                    id: attachmentChips
+                    visible: row.attachments.length > 0
+                    width: parent.width
+                    spacing: 4
+                    Repeater {
+                        model: row.attachments
+                        Rectangle {
+                            required property var modelData
+                            required property int index
+                            objectName: "chatAttachment-" + index
+                            width: Math.min(attachmentChips.width, chipLabel.implicitWidth + 14)
+                            height: 22
+                            radius: 5
+                            color: Theme.control
+                            border.color: Theme.line
+                            LabelText {
+                                id: chipLabel
+                                objectName: "chatAttachmentLabel"
+                                anchors.fill: parent
+                                anchors.leftMargin: 7
+                                anchors.rightMargin: 7
+                                text: root.attachmentLabel(parent.modelData)
+                                textFormat: Text.PlainText
+                                font.pixelSize: 11
+                                color: Theme.secondary
+                            }
+                            HoverHandler { id: chipHover }
+                            ToolTip.visible: chipHover.hovered && chipLabel.truncated
+                            ToolTip.text: chipLabel.text
+                        }
+                    }
+                }
+                RowLayout {
+                    visible: row.titleSuggestion.state === "pending"
+                    width: parent.width
+                    ActionButton {
+                        objectName: "adoptProjectTitle-" + row.message.id
+                        text: "使用建议名称"
+                        enabled: !studio.busy
+                        onClicked: studio.resolveProjectTitle(row.message.id, true)
+                    }
+                    ActionButton {
+                        text: "保留原名"
+                        plain: true
+                        onClicked: studio.resolveProjectTitle(row.message.id, false)
+                    }
+                }
+                LabelText {
+                    readonly property string result: ({
+                        adopted: "已采用", kept: "已保留原名", expired: "项目已更新，建议已失效"
+                    })[row.titleSuggestion.state] || ""
+                    width: parent.width
+                    visible: !!result
+                    text: result
+                    color: Theme.secondary
+                    font.pixelSize: 11
+                }
                 AntProgressBar {
                     visible: row.live
                     width: parent.width
                     value: row.live ? row.message.progress : 0
+                    indeterminate: !!row.message.planning
                     implicitHeight: 4
+                }
+                LabelText {
+                    visible: !!row.message.planning && row.elapsed >= 5
+                    width: parent.width
+                    text: row.elapsed >= 60
+                        ? "已用时 " + Math.floor(row.elapsed / 60) + " 分 " + row.elapsed % 60 + " 秒"
+                        : "已用时 " + row.elapsed + " 秒"
+                    color: Theme.secondary
+                    font.pixelSize: 10
                 }
                 ActionButton {
                     id: disclosure
@@ -192,6 +279,7 @@ Panel {
                             width: parent.width
                             visible: !!text
                             text: row.execution.plan || ""
+                            textFormat: Text.PlainText
                             color: Theme.secondary
                             wrapMode: Text.Wrap
                             font.pixelSize: 11
@@ -208,6 +296,7 @@ Panel {
                                     LabelText {
                                         Layout.fillWidth: true
                                         text: modelData.label + (modelData.count > 1 ? " × " + modelData.count : "")
+                                        textFormat: Text.PlainText
                                         wrapMode: Text.Wrap
                                         font.pixelSize: 11
                                     }
@@ -215,6 +304,7 @@ Panel {
                                         Layout.fillWidth: true
                                         visible: !!modelData.detail
                                         text: modelData.detail || ""
+                                        textFormat: Text.PlainText
                                         wrapMode: Text.Wrap
                                         font.pixelSize: 11
                                         color: Theme.secondary
@@ -275,8 +365,7 @@ Panel {
                 Layout.fillWidth: true
             }
             ActionButton {
-                visible: !root.projectChat
-                objectName: "assistantModelSettings"
+                objectName: root.projectChat ? "editorModelSettings" : "assistantModelSettings"
                 text: "模型设置"
                 glyph: "editTune"
                 plain: true
@@ -388,7 +477,7 @@ Panel {
         }
         Flickable {
             id: conversation
-            objectName: "assistantConversation"
+            objectName: root.activeScope ? "assistantConversation" : ""
             Layout.fillWidth: true
             Layout.fillHeight: true
             contentWidth: width
@@ -433,7 +522,7 @@ Panel {
                     spacing: 5
                     ActionButton {
                         id: styleStarter
-                        objectName: "assistantStyleStarter"
+                        objectName: root.projectChat ? "assistantStyleStarter" : ""
                         anchors.horizontalCenter: parent.horizontalCenter
                         width: Math.min(parent.width, implicitWidth)
                         text: root.styleStarterPrompt
@@ -458,7 +547,7 @@ Panel {
                     }
                 }
                 ActionButton {
-                    objectName: "loadEarlierChatMessages"
+                    objectName: root.activeScope ? "loadEarlierChatMessages" : ""
                     visible: root.historyCount > root.historyLimit
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: "查看更早消息"
@@ -497,23 +586,13 @@ Panel {
                     ActionButton {
                         id: chip
                         required property var modelData
-                        property var roles: [["auto", "自动识别"], ["source", "主素材"], ["reference", "参考"], ["music", "音乐"], ["subtitles", "字幕"], ["script", "文案"]]
-                        text: (({
-                                    "project": "项目",
-                                    "folder": "文件夹",
-                                    "video": "视频",
-                                    "audio": "音频",
-                                    "image": "图片",
-                                    "directory": "文件夹",
-                                    "subtitle": "字幕",
-                                    "text": "文档"
-                                })[modelData.kind] || "文件") + " · " + modelData.name + (modelData.role && modelData.role !== "auto" ? " · " + ((roles.find(r => r[0] === modelData.role) || [])[1] || modelData.role) : "")
+                        text: root.attachmentLabel(modelData)
                         hint: "选择附件用途或移除"
                         onClicked: roleMenu.popup()
                         AntMenu {
                             id: roleMenu
                             Repeater {
-                                model: chip.roles
+                                model: root.attachmentRoles
                                 AntMenuItem {
                                     required property var modelData
                                     text: modelData[1]
@@ -544,12 +623,12 @@ Panel {
                 spacing: 2
                 AntTextArea {
                     id: draft
-                    objectName: "assistantDraft"
-                    Component.onCompleted: text = studio.draft()
+                    objectName: root.activeScope ? "assistantDraft" : ""
+                    Component.onCompleted: if (root.activeScope) text = studio.draft()
                     onTextChanged: {
                         root.mentionDismissed = false
                         styleSuggestions.choice = 0
-                        studio.setDraft(text)
+                        if (root.activeScope) studio.setDraft(text)
                     }
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -587,7 +666,7 @@ Panel {
                     }
                     Popup {
                         id: styleSuggestions
-                        objectName: "assistantStyleMentions"
+                        objectName: root.activeScope ? "assistantStyleMentions" : ""
                         parent: draft
                         y: -height - 4
                         width: Math.min(240, draft.width)
@@ -650,16 +729,24 @@ Panel {
                     }
                     ActionButton {
                         visible: root.projectChat
-                        text: (root.activeStyle.name || "风格").slice(0, 10)
+                        objectName: "editorStylePicker"
+                        text: studio.activeStyleId === "none" ? "不选择风格" : (root.activeStyle.name || "风格").slice(0, 10)
                         plain: true
                         implicitHeight: 24
-                        hint: "剪辑风格 · " + (root.activeStyle.name || "")
+                        hint: studio.activeStyleId === "none" ? "不选择风格" : "剪辑风格 · " + (root.activeStyle.name || "")
                         onClicked: styleMenu.popup()
                         AntMenu {
                             id: styleMenu
+                            AntMenuItem {
+                                objectName: "editorStyleNone"
+                                text: "不选择风格"
+                                checkable: true
+                                checked: studio.activeStyleId === "none"
+                                onTriggered: studio.activeStyleId = "none"
+                            }
                             Instantiator {
                                 model: studio.styles
-                                onObjectAdded: (index, item) => styleMenu.insertItem(index, item)
+                                onObjectAdded: (index, item) => styleMenu.insertItem(index + 1, item)
                                 onObjectRemoved: (index, item) => styleMenu.removeItem(item)
                                 delegate: AntMenuItem {
                                     required property var modelData
@@ -676,6 +763,36 @@ Panel {
                             AntMenuItem {
                                 text: "管理风格…"
                                 onTriggered: root.host.showManager("剪辑风格")
+                            }
+                        }
+                    }
+                    ActionButton {
+                        objectName: "editorSkillPicker"
+                        visible: root.projectChat
+                        text: "技能"
+                        plain: true
+                        implicitHeight: 24
+                        hint: "剪辑技能 · " + (studio.editorSkills.find(s => s.id === studio.activeSkillId)?.name || "自动匹配")
+                        onClicked: skillMenu.popup()
+                        AntMenu {
+                            id: skillMenu
+                            AntMenuItem {
+                                text: "自动匹配技能"
+                                checkable: true
+                                checked: studio.activeSkillId === "auto"
+                                onTriggered: studio.activeSkillId = "auto"
+                            }
+                            Instantiator {
+                                model: studio.editorSkills
+                                onObjectAdded: (index, menuItem) => skillMenu.insertItem(index + 1, menuItem)
+                                onObjectRemoved: (index, menuItem) => skillMenu.removeItem(menuItem)
+                                delegate: AntMenuItem {
+                                    required property var modelData
+                                    text: modelData.name
+                                    checkable: true
+                                    checked: studio.activeSkillId === modelData.id
+                                    onTriggered: studio.activeSkillId = modelData.id
+                                }
                             }
                         }
                     }
@@ -701,7 +818,7 @@ Panel {
                         onClicked: studio.resumeQueue()
                     }
                     ActionButton {
-                        objectName: "assistantSend"
+                        objectName: root.activeScope ? "assistantSend" : ""
                         glyph: root.projectChat && !studio.busy ? "editSend" : ""
                         hint: "发送消息"
                         text: root.projectChat ? (studio.busy ? "排队" : "") : "发送"

@@ -1,6 +1,7 @@
 #pragma once
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QList>
 #include <QString>
 
 namespace Edit {
@@ -14,9 +15,13 @@ inline constexpr const char *captionAppearanceKeys[] = {
 QJsonObject newDocument(const QString &name);
 void updateFrameRate(QJsonObject &doc);
 QJsonObject videoSourceRanges(const QJsonObject &doc);
+QList<QPair<qint64, qint64>> videoTimelineRanges(const QJsonObject &doc);
+QList<QPair<qint64, qint64>> videoGaps(const QJsonObject &doc);
 qint64 videoCueDuration(const QJsonObject &doc, qint64 start, qint64 duration);
 QJsonObject speechClips(const QJsonObject &doc, const QString &clipId);
 QString apply(QJsonObject &doc, const QString &type, const QJsonObject &args);
+QString alignBeatCuts(QJsonObject &doc, const QJsonObject &args);
+QString cleanSpeechRanges(QJsonObject &doc, const QJsonObject &args);
 QString applyTimelineAction(QJsonObject &doc, const QString &type, const QJsonObject &args);
 void insertCopiedClip(QJsonObject &doc, QJsonObject clip, qint64 at);
 QJsonArray diff(const QJsonObject &before, const QJsonObject &after);

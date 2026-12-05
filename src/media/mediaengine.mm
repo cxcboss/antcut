@@ -1,7 +1,9 @@
 #include "mediaengine.h"
 #include "audioeffects.h"
+#include "audiomix.h"
 #include "stickers.h"
 #include "core/edits.h"
+#include "core/transitions.h"
 
 #include <QGlyphRun>
 #include <QPainterPath>
@@ -56,6 +58,25 @@ static CMTime ms(qint64 value) { return CMTimeMake(value, 1000); }
 static qint64 milliseconds(CMTime value) {
     return CMTIME_IS_NUMERIC(value) ? qRound64(CMTimeGetSeconds(value) * 1000.0) : 0;
 }
+static AVAssetTrack *preferredAudio(AVAsset *asset, int *index = nullptr) {
+    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+    if (index) *index = tracks.count ? 0 : -1;
+    const auto subtype = [](AVAssetTrack *track) {
+        CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
+        return format ? CMFormatDescriptionGetMediaSubType(format) : FourCharCode(0);
+    };
+    constexpr FourCharCode spatialAudio = 0x61706163; // Apple Positional Audio, 'apac'.
+    constexpr FourCharCode aac = 0x6d703461; // 'mp4a'.
+    if (tracks.count > 1 && subtype(tracks.firstObject) == spatialAudio) {
+        for (NSUInteger i = 1; i < tracks.count; ++i) {
+            if (subtype(tracks[i]) == aac) {
+                if (index) *index = int(i);
+                return tracks[i];
+            }
+        }
+    }
+    return tracks.firstObject;
+}
 static NSURL *fileURL(const QString &path) { return [NSURL fileURLWithPath:path.toNSString()]; }
 static QString errorText(NSError *error) {
     return error ? QString::fromNSString(error.localizedDescription) : QString();
@@ -107,7 +128,10 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
 @implementation AntPictureLayer
 @end
 
-@interface AntFrameInstruction : NSObject <AVVideoCompositionInstruction>
+@interface AntFrameInstruction : NSObject <AVVideoCompositionInstruction> {
+@public
+    Transition::Cut cut;
+}
 @property(nonatomic) CMTimeRange timeRange;
 @property(nonatomic) CGSize projectSize;
 @property(nonatomic, copy) NSArray<AntPictureLayer *> *pictures;
@@ -121,7 +145,7 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
     return NO;
 }
 - (BOOL)containsTweening {
-    if (self.animatedStickers || self.pictures.count == 0) return YES;
+    if (self.animatedStickers || self.pictures.count == 0 || cut.kind != Transition::Kind::None) return YES;
     for (AntPictureLayer *layer in self.pictures)
         if (layer.picture == kCMPersistentTrackID_Invalid || layer.fadeIn > 0 || layer.fadeOut > 0) return YES;
     return NO;
@@ -263,6 +287,21 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
                 transform = CGAffineTransformScale(transform, layer.scaleX, layer.scaleY);
                 transform = CGAffineTransformTranslate(transform, -CGRectGetMidX(canvas), -CGRectGetMidY(canvas));
                 result = [[fitted imageByApplyingTransform:transform] imageByCompositingOverImage:result];
+            }
+        }
+        if (instruction->cut.kind != Transition::Kind::None) {
+            const auto effect = Transition::frame(instruction->cut, CMTimeGetSeconds(request.compositionTime) * 1000);
+            if (effect.zoom != 1) {
+                const auto transform = CGAffineTransformMake(
+                    effect.zoom, 0, 0, effect.zoom,
+                    (1 - effect.zoom) * CGRectGetMidX(canvas) + effect.x * canvas.size.width,
+                    (1 - effect.zoom) * CGRectGetMidY(canvas) - effect.y * canvas.size.height);
+                result = [[result imageByApplyingTransform:transform] imageByCroppingToRect:canvas];
+            }
+            if (effect.matte > 0) {
+                const double color = effect.white ? 1 : 0;
+                CIColor *matte = [CIColor colorWithRed:color green:color blue:color alpha:effect.matte];
+                result = [[[CIImage imageWithColor:matte] imageByCroppingToRect:canvas] imageByCompositingOverImage:result];
             }
         }
         if (instruction.stickers.count) {
@@ -623,12 +662,14 @@ bool matchingProxy(AVAssetTrack *source, AVAssetTrack *proxy) {
            std::abs(milliseconds(source.timeRange.start) - milliseconds(proxy.timeRange.start)) <= 2 &&
            std::abs(milliseconds(source.timeRange.duration) - milliseconds(proxy.timeRange.duration)) <= 2;
 }
-Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions = true) {
+Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions = true,
+               NSCache<NSString *, AVURLAsset *> *previewSources = nil) {
     Timeline timeline;
     const int width = std::clamp(doc["width"].toInt(1920), 2, 8192) & ~1;
     const int height = std::clamp(doc["height"].toInt(1080), 2, 8192) & ~1;
     const int fps = std::clamp(doc["fps"].toInt(30), 1, 120);
-    const QJsonArray clips = doc["clips"].toArray();
+    const auto cuts = Transition::cuts(doc);
+    const auto clips = Transition::renderClips(doc, cuts);
     QHash<QString, QJsonObject> assets;
     for (const auto entry : doc["assets"].toArray()) {
         const QJsonObject asset = entry.toObject();
@@ -667,7 +708,24 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
     NSMutableArray<AVMutableAudioMixInputParameters *> *mix = [NSMutableArray array];
     std::vector<Segment> segments;
     std::vector<qint64> boundaries{0, timeline.duration};
+    for (const auto &cut : cuts) {
+        if (cut.kind == Transition::Kind::None || cut.kind == Transition::Kind::Dissolve) continue;
+        boundaries.insert(boundaries.end(), {cut.at - cut.before(), cut.at, cut.at + cut.after()});
+    }
     NSMutableDictionary<NSString *, AVURLAsset *> *sources = [NSMutableDictionary dictionary];
+    auto openSource = [&](const QString &path) -> AVURLAsset * {
+        NSString *key = path.toNSString();
+        if (auto source = sources[key]) return source;
+        NSString *identity = previewSources ? mediaIdentity(QFileInfo(path)).toNSString() : nil;
+        AVURLAsset *source = identity ? [previewSources objectForKey:identity] : nil;
+        if (!source) {
+            source = [AVURLAsset URLAssetWithURL:fileURL(path)
+                                        options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
+            if (identity) [previewSources setObject:source forKey:identity];
+        }
+        sources[key] = source;
+        return source;
+    };
     for (const auto entry : clips) {
         const QJsonObject c = entry.toObject();
         qint64 start = std::max<qint64>(0, c["startMs"].toInteger());
@@ -706,28 +764,12 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
                     return timeline;
                 }
             } else {
-                NSString *key = path.toNSString();
-                AVURLAsset *source = sources[key];
-                if (!source) {
-                    source = [AVURLAsset URLAssetWithURL:fileURL(path)
-                                                 options:@{
-                                                     AVURLAssetPreferPreciseDurationAndTimingKey : @YES
-                                                 }];
-                    sources[key] = source;
-                }
+                AVURLAsset *source = openSource(path);
                 AVAssetTrack *proxyTrack = nil;
                 const QString proxyPath = a["proxyPath"].toString();
                 if (preview && lane == "video" && !proxyPath.isEmpty() && QFileInfo(proxyPath).isFile() &&
                     QFileInfo(proxyPath).baseName() == mediaIdentity(QFileInfo(path))) {
-                    NSString *proxyKey = proxyPath.toNSString();
-                    AVURLAsset *proxy = sources[proxyKey];
-                    if (!proxy) {
-                        proxy = [AVURLAsset URLAssetWithURL:fileURL(proxyPath)
-                                                    options:@{
-                                                        AVURLAssetPreferPreciseDurationAndTimingKey : @YES
-                                                    }];
-                        sources[proxyKey] = proxy;
-                    }
+                    AVURLAsset *proxy = openSource(proxyPath);
                     AVAssetTrack *candidate = [proxy tracksWithMediaType:AVMediaTypeVideo].firstObject;
                     if (matchingProxy([source tracksWithMediaType:AVMediaTypeVideo].firstObject, candidate))
                         proxyTrack = candidate;
@@ -746,7 +788,8 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
                 auto insert = [&](AVMediaType type) -> AVMutableCompositionTrack * {
                     AVAssetTrack *from = proxyTrack && [type isEqual:AVMediaTypeVideo]
                                              ? proxyTrack
-                                             : [source tracksWithMediaType:type].firstObject;
+                                             : [type isEqual:AVMediaTypeAudio] ? preferredAudio(source)
+                                                                             : [source tracksWithMediaType:type].firstObject;
                     if (!from)
                         return nil;
                     CMTimeRange requested = CMTimeRangeMake(sourceIn, span);
@@ -804,9 +847,7 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
                 if ((lane == "video" && !c["audioDetached"].toBool()) || lane == "audio" || lane == "voice") {
                     AVMutableCompositionTrack *sound = insert(AVMediaTypeAudio);
                     if (sound) {
-                        const double totalGain = std::clamp(c["volume"].toDouble(1),0.0,4.0);
-                        qint64 fi = c["audioFadeInMs"].toInteger(seg.fadeIn);
-                        qint64 fo = c["audioFadeOutMs"].toInteger(seg.fadeOut);
+                        const double totalGain = AudioMix::gain(c);
                         auto params = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:sound];
                         if (sourceLength != length)
                             params.audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmTimeDomain;
@@ -822,16 +863,15 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
                             params.audioTapProcessor = tap;
                             CFRelease(tap);
                         }
+                        const auto envelope = AudioMix::curve(c);
                         [params setVolume:gain atTime:kCMTimeZero];
-                        if (fi)
-                            [params setVolumeRampFromStartVolume:0
-                                                     toEndVolume:gain
-                                                       timeRange:CMTimeRangeMake(ms(start), ms(fi))];
-                        if (fo)
-                            [params
-                                setVolumeRampFromStartVolume:gain
-                                                 toEndVolume:0
-                                                   timeRange:CMTimeRangeMake(ms(seg.end - fo), ms(fo))];
+                        for (qsizetype i = 1; i < envelope.size(); ++i) {
+                            const auto &[from, low] = envelope[i - 1];
+                            const auto &[to, high] = envelope[i];
+                            [params setVolumeRampFromStartVolume:float(gain * low)
+                                                     toEndVolume:float(gain * high)
+                                                       timeRange:CMTimeRangeMake(ms(start + from), ms(to - from))];
+                        }
                         [mix addObject:params];
                     } else if (lane != "video" && timeline.error.isEmpty()) {
                         timeline.error = QStringLiteral("没有可读取的音频：%1").arg(path);
@@ -859,6 +899,12 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
         auto instruction = [AntFrameInstruction new];
         instruction.projectSize = CGSizeMake(width, height);
         instruction.timeRange = CMTimeRangeFromTimeToTime(ms(at), ms(boundaries[i]));
+        for (const auto &cut : cuts)
+            if (cut.kind != Transition::Kind::None && cut.kind != Transition::Kind::Dissolve &&
+                at >= cut.at - cut.before() && at < cut.at + cut.after()) {
+                instruction->cut = cut;
+                break;
+            }
         NSMutableArray<AntPictureLayer *> *pictures = [NSMutableArray array];
         NSMutableArray<NSValue *> *sources = [NSMutableArray array];
         QJsonArray activeCaptions;
@@ -953,6 +999,25 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
     timeline.audio = [AVMutableAudioMix audioMix];
     timeline.audio.inputParameters = mix;
     return timeline;
+}
+
+bool sameMediaTracks(AVComposition *before, AVComposition *after) {
+    if (!before || !after || before.tracks.count != after.tracks.count) return false;
+    auto sameRange = [](CMTimeRange a, CMTimeRange b) {
+        return CMTimeCompare(a.start, b.start) == 0 && CMTimeCompare(a.duration, b.duration) == 0;
+    };
+    for (AVCompositionTrack *track in before.tracks) {
+        AVCompositionTrack *next = [after trackWithTrackID:track.trackID];
+        if (!next || ![next.mediaType isEqualToString:track.mediaType] || next.segments.count != track.segments.count)
+            return false;
+        for (NSUInteger i = 0; i < track.segments.count; ++i) {
+            AVCompositionTrackSegment *a = track.segments[i], *b = next.segments[i];
+            if (a.empty != b.empty || !sameRange(a.timeMapping.target, b.timeMapping.target)) return false;
+            if (!a.empty && (a.sourceTrackID != b.sourceTrackID || ![a.sourceURL isEqual:b.sourceURL] ||
+                             !sameRange(a.timeMapping.source, b.timeMapping.source))) return false;
+        }
+    }
+    return true;
 }
 
 QImage qtImage(CGImageRef source) {
@@ -1156,6 +1221,7 @@ class PreviewSurface : public QQuickItem {
 struct MediaEngine::Impl {
     int previewLimit = 1920;
     AVPlayer *player = [AVPlayer playerWithPlayerItem:nil];
+    NSCache<NSString *, AVURLAsset *> *previewSources = [NSCache new];
     AVPlayerItemVideoOutput *output = nil;
     AVAssetImageGenerator *stills = nil;
     AVAssetImageGenerator *hoverGenerator = nil;
@@ -1201,6 +1267,9 @@ struct MediaEngine::Impl {
             CVPixelBufferRelease(nativeFrame);
     }
     QByteArray fingerprint;
+    QJsonObject timelineSources;
+    QString timelineProject;
+    QJsonArray audioSettings;
     qint64 duration = 0;
     qint64 position = 0;
     bool playing = false;
@@ -1211,6 +1280,7 @@ struct MediaEngine::Impl {
 };
 
 MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<Impl>()) {
+    d->previewSources.countLimit = 48;
     d->hoverTimer.setSingleShot(true);
     d->hoverTimer.setTimerType(Qt::PreciseTimer);
     connect(&d->hoverTimer, &QTimer::timeout, this, &MediaEngine::decodeHover);
@@ -1283,10 +1353,11 @@ void MediaEngine::setPreviewLimit(int longEdge) {
 }
 void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame) {
     QJsonObject relevant{{"previewLimit", d->previewLimit}};
-    for (const auto key : {"width", "height", "fps"})
+    for (const auto key : {"id", "width", "height", "fps"})
         relevant[key] = doc[key];
     QSet<QString> needed;
     QJsonArray timeline;
+    QJsonArray audioSettings;
     QList<QJsonObject> captions;
     qint64 fullDuration = 0;
     for (const auto value : doc["clips"].toArray()) {
@@ -1298,16 +1369,23 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
             continue;
         }
         QJsonObject entry;
-        for (const auto key : {"track", "videoLaneOrder", "assetId", "startMs", "inMs", "durationMs", "volume", "text", "look",
+        for (const auto key : {"id", "track", "videoLane", "videoLaneOrder", "transition", "assetId", "startMs", "inMs", "durationMs", "volume", "mixDb", "mixEnvelope", "text", "look",
                                "audioTimbre","audioEffects",
                                "disabled","audioDetached","fadeInMs","fadeOutMs","audioFadeInMs","audioFadeOutMs","scaleX","scaleY","positionX","positionY","rotation","flipX","opacity","speed","sourceDurationMs","temperature","tint","saturation","brightness","contrast","highlights","shadows","whites","blacks","sharpness","vignette"})
             entry.insert(key, clip.value(key));
         if (clip["track"] == "sticker")
             for (const auto key : {"stickerId", "stickerX", "stickerY", "stickerScale", "stickerRotation",
-                                   "stickerText", "stickerColor"})
+                                   "stickerText", "stickerColor", "graphic"})
                 entry.insert(key, clip.value(key));
         needed.insert(clip["assetId"].toString());
         timeline.append(entry);
+        if (clip["track"] != "sticker") {
+            QJsonObject audio;
+            for (const auto key : {"startMs", "durationMs", "volume", "mixDb", "mixEnvelope", "audioTimbre", "audioEffects", "fadeInMs", "fadeOutMs",
+                                   "audioFadeInMs", "audioFadeOutMs"})
+                audio.insert(key, clip.value(key));
+            audioSettings.append(audio);
+        }
     }
     relevant["clips"] = timeline;
     relevant["duration"] = fullDuration;
@@ -1328,7 +1406,11 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
         entry["size"] = source.size();
         QString proxy = asset["proxyPath"].toString();
         if (!proxy.isEmpty())
-            entry["proxyExists"] = QFileInfo::exists(proxy);
+            if (const QFileInfo file(proxy); file.isFile()) {
+                entry["proxyExists"] = true;
+                entry["proxyModified"] = file.lastModified().toMSecsSinceEpoch();
+                entry["proxySize"] = file.size();
+            }
         sources[id] = entry;
     }
     relevant["assets"] = sources;
@@ -1346,22 +1428,33 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
     d->hoverGenerator = nil;
     [d->playbackStills cancelAllCGImageGeneration];
     d->playbackStills = nil;
-    const Timeline t = build(doc, d->previewLimit > 0, false);
+    ++d->playbackRecovery;
+    d->playbackRecoveryPending = false;
+    const Timeline t = build(doc, d->previewLimit > 0, false, d->previewSources);
     if (!t.error.isEmpty())
         emit mediaError(t.error);
     d->fingerprint = t.error.isEmpty() ? fingerprint : QByteArray{};
     bool resume = d->playing;
-    [d->player pause];
+    AVPlayerItem *previous = d->player.currentItem;
+    const auto project = doc["id"].toString();
+    const bool reusePlayer = !d->seeking && !d->failed && previous.status == AVPlayerItemStatusReadyToPlay &&
+        t.error.isEmpty() && d->duration == t.duration && d->timelineProject == project && d->timelineSources == sources &&
+        sameMediaTracks((AVComposition *)previous.asset, t.composition);
+    const bool replaceAudio = d->audioSettings != audioSettings;
+    d->timelineProject = project;
+    d->timelineSources = sources;
+    d->audioSettings = std::move(audioSettings);
+    if (!reusePlayer) [d->player pause];
     d->seeking = false;
     ++d->seekSerial;
     d->failed = false;
     AVPlayerItem *item = nil;
-    d->output = nil;
+    if (!reusePlayer) d->output = nil;
     [d->stills cancelAllCGImageGeneration];
     d->stills = nil;
     d->pendingFrame.invalidate();
     if (t.composition && t.error.isEmpty()) {
-        item = [AVPlayerItem playerItemWithAsset:t.composition];
+        item = reusePlayer ? previous : [AVPlayerItem playerItemWithAsset:t.composition];
         const QSizeF canvas(t.video.renderSize.width, t.video.renderSize.height);
         const double scale = d->previewLimit > 0
             ? std::min(1.0, d->previewLimit / std::max(canvas.width(), canvas.height())) : 1.0;
@@ -1369,7 +1462,7 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
             t.video.renderSize = CGSizeMake(std::max(2, qRound(canvas.width() * scale / 2) * 2),
                                             std::max(2, qRound(canvas.height() * scale / 2) * 2));
         item.videoComposition = t.video;
-        item.audioMix = t.audio;
+        if (!reusePlayer || replaceAudio) item.audioMix = t.audio;
         d->fps = int(t.video.frameDuration.timescale);
         d->timer.setInterval(std::clamp(900 / d->fps, 4, 16));
         d->stills = [AVAssetImageGenerator assetImageGeneratorWithAsset:t.composition];
@@ -1381,15 +1474,31 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
                                       std::max(2, qRound(hoverSize.height * factor / 2) * 2));
         auto hoverComposition = t.composition;
         auto hoverVideo = small;
+        bool layeredHover = false;
+        for (AntFrameInstruction *instruction in t.video.instructions) {
+            if (instruction.pictures.count > 1 || instruction.animatedStickers) {
+                layeredHover = true;
+                break;
+            }
+        }
+        auto hoverRenderSize = small.renderSize;
+        if (layeredHover && std::max(hoverRenderSize.width, hoverRenderSize.height) > 720) {
+            // Keep the movable preview responsive when several sources must be composited per seek.
+            const auto scale = 720. / std::max(hoverRenderSize.width, hoverRenderSize.height);
+            hoverRenderSize = CGSizeMake(qRound(hoverRenderSize.width * scale / 2) * 2,
+                                         qRound(hoverRenderSize.height * scale / 2) * 2);
+            hoverVideo = [small mutableCopy];
+            hoverVideo.renderSize = hoverRenderSize;
+        }
         if (d->previewLimit <= 0 && std::any_of(sources.constBegin(), sources.constEnd(), [](const auto &source) {
                 return source.toObject()["proxyExists"].toBool();
             })) {
             // Cached all-intra proxies preserve the source timestamps while accelerating random access.
-            const Timeline proxy = build(doc, true, false);
+            const Timeline proxy = build(doc, true, false, d->previewSources);
             if (proxy.composition && proxy.error.isEmpty()) {
                 hoverComposition = proxy.composition;
                 hoverVideo = proxy.video;
-                hoverVideo.renderSize = small.renderSize;
+                hoverVideo.renderSize = hoverRenderSize;
             }
         }
         d->hoverGenerator = [AVAssetImageGenerator assetImageGeneratorWithAsset:hoverComposition];
@@ -1402,12 +1511,29 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
         d->playbackStills.requestedTimeToleranceAfter = kCMTimeZero;
         d->stills.requestedTimeToleranceBefore = kCMTimeZero;
         d->stills.requestedTimeToleranceAfter = kCMTimeZero;
-        d->output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
-            (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
-            (id)kCVPixelBufferMetalCompatibilityKey : @YES,
-            (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
-        }];
-        [item addOutput:d->output];
+        if (!reusePlayer) {
+            d->output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:@{
+                (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+                (id)kCVPixelBufferMetalCompatibilityKey : @YES,
+                (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
+            }];
+            [item addOutput:d->output];
+        }
+    }
+    if (reusePlayer) {
+        if (captionsChanged) {
+            d->refreshCaption();
+            emit frameChanged();
+        }
+        if (!d->playing) {
+            // The paused player can still deliver a buffered image from the preceding composition.
+            d->strictStartupSeek = true;
+            d->requestedStill = false;
+            d->pendingFrame.start();
+            d->timer.start();
+            tick();
+        }
+        return;
     }
     [d->player replaceCurrentItemWithPlayerItem:item];
     if (!preservePreviewFrame || !item) {
@@ -1741,6 +1867,7 @@ QJsonObject MediaEngine::probe(const QString &path) {
         QSize size;
         double fps = 0;
         bool hasAudio = false;
+        int audioStream = -1;
         const QString extension = file.suffix().toLower();
         if (QStringList{"srt", "vtt", "ass", "ssa"}.contains(extension))
             kind = "subtitle";
@@ -1751,7 +1878,7 @@ QJsonObject MediaEngine::probe(const QString &path) {
                                                      options:@{
                                                          AVURLAssetPreferPreciseDurationAndTimingKey : @YES
                                                      }];
-            hasAudio = [source tracksWithMediaType:AVMediaTypeAudio].count > 0;
+            hasAudio = preferredAudio(source, &audioStream) != nil;
             AVAssetTrack *video = [source tracksWithMediaType:AVMediaTypeVideo].firstObject;
             if (video) {
                 kind = "video";
@@ -1779,10 +1906,30 @@ QJsonObject MediaEngine::probe(const QString &path) {
                 {"path", file.absoluteFilePath()},
                 {"kind", kind},
                 {"hasAudio", hasAudio},
+                {"audioStream", audioStream},
                 {"durationMs", duration},
                 {"fps", fps},
                 {"width", std::max(0, size.width())},
                 {"height", std::max(0, size.height())}};
+    }
+}
+QList<QImage> MediaEngine::reviewFrames(const QJsonObject &document, const QList<qint64> &times) {
+    @autoreleasepool {
+        const auto timeline = build(document, true);
+        if (!timeline.error.isEmpty() || !timeline.composition) return {};
+        AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:timeline.composition];
+        generator.videoComposition = timeline.video;
+        generator.maximumSize = CGSizeMake(320, 320);
+        const auto tolerance = CMTimeMake(1, qBound(1, document["fps"].toInt(30), 120));
+        generator.requestedTimeToleranceBefore = tolerance;
+        generator.requestedTimeToleranceAfter = tolerance;
+        QList<QImage> frames;
+        for (const auto at : times) {
+            CGImageRef image = [generator copyCGImageAtTime:ms(at) actualTime:nullptr error:nil];
+            frames.append(qtImage(image));
+            if (image) CGImageRelease(image);
+        }
+        return frames;
     }
 }
 bool MediaEngine::thumbnail(const QString &path, const QString &destination) {
@@ -2049,7 +2196,7 @@ QJsonObject MediaEngine::timelineArtwork(const QString &path, const QString &cac
         if (!std::isfinite(duration) || duration <= 0)
             return {};
         QJsonArray waveform, strip;
-        if (AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject) {
+        if (AVAssetTrack *track = preferredAudio(asset)) {
             // Short clips get transients from every sample. Long clips use at most 64
             // uniformly spaced 80 ms windows, so PCM work is bounded at about 5 seconds.
             int count = duration <= 30 ? std::clamp(int(std::ceil(duration * 16)), 12, 200) : 64;

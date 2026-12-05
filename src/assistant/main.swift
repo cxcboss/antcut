@@ -278,6 +278,7 @@ func worker(_ r: Obj) throws -> Obj {
   switch str(r, "op") {
   case "analyze": return try analyzeWithProvider(r)
   case "plan": return try plan(r)
+  case "reviewEditor": return try reviewEditor(r)
   case "manage": return try homeManagementPlan(r)
   case "speak": return try cachedSpeech(r)
   case "learn": return try learnSamples(r)

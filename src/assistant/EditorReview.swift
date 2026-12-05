@@ -1,0 +1,36 @@
+import Foundation
+
+func reviewEditor(_ r: Obj) throws -> Obj {
+  let conn = r["connection"] as? Obj ?? [:]
+  let image = Data(base64Encoded: str(r, "frameSheet"))
+  var evidence: Obj = [:]
+  for key in ["intent", "skill", "timeline", "technicalReview", "frameTimesMs"] { evidence[key] = r[key] }
+  let instructions = """
+    你是独立于执行剪辑者的审片专家。只评价现有剪后证据是否达到用户原始要求和所选技能的检查项。
+    如有抽样图，它是成片画面，左到右、上到下按标记时间排列。先查画面连续性、已要求的配乐与转场、字幕及图形的遮挡、节奏和叙事。时间线上的音量用于观察混音设置，不能声称已试听。数据不足的项目说明抽样范围。
+    只针对明确而可复现的实际问题判不合格。指出剪后时间或片段以及应怎样修复。不得叫剪辑者改变用户明确要求、补造事实、添加未要求的旁白或用大批特效掩盖问题。返修优先用现有素材和工具做最小改动。
+    返回 JSON 对象 {"approved":true或false,"summary":"简短中文结论","fix":"仅不合格时的一条可执行返修要求"}。未通过时必须有 fix。
+    """
+  let json = String(decoding: try data(evidence), as: UTF8.self)
+  let kind = str(conn, "kind")
+  let response: (String, Obj)
+  if kind == "codex" {
+    response = try codexText(instructions, conn, user: json, images: image.map { [$0] } ?? [])
+  } else if kind == "gemini" && str(conn, "apiKey").isEmpty {
+    response = try acpText(instructions + "\n" + json, conn)
+  } else {
+    response = try apiText(instructions, json, conn, images: image.map { [$0] } ?? [],
+                           planDeadline: DispatchTime.now() + .seconds(70))
+  }
+  do {
+    let report = try parsedMessage(response.0)
+    let summary = str(report, "summary").trimmingCharacters(in: .whitespacesAndNewlines)
+    let fix = str(report, "fix").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let approved = report["approved"] as? Bool, !summary.isEmpty, approved || !fix.isEmpty
+    else { throw Failure("审片模型返回的结论缺少有效字段") }
+    return ["approved": approved, "summary": String(summary.prefix(450)),
+            "fix": approved ? "" : String(fix.prefix(1500)),
+            "visual": image != nil && !(kind == "gemini" && str(conn, "apiKey").isEmpty),
+            "usage": response.1]
+  } catch { throw Failure(error.localizedDescription, usage: response.1) }
+}

@@ -1,6 +1,8 @@
 #include "studio.h"
 #include "common.h"
 #include "core/edits.h"
+#include "media/audiotiming.h"
+#include "media/mediaengine.h"
 
 #include <QCoreApplication>
 #include <QFile>
@@ -9,29 +11,6 @@
 #include <algorithm>
 
 namespace {
-QString speechExecutable(const QString &name) {
-    const auto dir = QDir(QCoreApplication::applicationDirPath());
-    QStringList paths{dir.filePath("../Helpers"), dir.filePath("Helpers"), dir.absolutePath()};
-#ifdef Q_OS_MACOS
-    paths += {QDir::home().filePath(".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"};
-#endif
-    auto found = QStandardPaths::findExecutable(name, paths);
-    return found.isEmpty() ? QStandardPaths::findExecutable(name) : found;
-}
-
-QString speechModel() {
-    const auto configured = qEnvironmentVariable("ANT_WHISPER_MODEL");
-    if (!configured.isEmpty()) return configured;
-    const auto data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
-    const QDir bin(QCoreApplication::applicationDirPath());
-    for (const auto &path : {data + "/whisper.cpp/models/ggml-tiny.bin",
-                             bin.filePath("../Resources/models/ggml-tiny.bin"),
-                             bin.filePath("models/ggml-tiny.bin")}) {
-        if (QFileInfo(path).isFile()) return path;
-    }
-    return {};
-}
-
 QString seconds(qint64 ms) {
     return QString::number(double(ms) / 1000, 'f', 3);
 }
@@ -144,10 +123,10 @@ void Studio::generateCaptions(const QString &clipId) {
         require(input.isAbsolute() && input.isFile() && input.isReadable(), "原始素材已失效，请先重新链接");
         const auto sourceSize = input.size();
         const auto sourceModified = input.lastModified();
-        const auto ffmpeg = speechExecutable("ffmpeg");
+        const auto ffmpeg = AudioTiming::executable("ffmpeg");
         const auto configured = qEnvironmentVariable("ANT_WHISPER_CLI");
-        const auto whisper = configured.isEmpty() ? speechExecutable("whisper-cli") : configured;
-        const QFileInfo model(speechModel());
+        const auto whisper = configured.isEmpty() ? AudioTiming::executable("whisper-cli") : configured;
+        const QFileInfo model(AudioTiming::whisperModel());
         require(QFileInfo(whisper).isAbsolute() && QFileInfo(whisper).isExecutable(),
                 "缺少本地识别工具 whisper-cli，请安装后重试");
         require(model.isAbsolute() && model.isFile() && model.isReadable(),
@@ -161,9 +140,11 @@ void Studio::generateCaptions(const QString &clipId) {
         // Keep the audio's leading offset, even when its first packet starts after the video.
         const auto filter = QStringLiteral("aresample=16000:ochl=mono:async=1:first_pts=0,atrim=duration=%1,volumedetect")
                                 .arg(seconds(length));
+        const auto index = source["audioStream"].toInt(-1);
+        const auto ordinal = index >= 0 ? index : MediaEngine::probe(input.absoluteFilePath())["audioStream"].toInt(0);
         const auto extract = QStringList{"-nostdin", "-hide_banner", "-nostats", "-v", "info",
                                          "-protocol_whitelist", "file", "-ss", seconds(source["inMs"].toInteger()),
-                                         "-i", "file:" + input.absoluteFilePath(), "-map", "0:a:0", "-af", filter,
+                                         "-i", "file:" + input.absoluteFilePath(), "-map", "0:a:" + QString::number(qMax(0, ordinal)), "-af", filter,
                                          "-t", seconds(length), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
                                          "-f", "wav", wave};
         activeTranscriptionClip = clipId;

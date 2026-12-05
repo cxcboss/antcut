@@ -1,0 +1,231 @@
+#include "studio.h"
+#include "common.h"
+#include "core/edits.h"
+#include "core/managercontext.h"
+#include "editplan.h"
+#include "core/transitions.h"
+
+#include <algorithm>
+
+namespace {
+QString seconds(qint64 milliseconds) {
+    auto text = QString::number(milliseconds / 1000., 'f', 3);
+    while (text.endsWith('0')) text.chop(1);
+    if (text.endsWith('.')) text.chop(1);
+    return text + QStringLiteral(" 秒");
+}
+
+QJsonArray savedGaps(const QJsonObject &document) {
+    QJsonArray gaps;
+    for (const auto &[start, end] : Edit::videoGaps(document))
+        gaps.append(QJsonObject{{"startMs", start}, {"endMs", end}});
+    return gaps;
+}
+
+QString originalIntent(const Store &db, const QJsonObject &job) {
+    auto text = job["prompt"].toString().trimmed();
+    if (text.startsWith("是的") || text.startsWith("对，") || text.startsWith("对,") ||
+        text == "对" || text.startsWith("确认") || text.startsWith("就按")) {
+        const auto conversation = ManagerContext::projectConversation(db, job["projectId"].toString(), job);
+        bool clarification = false;
+        for (auto index = conversation.size(); index > 0; --index) {
+            const auto message = conversation.at(index - 1).toObject();
+            if (message["role"] == "assistant" &&
+                message["status"] == "done" && containsAny(message["text"].toString(), {"确认", "还是", "？", "?"}))
+                clarification = true;
+            if (message["role"] == "user") {
+                if (clarification) text = message["text"].toString() + '\n' + text;
+                break;
+            }
+        }
+    }
+    for (const auto *field : {"acceptedGuides", "handling"})
+        for (const auto &entry : job[field].toArray()) text += '\n' + entry.toObject()["text"].toString();
+    return text;
+}
+
+}
+
+QString Studio::editIntent(const QJsonObject &job) const { return originalIntent(db, job); }
+
+void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, int completed) {
+    const auto pid = job["projectId"].toString();
+    if (pid.isEmpty() || job["analysisOnly"].toBool() || job["manager"].toBool()) return;
+    const auto document = db.get("documents", pid);
+    const auto clips = document["clips"].toArray();
+    int afterPicture = 0;
+    bool writesVoiceOrCaption = false, producesMaterial = false;
+    for (qsizetype i = 0; i < commands.size(); ++i) {
+        const auto command = commands.at(i).toObject();
+        if (EditPlan::pictureCommand(command, clips)) afterPicture = int(i) + 1;
+        const auto type = command["type"].toString();
+        producesMaterial = producesMaterial || type == "createGraphic" || type == "generateSound" ||
+                           type == "setTransition" || type == "addLibraryAudio";
+        writesVoiceOrCaption = writesVoiceOrCaption || type == "narrate" || type == "readClip" || type == "subtitle";
+    }
+    const auto previous = job["editReview"].toObject();
+    if (afterPicture == 0 && !producesMaterial &&
+        (!writesVoiceOrCaption || Edit::videoTimelineRanges(document).isEmpty()) && previous.isEmpty()) return;
+    const auto intent = editIntent(job);
+    const auto [minDuration, maxDuration] = EditPlan::durationGoal(intent);
+    const bool preserve = containsAny(intent, {"保留黑场", "保留黑屏", "保留空白", "留出空白", "保留间距", "保持时间线", "保持摆放位置",
+                                              "不改变位置", "不移动", "不要移动", "保持现有剪辑"});
+    const bool continuous = !preserve && (EditPlan::continuous(intent) ||
+        (minDuration > 0 && containsAny(intent, {"剪出", "剪成", "剪一下", "精剪", "成片", "版本"})));
+    const bool whole = continuous && (afterPicture > 0 || previous["continuous"].toBool());
+    const bool creative = EditPlan::montage(intent) || afterPicture > 0 &&
+        containsAny(intent, {"成片", "vlog", "探店", "教程", "短剧", "口播", "开箱", "按画面", "精彩", "风格", "剪好"});
+    job["editReview"] = QJsonObject{{"continuous", whole}, {"preserve", preserve},
+        {"expert", creative || previous["expert"].toBool()}, {"requested", previous["requested"].toBool()},
+        {"musicRequired", EditPlan::requestsMusic(intent)}, {"transitionRequired", EditPlan::requestsTransition(intent)},
+        {"preflightIndex", whole && afterPicture >= completed && afterPicture < commands.size() && writesVoiceOrCaption ? afterPicture : -1},
+        {"minMs", whole ? minDuration : 0}, {"maxMs", whole ? maxDuration : 0},
+        {"originalGaps", previous["originalGaps"].isArray() ? previous.value("originalGaps") : QJsonValue(savedGaps(document))},
+        {"closedMs", previous["closedMs"].toInteger()}};
+}
+
+bool Studio::prepareRequestedEditReview(QJsonObject &job) {
+    if (job["projectId"].toString().isEmpty() || job["analysisOnly"].toBool() || job["manager"].toBool()) return false;
+    static const QRegularExpression direct(QStringLiteral(
+        R"(^(?:(?:请|帮我|再|先)\s*)*(?:复检|检查|自检|复查|审片)(?:一下|一下这个|一下这条)?(?:成片|视频|剪辑|项目|时间线)?(?:[，、,并且\s]*(?:并)?修复(?:中间的|时间线的)?(?:黑屏|黑场|空白|空隙))?[。！!？?]?$)"));
+    auto prompt = job["prompt"].toString().trimmed();
+    static const QRegularExpression replaceVoice(QStringLiteral(R"([，,、；;]\s*(?:把)?(?:换掉系统配音|系统配音换成当前风格)[。！!]?$)"));
+    const auto replacement = replaceVoice.match(prompt);
+    if (replacement.hasMatch()) prompt.truncate(replacement.capturedStart());
+    if (!direct.match(prompt).hasMatch()) return false;
+    QJsonArray readings;
+    if (replacement.hasMatch()) {
+        const auto document = db.get("documents", job["projectId"].toString());
+        for (const auto &entry : document["clips"].toArray()) {
+            const auto clip = entry.toObject();
+            if (clip["track"] != "voice" || clip["disabled"].toBool() ||
+                !containsAny(clip["speechSource"].toString(), {"macOS 系统语音", "Windows 系统语音"})) continue;
+            QJsonObject command{{"type", "readClip"}, {"clipId", clip["id"]}, {"stepId", newId()}};
+            const auto choice = clip["speechChoice"].toString();
+            const auto style = styleConfig(choice.startsWith("style:") ? choice.mid(6) : QString());
+            const auto voice = style["voicePreset"].toString();
+            if (!voice.isEmpty() && voice != "system") command["styleId"] = style["id"];
+            else {
+                const auto natural = styleConfig("shop-visit");
+                require(natural["voicePreset"].isString() && natural["voicePreset"] != "system", "请先在剪辑风格选一个配音音色");
+                command["styleId"] = natural["id"];
+            }
+            readings.append(command);
+        }
+    }
+    job["wantsExport"] = false;
+    job["commands"] = readings;
+    job["reviewPass"] = readings.isEmpty() ? "final" : "picture";
+    job["editReview"] = QJsonObject{{"requested", true}, {"expert", prompt.contains("审片")}, {"continuous", prompt.contains("修复")},
+                                    {"preflightIndex", -1}, {"originalGaps", QJsonArray{}}};
+    job["stage"] = "review";
+    job["phase"] = readings.isEmpty() ? "正在复检成片" : "配音前检查画面";
+    updateJob(job);
+    queueAdvance(job["id"].toString(), 35);
+    return true;
+}
+
+void Studio::reviewEdit(QJsonObject job) {
+    auto review = job["editReview"].toObject();
+    const auto id = job["id"].toString(), pid = job["projectId"].toString();
+    const auto pass = job["reviewPass"].toString();
+    const bool final = pass == "final";
+    const bool repair = review["continuous"].toBool();
+    auto document = db.get("documents", pid);
+    auto gaps = Edit::videoGaps(document);
+    QStringList issues;
+    if (repair && !gaps.isEmpty()) {
+        const auto step = id + "/review-close/" + pass;
+        qint64 removed = 0;
+        for (const auto &[from, to] : std::as_const(gaps)) removed += to - from;
+        try {
+            if (edit(pid, "closeVideoGaps", {}, "AI", id, step))
+                review["closedMs"] = review["closedMs"].toInteger() + removed;
+            document = db.get("documents", pid);
+            gaps = Edit::videoGaps(document);
+        } catch (const std::exception &error) {
+            issues << QString::fromUtf8(error.what());
+        }
+    }
+    const auto ranges = Edit::videoTimelineRanges(document);
+    const auto clips = document["clips"].toArray();
+    const auto assets = document["assets"].toArray();
+    const auto before = review["originalGaps"].toArray();
+    bool musicPresent = false;
+    if (ranges.isEmpty() && (repair || review["requested"].toBool())) issues << "时间线没有启用的画面";
+    if (!review["preserve"].toBool()) {
+        for (const auto &[from, to] : std::as_const(gaps)) {
+            const bool known = std::any_of(before.cbegin(), before.cend(), [from, to](const QJsonValue &entry) {
+                const auto gap = entry.toObject();
+                return from >= gap["startMs"].toInteger() && to <= gap["endMs"].toInteger();
+            });
+            if (repair || !known) issues << QString("%1 至 %2 没有画面").arg(seconds(from), seconds(to));
+            if (issues.size() >= 3) break;
+        }
+    }
+    qint64 duration = 0;
+    int uncoveredCues = 0;
+    QSet<QString> missing;
+    for (const auto &entry : clips) {
+        const auto clip = entry.toObject();
+        if (clip["disabled"].toBool()) continue;
+        const auto track = clip["track"].toString();
+        const auto start = clip["startMs"].toInteger(), length = clip["durationMs"].toInteger();
+        duration = qMax(duration, start + length);
+        const auto assetId = clip["assetId"].toString();
+        musicPresent |= track == "audio" && (clip["libraryAudioKind"] == "music" ||
+                           (clip["libraryAudioKind"].toString().isEmpty() && clip["separatedFrom"].toString().isEmpty()));
+        if ((track == "video" || (final && (track == "voice" || track == "audio"))) && !missing.contains(assetId)) {
+            const auto index = indexOfId(assets, assetId);
+            const auto asset = index >= 0 ? assets.at(index).toObject() : QJsonObject{};
+            if (!QFileInfo(asset["path"].toString()).isFile()) missing.insert(assetId);
+        }
+        if (final && (repair || review["requested"].toBool()) && !ranges.isEmpty() &&
+            (track == "voice" || track == "subtitle") &&
+            Edit::videoCueDuration(document, start, length) + 50 < length)
+            ++uncoveredCues;
+    }
+    if (!missing.isEmpty()) issues << QString("%1 项画面或声音素材不可读取").arg(missing.size());
+    if (uncoveredCues > 0) issues << QString("%1 段字幕或配音超出了画面").arg(uncoveredCues);
+    const auto minimum = review["minMs"].toInteger(), maximum = review["maxMs"].toInteger();
+    const auto measured = final || ranges.isEmpty() ? duration : ranges.last().second;
+    if (maximum > 0 && (measured < minimum || measured > maximum))
+        issues << QString("实际时长 %1，超出目标 %2 至 %3").arg(seconds(measured), seconds(minimum), seconds(maximum));
+    QStringList report{QString("时间线时长 %1").arg(seconds(duration))};
+    if (review["closedMs"].toInteger() > 0) report << QString("已收拢 %1 无画面空白").arg(seconds(review["closedMs"].toInteger()));
+    if (issues.isEmpty() && !ranges.isEmpty() && gaps.isEmpty()) report << "画面连续";
+    if (!issues.isEmpty()) report << issues;
+    QStringList requestedMissing;
+    if (final && review["musicRequired"].toBool() && !musicPresent) requestedMissing << "配乐尚未添加";
+    if (final && review["transitionRequired"].toBool()) {
+        const auto cutList = Transition::cuts(document);
+        if (std::none_of(cutList.begin(), cutList.end(), [](const auto &cut) { return cut.kind != Transition::Kind::None; }))
+            requestedMissing << "转场尚未添加";
+    }
+    report << requestedMissing;
+    if (final && job["voiceSource"].isString()) report << QString("配音来源 %1").arg(job["voiceSource"].toString());
+    review["report"] = report.join(QStringLiteral(" · "));
+    review["warning"] = !issues.isEmpty() || !requestedMissing.isEmpty();
+    review["technicalIssue"] = !issues.isEmpty();
+    review["missingRequirements"] = QJsonArray::fromStringList(requestedMissing);
+    review[final ? "done" : "beforeDone"] = true;
+    job["editReview"] = review;
+    if (final && review["expert"].toBool() && !ranges.isEmpty() && missing.isEmpty()) {
+        job.remove("reviewPass");
+        job["stage"] = "expertReview";
+        job["phase"] = "正在审片";
+        updateJob(job);
+        queueAdvance(id);
+        return;
+    }
+    if (!issues.isEmpty() && (repair || !missing.isEmpty())) {
+        updateJob(job);
+        failJob(id, QString("复检发现问题，草稿已保留。%1").arg(review["report"].toString()));
+        return;
+    }
+    job.remove("reviewPass");
+    job["stage"] = "execute";
+    job["phase"] = final ? "复检完成" : "画面检查完成";
+    updateJob(job);
+    queueAdvance(id);
+}

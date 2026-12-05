@@ -3,6 +3,11 @@ import Foundation
 let optionalEditorFields: [String: [String]] = [
   "export": ["startMs", "endMs", "name"],
   "resize": ["fps"],
+  "addLibraryAudio": ["query", "audioId", "durationMs", "volumeDb"],
+  "setTransition": ["atMs", "rightClipId", "durationMs"],
+  "createGraphic": ["stickerX", "stickerY", "stickerScale", "stickerColor"],
+  "generateSound": ["durationMs", "volumeDb", "intensity"], "cleanSpeech": ["removeFillers"],
+  "unifyPicture": ["mode"],
   "setAdjustments": ["temperature", "tint", "saturation", "brightness", "contrast", "highlights", "shadows",
                      "whites", "blacks", "sharpness", "vignette"],
   "setTransform": ["scaleX", "scaleY", "positionX", "positionY", "rotation", "flipX", "opacity"],
@@ -13,7 +18,10 @@ let optionalEditorFields: [String: [String]] = [
   "setLook": ["preset", "brightness", "contrast", "saturation"],
   "setFade": ["fadeInMs", "fadeOutMs"], "moveProject": ["projectId"], "favorite": ["projectId"],
   "setStyleDimensions": ["writingStyleId", "paceStyleId", "voiceStyleId"],
-  "readClip": ["voicePreset", "styleId"], "addClip": ["startMs"], "narrate": ["caption", "rateWPM", "voicePreset", "fontSize", "color", "verticalAlign", "bold", "backplate", "backplateColor", "backplateOpacity", "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin"],
+  "readClip": ["voicePreset", "styleId"], "addClip": ["startMs", "inMs", "durationMs"],
+  "addSticker": ["stickerText", "stickerColor", "stickerX", "stickerY", "stickerScale", "stickerRotation"],
+  "setSticker": ["startMs", "durationMs", "stickerText", "stickerColor", "stickerX", "stickerY", "stickerScale", "stickerRotation"],
+  "narrate": ["caption", "rateWPM", "voicePreset", "fontSize", "color", "verticalAlign", "bold", "backplate", "backplateColor", "backplateOpacity", "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin"],
   "subtitle": ["clipId", "startMs", "durationMs", "text", "fontSize", "color", "bold", "verticalAlign", "backplate", "fontFamily", "italic", "underline", "letterSpacing", "lineSpacing", "horizontalAlign", "backplateColor", "backplateOpacity", "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin"],
 ]
 func workspaceCommands(_ text: String, _ r: Obj) -> [Obj] {

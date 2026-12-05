@@ -33,6 +33,14 @@ void verifySettings(const QString &directory, MediaEngine &media) {
     {
         Store old(directory);
         old.put("styles", "plain", plain);
+        old.put("styles", "shop-visit",
+                {{"id", "shop-visit"}, {"name", "探店剪辑"}, {"builtIn", true}, {"version", 2},
+                 {"writing", "用第一人称口语，先给画面里最有记忆点的细节，再说进店、环境、出品和可见体验。价格、位置和口味有明确依据时才讲。"},
+                 {"writingExample", "一进门，我先注意到了这整面开放式吧台。镜头往近一点，刚出炉的面包还在冒热气。"},
+                 {"pace", "开场利落，环境略过，出品特写留白"}, {"voicePreset", "system"}, {"voice", "macOS 系统语音"},
+                 {"features", QJsonObject{{"rateWPM", 208}}},
+                 {"captionStyle", QJsonObject{{"fontSize", 46}, {"color", "#ffffff"}, {"verticalAlign", "bottom"},
+                                              {"bold", true}, {"backplate", false}, {"outlineEnabled", true}}}});
         old.put("app", "preferences", {{"activeConnectionId", "my-api"}});
     }
     {
@@ -44,12 +52,22 @@ void verifySettings(const QString &directory, MediaEngine &media) {
             if (backend == "edge" || backend == "azure") ++edgePresets;
         }
         require(localPresets == 10 && edgePresets == 11, "未部署完整搬运蚁音色清单");
+        const auto animation = find(studio.styles(), "id", "kids-animation");
         const auto children = find(studio.styles(), "id", "kids-craft");
         const auto shop = find(studio.styles(), "id", "shop-visit");
-        require(!children["writingExample"].toString().isEmpty() &&
-                    children["captionStyle"].toMap()["color"] == "#ffe063" &&
-                    shop["voicePreset"] == "antbot:narrator-shuai",
-                "缺少可用的儿童手工或探店风格");
+        require(animation["name"] == "儿童动画" && animation["voicePreset"] == "antbot:nailong" &&
+                    children["name"] == "儿童手工" && children["voicePreset"] == "antbot:xiaojiejie" &&
+                    shop["name"] == "探店博主" && shop["voicePreset"] == "antbot:narrator-shuai",
+                "缺少内置风格，或出厂探店风格未升级");
+        for (const auto &style : {animation, children, shop}) {
+            require(style["builtIn"].toBool() && !style["writing"].toString().isEmpty() &&
+                        !style["writingExample"].toString().isEmpty() && !style["pace"].toString().isEmpty() &&
+                        !style["editNotes"].toString().isEmpty() && !style["captionStyle"].toMap().isEmpty() &&
+                        !find(studio.voiceOptions(), "id", style["voicePreset"]).isEmpty(),
+                    "内置风格缺少剪辑规则、文案、节奏、字幕或可选音色");
+        }
+        studio.setActiveStyleId(shop["id"].toString());
+        require(studio.activeStyleId() == "shop-visit", "升级后的探店风格无法通过原 ID 选用");
         studio.saveStyle({{"id", "kids-craft"}, {"name", "亲子手工"}, {"voicePreset", "azure:zh-CN-XiaoyiNeural"},
                           {"writingExample", "跟我来，看看纸片怎么变。"},
                           {"captionStyle", QVariantMap{{"color", "#efefff"}, {"fontSize", 62}, {"verticalAlign", "top"}}}});
@@ -63,6 +81,7 @@ void verifySettings(const QString &directory, MediaEngine &media) {
     Studio reopened(directory, &media);
     require(reopened.activeConnectionId() == "codex-official", "未保存选中的 Codex");
     require(find(reopened.styles(), "id", "plain")["voicePreset"] == "system", "用户音色被重复迁移");
+    require(reopened.activeStyleId() == "shop-visit", "已选内置风格在重开后丢失");
     const auto edited = find(reopened.styles(), "id", "kids-craft");
     require(edited["name"] == "亲子手工" && edited["voicePreset"] == "azure:zh-CN-XiaoyiNeural" &&
                 edited["captionStyle"].toMap()["fontSize"] == 62 && edited["captionStyle"].toMap()["verticalAlign"] == "top",
@@ -100,6 +119,72 @@ void verifyReferenceCommit(const QString &directory, MediaEngine &media) {
     studio.learnStyle("plain", QUrl::fromLocalFile(script), {"writing"});
     waitFor(studio, [&] { return state() == "saved"; });
     require(saved == 1 && visibleAfterCommit, "成功通知到达时，其他数据库连接还看不到新风格");
+}
+
+void verifyLearnedVoices(const QString &directory, MediaEngine &media, bool neural) {
+    QString newPreset;
+    QString firstName;
+    {
+        Studio studio(directory, &media);
+        studio.saveStyle({{"id", "first-voice"}, {"name", "参考风格甲"}});
+        studio.saveStyle({{"id", "second-voice"}, {"name", "参考风格乙"}});
+        const QString line = "The little birds are singing in the garden today.";
+        auto learn = [&](const QString &id, const QString &fileName, const QString &speed, bool clone) {
+            const auto audio = QDir(directory).filePath(fileName + ".aiff");
+            require(QProcess::execute("/usr/bin/say", {"-r", speed, "-o", audio, line}) == 0, "无法生成参考人声");
+            QFile transcript(QDir(directory).filePath(fileName + ".txt"));
+            require(transcript.open(QIODevice::WriteOnly) && transcript.write(line.toUtf8()) > 0, "无法写入参考人声文稿");
+            transcript.close();
+            const auto before = studio.voiceOptions().size();
+            if (clone)
+                studio.importVoiceReference(id, QUrl::fromLocalFile(audio));
+            else
+                studio.learnStyle(id, QUrl::fromLocalFile(audio), {"voice"});
+            waitFor(studio, [&] { return studio.referenceTasks().value(id).toMap().value("status") == "saved"; });
+            const auto style = find(studio.styles(), "id", id);
+            const auto preset = style["voicePreset"].toString();
+            const auto option = find(studio.voiceOptions(), "id", preset);
+            require(studio.voiceOptions().size() == before + 1 && preset.startsWith("learned:") &&
+                        option["name"] == style["voice"], "新学到的音色没有在配音选项中显示独立名称");
+            const auto name = option["name"].toString();
+            require(!name.isEmpty() && name.size() <= 14 && !name.contains(fileName), "音色名称没有采用简短内容标签");
+            return option;
+        };
+        const auto first = learn("first-voice", "很长的文件名不应用于音色", "148", true);
+        const auto second = learn("second-voice", "另一个同样很长的文件名", "163", false);
+        firstName = first["name"].toString();
+        newPreset = first["id"].toString();
+        require(firstName != second["name"].toString(), "相同文稿产生了同名音色");
+        studio.saveStyle({{"id", "reuse-voice"}, {"name", "复用音色"}, {"voicePreset", newPreset}});
+        studio.deleteStyle("first-voice");
+        require(find(studio.styles(), "id", "reuse-voice")["voicePreset"] == newPreset &&
+                    find(studio.voiceOptions(), "id", newPreset)["name"] == firstName, "移除来源风格后其他风格失去音色");
+    }
+    {
+        Store legacy(directory);
+        legacy.put("styles", "legacy-voice-one",
+                   {{"id", "legacy-voice-one"}, {"voicePreset", "reference"},
+                    {"features", QJsonObject{{"referenceAudio", QDir(directory).filePath("很长的文件名不应用于音色.aiff")},
+                                             {"suggestedVoiceName", "音色名称：ＣＡＬＭ　声"}}}});
+        legacy.put("styles", "legacy-voice-two",
+                   {{"id", "legacy-voice-two"}, {"voicePreset", "reference"},
+                    {"features", QJsonObject{{"referenceAudio", QDir(directory).filePath("另一个同样很长的文件名.aiff")},
+                                             {"suggestedVoiceName", "calm声"}}}});
+    }
+    Studio reopened(directory, &media);
+    require(find(reopened.voiceOptions(), "id", newPreset)["name"] == firstName, "重启后学到的配音音色丢失");
+    require(!find(reopened.voiceOptions(), "name", "CALM 声").isEmpty() &&
+                !find(reopened.voiceOptions(), "name", "calm声 2").isEmpty(), "已有参考音色未迁移或相近名称未去重");
+    require(find(reopened.styles(), "id", "legacy-voice-one")["voicePreset"] == "reference", "旧风格的配音引用被改写");
+    if (neural) {
+        reopened.newProject("使用已学习音色朗读");
+        reopened.addCaption("Let us step into the garden.", 0);
+        reopened.readClip(reopened.selectedClipId(), newPreset);
+        waitFor(reopened, [&] { return !find(reopened.project()["clips"].toList(), "track", "voice").isEmpty(); });
+        const auto voice = find(reopened.project()["clips"].toList(), "track", "voice");
+        require(voice["speechChoice"] == newPreset && voice["speechSource"].toString().contains("Qwen3-TTS"),
+                "配音没有使用所选的学习音色");
+    }
 }
 
 void verifyManualSpeech(const QString &directory, MediaEngine &media, bool neural) {
@@ -307,11 +392,16 @@ int main(int argc, char **argv) {
             verifySeparation(app.arguments(), media);
         } else if (app.arguments().value(1) == "--live") {
             liveEdit(app.arguments(), media);
+        } else if (app.arguments().value(1) == "--learned-voices") {
+            QTemporaryDir tmp;
+            require(tmp.isValid(), "无法创建临时资料库");
+            verifyLearnedVoices(tmp.path(), media, app.arguments().contains("--local-neural"));
         } else {
             QTemporaryDir tmp;
             require(tmp.isValid(), "无法创建临时资料库");
             verifySettings(tmp.path(), media);
             verifyReferenceCommit(tmp.filePath("reference"), media);
+            verifyLearnedVoices(tmp.filePath("learned"), media, app.arguments().contains("--local-neural"));
             verifyManualSpeech(tmp.filePath("speech"), media, app.arguments().contains("--local-neural"));
         }
         return 0;

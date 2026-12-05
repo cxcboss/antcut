@@ -10,11 +10,12 @@ Panel {
     property var selection: batch ? (manager.groups.find(g => g.id === manager.current.id) || manager.groups[0] || {}) : (studio.memories.find(m => m.id === manager.current.id) || studio.memories[0] || {})
     property var jobs: batch ? (selection.items || []) : []
     property var job: jobs[0] || ({})
-    property var batchMessages: studio.messages.filter(m => m.batchId && m.batchId === selection.id).slice(-3)
+    readonly property bool sharedBatch: batch && !!selection.batchId
+    property var batchMessages: sharedBatch ? studio.messages.filter(m => m.batchId === selection.batchId).slice(-3) : []
     function sendBatch() {
         if (!batchText.text.trim())
             return
-        studio.sendToBatch(selection.id, batchText.text)
+        studio.sendToBatch(selection.batchId, batchText.text)
         batchText.clear()
     }
     function directory(path) {
@@ -27,7 +28,7 @@ Panel {
         anchors.margins: 13
         spacing: 10
         LabelText {
-            text: root.batch ? "批量任务详情" : "记忆详情"
+            text: root.batch ? (root.sharedBatch ? "批量任务详情" : "任务详情") : "记忆详情"
             font.weight: Font.DemiBold
         }
         Rectangle {
@@ -47,7 +48,7 @@ Panel {
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
                     font.weight: Font.DemiBold
-                    text: root.selection.id ? (root.batch ? (root.jobs.length + " 个源文件") : (root.selection.text || "")) : "暂无详情"
+                    text: root.selection.id ? (root.sharedBatch ? root.jobs.length + " 个任务" : root.batch ? root.job.name || "剪辑任务" : root.selection.text || "") : "暂无详情"
                 }
                 Repeater {
                     model: !root.selection.id ? [] : root.batch ? [["剪辑要求", root.job.prompt || root.job.instruction || root.job.request || ""], ["写法与节奏", (root.job.style || {}).name], ["配音风格", (root.job.style || {}).voice], ["来源文件夹", root.directory(root.job.sourcePath)], ["导出位置", root.directory(root.job.outputPath) || studio.outputDirectory], ["创建时间", root.job.createdAt ? Qt.formatDateTime(new Date(root.job.createdAt), "yyyy-MM-dd hh:mm") : ""]] : [["适用范围", root.selection.scope === "global" ? "所有项目" : (studio.projects.find(p => p.id === root.selection.scope) || {}).name || "项目"], ["来源", root.selection.source], ["最近更新", root.selection.updatedAt ? Qt.formatDateTime(new Date(root.selection.updatedAt), "yyyy-MM-dd hh:mm") : ""]]
@@ -101,7 +102,7 @@ Panel {
             }
         }
         LabelText {
-            visible: root.batch && !!root.selection.id
+            visible: root.sharedBatch
             text: "向这批任务发消息"
             font.weight: Font.DemiBold
         }
@@ -141,7 +142,7 @@ Panel {
                 else
                     root.sendBatch()
             }
-            visible: root.batch && !!root.selection.id
+            visible: root.sharedBatch
             Layout.fillWidth: true
             Layout.preferredHeight: 62
             color: Theme.text
@@ -152,7 +153,7 @@ Panel {
             font.pixelSize: 12
         }
         RowLayout {
-            visible: root.batch && !!root.selection.id
+            visible: root.sharedBatch
             Layout.fillWidth: true
             ActionButton {
                 text: root.jobs.some(j => ["queued", "running"].includes(j.status)) ? "暂停本批" : "恢复本批"

@@ -1,0 +1,100 @@
+#include "audiocatalog.h"
+#include "core/edits.h"
+#include "editplan.h"
+#include "media/audiomix.h"
+#include <QCoreApplication>
+#include <QJsonArray>
+#include <QDebug>
+#include <cmath>
+
+int main(int argc, char **argv) {
+    QCoreApplication app(argc, argv);
+    auto document = Edit::newDocument("Audio library");
+    const QJsonObject asset{{"kind", "audio"}, {"name", "Scene music"}, {"path", "/library/cache/music.mp3"},
+                            {"durationMs", 12000}, {"audioLibrary", QJsonObject{{"license", "CC BY 4.0"}}}};
+    const auto original = document;
+    try {
+        Edit::apply(document, "placeLibraryAudio", {{"asset", asset}, {"startMs", 800}, {"durationMs", 15000},
+                                                   {"volumeDb", -18}, {"kind", "music"}});
+    } catch (const std::exception &error) {
+        qCritical() << error.what();
+        return 1;
+    }
+    const auto clip = document["clips"].toArray().first().toObject();
+    if (clip["track"] != "audio" || clip["startMs"].toInt() != 800 || clip["durationMs"].toInt() != 12000 ||
+        clip["videoLane"].toString().isEmpty() || clip["audioFadeOutMs"].toInt() <= 0 ||
+        std::abs(clip["volume"].toDouble() - std::pow(10.0, -18.0 / 20.0)) > 0.001) return 2;
+    const auto updated = document;
+    const auto patch = Edit::diff(original, updated);
+    Edit::replay(document, patch, true);
+    if (!document["assets"].toArray().isEmpty() || !document["clips"].toArray().isEmpty()) return 3;
+    Edit::replay(document, patch, false);
+    if (document["assets"] != updated["assets"] || document["clips"] != updated["clips"]) return 4;
+    Edit::apply(document, "placeLibraryAudio", {{"asset", asset}, {"startMs", 13000}, {"kind", "music"}});
+    if (document["assets"].toArray().size() != 1 || document["clips"].toArray().size() != 2) return 5;
+    if (document["clips"].toArray().last().toObject()["videoLane"] != clip["videoLane"]) return 6;
+
+    const QJsonObject track{{"id", "caedef22-483e-4fcd-82f4-dabd915a5a45"}, {"title", "Soft piano"},
+                            {"creator", "Test musician"}, {"duration", 18000}, {"license", "by"},
+                            {"license_version", "3.0"}, {"category", "music"}, {"source", "jamendo"},
+                            {"url", "https://prod-1.storage.jamendo.com/?trackid=1&format=mp32"},
+                            {"foreign_landing_url", "https://www.jamendo.com/track/1"},
+                            {"tags", QJsonArray{QJsonObject{{"name", "calm"}}, QJsonObject{{"name", "instrumental"}}}}};
+    auto restricted = track;
+    restricted["license"] = "by-nc";
+    auto invalidUrl = track;
+    invalidUrl["url"] = "https://prod-1.storage.jamendo.com.example.com/track.mp3";
+    const auto entries = AudioCatalog::parseResults({restricted, invalidUrl, track, track}, "music");
+    if (entries.size() != 1 || entries.first().toObject()["license"] != "CC BY 3.0" ||
+        !entries.first().toObject()["scenes"].toArray().contains("舒缓")) return 7;
+    if (AudioCatalog::ranked(entries, AudioCatalog::searchTerms("music", "舒缓"), 7000, true).size() != 1 ||
+        !AudioCatalog::ranked(entries, AudioCatalog::searchTerms("music", "紧张"), 7000, true).isEmpty()) return 8;
+
+    const auto instruction = AudioCatalog::localCommands("加一段轻快的配乐，再加脚步音效", document, {}, 2800, {});
+    if (instruction.size() != 2 || instruction.at(0).toObject()["query"] != "轻快" ||
+        instruction.at(1).toObject()["query"] != "脚步" ||
+        instruction.at(1).toObject()["startMs"].toInt() != 2800 ||
+        !AudioCatalog::localCommands("不要加音乐", document, {}, 0, {}).isEmpty()) return 9;
+
+    const auto selected = EditPlan::namedMusic("用已缓存的 Quand je serai grand 配乐",
+        {QJsonObject{{"id", "selected"}, {"kind", "music"}, {"title", "Quand je serai grand - INSTRUMENTAL VERSION"}}});
+    const auto preferred = EditPlan::preferNamedMusic(
+        {QJsonObject{{"type", "addLibraryAudio"}, {"kind", "music"}, {"query", "other track"}, {"startMs", 100}}},
+        selected);
+    if (selected["id"] != "selected" || preferred.size() != 1 || preferred.first().toObject()["audioId"] != "selected" ||
+        preferred.first().toObject().contains("query")) return 10;
+    const auto prompt = QStringLiteral("剪得像轻快滑雪 vlog，成片约 11 秒，配乐时长可短一些。");
+    if (!EditPlan::montage(prompt) || EditPlan::durationGoal(prompt) != qMakePair(qint64(9900), qint64(12100)) ||
+        EditPlan::durationGoal("把转场时长调整成 2 秒").second > 0) return 11;
+    auto timeline = Edit::newDocument("Editing targets");
+    Edit::apply(timeline, "importAssets", {{"assets", QJsonArray{
+        QJsonObject{{"id", "picture"}, {"kind", "video"}, {"path", "/test/picture.mp4"}, {"durationMs", 18000}}}}});
+    bool rejected = false;
+    const auto arrange = [](int duration) {
+        return QJsonObject{{"type", "assembleVideo"}, {"segments", QJsonArray{
+            QJsonObject{{"assetId", "picture"}, {"inMs", 0}, {"durationMs", duration}}}}};
+    };
+    try { EditPlan::prepare(timeline, {arrange(16000)}, prompt, true, 0); }
+    catch (const std::exception &) { rejected = true; }
+    if (!rejected || EditPlan::prepare(timeline, {arrange(11000)}, prompt, true, 0).first() != arrange(11000) ||
+        Edit::videoTimelineRanges(timeline).last().second != 18000) return 12;
+
+    const QJsonObject audioDoc{{"assets", QJsonArray{QJsonObject{{"id", "media"}, {"kind", "video"}, {"hasAudio", true}}}},
+        {"clips", QJsonArray{QJsonObject{{"id", "original"}, {"assetId", "media"}, {"track", "video"},
+                                       {"durationMs", 5000}, {"volume", .8}},
+                             QJsonObject{{"id", "music"}, {"assetId", "media"}, {"track", "audio"},
+                                       {"durationMs", 5000}, {"libraryAudioKind", "music"}},
+                             QJsonObject{{"id", "voice"}, {"assetId", "media"}, {"track", "voice"},
+                                       {"startMs", 1500}, {"durationMs", 1000}},
+                             QJsonObject{{"id", "muted"}, {"assetId", "media"}, {"track", "audio"},
+                                       {"durationMs", 5000}, {"volume", 0}}}}};
+    const QJsonObject measures{{"original", QJsonObject{{"rmsDb", -9}, {"peakDb", -1}}},
+        {"voice", QJsonObject{{"rmsDb", -23}, {"peakDb", -12}}}};
+    const auto corrections = AudioMix::layout(audioDoc, measures);
+    if (corrections.size() != 3 || corrections[0].toObject()["mixDb"].toDouble() >= 0 ||
+        corrections[2].toObject()["mixDb"].toDouble() <= 0) return 13;
+    const auto adjusted = corrections[1].toObject();
+    if (AudioMix::duck(adjusted, 1300) != 1 || AudioMix::duck(adjusted, 1700) > .41 ||
+        AudioMix::duck(adjusted, 3000) != 1) return 14;
+    return 0;
+}
