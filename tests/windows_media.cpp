@@ -244,10 +244,12 @@ int main(int argc, char **argv) {
             const auto frame = media.previewFrame().copy();
             check(frame.size() == QSize(320, 180) && frame.pixelColor(90, 60) != QColor(Qt::black),
                   "预览缺少原始视频画面");
+            qInfo("Imported, trimmed and previewed the fixture");
             media.playPause();
             waitFor("播放头随播放推进", [&] { return media.positionMs() >= 850; });
             media.playPause();
             check(!media.playing(), "预览未能暂停");
+            qInfo("Played and paused the fixture");
             qint64 scrubPreview = -1;
             QObject::connect(&media, &MediaEngine::hoverFrameReady, &media,
                              [&](qint64 position) { scrubPreview = position; });
@@ -260,6 +262,7 @@ int main(int argc, char **argv) {
             media.endScrub();
             check(media.positionMs() == 1120 && media.hoverPositionMs() < 0 && !media.playing(),
                   "松开拖动未提交最终播放位置");
+            qInfo("Scrubbed and committed the playhead");
 
             bool complete = false;
             QString error;
@@ -289,6 +292,7 @@ int main(int argc, char **argv) {
                 for (int x = 85; x < 235; ++x)
                     overlaid += qGray(captioned.pixel(x, y)) > 230 && qGray(original.pixel(x, y)) < 190;
             check(overlaid > 10, "成片中没有找到叠加的字幕字形");
+            qInfo("Decoded the exported H.264/AAC video and verified burned-in captions");
             check(QFileInfo(fixture).isFile(), "原片被移除");
 #ifdef Q_OS_WIN
             verifyReference(studio, directory + "/字幕参考.mp4");
@@ -305,6 +309,7 @@ int main(int argc, char **argv) {
             check(reopened.project().value("name") == "剪辑验收" && reopened.assets().size() == 1,
                   "重开应用未恢复草稿和素材");
         }
+        qInfo("Verifying editing effects, shot color and timed audio gain");
         verifyFinishing(directory);
         qInfo("Unicode import, trim, caption, preview, H.264/AAC export, and draft reopen passed");
     } catch (const std::exception &error) {

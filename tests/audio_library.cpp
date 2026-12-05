@@ -84,6 +84,14 @@ int main(int argc, char **argv) {
     }
     const auto fitted = EditPlan::prepare(timeline, {arrange(9300)}, prompt, true, 0, true, true);
     if (fitted.first().toObject() != arrange(11000)) return 15;
+    Edit::apply(timeline, "importAssets", {{"assets", QJsonArray{
+        QJsonObject{{"id", "second"}, {"kind", "video"}, {"path", "/test/second.mp4"}, {"durationMs", 7000}}}}});
+    auto shifted = arrange(6000);
+    auto segments = shifted["segments"].toArray();
+    segments.append(QJsonObject{{"assetId", "second"}, {"inMs", 19000}, {"durationMs", 5000}});
+    shifted["segments"] = segments;
+    const auto repaired = EditPlan::prepare(timeline, {shifted}, prompt, true, 0, true, true);
+    if (repaired.first().toObject()["segments"].toArray().last().toObject()["inMs"].toInt() != 1000) return 17;
 
     const QJsonObject audioDoc{{"assets", QJsonArray{QJsonObject{{"id", "media"}, {"kind", "video"}, {"hasAudio", true}}}},
         {"clips", QJsonArray{QJsonObject{{"id", "original"}, {"assetId", "media"}, {"track", "video"},
@@ -108,5 +116,15 @@ int main(int argc, char **argv) {
             QJsonObject{{"type", "addLibraryAudio"}, {"kind", "music"}, {"query", "other track"}},
             QJsonObject{{"type", "addLibraryAudio"}, {"kind", "effect"}, {"query", "other effect"}}},
             revision, true, 0) != QJsonArray{synth}) return 16;
+    auto reviewed = timeline;
+    Edit::apply(reviewed, "assembleVideo", {{"segments", repaired.first().toObject()["segments"]}});
+    Edit::apply(reviewed, "placeLibraryAudio", {{"asset", asset}, {"startMs", 0}, {"durationMs", 11000}, {"kind", "music"}});
+    const auto firstClip = reviewed["clips"].toArray().first().toObject()["id"].toString();
+    rejected = false;
+    try {
+        EditPlan::prepare(reviewed, {QJsonObject{{"type", "trim"}, {"clipId", firstClip}, {"durationMs", 2000}}},
+            "改变第一个镜头", true, 0, false, false, prompt);
+    } catch (const std::exception &) { rejected = true; }
+    if (!rejected || !Edit::videoGaps(reviewed).isEmpty()) return 18;
     return 0;
 }

@@ -471,11 +471,17 @@ void Studio::planJob(QJsonObject j) {
         logUsage(result, route, guiding ? "guidance" : "plan");
         if (epochs.value(id) != epoch || !activeJobs.contains(id))
             return;
+        auto job = db.get("jobs", id);
         if (!err.isEmpty()) {
-            failJob(id, err);
+            if (!job.value("planFeedback").isString() && containsAny(err,
+                    {"不存在的片段", "不存在的素材", "非法源时间", "连续编排需要有效的源片区间"})) {
+                job["planFeedback"] = err + "。使用素材和片段的短编号，按原片区间核对每个剪点。";
+                job["phase"] = "正在重新核对素材区间";
+                updateJob(job);
+                queueAdvance(id, 30);
+            } else failJob(id, err);
             return;
         }
-        auto job = db.get("jobs", id);
         const auto consultations = result["managerLookups"].toArray();
         if (!consultations.isEmpty()) {
             const auto pid = job["projectId"].toString();
@@ -573,6 +579,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
             const auto document = db.get("documents", j["projectId"].toString());
             const auto chosen = EditPlan::namedMusic(instruction, audioCatalog->cached());
             if (j["reviewRevision"].isObject()) {
+                const auto original = instruction;
                 instruction = j["reviewRevision"].toObject()["instruction"].toString(instruction);
                 const auto musicId = EditPlan::musicClip(document, chosen["id"].toString());
                 if (!musicId.isEmpty()) {
@@ -590,7 +597,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                 } else if (!chosen.isEmpty()) commands = EditPlan::preferNamedMusic(commands, chosen);
                 commands = EditPlan::prepare(document, commands, instruction,
                                              reply["usage"].toObject()["provider"] != "local",
-                                             j["playheadMs"].toInteger(), false, false);
+                                             j["playheadMs"].toInteger(), false, false, original);
                 if (j.value("measuredBeatAlignment").isObject()) {
                     const auto clips = document["clips"].toArray();
                     bool revisesCuts = false, checksBeats = false;
@@ -625,6 +632,19 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                 j["phase"] = "正在校正未执行的剪辑方案";
                 updateJob(j);
                 queueAdvance(id, 30);
+            } else if (j.value("reviewRevision").isObject() && !j.value("editReview").toObject()["warning"].toBool()) {
+                auto review = j.value("editReview").toObject();
+                review["done"] = true;
+                j["editReview"] = review;
+                j["expertReview"] = QJsonObject{{"status", "needsChanges"},
+                    {"summary", QStringLiteral("已保留通过时间线检查的草稿。返修方案未通过校验 · ") + reason.left(260)}};
+                j.remove("reviewRevision");
+                j.remove("planFeedback");
+                j["stage"] = "execute";
+                j["phase"] = "审片待处理";
+                j["wantsExport"] = false;
+                updateJob(j);
+                queueAdvance(id);
             } else {
                 failJob(id, "方案校验未通过 · " + reason);
             }

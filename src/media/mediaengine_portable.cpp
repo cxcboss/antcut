@@ -781,7 +781,8 @@ QJsonObject MediaEngine::probe(const QString &path) {
                 const auto stream = item.toObject();
                 if (stream["codec_type"] == "audio") {
                     const auto codec = stream["codec_name"].toString();
-                    if (selectedAudioStream < 0 && !codec.isEmpty() && codec != "unknown" && codec != "none") {
+                    if (selectedAudioStream < 0 && !codec.isEmpty() && codec != "unknown" && codec != "none" &&
+                        codec != "apac") {
                         selectedAudioStream = audioStream;
                         hasAudio = true;
                     }
@@ -888,7 +889,7 @@ QJsonObject MediaEngine::timelineArtwork(const QString &path, const QString &cac
     if (media["hasAudio"].toBool()) {
         const int rate = duration <= 30000 ? 4000 : 1200;
         const auto sound = run("ffmpeg", {"-nostdin", "-v", "error", "-i", path, "-map",
-                                              "0:a:" + QString::number(qMax(0, probe(path)["audioStream"].toInt())),
+                                              "0:a:" + QString::number(qMax(0, media["audioStream"].toInt())),
                         "-t", "600", "-ac", "1", "-ar", QString::number(rate), "-f", "s16le", "pipe:1"}, 25000);
         const int count = duration <= 30000 ? qBound(12, int((duration + 62) / 63), 200) : 64;
         const auto samples = sound.output.size() / 2;
@@ -1257,10 +1258,17 @@ void MediaEngine::tick() {
         if (!stream) {
             stream = std::make_unique<Impl::Audio>();
             auto *player = &stream->player;
-            connect(player, &QMediaPlayer::mediaStatusChanged, this, [this, player, sound, source](auto status) {
-                if (status == QMediaPlayer::LoadedMedia && d->playing && active(sound, d->position)) {
-                    const auto ordinal = source["audioStream"].toInt(-1);
-                    if (ordinal >= 0 && ordinal < player->audioTracks().size()) player->setActiveAudioTrack(ordinal);
+            const int ordinal = source["audioStream"].toInt(-1);
+            connect(player, &QMediaPlayer::mediaStatusChanged, player, [this, player, sound, ordinal](auto status) {
+                if (status != QMediaPlayer::LoadedMedia || !d->playing || !active(sound, d->position)) return;
+                if (ordinal > 0) {
+                    QTimer::singleShot(0, player, [this, player, sound, ordinal] {
+                        if (!d->playing || !active(sound, d->position)) return;
+                        if (ordinal < player->audioTracks().size() && player->activeAudioTrack() != ordinal)
+                            player->setActiveAudioTrack(ordinal);
+                        player->setPosition(sourceTime(sound, d->position));
+                    });
+                } else {
                     player->setPosition(sourceTime(sound, d->position));
                 }
             });
