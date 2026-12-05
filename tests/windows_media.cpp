@@ -119,8 +119,7 @@ void verifyFinishing(const QString &directory) {
 class SampleEndpoint {
 public:
     QTcpServer server;
-    int requests = 0;
-    QJsonObject payload;
+    QList<QJsonObject> captionRequests, studyRequests;
 
     SampleEndpoint() {
         check(server.listen(QHostAddress::LocalHost), server.errorString());
@@ -134,8 +133,12 @@ public:
                 for (const auto &line : bytes.left(end).split('\n'))
                     if (line.toLower().startsWith("content-length:")) length = line.mid(15).trimmed().toInt();
                 if (bytes.size() < end + 4 + length || length <= 0) return;
-                payload = QJsonDocument::fromJson(bytes.mid(end + 4, length)).object();
-                ++requests;
+                const auto payload = QJsonDocument::fromJson(bytes.mid(end + 4, length)).object();
+                const auto message = payload["messages"].toArray().last().toObject().value("content");
+                const auto parts = message.toArray();
+                const auto input = parts.isEmpty() ? message.toString() : parts.first().toObject()["text"].toString();
+                const bool studying = input.contains("referenceText");
+                (studying ? studyRequests : captionRequests).append(payload);
                 QJsonArray captions;
                 for (int i = 0; i < 3; ++i) {
                     captions.append(QJsonObject{
@@ -144,8 +147,12 @@ public:
                         {"color", "#ffe063"}, {"outlineColor", "#783566"}, {"outlineEnabled", true},
                         {"outlineWidthRatio", .012}});
                 }
-                const auto content = QString::fromUtf8(QJsonDocument(QJsonObject{{"captions", captions}})
-                                                           .toJson(QJsonDocument::Compact));
+                const QJsonObject answer = studying ? QJsonObject{{"summary", "固定构图的手工演示"},
+                    {"writingRules", QJsonArray{"先说操作再展示结果"}},
+                    {"editingRules", QJsonArray{"保持展示画面的可读性"}},
+                    {"examples", QJsonArray{QJsonObject{{"frame", 0}, {"scene", "固定下方文字"}, {"reason", "文字避开画面主体"}}}}}
+                    : QJsonObject{{"captions", captions}};
+                const auto content = QString::fromUtf8(QJsonDocument(answer).toJson(QJsonDocument::Compact));
                 const auto response = QJsonDocument(QJsonObject{
                     {"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", content}}}}}},
                     {"usage", QJsonObject{{"prompt_tokens", 29}, {"completion_tokens", 10}}}})
@@ -179,8 +186,11 @@ void verifyReference(Studio &studio, const QString &sample) {
         return state == "saved" || state == "failed";
     });
     check(status(learned).value("status") == "saved", status(learned).value("phase").toString());
-    check(endpoint.requests == 1 && endpoint.payload["model"] == "caption-model", "发送抽帧的模型路由错误");
-    const auto messages = endpoint.payload["messages"].toArray();
+    check(endpoint.captionRequests.size() == 1 && endpoint.studyRequests.size() == 1 &&
+              endpoint.captionRequests.first()["model"] == "caption-model" &&
+              endpoint.studyRequests.first()["model"] == "caption-model",
+          "字幕识别和风格分析未按各自用途发送到指定的视觉模型");
+    const auto messages = endpoint.captionRequests.first()["messages"].toArray();
     const auto parts = messages.last().toObject()["content"].toArray();
     check(parts.size() >= 4 && parts[1].toObject()["image_url"].toObject()["url"].toString().startsWith("data:image/jpeg;"),
           "未发送足够的参考抽帧");
@@ -194,8 +204,9 @@ void verifyReference(Studio &studio, const QString &sample) {
                   std::abs(style.value("outlineWidthRatio").toDouble() - .012) < .002 &&
                   style.value("outlineEnabled").toBool() && QColor(style.value("color").toString()).isValid() &&
                   QColor(style.value("outlineColor").toString()).isValid() &&
-                  found.value("learnedWritingExample").toString().contains("小纸船出发"),
-              "模型返回的数据未生成可用的字幕外观和文案");
+                  found.value("learnedWritingExample").toString().contains("小纸船出发") &&
+                  found.value("referenceStudy").toMap()["summary"] == "固定构图的手工演示",
+              "模型返回的数据未生成可用的字幕外观、文案和剪辑风格");
         return;
     }
     check(false, "找不到保存的参考风格");
