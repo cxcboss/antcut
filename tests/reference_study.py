@@ -36,36 +36,11 @@ def long_sample(folder):
     model = folder / "fake-whisper.bin"
     model.touch()
     cli = folder / "whisper-cli"
-    cli.write_text("#!" + sys.executable + "\n" + r'''
-import array
-import json
-import os
+    cli.write_text("#!" + sys.executable + "\n" + """import os
 from pathlib import Path
-import sys
-import wave
-
-def argument(flag):
-    return sys.argv[sys.argv.index(flag) + 1]
-
-with wave.open(argument('-f'), 'rb') as source:
-    hz = source.getframerate()
-    samples = array.array('h', source.readframes(source.getnframes()))
-active = [i for i, sample in enumerate(samples) if abs(sample) > 2500]
-transcription = []
-hint = -1
-if active:
-    start = active[0]
-    stop = start + hz // 2
-    frequency = 2 * sum(a <= 0 < b for a, b in zip(samples[start:stop - 1], samples[start + 1:stop]))
-    hint = round((frequency - 250) / 50)
-    transcription.append({'offsets': {'from': start * 1000 // hz, 'to': (start + hz) * 1000 // hz},
-                          'text': '(upbeat music)' if hint == 11 else f'Tone {hint}'})
-with Path(os.environ['ANT_TEST_WHISPER_LOG']).open('a') as log:
-    log.write(f'{hint} {len(samples) * 1000 // hz}\n')
-if hint == 5 and Path(os.environ['ANT_TEST_FAIL_WINDOW']).exists():
-    sys.exit(2)
-Path(argument('-of') + '.json').write_text(json.dumps({'transcription': transcription}))
-''', encoding="utf-8")
+Path(os.environ['ANT_TEST_WHISPER_LOG']).write_text('unexpected local transcription')
+raise SystemExit(2)
+""", encoding="utf-8")
     cli.chmod(0o700)
     old = folder / "reference-v3" / hashlib.sha256(video.read_bytes()).hexdigest()
     old.mkdir(parents=True)
@@ -73,7 +48,7 @@ Path(argument('-of') + '.json').write_text(json.dumps({'transcription': transcri
         {"startMs": 9600, "endMs": 10400, "text": "Old unrelated cue"}]}))
     return video, dict(os.environ, PATH=str(folder) + os.pathsep + os.environ["PATH"],
                        ANT_WHISPER_CLI=str(cli), ANT_WHISPER_MODEL=str(model),
-                       ANT_TEST_WHISPER_LOG=str(folder / "windows.log"), ANT_TEST_FAIL_WINDOW=str(folder / "fail-on-purpose"))
+                       ANT_TEST_WHISPER_LOG=str(folder / "windows.log"))
 
 
 def check(executables, folder):

@@ -11,9 +11,11 @@
 namespace ChatStyleLearning {
 
 inline bool voiceOnly(const QString &prompt) {
-    static const QRegularExpression pattern(R"((?:只|仅|单独|专门)(?:想|要|需要)?(?:学习|学|提取|克隆|复制|模仿)?(?:参考(?:视频|音频|样片)?(?:里|中|的)?)?(?:(?:这个|这段|这个人的|这个说话人的)(?:的)?)?(?:人声)?(?:音色|声音|说话人)|(?:克隆|复制)(?:参考)?(?:音色|声音))");
-    return pattern.match(prompt).hasMatch() &&
-           !prompt.contains(QRegularExpression("并学习|同时学习|再学习|以及(?:字幕|文案|节奏)"));
+    static const QRegularExpression requested(R"((?:只|仅|单独|专门)(?:想|要|需要)?(?:学习|学|提取|克隆|复制|模仿)?[^，。；,;]{0,14}(?:音色|声音|说话人)|(?:学习|提取|克隆|复制)(?:这个|这段|参考|样片|视频|的){0,4}(?:音色|声音|说话人))");
+    if (!requested.match(prompt).hasMatch()) return false;
+    auto included = prompt;
+    included.remove(QRegularExpression("(?:不要|不用|不需要|不学|不提取)(?:学习|提取)?(?:文案|字幕|节奏|语速|画面|风格)"));
+    return !included.contains(QRegularExpression("文案|写法|文风|字幕|节奏|语速|停顿|构图|运镜|剪辑风格"));
 }
 
 inline QString cloudId(const QJsonObject &message) {

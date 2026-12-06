@@ -1,5 +1,7 @@
 """Run against the Mac AntAssistant. The fixtures require ffmpeg and Pillow."""
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 import json
 from pathlib import Path
 import subprocess
@@ -33,8 +35,9 @@ def fixture(folder, name, y=None, fill="#fff200", stroke="#050505"):
     return video
 
 
-def learn(worker, video, folder):
-    request = json.dumps({"op": "learn", "path": str(video), "dimensions": ["caption"], "cacheDir": str(folder)})
+def learn(worker, video, folder, cloud):
+    request = json.dumps({"op": "learn", "path": str(video), "dimensions": ["caption"], "cacheDir": str(folder),
+                          "connection": {"kind": "api", "model": video.stem, "endpoint": cloud, "vision": True}})
     response = subprocess.run([worker], input=request, text=True, capture_output=True, timeout=60, check=True)
     return json.loads(response.stdout)
 
@@ -43,19 +46,48 @@ def close_color(actual, expected, tolerance=42):
     return max(abs(a - b) for a, b in zip(bytes.fromhex(actual[1:]), bytes.fromhex(expected[1:]))) <= tolerance
 
 
-with TemporaryDirectory() as tmp:
+class CloudCaptions(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        parts = payload["messages"][1]["content"]
+        frames = json.loads(parts[0]["text"])["frames"]
+        assert len(frames) == len(parts) - 1
+        rows = []
+        video = payload["model"]
+        y = 75 if video == "top" else 650
+        for frame in frames:
+            if video == "overlay-only":
+                continue
+            index = min(3, frame["atMs"] // 2000)
+            line = "Please subscribe" if video == "persistent" else ["Open the box", "Pick the card", "Try this figure", "Show the result"][index]
+            rows.append({"frame": frame["frame"], "role": "dialogue", "text": line,
+                         "box": {"left": .32, "right": .68, "top": (y - 22) / 720, "bottom": (y + 22) / 720}})
+        body = json.dumps({"choices": [{"message": {"content": json.dumps({"summary": "字幕", "captions": rows})}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+with TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), CloudCaptions) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    cloud = f"http://127.0.0.1:{server.server_port}/v1"
     folder = Path(tmp)
     worker = sys.argv[1]
     for name, y, fill, stroke in [("bottom", 650, "#fff200", "#050505"),
                                   ("top", 75, "#182740", "#faf8ed")]:
-        result = learn(worker, fixture(folder, name, y, fill, stroke), folder)
+        result = learn(worker, fixture(folder, name, y, fill, stroke), folder, cloud)
         look = result["style"]["captionStyle"]
         assert look["verticalAlign"] == name and abs(look["captionX"] - 0.5) < 0.02, look
         assert abs(look["captionY"] - y / 720) < 0.025, look
         assert close_color(look["color"], fill), look
         assert look["outlineEnabled"] and close_color(look["outlineColor"], stroke), look
     for name, y in [("overlay-only", None), ("persistent", 650)]:
-        result = learn(worker, fixture(folder, name, y), folder)
-        assert "稳定的字幕样式" in result.get("error", ""), result
+        result = learn(worker, fixture(folder, name, y), folder, cloud)
+        assert "稳定字幕" in result.get("error", ""), result
+    server.shutdown()
 
 print("Mac reference caption learning passed")

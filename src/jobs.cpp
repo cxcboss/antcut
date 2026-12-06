@@ -442,6 +442,7 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
     if (containsAny(prompt, {"字幕样式", "字幕位置", "字幕字号", "字幕颜色"}))
         dimensions << "caption";
     const auto kind = pathKind(references[index]);
+    if (kind == "video" && !dimensions.isEmpty() && containsAny(prompt, {"构图", "画面风格", "运镜", "剪辑风格"})) dimensions << "scene";
     if (dimensions.isEmpty()) {
         dimensions = kind == "video" ? QJsonArray{"writing", "pace", "voice", "caption"}
                    : kind == "audio" ? QJsonArray{"writing", "pace", "voice"}
@@ -449,7 +450,7 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
     }
     if (ChatStyleLearning::voiceOnly(prompt)) dimensions = QJsonArray{"voice"};
     const bool voiceOnly = dimensions == QJsonArray{"voice"};
-    if (kind == "video" && !voiceOnly) dimensions << "scene";
+    if (kind == "video" && !voiceOnly && !dimensions.contains("scene")) dimensions << "scene";
     const auto styleId = style["id"].toString();
     const int previousVersion = style["version"].toInt();
     QJsonObject connection;

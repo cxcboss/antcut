@@ -47,14 +47,14 @@ try:
     with wave.open(str(target_path)) as track:
         assert track.getnchannels()==1 and track.getframerate()==48000 and clone["durationMs"]>500
     # No sidecar here. Independently recognize the generated voice.
-    recognized=call("learn",path=str(target_path),cacheDir=str(out),dimensions=["writing"])
-    transcript=recognized["transcript"]
+    recognized=call("learn",path=str(target_path),cacheDir=str(out),dimensions=["voice"])
+    transcript=recognized["style"]["features"]["referenceText"]
     normalize=lambda s:"".join(c for c in s if c.isalpha())
     score=SequenceMatcher(None,normalize(target),normalize(transcript)).ratio()
     print(json.dumps({"clone":clone,"reference":ref,"target":target,"asr":transcript,
                       "asrSimilarity":round(score,3),"elapsedSeconds":round(elapsed,2)},
                      ensure_ascii=False,indent=2))
-    assert recognized["transcribed"] and score>=0.45, "独立转写与目标文案不够接近，请复核听感"
+    assert recognized["learnedVoice"] and score>=0.45, "独立转写与目标文案不够接近，请复核听感"
     recordings = {}
     for preset in ("antbot:xiaojiejie", "antbot:narrator-shuai", "antbot:tvb-girl"):
         path = out / (preset.split(":")[1] + ".wav")

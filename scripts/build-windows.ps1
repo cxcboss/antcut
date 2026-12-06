@@ -234,7 +234,7 @@ function Test-Package([string]$Archive, [string]$Work) {
     }
 
     $failures = @()
-    foreach ($script in @('windows_localplan.py', 'windows_official_cli.py', 'windows_local_vision.py')) {
+    foreach ($script in @('windows_localplan.py', 'windows_official_cli.py', 'windows_local_vision.py', 'windows_cloud_audio_learning.py')) {
         try { Invoke-Checked python @("$repo/tests/$script", $assistant) }
         catch {
             $failures += $script

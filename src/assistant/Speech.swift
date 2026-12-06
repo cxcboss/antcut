@@ -278,7 +278,9 @@ func learn(_ r: Obj) throws -> Obj {
     }
     if let endpoint = URLComponents(string: str(connection, "endpoint")),
       let port = endpoint.port, [11434, 11438, 1234].contains(port),
-      let host = endpoint.host?.lowercased(), host == "localhost" || host.hasPrefix("127.") || ["::1", "[::1]"].contains(host) {
+      let host = endpoint.host?.lowercased(),
+      ["localhost", "::1", "[::1]"].contains(host) || (host.hasPrefix("127.") && host.split(separator: ".").count == 4
+        && host.split(separator: ".").allSatisfy({ UInt8($0) != nil })) {
       throw Failure("风格学习需要选择云端模型，请切换本机模型连接")
     }
     if kind == "api" || (kind == "gemini" && !str(connection, "apiKey").isEmpty) {

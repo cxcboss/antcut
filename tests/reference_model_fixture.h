@@ -36,10 +36,11 @@ public:
                     socket->disconnectFromHost();
                     return;
                 }
+                const QStringList lines{"小纸船出发", "沿着水面漂", "最后靠岸"};
                 QJsonArray captions;
                 for (int i = 0; i < 3; ++i) {
                     captions.append(QJsonObject{
-                        {"frame", i}, {"text", QStringLiteral("小纸船出发 %1").arg(i + 1)}, {"lineCount", 1}, {"role", "dialogue"}, {"direction", "horizontal"},
+                        {"frame", i}, {"text", lines.at(i)}, {"lineCount", 1}, {"role", "dialogue"}, {"direction", "horizontal"},
                         {"box", QJsonObject{{"left", .47}, {"right", .85}, {"top", .73}, {"bottom", .81}}},
                         {"color", "#ffe063"}, {"outlineColor", "#783566"}, {"outlineEnabled", true},
                         {"outlineWidthRatio", outlineRatio}});

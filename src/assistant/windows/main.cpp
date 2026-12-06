@@ -1574,8 +1574,13 @@ QJsonObject learn(const QJsonObject &r) {
             speech.windowsPlanned = int(windows.size());
             for (const auto &[from, to] : windows) {
                 stage(r, "transcribe");
-                const auto recognized = cloudSpeech(connection, waveBytes(extract(from, to)), from, to - from, usage, speech.audioEvidence);
-                for (const auto &cue : recognized) speech.cues.append(cue);
+                const auto wave = waveBytes(extract(from, to));
+                try {
+                    const auto recognized = cloudSpeech(connection, wave, from, to - from, usage, speech.audioEvidence);
+                    for (const auto &cue : recognized) speech.cues.append(cue);
+                } catch (const std::exception &error) {
+                    fail("所选云端模型未能读取音频，可提供同名字幕或文稿后重试 · " + QString::fromUtf8(error.what()));
+                }
                 ++speech.windowsRead;
             }
             if (!windows.isEmpty() && (!speech.cues.isEmpty() || !speech.audioEvidence.isEmpty())) {
