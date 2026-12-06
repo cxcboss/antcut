@@ -11,6 +11,7 @@
 #include <QTcpSocket>
 #include <QThread>
 #include <algorithm>
+#include <cstdio>
 #include <functional>
 
 namespace {
@@ -380,24 +381,24 @@ int main(int argc, char **argv) {
             const auto library = area.filePath("no-style-model");
             Studio isolated(library, &isolatedMedia);
             isolated.newProject("参考学习排队");
-            const auto pid = isolated.project()["id"].toString();
             isolated.selectChatConnection("local", false);
             isolated.attachUrls({QUrl::fromLocalFile(source)});
             isolated.setAttachmentRole(isolated.attachments().first().toMap()["id"].toString(), "reference");
             const auto count = isolated.styles().size();
             isolated.send("学习这个参考视频的风格");
             isolated.send("从当前项目提取剪辑风格");
-            const Store records(library, Store::Access::ReadOnly);
             waitFor([&] {
                 int errors = 0;
-                for (const auto &item : records.list("chat/" + pid))
-                    if (item.toObject()["role"] == "user" && item.toObject()["status"] == "error") ++errors;
+                for (const auto &item : isolated.messages()) {
+                    const auto message = item.toMap();
+                    if (message["role"] == "user" && message["status"] == "error") ++errors;
+                }
                 return errors == 2;
             }, "缺少云端模型时释放消息队列");
             require(isolated.styles().size() == count, "缺少云端模型时保存了空风格");
             bool sawCloudHint = false;
-            for (const auto &item : records.list("chat/" + pid))
-                sawCloudHint |= item.toObject()["text"].toString().contains("云端");
+            for (const auto &item : isolated.messages())
+                sawCloudHint |= item.toMap()["text"].toString().contains("云端");
             require(sawCloudHint, "聊天没有提示配置云端学习模型");
         }
         Endpoint endpoint;
@@ -724,7 +725,7 @@ int main(int argc, char **argv) {
         require(testLibrary.get("projects", testProject)["folderId"] == testFolder, "没有复用测试文件夹");
         qInfo("Home manager routes, two overlapping batches, frame-first editing, task plan visibility and credential setup verified.");
     } catch (const std::exception &error) {
-        qCritical("%s", error.what());
+        std::fprintf(stderr, "home_workflow: %s\n", error.what());
         return 1;
     }
     return 0;
