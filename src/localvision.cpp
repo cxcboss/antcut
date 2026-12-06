@@ -5,12 +5,10 @@
 #include <QTimer>
 
 void Studio::runLocalVision(const QString &key, const QString &action, std::function<void(QString)> done) {
-#ifdef Q_OS_WIN
-    Q_UNUSED(key)
-    Q_UNUSED(action)
-    done("Windows 版可在模型连接中使用支持图片的 API 模型");
-#else
     const QString parent = QCoreApplication::applicationDirPath();
+#ifdef Q_OS_WIN
+    const auto executable = parent + "/LocalVision/ollama.cjs";
+#else
     QString executable;
     for (const QString &candidate :
          {parent + "/../Resources/local-vision-mac.sh", parent + "/local-vision-mac.sh"}) {
@@ -19,7 +17,8 @@ void Studio::runLocalVision(const QString &key, const QString &action, std::func
             break;
         }
     }
-    if (executable.isEmpty()) {
+#endif
+    if (!QFileInfo(executable).isFile()) {
         done("安装包缺少本机画面模型启动器");
         return;
     }
@@ -29,11 +28,17 @@ void Studio::runLocalVision(const QString &key, const QString &action, std::func
     }
     auto proc = new QProcess(this);
     cliWorkers.insert(key, proc);
+#ifdef Q_OS_WIN
+    proc->setProgram(parent + "/Helpers/node.exe");
+#else
     proc->setProgram("/bin/bash");
+#endif
     proc->setArguments({executable, action});
+#ifndef Q_OS_WIN
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
     proc->setProcessEnvironment(env);
+#endif
     auto log = std::make_shared<QString>();
     connect(proc, &QProcess::readyReadStandardError, this, [this, action, proc, log] {
         auto lines = QString::fromUtf8(proc->readAllStandardError()).trimmed();
@@ -76,12 +81,8 @@ void Studio::runLocalVision(const QString &key, const QString &action, std::func
     });
     timer->start(action == "install" ? 60 * 60 * 1000 : 60 * 1000);
     proc->start();
-#endif
 }
 void Studio::installLocalVision() {
-#ifdef Q_OS_WIN
-    failure("Windows 版可在模型连接中使用支持图片的 API 模型");
-#else
     safe([&] {
         require(!cliWorkers.contains("vision/install"), "本机画面模型正在安装");
         feedback("正在准备本机画面模型，首次下载约 1.9 GB");
@@ -105,5 +106,4 @@ void Studio::installLocalVision() {
             feedback("本机画面模型已就绪");
         });
     });
-#endif
 }

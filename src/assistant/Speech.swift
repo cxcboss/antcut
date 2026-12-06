@@ -122,8 +122,7 @@ private struct LearningRecognizer {
 
   init(cache: URL) throws {
     let environment = ProcessInfo.processInfo.environment
-    model = environment["ANT_WHISPER_MODEL"].map { url($0) } ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(
-      "Library/Application Support/whisper.cpp/models/ggml-tiny.bin")
+    model = whisperModelURL()
     guard fm.fileExists(atPath: model.path) else { throw Failure("缺少本地 Whisper 语音模型") }
     cli = try binary(environment["ANT_WHISPER_CLI"] ?? "whisper-cli")
     let signature = try [model, cli].map { file -> String in

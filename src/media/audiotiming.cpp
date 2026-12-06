@@ -86,9 +86,9 @@ QString whisperModel() {
     if (!configured.isEmpty()) return configured;
     const auto data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
     const QDir bin(QCoreApplication::applicationDirPath());
-    for (const auto &path : {data + "/whisper.cpp/models/ggml-tiny.bin",
-                             bin.filePath("../Resources/models/ggml-tiny.bin"),
-                             bin.filePath("models/ggml-tiny.bin")}) {
+    for (const auto &path : {bin.filePath("../Resources/models/ggml-tiny.bin"),
+                             bin.filePath("models/ggml-tiny.bin"),
+                             data + "/whisper.cpp/models/ggml-tiny.bin"}) {
         if (QFileInfo(path).isFile()) return path;
     }
     return {};

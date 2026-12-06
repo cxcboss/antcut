@@ -1013,10 +1013,17 @@ void Studio::beginAnalysis(QJsonObject j) {
             QFileInfo original(a["path"].toString());
             require(original.isFile(), "原素材已移动，请重新关联后继续");
             const bool titleScan = j["nameFromContent"].toBool() || j["autoName"].toBool();
+#ifdef Q_OS_WIN
+            const QString fallbackModel = "SqueezeNet + Tesseract";
+            const QString fallbackVariant = "SqueezeNet-Tesseract-adaptive-v1";
+#else
+            const QString fallbackModel = "Apple Vision";
+            const QString fallbackVariant = "AppleVision-adaptive-v1";
+#endif
             const QString variant = (titleScan ? QStringLiteral("title-v1/") : libraryOnly ? QStringLiteral("bin-v1/") : QString{}) +
                 (
                 vision ? "adaptive-frames-v1/" + connection["id"].toString() + "/" + endpoint + "/" + model
-                       : QString("AppleVision-adaptive-v1"));
+                       : fallbackVariant);
             const auto scopeKey = QString::fromUtf8(QJsonDocument(ranges).toJson(QJsonDocument::Compact));
             const auto identity = original.canonicalFilePath() + "|" + variant + "|" + scopeKey,
                        signature = analysisFileSignature(original.filePath());
@@ -1025,8 +1032,8 @@ void Studio::beginAnalysis(QJsonObject j) {
                               variant, ranges, automaticVision, libraryOnly,
                               routeId=vision ? connection["id"].toString() : QStringLiteral("local"),
                               routeName=vision ? connection["name"].toString() : db.get("connections", "local")["name"].toString(),
-                              routeModel=vision ? model : QStringLiteral("Apple Vision")](QJsonObject result, QString err) {
-                if (err.isEmpty() && routeId == "local") {
+                              routeModel=vision ? model : fallbackModel](QJsonObject result, QString err) {
+                if (err.isEmpty() && (routeId == "local" || routeId == "local-vision")) {
                     auto usage = result["usage"].toObject();
                     usage["remoteRequests"] = 0;
                     result["usage"] = usage;

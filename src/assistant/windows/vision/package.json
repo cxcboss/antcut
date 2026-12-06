@@ -1,0 +1,10 @@
+{
+  "name": "antcut-local-vision",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "jpeg-js": "0.4.4",
+    "onnxruntime-web": "1.22.0",
+    "tesseract.js": "6.0.1"
+  }
+}

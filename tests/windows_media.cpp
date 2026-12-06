@@ -11,6 +11,7 @@
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMediaPlayer>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTcpServer>
@@ -45,6 +46,56 @@ void waitFor(const QString &label, const std::function<bool()> &ready, int timeo
         QThread::msleep(8);
     }
     check(ready(), "等待超时：" + label);
+}
+
+void verifyAudioPreview(const QString &directory) {
+    const auto source = directory + "/预听原声.wav";
+    const auto makeTone = [&](int hz) {
+        run("ffmpeg", {"-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+            QString("sine=f=%1:sample_rate=48000:duration=3").arg(hz), source});
+    };
+    const auto level = [&](const QString &path) {
+        const auto samples = run("ffmpeg", {"-nostdin", "-v", "error", "-ss", "0.3", "-i", path,
+            "-t", "0.1", "-vn", "-ac", "1", "-f", "s16le", "pipe:1"});
+        double sum = 0;
+        for (qsizetype i = 0; i + 1 < samples.size(); i += 2)
+            sum += qAbs(int(qFromLittleEndian<qint16>(samples.constData() + i)));
+        return sum / qMax<qsizetype>(1, samples.size() / 2);
+    };
+    makeTone(5000);
+    auto doc = Edit::newDocument("声音预听");
+    auto asset = MediaEngine::probe(source);
+    asset["id"] = "tone";
+    Edit::apply(doc, "importAssets", {{"assets", QJsonArray{asset}}});
+    auto clip = doc["clips"].toArray().first().toObject();
+    const auto id = clip["id"].toString();
+    const auto reference = level(source);
+    Edit::apply(doc, "volume", {{"clipId", id}, {"volumeDb", 6}});
+    MediaEngine media;
+    media.setTimeline(doc);
+    media.playPause();
+    const auto currentPreview = [&](const QString &previous = QString()) {
+        QString path;
+        waitFor("播放器使用当前片段的预听音频", [&] {
+            for (auto *player : media.findChildren<QMediaPlayer *>()) {
+                path = player->source().toLocalFile();
+                if (path.endsWith("clip.flac") && path != previous && QFileInfo(path).size() > 0) return true;
+            }
+            return false;
+        });
+        return path;
+    };
+    const auto boosted = currentPreview();
+    check(level(boosted) > reference * 1.85, "播放预听没有应用正增益");
+    Edit::apply(doc, "setAudioEffects", {{"clipId", id}, {"audioEffects", QJsonArray{"underwater"}}});
+    media.setTimeline(doc);
+    const auto filtered = currentPreview(boosted);
+    check(level(filtered) < reference * .2, "新滤镜没有替换播放器的旧预听");
+    // The file path and project data are unchanged when an external editor replaces the sound.
+    makeTone(150);
+    const auto replaced = currentPreview(filtered);
+    check(level(replaced) > reference, "原片已替换，播放器仍在使用旧的缓存");
+    media.stop();
 }
 
 void verifyFinishing(const QString &directory) {
@@ -367,6 +418,7 @@ int main(int argc, char **argv) {
         }
         qInfo("Verifying editing effects, shot color and timed audio gain");
         verifyFinishing(directory);
+        verifyAudioPreview(directory);
         qInfo("Unicode import, trim, caption, preview, H.264/AAC export, and draft reopen passed");
     } catch (const std::exception &error) {
         qCritical("%s", error.what());

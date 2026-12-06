@@ -82,8 +82,7 @@ func voiceExcerpt(_ source: URL, _ transcript: String, _ directory: URL, _ temp:
   {
     return (audio, text)
   }
-  let model = fm.homeDirectoryForCurrentUser.appendingPathComponent(
-    "Library/Application Support/whisper.cpp/models/ggml-tiny.bin")
+  let model = whisperModelURL()
   let canTranscribe = fm.fileExists(atPath: model.path) && (try? binary("whisper-cli")) != nil
   if !canTranscribe && !transcript.isEmpty && duration <= 30000 { return (source, transcript) }
   let segment = temp.appendingPathComponent("voice-short.wav")

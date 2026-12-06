@@ -962,11 +962,7 @@ bool Studio::executeHomeCommand(const QJsonObject &job, const QJsonObject &comma
         }
         const auto catalog = db.get("connections", job["connectionId"].toString());
         QJsonObject conn;
-        if (catalog["kind"] == "api" || catalog["kind"] == "gemini"
-#ifndef Q_OS_WIN
-            || catalog["kind"] == "codex"
-#endif
-        ) {
+        if (catalog["kind"] == "api" || catalog["kind"] == "gemini" || catalog["kind"] == "codex") {
             const auto wanted = job["requestedModel"].toString();
             const bool known = catalog["visionModels"].toArray().contains(wanted) || catalog["kind"] == "codex";
             try { conn = learningConnection(catalog["id"].toString(), known ? wanted : QString{}); }

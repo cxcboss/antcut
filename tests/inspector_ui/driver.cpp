@@ -233,13 +233,14 @@ class InspectorTest final : public QObject {
         const QString still = sandbox.filePath("图片.png");
         const QString audio = sandbox.filePath("音频.wav");
         const QString portrait = sandbox.filePath("竖屏预览.mp4");
+        const auto codec = QStringLiteral("mpeg4");
         ffmpeg({"-f","lavfi","-i","testsrc2=size=192x108:rate=25:duration=2.4",
                 "-f","lavfi","-i","sine=frequency=440:duration=2.4",
-                "-c:v","libx264","-c:a","aac","-shortest", video});
+                "-c:v",codec,"-c:a","aac","-shortest", video});
         ffmpeg({"-i", video, "-an","-c:v","copy", silent});
         ffmpeg({"-i", video, "-vn","-t","2.4","-c:a","pcm_s16le", audio});
         ffmpeg({"-f","lavfi","-i","testsrc2=size=144x256:rate=25:duration=2.4",
-                "-c:v","libx264","-pix_fmt","yuv420p",portrait});
+                "-c:v",codec,"-pix_fmt","yuv420p",portrait});
         QImage image(192, 108, QImage::Format_RGB32);
         image.fill(QColor("#408DA6"));
         if (!image.save(still)) qFatal("Could not write the local test image");
@@ -257,6 +258,15 @@ class InspectorTest final : public QObject {
         context->setContextProperty("portraitPreviewFixture", QUrl::fromLocalFile(portrait));
         context->setContextProperty("asrPreviewFixture", qEnvironmentVariableIsEmpty("ANTCUT_ASR_UI_SAMPLE")
             ? QUrl{} : QUrl::fromLocalFile(qEnvironmentVariable("ANTCUT_ASR_UI_SAMPLE")));
+        QUrl spokenVideo;
+        const auto sample = qEnvironmentVariable("ANTCUT_ASR_UI_SAMPLE");
+        if (!sample.isEmpty()) {
+            const auto path = sandbox.filePath("视频原声.mp4");
+            ffmpeg({"-f", "lavfi", "-i", "color=size=192x108:rate=25", "-i", sample,
+                    "-c:v", codec, "-c:a", "aac", "-shortest", path});
+            spokenVideo = QUrl::fromLocalFile(path);
+        }
+        context->setContextProperty("spokenVideoFixture", spokenVideo);
         context->setContextProperty("inspectorFixture", this);
         context->setContextProperty("captureDirectory", qEnvironmentVariable("ANTCUT_INSPECTOR_SCREENSHOTS"));
     }

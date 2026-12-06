@@ -135,6 +135,9 @@ function Test-Package([string]$Archive, [string]$Work) {
         throw "Packaged Windows speech synthesis failed: $($speech.error)"
     }
     $assistant = "$packageRoot/AntAssistant.exe"
+    Invoke-Checked python @("$repo/tests/windows_local_vision.py", $assistant)
+    Invoke-Checked python @("$repo/tests/windows_localplan.py", $assistant)
+    Invoke-Checked python @("$repo/tests/windows_official_cli.py", $assistant)
     $install = '{"op":"installVoiceModel"}' | & $assistant | ConvertFrom-Json
     if (!$install.installed -or $install.error) { throw "Qwen model install failed: $($install.error)" }
     $status = '{"op":"voiceModelStatus"}' | & $assistant | ConvertFrom-Json
@@ -212,10 +215,18 @@ function Test-Package([string]$Archive, [string]$Work) {
     $env:ANT_MOTION_RUNTIME = "$packageRoot\Motion"
     $env:QT_QPA_PLATFORM = 'offscreen'
     try {
+        $previousImports = $env:QML_IMPORT_PATH
+        $env:QML_IMPORT_PATH = "$QtRoot/qml"
+        $env:ANTCUT_ASR_UI_SAMPLE = $spoken
+        $env:QT_QUICK_BACKEND = 'software'
+        Copy-Item "$build/Release/inspector_ui.exe" "$packageRoot/inspector_ui.exe"
+        Invoke-Checked "$packageRoot/inspector_ui.exe" @('-input', "$repo/tests/inspector_ui/tst_transcription.qml",
+            'TimelineTranscription::test_oneClickVideoAndNarration')
         Invoke-Checked "$build\Release\motion_flow.exe" @()
     } finally {
         $env:PATH = $originalPath
-        Remove-Item Env:ANT_MOTION_RUNTIME, Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+        $env:QML_IMPORT_PATH = $previousImports
+        Remove-Item Env:ANT_MOTION_RUNTIME, Env:QT_QPA_PLATFORM, Env:ANTCUT_ASR_UI_SAMPLE, Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue
     }
 
     $start = [Diagnostics.ProcessStartInfo]::new()
@@ -336,6 +347,8 @@ try {
     Copy-Item "$repo\mac\Voices\catalog.json" -Destination (New-Item -ItemType Directory -Path "$stage\Voices").FullName
     Copy-Item "$ffmpeg\bin\ffmpeg.exe", "$ffmpeg\bin\ffprobe.exe", "$ffmpeg\bin\*.dll" -Destination "$stage\Helpers"
     Add-SpeechRuntime $stage
+    . "$PSScriptRoot/windows-local-vision.ps1"
+    Add-LocalVisionRuntime $stage
     Copy-Item "$repo\mac\ThirdParty\Qt\*.txt" -Destination "$stage\ThirdParty\Qt"
     @"
 Qt 6.9.3

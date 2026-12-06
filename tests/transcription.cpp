@@ -184,12 +184,36 @@ int main(int argc, char **argv) {
                         {"startMs", 0}, {"inMs", 0}, {"durationMs", 3000}},
             QJsonObject{{"id", "manual"}, {"track", "subtitle"}, {"startMs", 4500}, {"durationMs", 500},
                         {"text", "原有字幕"}}};
+        auto clips = doc["clips"].toArray();
+        for (const auto &flags : QList<QJsonObject>{{{"disabled", true}}, {{"volume", 0}},
+                {{"audioStem", "backing"}}, {{"libraryAudioKind", "music"}}, {{"pairId", "existing"}}}) {
+            auto copy = clips[1].toObject();
+            copy["id"] = flags.keys().first();
+            copy[flags.keys().first()] = flags.begin().value();
+            clips.append(copy);
+        }
+        auto manual = clips[4].toObject();
+        manual["pairId"] = "existing";
+        clips[4] = manual;
+        doc["clips"] = clips;
         { Store store(storePath); store.saveDocument(doc); }
         MediaEngine media;
         Studio studio(storePath, &media);
         studio.openProject(doc["id"].toString());
 
         qputenv("ANT_TRANSCRIPTION_TEST_MODE", "success");
+        const auto originalClips = studio.project().value("clips");
+        studio.generateTimelineCaptions();
+        require(waitForTask(studio, "@timeline", "succeeded").value("captionCount") == 4,
+                "全片应仅识别两个有效声音片段");
+        require(recognized(studio, source).size() == 2 && recognized(studio, other).size() == 2 &&
+                recognized(studio, other).first().toMap().value("startMs") == 6000, "全片口播字幕定位错误");
+        studio.undo();
+        require(studio.project().value("clips") == originalClips, "全片生成字幕应能一次撤销");
+        studio.generateTimelineCaptions();
+        studio.cancelCaptions("@timeline");
+        waitForTask(studio, "@timeline", "cancelled");
+        require(studio.project().value("clips") == originalClips, "取消全片识别应保留原字幕");
         invoke(studio, "generateCaptions", source);
         waitForTask(studio, source, "running");
         studio.perform("move", {{"clipId", source}, {"startMs", 4000}});

@@ -28,6 +28,14 @@ func object(_ d: Data) throws -> Obj {
   return v
 }
 func url(_ path: String) -> URL { URL(fileURLWithPath: path) }
+func whisperModelURL() -> URL {
+  if let path = ProcessInfo.processInfo.environment["ANT_WHISPER_MODEL"] { return url(path) }
+  if let helpers = Bundle.main.executableURL?.deletingLastPathComponent() {
+    let bundled = helpers.deletingLastPathComponent().appendingPathComponent("Resources/models/ggml-tiny.bin")
+    if fm.fileExists(atPath: bundled.path) { return bundled }
+  }
+  return fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/whisper.cpp/models/ggml-tiny.bin")
+}
 func binary(_ name: String) throws -> URL {
   if name.hasPrefix("/"), fm.isExecutableFile(atPath: name) { return url(name) }
   if name == "ffmpeg", let dir = Bundle.main.executableURL?.deletingLastPathComponent() {

@@ -40,8 +40,34 @@ QJsonArray readCaptionCues(const QString &path, qint64 length) {
     });
     QJsonArray cues;
     for (const auto &cue : sorted) cues.append(cue);
-    require(!cues.isEmpty(), "片段内没有识别到语音");
     return cues;
+}
+const QString timelineTask = QStringLiteral("@timeline");
+
+QStringList captionSources(const QJsonObject &doc) {
+    const auto clips = doc["clips"].toArray();
+    QSet<QString> captionPairs;
+    for (const auto &value : clips) {
+        const auto clip = value.toObject();
+        if (clip["track"] == "subtitle" && !clip["disabled"].toBool() && !clip["pairId"].toString().isEmpty())
+            captionPairs.insert(clip["pairId"].toString());
+    }
+    QStringList ids;
+    const auto assets = doc["assets"].toArray();
+    for (const auto &value : clips) {
+        const auto clip = value.toObject();
+        const auto track = clip["track"].toString();
+        if (track != "voice" && track != "video" && track != "audio") continue;
+        if (clip["disabled"].toBool() || clip["audioDetached"].toBool() || clip["volume"].toDouble(1) <= 0 ||
+            clip["audioStem"] == "backing" || !clip["libraryAudioKind"].toString().isEmpty() ||
+            (track == "voice" && captionPairs.contains(clip["pairId"].toString()))) continue;
+        const auto i = indexOfId(assets, clip["assetId"].toString());
+        require(i >= 0, "找不到时间线片段的原始素材");
+        const auto asset = assets.at(i).toObject();
+        if (asset["kind"] != "image" && asset["hasAudio"].toBool(true))
+            ids << clip["id"].toString();
+    }
+    return ids;
 }
 } // namespace
 
@@ -103,87 +129,137 @@ void Studio::launchTranscriptionProcess(const QString &projectId, const QString 
     connect(this, &Studio::projectChanged, process, [this, process, projectId, clipId] {
         if (transcriptionProcess != process) return;
         if (scope() != projectId || !current["trashedAt"].toString().isEmpty() ||
-            indexOfId(current["clips"].toArray(), clipId) < 0) cancelCaptions(clipId);
+            (clipId != timelineTask && indexOfId(current["clips"].toArray(), clipId) < 0)) cancelCaptions(clipId);
     });
     QTimer::singleShot(0, process, [this, process, program, arguments] {
         if (transcriptionProcess == process) process->start(program, arguments);
     });
 }
 
+struct Studio::CaptionRun {
+    struct Input { QString id; QJsonObject source; QFileInfo file; qint64 size; QDateTime modified; };
+    QString key, project, ffmpeg, whisper, model;
+    QList<Input> inputs;
+    QJsonArray parts;
+    int next = 0, cueCount = 0;
+    bool wholeTimeline = false;
+};
+
 void Studio::generateCaptions(const QString &clipId) {
+    if (!clipId.isEmpty() && clipId != timelineTask) startCaptions(clipId, false);
+}
+
+void Studio::generateTimelineCaptions() {
+    startCaptions(timelineTask, true);
+}
+
+void Studio::startCaptions(const QString &key, bool wholeTimeline) {
     if (!activeTranscriptionClip.isEmpty()) {
-        if (activeTranscriptionClip != clipId) failure("另一片段正在本地识别字幕");
+        if (activeTranscriptionClip != key) feedback("已有字幕识别任务正在进行");
         return;
     }
     try {
         guardManual();
-        const auto projectId = scope();
-        const auto source = Edit::transcriptionSource(db.get("documents", projectId), clipId);
-        const QFileInfo input(source["path"].toString());
-        require(input.isAbsolute() && input.isFile() && input.isReadable(), "原始素材已失效，请先重新链接");
-        const auto sourceSize = input.size();
-        const auto sourceModified = input.lastModified();
-        const auto ffmpeg = AudioTiming::executable("ffmpeg");
-        const auto configured = qEnvironmentVariable("ANT_WHISPER_CLI");
-        const auto whisper = configured.isEmpty() ? AudioTiming::executable("whisper-cli") : configured;
-        const QFileInfo model(AudioTiming::whisperModel());
-        require(QFileInfo(whisper).isAbsolute() && QFileInfo(whisper).isExecutable(),
+        auto run = std::make_shared<CaptionRun>();
+        run->key = key;
+        run->project = scope();
+        run->wholeTimeline = wholeTimeline;
+        const auto doc = db.get("documents", run->project);
+        const auto ids = wholeTimeline ? captionSources(doc) : QStringList{key};
+        require(!ids.isEmpty(), "当前时间线没有需要识别的原声或口播片段");
+        for (const auto &id : ids) {
+            const auto source = Edit::transcriptionSource(doc, id);
+            const QFileInfo file(source["path"].toString());
+            require(file.isAbsolute() && file.isFile() && file.isReadable(), "原始素材已失效，请先重新链接：" + file.fileName());
+            run->inputs.append({id, source, file, file.size(), file.lastModified()});
+        }
+        run->ffmpeg = AudioTiming::executable("ffmpeg");
+        run->whisper = qEnvironmentVariable("ANT_WHISPER_CLI");
+        if (run->whisper.isEmpty()) run->whisper = AudioTiming::executable("whisper-cli");
+        run->model = AudioTiming::whisperModel();
+        require(QFileInfo(run->whisper).isAbsolute() && QFileInfo(run->whisper).isExecutable(),
                 "缺少本地识别工具 whisper-cli，请安装后重试");
-        require(model.isAbsolute() && model.isFile() && model.isReadable(),
+        require(QFileInfo(run->model).isAbsolute() && QFileInfo(run->model).isReadable(),
                 "缺少 whisper.cpp 本地识别模型 ggml-tiny.bin");
-        require(!ffmpeg.isEmpty(), "缺少本地音频工具 FFmpeg");
-        const auto temp = std::make_shared<QTemporaryDir>(QDir::temp().filePath("AntCut-Transcription-XXXXXX"));
-        require(temp->isValid(), "无法创建本地识别临时目录");
-        const auto wave = temp->filePath("speech.wav");
-        const auto result = temp->filePath("captions");
-        const auto length = source["sourceDurationMs"].toInteger();
-        // Keep the audio's leading offset, even when its first packet starts after the video.
-        const auto filter = QStringLiteral("aresample=16000:ochl=mono:async=1:first_pts=0,atrim=duration=%1,volumedetect")
-                                .arg(seconds(length));
-        const auto index = source["audioStream"].toInt(-1);
-        const auto ordinal = index >= 0 ? index : MediaEngine::probe(input.absoluteFilePath())["audioStream"].toInt(0);
-        const auto extract = QStringList{"-nostdin", "-hide_banner", "-nostats", "-v", "info",
-                                         "-protocol_whitelist", "file", "-ss", seconds(source["inMs"].toInteger()),
-                                         "-i", "file:" + input.absoluteFilePath(), "-map", "0:a:" + QString::number(qMax(0, ordinal)), "-af", filter,
-                                         "-t", seconds(length), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                                         "-f", "wav", wave};
-        activeTranscriptionClip = clipId;
-        launchTranscriptionProcess(projectId, clipId, ffmpeg, extract,
-            [this, projectId, clipId, input, source, sourceSize, sourceModified, whisper, model, wave, result, temp, length]
-            (const QString &error, const QByteArray &logs) {
-                if (!error.isEmpty()) {
-                    require(!logs.contains("matches no streams"), "片段没有音轨");
-                    require(false, "无法提取片段原声，请检查原始素材");
-                }
-                static const QRegularExpression stats(QStringLiteral(
-                    R"(\[Parsed_volumedetect_[^\r\n]+\] n_samples:\s*([1-9][0-9]*)\b[\s\S]*?\[Parsed_volumedetect_[^\r\n]+\] max_volume:\s*(-?[0-9.]+) dB)"));
-                const auto level = stats.match(QString::fromUtf8(logs));
-                require(level.hasMatch() && level.captured(2).toDouble() > -55 && QFileInfo(wave).size() > 0,
-                        "片段没有可用的原声");
-                const auto actualLength = qMin(length, (level.captured(1).toLongLong() + 15) / 16);
-                require(actualLength > 0, "片段没有可用的原声");
-                const auto threads = QString::number(qBound(1, QThread::idealThreadCount() / 2, 4));
-                const auto recognize = QStringList{"-m", model.absoluteFilePath(), "-f", wave, "-l", "auto", "-oj",
-                                                   "-of", result, "-t", threads, "-ng", "-sns", "-ml", "42", "-sow"};
-                launchTranscriptionProcess(projectId, clipId, whisper, recognize,
-                    [this, projectId, clipId, input, source, sourceSize, sourceModified, result, temp, actualLength]
-                    (const QString &asrError, const QByteArray &) {
-                        require(asrError.isEmpty(), "本地字幕识别失败，请检查 whisper-cli 和模型");
-                        const auto cues = readCaptionCues(result + ".json", actualLength);
-                        require(scope() == projectId, "草稿已切换，请重新生成字幕");
-                        guardManual();
-                        const QFileInfo latest(input.absoluteFilePath());
-                        require(latest.isFile() && latest.size() == sourceSize && latest.lastModified() == sourceModified,
-                                "原始素材已变化，请重新生成字幕");
-                        const bool changed = edit(projectId, "transcribeCaptions", {{"clipId", clipId}, {"source", source}, {"cues", cues}});
-                        finishTranscription(clipId, "succeeded", changed ? "已生成本地字幕" : "已保留手动编辑的字幕",
-                                            int(cues.size()));
-                    });
-                updateTranscription(clipId, "running", "正在本地识别语音…");
-            });
-        updateTranscription(clipId, "running", "正在提取片段原声…");
-        if (activeTranscriptionClip == clipId) feedback("正在本地生成字幕…");
-    } catch (const std::exception &exception) {
-        finishTranscription(clipId, "failed", QString::fromUtf8(exception.what()));
+        require(!run->ffmpeg.isEmpty(), "缺少本地音频工具 FFmpeg");
+        activeTranscriptionClip = key;
+        recognizeNextCaptionClip(run);
+        if (activeTranscriptionClip == key) feedback("正在本地生成字幕…");
+    } catch (const std::exception &error) {
+        finishTranscription(key, "failed", QString::fromUtf8(error.what()));
     }
+}
+
+void Studio::recognizeNextCaptionClip(const std::shared_ptr<CaptionRun> &run) {
+    if (activeTranscriptionClip != run->key) return;
+    if (run->next == run->inputs.size()) {
+        require(scope() == run->project, "草稿已切换，请重新生成字幕");
+        guardManual();
+        const auto doc = db.get("documents", run->project);
+        QStringList ids;
+        for (const auto &input : run->inputs) {
+            ids << input.id;
+            const QFileInfo latest(input.file.absoluteFilePath());
+            require(latest.isFile() && latest.size() == input.size && latest.lastModified() == input.modified,
+                    "原始素材已变化，请重新生成字幕");
+            require(Edit::transcriptionSource(doc, input.id) == input.source, "片段的源区间已变化，请重新生成字幕");
+        }
+        if (run->wholeTimeline)
+            require(captionSources(doc) == ids, "时间线的声音片段已变化，请重新生成字幕");
+        require(!run->parts.isEmpty(), "片段内没有识别到语音");
+        bool changed;
+        if (run->wholeTimeline)
+            changed = edit(run->project, "transcribeTimelineCaptions", {{"parts", run->parts}});
+        else
+            changed = edit(run->project, "transcribeCaptions", run->parts.first().toObject());
+        const auto message = changed ? QStringLiteral("已生成本地字幕") : QStringLiteral("已保留手动编辑的字幕");
+        finishTranscription(run->key, "succeeded", message, run->cueCount);
+        return;
+    }
+    const auto &input = run->inputs.at(run->next++);
+    const auto temp = std::make_shared<QTemporaryDir>(QDir::temp().filePath("AntCut-Transcription-XXXXXX"));
+    require(temp->isValid(), "无法创建本地识别临时目录");
+    const auto wave = temp->filePath("speech.wav"), result = temp->filePath("captions");
+    const auto length = input.source["sourceDurationMs"].toInteger();
+    const auto filter = QStringLiteral("aresample=16000:ochl=mono:async=1:first_pts=0,atrim=duration=%1,volumedetect").arg(seconds(length));
+    const auto index = input.source["audioStream"].toInt(-1);
+    const auto path = input.file.absoluteFilePath();
+    const auto ordinal = index >= 0 ? index : MediaEngine::probe(path)["audioStream"].toInt(0);
+    const QStringList extract{"-nostdin", "-hide_banner", "-nostats", "-v", "info", "-protocol_whitelist", "file",
+                              "-ss", seconds(input.source["inMs"].toInteger()), "-i", "file:" + path,
+                              "-map", "0:a:" + QString::number(qMax(0, ordinal)), "-af", filter, "-t", seconds(length),
+                              "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", wave};
+    const auto progress = run->wholeTimeline ? QString("%1/%2 · ").arg(run->next).arg(run->inputs.size()) : QString();
+    launchTranscriptionProcess(run->project, run->key, run->ffmpeg, extract,
+        [this, run, temp, wave, result, length, progress, source=input.source, id=input.id](const QString &error, const QByteArray &logs) {
+            if (!error.isEmpty()) {
+                require(!logs.contains("matches no streams"), "片段没有音轨");
+                require(false, "无法提取片段原声，请检查原始素材");
+            }
+            static const QRegularExpression stats(QStringLiteral(
+                    R"(\[Parsed_volumedetect_[^\r\n]+\] n_samples:\s*([1-9][0-9]*)\b[\s\S]*?\[Parsed_volumedetect_[^\r\n]+\] max_volume:\s*(-?[0-9.]+) dB)"));
+            const auto level = stats.match(QString::fromUtf8(logs));
+            require(level.hasMatch(), "无法读取片段音量");
+            if (level.captured(2).toDouble() <= -55 || !QFileInfo(wave).size()) {
+                require(run->wholeTimeline, "片段没有可用的原声");
+                recognizeNextCaptionClip(run);
+                return;
+            }
+            const auto actualLength = qMin(length, (level.captured(1).toLongLong() + 15) / 16);
+            const auto threads = QString::number(qBound(1, QThread::idealThreadCount() / 2, 4));
+            const QStringList recognize{"-m", run->model, "-f", wave, "-l", "auto", "-oj", "-of", result,
+                                        "-t", threads, "-ng", "-sns", "-ml", "42", "-sow"};
+            launchTranscriptionProcess(run->project, run->key, run->whisper, recognize,
+                [this, run, temp, result, actualLength, source, id](const QString &asrError, const QByteArray &) {
+                    require(asrError.isEmpty(), "本地字幕识别失败，请检查 whisper-cli 和模型");
+                    const auto cues = readCaptionCues(result + ".json", actualLength);
+                    if (!cues.isEmpty()) {
+                        run->parts.append(QJsonObject{{"clipId", id}, {"source", source}, {"cues", cues}});
+                        run->cueCount += int(cues.size());
+                    }
+                    recognizeNextCaptionClip(run);
+                });
+            updateTranscription(run->key, "running", progress + "正在本地识别语音…");
+        });
+    updateTranscription(run->key, "running", progress + "正在提取片段原声…");
 }

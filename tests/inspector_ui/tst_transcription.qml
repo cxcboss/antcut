@@ -73,6 +73,39 @@ Item {
             }
         }
 
+        function test_oneClickVideoAndNarration() {
+            if (!String(spokenVideoFixture)) skip("需要包含口播的语音样本")
+            studio.importUrls([spokenVideoFixture])
+            tryVerify(() => studio.project.clips.length === 1, 10000)
+            const video = studio.project.clips[0]
+            const voiceAt = video.durationMs + 1500
+            studio.perform("addClip", {assetId: video.assetId, track: "voice", startMs: voiceAt,
+                                      inMs: 0, durationMs: video.durationMs})
+            const voice = studio.project.clips.find(c => c.track === "voice")
+            verify(!!voice, studio.error)
+            studio.selectedClipId = ""
+            mouseClick(findChild(app.contentItem, "binTab-字幕"))
+            const button = findChild(app.contentItem, "generateTimelineCaptions")
+            tryCompare(button, "visible", true)
+            mouseClick(button)
+            tryVerify(() => !!studio.transcriptionTasks["@timeline"])
+            tryVerify(() => studio.transcriptionTasks["@timeline"].state !== "running", 90000)
+            const task = studio.transcriptionTasks["@timeline"]
+            compare(task.state, "succeeded", task.message)
+            for (const source of [video, voice]) {
+                const captions = studio.project.clips.filter(c => c.transcribedFrom === source.id)
+                verify(captions.length > 0, source.track)
+                for (const c of captions) {
+                    verify(c.text.trim().length > 0 && c.durationMs > 0)
+                    verify(c.startMs >= source.startMs && c.startMs + c.durationMs <= source.startMs + source.durationMs)
+                }
+            }
+            studio.undo()
+            compare(studio.project.clips.length, 2)
+            studio.redo()
+            verify(studio.project.clips.length > 2)
+        }
+
         function test_realWhisperFromContextMenu() {
             if (typeof asrPreviewFixture === "undefined" || !String(asrPreviewFixture))
                 skip("Set ANTCUT_ASR_UI_SAMPLE to a local spoken-audio fixture for real-model verification")

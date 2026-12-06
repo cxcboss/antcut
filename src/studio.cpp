@@ -102,10 +102,10 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
             db.put("connections", "local", local);
         }
     }
+#endif
     if (db.get("connections", "codex-official").isEmpty())
         db.put("connections", "codex-official",
                {{"id", "codex-official"}, {"name", "Codex"}, {"kind", "codex"}, {"builtIn", true}});
-#endif
     initializeVoices();
     initializeAudioLibrary();
     initializeBuiltInStyles();

@@ -328,7 +328,7 @@ Item {
                 onActivated: root.memoryFilter = currentText
             }
             ActionButton {
-                visible: root.section === "模型连接" && Qt.platform.os === "osx"
+                visible: root.section === "模型连接" && ["osx", "windows"].includes(Qt.platform.os)
                 text: "本机画面模型"
                 hint: "首次安装约 1.9 GB"
                 onClicked: installVision.open()
@@ -699,7 +699,11 @@ Item {
         title: "安装本机画面模型"
         standardButtons: Dialog.Ok | Dialog.Cancel
         LabelText {
-            text: "首次下载约 1.9 GB，完成后可选用「本机画面解说」。"
+            text: Qt.platform.os === "windows"
+                ? "基础画面识别和字幕学习已随软件安装。增强解说需要 Ollama 和约 1.9 GB 模型，首次安装 Ollama 还需额外磁盘空间。"
+                : "首次下载约 1.9 GB，完成后可选用「本机画面解说」。"
+            wrapMode: Text.Wrap
+            width: 330
         }
         onAccepted: studio.installLocalVision()
     }
@@ -1139,14 +1143,15 @@ Item {
         objectName: "learnVideoStyleDialog"
         title: styleId ? "追加学习" : "从视频学习风格"
         standardButtons: Dialog.Ok | Dialog.Cancel
-        readonly property var providers: studio.connections.filter(row => ["api", "gemini"].includes(row.kind) ||
-                (Qt.platform.os !== "windows" && row.kind === "codex"))
+        readonly property var providers: studio.connections.filter(row => ["api", "gemini", "codex"].includes(row.kind))
         readonly property var models: {
             const rows = [{title: "自动选用可看图模型", route: {connectionId:"", model:""}},
                           {title: "本地学习", route: {connectionId:"offline", model:""}}]
             for (const connection of providers) {
                 const names = new Set([...(connection.visionModels || []), connection.visionModel])
                 if (connection.kind !== "api" || connection.vision) names.add(connection.model)
+                if (!connection.model && (connection.kind === "codex" || (connection.kind === "gemini" && (!connection.hasKey || connection.authMode === "official"))))
+                    rows.push({title: connection.name + " · 官方默认", route: {connectionId:connection.id, model:""}})
                 for (const model of names)
                     if (model) rows.push({title: connection.name + " · " + model, route: {connectionId:connection.id, model:model}})
             }

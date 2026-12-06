@@ -155,6 +155,13 @@ QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const Q
         else doc["exportSegments"] = segments;
         return type == "addExportSegment" ? QStringLiteral("加入导出片段") : QStringLiteral("移除导出片段");
     }
+    if (type == "transcribeTimelineCaptions") {
+        auto updated = doc;
+        for (const auto &part : args["parts"].toArray())
+            insertTranscription(updated, part.toObject());
+        doc = updated;
+        return QStringLiteral("一键生成字幕");
+    }
     if (type == "transcribeCaptions") {
         insertTranscription(doc, args);
         return QStringLiteral("生成字幕");

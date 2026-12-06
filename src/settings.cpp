@@ -10,6 +10,9 @@
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 namespace {
 double median(QVector<double> values) {
@@ -134,7 +137,7 @@ QJsonObject Studio::connectionConfig(QString id) const {
     require(!c.isEmpty(), "AI 连接已删除，请重新选择");
     for (const auto &field : {"models", "savedModels", "recentModels", "visionModels", "catalogError", "lastTest", "lastReply", "lastError"})
         c.remove(field);
-    if (c["hasKey"].toBool()) {
+    if (c["hasKey"].toBool() && c["authMode"] != "official" && c["kind"] != "codex") {
         const auto key = ConnectionKeys::read(directory, id);
         require(!key.isEmpty(), "请在「模型设置」编辑此连接，补填一次 API Key 后保存");
         c["apiKey"] = key;
@@ -533,6 +536,11 @@ bool Studio::saveConnection(const QVariantMap &map) {
             if (a.contains(k) && (!official || k == "model" || k == "cliPath" || k == "visionModel"))
                 c[k] = a[k].toString().trimmed();
         const auto previous = db.get("connections", id);
+        if (previous["kind"] != kind) {
+            if (kind == "gemini" && a["apiKey"].toString().isEmpty()) c["authMode"] = "official";
+            else c.remove("authMode");
+        }
+        if (!a["apiKey"].toString().trimmed().isEmpty()) c.remove("authMode");
         const bool changedService = previous["endpoint"] != c["endpoint"] || previous["kind"] != kind;
         if (changedService) {
             for (const auto &field : {"models", "recentModels", "visionModels", "catalogError"}) c.remove(field);
@@ -641,32 +649,43 @@ void Studio::testConnection(const QString &id) {
     });
 }
 void Studio::authorizeConnection(const QString &id) {
-#ifdef Q_OS_WIN
-    Q_UNUSED(id)
-    failure("Windows 版请在模型连接中填写服务地址和 API 密钥");
-#else
     safe([&] {
         auto c = db.get("connections", id);
         const bool codex = c["kind"] == "codex";
         require(codex || c["kind"] == "gemini", "此连接使用 API 密钥");
         const QString key = "authorize/" + id;
         require(!cliWorkers.contains(key) && !workers.contains(key + "/find"), "此连接正在授权");
-        auto login = [this, key, codex](const QString &exe, const QString &path) {
-            require(QFileInfo(exe).isExecutable(), "未找到官方登录工具");
+        auto login = [this, key, codex](const QString &exe, const QString &path, QStringList args = {}) {
+            if (!QFileInfo(exe).isExecutable()) {
+                failure("未找到官方登录工具，请检查 CLI 路径");
+                return;
+            }
             auto p = new QProcess(this);
             cliWorkers.insert(key, p);
             auto env = QProcessEnvironment::systemEnvironment();
             env.insert("PATH", path);
+            for (const auto key : {"OPENAI_API_KEY", "CODEX_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"})
+                env.remove(key);
             p->setProcessEnvironment(env);
             p->setProgram(exe);
-            p->setArguments(codex ? QStringList{"login"}
-                                  : QStringList{"acp", "--app-data-dir", "ant-editor-acp", "--login"});
+            args += codex ? QStringList{"login"} : QStringList{"acp", "--app-data-dir", "ant-editor-acp", "--login"};
+            p->setArguments(args);
+#ifdef Q_OS_WIN
+            // agy can require an interactive terminal for the verification code.
+            p->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *options) {
+                options->flags &= ~CREATE_NO_WINDOW;
+                options->flags |= CREATE_NEW_CONSOLE;
+                options->startupInfo->dwFlags &= ~(STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW);
+                options->inheritHandles = false;
+            });
+#else
             p->setProcessChannelMode(QProcess::MergedChannels);
             connect(p, &QProcess::readyReadStandardOutput, this, [this, p] {
                 QString m = QString::fromUtf8(p->readAllStandardOutput());
                 if (m.contains("http") || m.contains("code", Qt::CaseInsensitive))
                     feedback(m.trimmed().left(500));
             });
+#endif
             connect(p, &QProcess::finished, this, [this, p, key](int code) {
                 cliWorkers.remove(key);
                 feedback(code == 0 ? "官方授权已完成" : "授权流程已结束，请检查连接");
@@ -682,23 +701,25 @@ void Studio::authorizeConnection(const QString &id) {
             p->start();
             feedback("请在官方授权窗口完成登录");
         };
-        if (codex) {
-            launchWorker(key + "/find", {{"op", "codexRuntime"}, {"connection", c}},
-                         [this, login](QJsonObject r, QString err) {
-                             if (!err.isEmpty())
-                                 failure(err);
-                             else
-                                 login(r["cliPath"].toString(), r["searchPath"].toString());
-                         });
-        } else {
+#ifdef Q_OS_WIN
+        const QString discovery = "officialRuntime";
+#else
+        if (!codex) {
             QStringList dirs = QProcessEnvironment::systemEnvironment().value("PATH").split(':');
             dirs << QDir::homePath() + "/.local/bin" << QDir::homePath() + "/.npm-global/bin" << "/opt/homebrew/bin"
                  << "/usr/local/bin";
             auto exe = c["cliPath"].toString();
             login(exe.isEmpty() ? QStandardPaths::findExecutable("agy", dirs) : exe, dirs.join(':'));
+            return;
         }
-    });
+        const QString discovery = "codexRuntime";
 #endif
+        launchWorker(key + "/find", {{"op", discovery}, {"connection", c}},
+                     [this, login](QJsonObject r, QString err) {
+                         if (!err.isEmpty()) failure(err);
+                         else login(r["cliPath"].toString(), r["searchPath"].toString(), r["prefixArgs"].toVariant().toStringList());
+                     });
+    });
 }
 void Studio::saveStyle(const QVariantMap &map) {
     safe([&] {
@@ -809,10 +830,7 @@ QJsonObject Studio::learningConnection(const QString &connectionId, const QStrin
     auto choose = [&](const QJsonObject &row, QString name, bool explicitChoice) -> QJsonObject {
         const auto kind = row["kind"].toString();
         const auto id = row["id"].toString();
-        bool supported = kind == "api" || kind == "gemini";
-#ifndef Q_OS_WIN
-        supported = supported || kind == "codex";
-#endif
+        const bool supported = kind == "api" || kind == "gemini" || kind == "codex";
         if (!supported || id.isEmpty()) return {};
         if (name.isEmpty()) name = chatModel(id, false);
         const auto knownVision = row["visionModels"].toArray();
@@ -822,11 +840,9 @@ QJsonObject Studio::learningConnection(const QString &connectionId, const QStrin
             else if (!knownVision.isEmpty()) name = knownVision.first().toString();
             else if (!row["vision"].toBool()) return {};
         }
-        if (name.isEmpty() || name.size() > 256) return {};
+        const bool officialDefault = kind == "codex" || (kind == "gemini" && (row["authMode"] == "official" || !row["hasKey"].toBool()));
+        if ((!officialDefault && name.isEmpty()) || name.size() > 256) return {};
         auto connection = connectionConfig(id);
-#ifdef Q_OS_WIN
-        if (kind == "gemini" && connection["apiKey"].toString().isEmpty()) return {};
-#endif
         connection["model"] = name;
         connection["vision"] = true;
         connection.remove("visionModel");

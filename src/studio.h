@@ -226,6 +226,7 @@ class Studio : public QObject {
     Q_INVOKABLE void importVoiceReference(const QString &styleId, const QUrl &url);
     Q_INVOKABLE void separateVocals(const QString &clipId, const QString &keep = "both");
     Q_INVOKABLE void cancelStemSeparation(const QString &clipId);
+    Q_INVOKABLE void generateTimelineCaptions();
     Q_INVOKABLE void generateCaptions(const QString &clipId);
     Q_INVOKABLE void cancelCaptions(const QString &clipId);
     Q_INVOKABLE void previewVoice(const QString &presetId, const QString &styleId, const QString &draftReferencePreset = {});
@@ -322,6 +323,9 @@ class Studio : public QObject {
     QVariantMap transcriptionStates;
     QString activeTranscriptionClip;
     QPointer<QProcess> transcriptionProcess;
+    struct CaptionRun;
+    void startCaptions(const QString &key, bool wholeTimeline);
+    void recognizeNextCaptionClip(const std::shared_ptr<CaptionRun> &run);
     void updateTranscription(const QString &clipId, const QString &state, const QString &message, int count = 0);
     void finishTranscription(const QString &clipId, const QString &state, const QString &message, int count = 0);
     void launchTranscriptionProcess(const QString &projectId, const QString &clipId, const QString &program,

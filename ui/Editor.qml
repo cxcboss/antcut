@@ -635,6 +635,17 @@ Item {
                     selectByMouse: true
                 }
             }
+            ActionButton {
+                objectName: "generateTimelineCaptions"
+                visible: studio.panel === "字幕"
+                Layout.fillWidth: true
+                readonly property var task: studio.transcriptionTasks["@timeline"] || ({})
+                readonly property bool running: task.state === "running"
+                text: running ? task.message + "  取消" : "一键生成字幕"
+                hint: running ? "取消本次识别" : "识别整条时间线中的视频原声和口播"
+                enabled: running || (!studio.busy && !Object.values(studio.transcriptionTasks).some(t => t.state === "running"))
+                onClicked: running ? studio.cancelCaptions("@timeline") : studio.generateTimelineCaptions()
+            }
             LabelText {
                 visible: !root.transitionBin && studio.panel !== "贴纸" && !root.audioLibraryVisible
                 text: studio.panel === "字幕" ? "时间线字幕" : studio.panel === "音频" ? "音频素材" : "全部素材  ·  " + studio.assets.length
