@@ -95,7 +95,9 @@ void verifyStickerFrames(const QString &destination, Check check, Wait wait, Fra
         for (int y = 72; y < 108; ++y)
             for (int x = 76; x < 190; ++x) {
                 const auto pixel = frame.pixelColor(x, y);
-                redGlyphPixels += pixel.red() > 140 && pixel.red() > pixel.blue() + 35 && pixel.green() < 95;
+                // 4:2:0 chroma subsampling softens the edges of small glyphs in the encoded frame.
+                redGlyphPixels += pixel.red() > 95 && pixel.red() > pixel.blue() + 12 &&
+                                  pixel.red() > pixel.green() + 65;
             }
         check(textVisible ? redGlyphPixels > 18 : redGlyphPixels == 0,
               source + " red glyph pixels: " + QString::number(redGlyphPixels));

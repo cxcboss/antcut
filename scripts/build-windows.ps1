@@ -13,6 +13,7 @@ $build = Join-Path $repo 'build-windows'
 $output = Join-Path $repo 'dist'
 $qtDeploy = Join-Path $QtRoot 'bin\windeployqt.exe'
 $toolchain = Join-Path $VcpkgRoot 'scripts\buildsystems\vcpkg.cmake'
+if ($Test) { $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot 'Fonts' }
 
 function Invoke-Checked([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
