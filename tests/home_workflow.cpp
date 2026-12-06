@@ -76,6 +76,7 @@ class Endpoint {
     QStringList managers, edits, inputs, violations;
     int receivedImages = 0, verifiedCredentials = 0, contentTitles = 0;
     int recordLookups = 0;
+    QStringList styleModels;
     QString inspectedProject;
     QString freshProject, freshAsset;
     QString secondReferenceProject;
@@ -114,6 +115,12 @@ class Endpoint {
                 if (model == "fixture-link") {
                     if (headers.contains(QByteArray("Bearer ") + testKey)) ++verifiedCredentials;
                     answer(socket, {{"ok", true}});
+                } else if (system.contains("学习中文短视频") || system.contains("referenceText")
+                           || (client.isArray() && client.toArray().first().toObject()["text"].toString().contains("referenceText"))) {
+                    styleModels << model;
+                    answer(socket, {{"summary", "按画面顺序观察方块"}, {"writingRules", QJsonArray{"指明主体的位置"}},
+                        {"editingRules", QJsonArray{"动作完成后切换镜头"}}, {"writingExample", "蓝色背景上出现浅色方块。"},
+                        {"examples", QJsonArray{QJsonObject{{"frame", 0}, {"scene", "浅色方块"}, {"reason", "建立画面主体"}}}}});
                 } else if (client.isArray()) {
                     const auto images = client.toArray().size() - 1;
                     receivedImages += int(images);
@@ -367,6 +374,31 @@ int main(int argc, char **argv) {
             auto path = area.filePath(QString("素材 %1.mp4").arg(number + 1));
             require(QFile::copy(source, path), "无法复制测试视频");
             urls.append(QUrl::fromLocalFile(path));
+        }
+        {
+            MediaEngine isolatedMedia;
+            const auto library = area.filePath("no-style-model");
+            Studio isolated(library, &isolatedMedia);
+            isolated.newProject("参考学习排队");
+            const auto pid = isolated.project()["id"].toString();
+            isolated.selectChatConnection("local", false);
+            isolated.attachUrls({QUrl::fromLocalFile(source)});
+            isolated.setAttachmentRole(isolated.attachments().first().toMap()["id"].toString(), "reference");
+            const auto count = isolated.styles().size();
+            isolated.send("学习这个参考视频的风格");
+            isolated.send("从当前项目提取剪辑风格");
+            const Store records(library, Store::Access::ReadOnly);
+            waitFor([&] {
+                int errors = 0;
+                for (const auto &item : records.list("chat/" + pid))
+                    if (item.toObject()["role"] == "user" && item.toObject()["status"] == "error") ++errors;
+                return errors == 2;
+            }, "缺少云端模型时释放消息队列");
+            require(isolated.styles().size() == count, "缺少云端模型时保存了空风格");
+            bool sawCloudHint = false;
+            for (const auto &item : records.list("chat/" + pid))
+                sawCloudHint |= item.toObject()["text"].toString().contains("云端");
+            require(sawCloudHint, "聊天没有提示配置云端学习模型");
         }
         Endpoint endpoint;
         MediaEngine media;
@@ -640,12 +672,16 @@ int main(int argc, char **argv) {
                 sampleCaptions.write(QStringLiteral("1\n00:00:00,000 --> 00:00:01,500\n先看看这个蓝色的方块。\n").toUtf8()) > 0,
                 "无法生成参考样片的字幕");
         sampleCaptions.close();
+        const int beforeStyleCalls = endpoint.styleModels.size();
         studio.attachUrls({QUrl::fromLocalFile(samplePath)});
         studio.send("学习这个视频的风格");
         waitFor([&] { return studio.homePlans().isEmpty(); }, "学习普通拖入的视频");
+        require(endpoint.styleModels.size() > beforeStyleCalls && endpoint.styleModels.last() == "fixture-manager",
+                "首页学习没有使用本轮指定的云端模型");
         const auto learned = studio.styles();
         require(std::any_of(learned.cbegin(), learned.cend(), [](const QVariant &entry) {
-            return entry.toMap()["name"] == "拖入样片验收";
+            const auto style = entry.toMap();
+            return style["name"] == "拖入样片验收" && style["referenceStudy"].toMap()["model"] == "fixture-manager";
         }), studio.messages().last().toMap()["text"].toString());
         studio.perform("addFolder", {{"name", "已有分类"}});
         const auto existing = studio.folders().last().toMap()["id"].toString();

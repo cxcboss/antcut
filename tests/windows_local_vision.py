@@ -10,11 +10,11 @@ def main(worker, check_ollama=False):
     movie = fixtures / "local-vision-captions.mp4"
     clock = fixtures / "local-vision-clock.jpg"
 
-    def invoke(op, path, **request):
+    def invoke(op, path, *, expect_error=False, **request):
         proc = subprocess.run([str(worker)], input=json.dumps(dict(op=op, path=str(path), **request)).encode(),
                               capture_output=True, check=True, timeout=120)
         reply = json.loads(proc.stdout)
-        assert not reply.get("error"), (reply, proc.stderr.decode(errors="replace"))
+        assert bool(reply.get("error")) == expect_error, (reply, proc.stderr.decode(errors="replace"))
         return reply
 
     def observe(path, kind, start, end):
@@ -30,21 +30,11 @@ def main(worker, check_ollama=False):
     assert "clock" in observe(clock, "image", 0, 1000)["description"].lower()
     caption = observe(movie, "video", 2000, 4000)
     assert "TURNTHEPAGE" in "".join(c for c in " ".join(caption["ocr"]) if c.isalpha()), caption
-    # Only two of the three yellow subtitles are inside the enabled source range.
-    reply = invoke("learn", movie, sourceRanges=[dict(startMs=0, endMs=4000)],
-                   dimensions=["caption", "writing"], style={})
-    style = reply["style"]
-    look = style["captionStyle"]
-    assert .45 < look["captionX"] < .55 and .8 < look["captionY"] < .9, look
-    assert .06 < look["fontSizeRatio"] < .13 and look["verticalAlign"] == "bottom", look
-    r, g, b = bytes.fromhex(look["color"][1:])
-    assert min(r, g) > 200 and b < 50, look
-    assert look["outlineEnabled"] and max(bytes.fromhex(look["outlineColor"][1:])) < 55, look
-    assert .003 < look["outlineWidthRatio"] < .02, look
-    text = style["learnedWritingExample"]
-    assert "OPEN THE BOOK" in text and "TURN THE PAGE" in text, text
-    assert "CLOSE" not in text and "STUDIO" not in text, text
-    print("Offline object classification, timed OCR and scoped caption appearance passed")
+    for route in [{}, {"kind": "local", "vision": True, "visionModel": "qwen3-vl:2b"}]:
+        reply = invoke("learn", movie, expect_error=True, sourceRanges=[dict(startMs=0, endMs=4000)],
+                       dimensions=["caption", "writing"], connection=route)
+        assert "云端" in reply["error"] and "style" not in reply, reply
+    print("Offline object classification, timed OCR and cloud-only style learning passed")
     if check_ollama:
         scope = dict(startMs=2000, endMs=4000)
         reply = invoke("analyze", movie, assetKind="video", sourceRanges=[scope],

@@ -67,12 +67,9 @@ def check(folder, sample):
     assert repeat["cached"] and (folder/"reused.wav").read_bytes()==wav.read_bytes()
     note = folder / "sample.txt"
     note.write_text("慢慢走。再看看。", encoding="utf-8")
-    style = run("learn", path=str(note), cacheDir=str(folder), dimensions=["writing"])["style"]
+    assert "云端" in run("learn", path=str(note), cacheDir=str(folder), dimensions=["writing"])["error"]
     second = folder / "another.txt"
     second.write_text("镜头沿着街边的蓝色栏杆慢慢移动。", encoding="utf-8")
-    style2 = run("learn", path=str(second), cacheDir=str(folder),
-                 dimensions=["writing"], style=style)["style"]
-    assert len(style2["features"]["references"]) == 2
     assert run("plan", prompt="在第 3 秒分割", project=project)["commands"][0]["atMs"] == 3000
     assert run("plan", prompt="第一段音量调到 35%", project=project)["commands"][0]["volume"] == 0.35
     assert run("plan", prompt="把软件切换为深色模式")["commands"] == [{"type": "setAppearance", "mode": "dark"}]
@@ -91,7 +88,7 @@ def check(folder, sample):
     assert run("plan",prompt="撤销整轮",remainingCommands=[])["commands"][0]["type"]=="undoRound"
     assert run("plan",prompt="打开春天",library={"projects":[{"id":"p","name":"春天"}]})["commands"][0]["projectId"]=="p"
     wav.with_suffix(".txt").write_text(commands[0]["text"],encoding="utf-8")
-    reference=run("learn",path=str(wav),cacheDir=str(folder),dimensions=["voice","pace"])["style"]
+    reference=run("learn",path=str(wav),cacheDir=str(folder),dimensions=["voice"])["style"]
     assert reference["features"]["voiceProfile"]["pitchHz"]>70
     assert reference["voicePreset"] == "reference"
     adapted=run("speak",text="继续看看。",output=str(folder/"adapted.wav"),style={**reference, "voicePreset":"system"})
@@ -99,7 +96,6 @@ def check(folder, sample):
     print("声学参考",reference["voice"],adapted["source"])
     print("画面证据", first["analysis"]["segments"][0]["description"])
     print("配音", commands[0]["text"], speech["durationMs"], "ms")
-    print("参考风格", style2["writing"])
 
     # Official CLI protocol fixtures exercise the same worker entry points as the GUI.
     cli=folder/"configured-official-cli"
@@ -193,6 +189,10 @@ else:
             answer = json.dumps({"reply":"模型响应","commands":commands}, ensure_ascii=False)
             if self.path in ("/v1/chat/completions", "/v1/chat/completions?api-version=fixture"):
                 assert self.headers.get("Authorization") == (None if body["model"]=="qwen3-vl:2b" else "Bearer test-key")
+                if body.get("model") == "study-text":
+                    reference = json.loads(body["messages"][1]["content"])
+                    assert reference["dimensions"] == ["writing"] and reference["referenceText"]
+                    answer = json.dumps({"summary":"文案学习", "writingRules":["沿动作推进"]})
                 if isinstance(body["messages"][1]["content"],list):
                     parts=body["messages"][1]["content"][1:]
                     assert parts and parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
@@ -214,6 +214,10 @@ else:
     thread = Thread(target=server.serve_forever,daemon=True)
     thread.start()
     try:
+        route = {"kind":"api", "model":"study-text", "apiKey":"test-key", "endpoint":f"http://127.0.0.1:{server.server_port}/v1"}
+        learned = run("learn",paths=[str(note),str(second)],cacheDir=str(folder),dimensions=["writing"],connection=route)
+        assert learned["style"]["writing"] == "沿动作推进" and len(learned["style"]["features"]["references"]) == 2
+        assert learned["usage"]["remoteRequests"] == 2
         for kind, path in [("api","v1"),("gemini","v1beta")]:
             connection = {"kind":kind,"endpoint":f"http://127.0.0.1:{server.server_port}/{path}",
                           "model":"test","apiKey":"test-key"}

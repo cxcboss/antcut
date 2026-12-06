@@ -700,7 +700,7 @@ Item {
         standardButtons: Dialog.Ok | Dialog.Cancel
         LabelText {
             text: Qt.platform.os === "windows"
-                ? "基础画面识别和字幕学习已随软件安装。增强解说需要 Ollama 和约 1.9 GB 模型，首次安装 Ollama 还需额外磁盘空间。"
+                ? "剪辑时使用的基础画面识别已随软件安装。增强解说需要 Ollama 和约 1.9 GB 模型，首次安装 Ollama 还需额外磁盘空间。"
                 : "首次下载约 1.9 GB，完成后可选用「本机画面解说」。"
             wrapMode: Text.Wrap
             width: 330
@@ -1137,19 +1137,19 @@ Item {
         property string styleId: ""
         anchors.centerIn: Overlay.overlay
         modal: true
+        readonly property bool needsCloud: sceneStudy.checked || writing.checked || pace.checked || captionLook.checked
         acceptEnabled: (sceneStudy.checked || writing.checked || pace.checked || voice.checked || captionLook.checked)
-            && (learningModel.currentValue?.connectionId !== "custom" || !!learningConnection.currentValue && !!learningModelId.text.trim())
+            && (!needsCloud || learningModel.currentValue?.connectionId !== "custom" || !!learningConnection.currentValue && !!learningModelId.text.trim())
         width: 390
         objectName: "learnVideoStyleDialog"
         title: styleId ? "追加学习" : "从视频学习风格"
         standardButtons: Dialog.Ok | Dialog.Cancel
         readonly property var providers: studio.connections.filter(row => ["api", "gemini", "codex"].includes(row.kind))
         readonly property var models: {
-            const rows = [{title: "自动选用可看图模型", route: {connectionId:"", model:""}},
-                          {title: "本地学习", route: {connectionId:"offline", model:""}}]
+            const rows = [{title: "使用已配置的云端模型", route: {connectionId:"", model:""}}]
             for (const connection of providers) {
                 const names = new Set([...(connection.visionModels || []), connection.visionModel])
-                if (connection.kind !== "api" || connection.vision) names.add(connection.model)
+                names.add(connection.model)
                 if (!connection.model && (connection.kind === "codex" || (connection.kind === "gemini" && (!connection.hasKey || connection.authMode === "official"))))
                     rows.push({title: connection.name + " · 官方默认", route: {connectionId:connection.id, model:""}})
                 for (const model of names)
@@ -1173,6 +1173,7 @@ Item {
             }
             AntComboBox {
                 id: learningModel
+                visible: learn.needsCloud
                 objectName: "referenceLearningModel"
                 Layout.fillWidth: true
                 model: learn.models
@@ -1183,7 +1184,7 @@ Item {
             AntComboBox {
                 id: learningConnection
                 Layout.fillWidth: true
-                visible: learningModel.currentValue?.connectionId === "custom"
+                visible: learn.needsCloud && learningModel.currentValue?.connectionId === "custom"
                 model: learn.providers
                 textRole: "name"
                 valueRole: "id"
@@ -1194,13 +1195,14 @@ Item {
                 visible: learningConnection.visible
                 Layout.fillWidth: true
                 maximumLength: 256
-                placeholderText: "支持图片的模型 ID"
+                placeholderText: "云端模型 ID"
                 Accessible.name: "学习模型 ID"
             }
             LabelText {
                 Layout.fillWidth: true
-                visible: learningModel.currentValue?.connectionId !== "offline"
-                text: "在线学习会发送抽样画面及参考文案。"
+                wrapMode: Text.Wrap
+                text: learn.needsCloud ? "所选云端 AI 将分析样片画面、文案和节奏。可能发送抽帧、参考文稿及用于识别的音频片段。"
+                                       : "仅学习音色时，在本机处理参考录音。"
                 color: Theme.secondary
                 font.pixelSize: 12
             }

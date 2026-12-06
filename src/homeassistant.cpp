@@ -1,3 +1,4 @@
+#include "chatstylelearning.h"
 #include "common.h"
 #include "core/edits.h"
 #include "core/exportselection.h"
@@ -120,8 +121,8 @@ QJsonObject localPlan(const QJsonObject &job, const QJsonObject &library, bool h
     }
     const bool wantsLearning = containsAny(prompt, {"学习风格", "学习这个", "学习这段", "学习这些", "学习这几个",
                                                       "学习样片", "提炼风格", "提取风格", "学成", "参考样片"});
-    if ((prompt.contains("风格") || !job["sourcePaths"].toArray().isEmpty()) && wantsLearning &&
-        (hasTargets || !job["attachments"].toArray().isEmpty())) {
+    const bool learnSample = wantsLearning && (prompt.contains("风格") || !job["sourcePaths"].toArray().isEmpty());
+    if ((learnSample || ChatStyleLearning::voiceOnly(prompt)) && (hasTargets || !job["attachments"].toArray().isEmpty())) {
         command["type"] = "learnStyle";
         command["name"] = capture(prompt, QStringLiteral(R"((?:命名为|保存为|取名为|叫作?)\s*[「“"]?([^「」“”。！\n]+))"));
     } else if (asksList) {
@@ -960,64 +961,31 @@ bool Studio::executeHomeCommand(const QJsonObject &job, const QJsonObject &comma
             const auto metadata = db.get("projects", target);
             if (!metadata.isEmpty() && metadata["trashedAt"].toString().isEmpty()) projectsToLearn.insert(target);
         }
-        const auto catalog = db.get("connections", job["connectionId"].toString());
-        QJsonObject conn;
-        if (catalog["kind"] == "api" || catalog["kind"] == "gemini" || catalog["kind"] == "codex") {
-            const auto wanted = job["requestedModel"].toString();
-            const bool known = catalog["visionModels"].toArray().contains(wanted) || catalog["kind"] == "codex";
-            try { conn = learningConnection(catalog["id"].toString(), known ? wanted : QString{}); }
-            catch (const std::exception &) { }
-        }
+        const bool voiceOnly = ChatStyleLearning::voiceOnly(job["prompt"].toString());
+        ChatStyleLearning::Reference ref;
         QString referenceProject;
-        QJsonObject scopes;
+        QJsonObject projectStyle;
         if (paths.isEmpty()) {
             require(projectsToLearn.size() == 1, "请指定一个要学习的项目，或加入参考样片");
             referenceProject = *projectsToLearn.begin();
-            if (!conn.isEmpty()) {
-                const auto document = db.get("documents", referenceProject);
-                const auto byAsset = Edit::videoSourceRanges(document);
-                for (const auto &item : document["assets"].toArray()) {
-                    const auto asset = item.toObject();
-                    const auto used = byAsset[asset["id"].toString()].toArray();
-                    if (asset["kind"] != "video" || used.isEmpty()) continue;
-                    const QFileInfo file(asset["path"].toString());
-                    if (!file.isFile()) continue;
-                    const auto path = file.canonicalFilePath();
-                    if (path.isEmpty() || (paths.size() >= 6 && !scopes.contains(path))) continue;
-                    auto ranges = scopes[path].toArray();
-                    for (const auto &value : used) {
-                        auto range = value.toObject();
-                        const auto end = range["endMs"].toInteger();
-                        range["endMs"] = qMin(end, asset["durationMs"].toInteger(end));
-                        if (range["endMs"].toInteger() > range["startMs"].toInteger()) ranges.append(range);
-                        if (ranges.size() >= 12) break;
-                    }
-                    if (!ranges.isEmpty()) {
-                        if (!scopes.contains(path)) paths << path;
-                        scopes[path] = ranges;
-                    }
-                }
-            }
-        }
-        if (paths.isEmpty()) {
-            QJsonObject learned;
-            db.transaction([&] {
-                learned = learnProjectStyle(referenceProject, name);
-                auto state = db.get("jobs", id);
-                state["lastLearnedStyleId"] = learned["id"];
-                db.put("jobs", id, state);
-                db.markApplied(step);
-            });
-            say("home", "已保存风格「" + learned["name"].toString() + "」的项目编辑规律。本次没有生成在线画面与台词分析。");
-            done();
-            return true;
+            projectStyle = learnProjectStyle(referenceProject, name, false);
+            ref = ChatStyleLearning::projectReference(db.get("documents", referenceProject), projectStyle, voiceOnly);
+            paths = ref.paths;
         }
         require(paths.size() <= 20, "每次最多可学习 20 个参考文件");
+        const bool needsVision = std::any_of(paths.cbegin(), paths.cend(), [](const QString &path) {
+            return pathKind(path) == "video";
+        });
+        QJsonObject conn;
+        if (!voiceOnly) {
+            const auto route = ChatStyleLearning::cloudId(job);
+            conn = learningConnection(route, route.isEmpty() ? QString{} : job["requestedModel"].toString(), needsVision);
+        }
         const auto styleId = command["styleId"].toString();
         const auto original = db.get("styles", styleId);
         require(styleId.isEmpty() || !original.isEmpty(), "要追加学习的风格不存在");
         auto style = original.isEmpty() ? (referenceProject.isEmpty() ? db.get("styles", "plain")
-                     : learnProjectStyle(referenceProject, name, false)) : original;
+                     : projectStyle) : original;
         if (original.isEmpty()) {
             style.remove("builtIn");
             style["id"] = command["stepId"];
@@ -1025,14 +993,18 @@ bool Studio::executeHomeCommand(const QJsonObject &job, const QJsonObject &comma
         }
         const auto epoch = epochs.value(id);
         const auto token = newId();
-        const auto dimensions = referenceProject.isEmpty() ? QJsonArray{"scene", "writing", "pace", "voice", "caption"}
-                                                          : QJsonArray{"scene", "writing"};
+        const auto dimensions = voiceOnly ? QJsonArray{"voice"} : referenceProject.isEmpty()
+            ? (needsVision ? QJsonArray{"scene", "writing", "pace", "voice", "caption"} : QJsonArray{"writing", "pace", "voice"})
+            : (needsVision ? QJsonArray{"scene", "writing"} : QJsonArray{"writing"});
+        const QJsonObject usageRoute{{"id", id}, {"connectionId", conn["id"]}, {"connectionName", conn["name"]},
+                                     {"model", conn["model"]}};
         launchWorker(id, {{"op", "learn"}, {"path", paths.first()}, {"paths", QJsonArray::fromStringList(paths)},
-                          {"style", style}, {"dimensions", dimensions}, {"sourceRangesByPath", scopes},
+                          {"style", style}, {"dimensions", dimensions}, {"sourceRangesByPath", ref.ranges}, {"timelineStyleEvidence", ref.evidence},
+                          {"requireOnlineStudy", !voiceOnly},
                           {"cacheDir", directory + "/analysis"}, {"connection", conn}, {"progressToken", token}},
-            [this, id, epoch, style, styleId, original, step, done](QJsonObject result, QString error) {
+            [this, id, epoch, style, styleId, original, step, done, usageRoute, voiceOnly, temp = ref.textDirectory](QJsonObject result, QString error) {
                 if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
-                logUsage(result, db.get("jobs", id), "reference");
+                if (!voiceOnly) logUsage(result, usageRoute, "reference");
                 require(error.isEmpty(), error);
                 auto learned = result["style"].toObject();
                 require(!learned.isEmpty(), "参考样片没有产生可保存的风格");

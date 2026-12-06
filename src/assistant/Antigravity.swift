@@ -2,7 +2,7 @@ import Foundation
 
 // ACP uses an isolated CLI profile with explicit tool-deny rules. Authentication
 // stays with Google's CLI. The editor never opens its credential database.
-func acpText(_ prompt: String?, _ conn: Obj, images: [Data] = []) throws -> (String, Obj) {
+func acpText(_ prompt: String?, _ conn: Obj, images: [Data] = [], audio: [Data] = []) throws -> (String, Obj) {
   let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/ant-editor-acp")
   try fm.createDirectory(at: root, withIntermediateDirectories: true)
   let file = root.appendingPathComponent("settings.json")
@@ -106,9 +106,10 @@ func acpText(_ prompt: String?, _ conn: Obj, images: [Data] = []) throws -> (Str
       "protocolVersion": 1, "clientCapabilities": [:],
       "clientInfo": ["name": "AntEditor", "version": "1"],
     ])
+  let caps = handshake["agentCapabilities"] as? Obj ?? [:]
+  let promptCaps = caps["promptCapabilities"] as? Obj ?? [:]
+  if !audio.isEmpty && promptCaps["audio"] as? Bool != true { throw Failure("所选 Google 模型未报告音频输入能力，请提供同名字幕或文稿，或选择支持音频的云端模型") }
   if !images.isEmpty {
-    let caps = handshake["agentCapabilities"] as? Obj ?? [:]
-    let promptCaps = caps["promptCapabilities"] as? Obj ?? [:]
     guard promptCaps["image"] as? Bool == true else { throw Failure("该 Google 运行时未报告图像输入能力") }
   }
   let session = try request(2, "session/new", ["cwd": cwd.path, "mcpServers": []])
@@ -125,7 +126,7 @@ func acpText(_ prompt: String?, _ conn: Obj, images: [Data] = []) throws -> (Str
       "prompt": [["type": "text", "text": prompt]]
         + images.map {
           ["type": "image", "mimeType": "image/jpeg", "data": $0.base64EncodedString()]
-        },
+        } + audio.map { ["type": "audio", "mimeType": "audio/wav", "data": $0.base64EncodedString()] },
     ])
   if let u = result["usage"] as? Obj {
     usage["input"] = u["inputTokens"]

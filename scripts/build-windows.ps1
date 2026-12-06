@@ -222,7 +222,10 @@ function Test-Package([string]$Archive, [string]$Work) {
         $env:QT_QUICK_BACKEND = 'software'
         Copy-Item "$build/Release/inspector_ui.exe" "$packageRoot/inspector_ui.exe"
         Invoke-Checked "$packageRoot/inspector_ui.exe" @('-input', "$repo/tests/inspector_ui/tst_transcription.qml",
-            'TimelineTranscription::test_oneClickVideoAndNarration')
+            'TimelineTranscription::test_oneClickVideoAndNarration', '-o', "$Work/caption-click.txt,txt")
+        $captionClick = Get-Content -LiteralPath "$Work/caption-click.txt" -Raw -Encoding utf8
+        if ($captionClick -notmatch 'PASS\s*:\s*.*test_oneClickVideoAndNarration') { throw "Timed caption button did not pass: $captionClick" }
+        Write-Output 'Clicked the timeline caption button, recognized video and offset narration, and verified cue times, undo and redo.'
         Invoke-Checked "$build\Release\motion_flow.exe" @()
     } finally {
         $env:PATH = $originalPath

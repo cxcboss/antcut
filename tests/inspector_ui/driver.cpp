@@ -1,5 +1,6 @@
 #include "media/mediaengine.h"
 #include "studio.h"
+#include "../reference_model_fixture.h"
 #include <QDateTime>
 #include <QFile>
 #include <QGuiApplication>
@@ -26,6 +27,7 @@ class InspectorTest final : public QObject {
     QTemporaryDir sandbox;
     std::unique_ptr<MediaEngine> media;
     std::unique_ptr<Studio> studio;
+    std::unique_ptr<SampleEndpoint> styleCloud;
 
     void ffmpeg(QStringList arguments) {
         arguments.prepend("-y");
@@ -117,6 +119,17 @@ class InspectorTest final : public QObject {
             for (int i = 0; i < count; ++i)
                 store.erase("chat/home", QString("startup-message-%1").arg(i));
         });
+    }
+    Q_INVOKABLE QString configureStyleCloud() {
+        styleCloud = std::make_unique<SampleEndpoint>();
+        styleCloud->outlineRatio = 4. / 540;
+        styleCloud->example = "Now paint the leaf。我们在公园散步。";
+        const QString id = "sample-style-cloud";
+        const auto endpoint = QString("http://127.0.0.1:%1/v1").arg(styleCloud->server.serverPort());
+        if (!studio->saveConnection({{"id", id}, {"name", "风格测试服务"}, {"kind", "api"}, {"model", "style"},
+                                     {"visionModel", "style"}, {"visionAuto", false}, {"endpoint", endpoint}}))
+            qFatal("Could not configure reference model fixture");
+        return id;
     }
     Q_INVOKABLE QUrl captionedVideo() {
         const QString result = sandbox.filePath("风格样片.mp4");

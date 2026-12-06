@@ -380,7 +380,7 @@ class Studio : public QObject {
     void refreshProject(const QString &id, bool mediaChanged = true);
     void attach(QJsonObject value);
     QJsonObject connectionConfig(QString id) const;
-    QJsonObject learningConnection(const QString &connectionId = {}, const QString &model = {}) const;
+    QJsonObject learningConnection(const QString &connectionId = {}, const QString &model = {}, bool needsVision = true) const;
     QString chatModel(const QString &id, bool management, const QString &projectId = {}) const;
     QString editorConnectionFor(const QString &projectId, const QString &fallback) const;
     bool configureChatModel(const QString &id, const QString &model, bool management, const QString &projectId);

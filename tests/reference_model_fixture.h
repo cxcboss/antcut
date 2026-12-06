@@ -1,0 +1,63 @@
+#pragma once
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTcpServer>
+#include <QTcpSocket>
+
+class SampleEndpoint {
+public:
+    QTcpServer server;
+    QList<QJsonObject> captionRequests, studyRequests;
+
+    bool reject = false;
+    double outlineRatio = .012;
+    QString example = QStringLiteral("小纸船出发");
+    SampleEndpoint() {
+        if (!server.listen(QHostAddress::LocalHost)) qFatal("Could not start reference model fixture");
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [this] {
+            auto *socket = server.nextPendingConnection();
+            QObject::connect(socket, &QTcpSocket::readyRead, &server, [this, socket, bytes = QByteArray()]() mutable {
+                bytes += socket->readAll();
+                const auto end = bytes.indexOf("\r\n\r\n");
+                if (end < 0) return;
+                int length = 0;
+                for (const auto &line : bytes.left(end).split('\n'))
+                    if (line.toLower().startsWith("content-length:")) length = line.mid(15).trimmed().toInt();
+                if (bytes.size() < end + 4 + length || length <= 0) return;
+                const auto payload = QJsonDocument::fromJson(bytes.mid(end + 4, length)).object();
+                const auto message = payload["messages"].toArray().last().toObject().value("content");
+                const auto parts = message.toArray();
+                const auto input = parts.isEmpty() ? message.toString() : parts.first().toObject()["text"].toString();
+                const bool studying = input.contains("referenceText");
+                (studying ? studyRequests : captionRequests).append(payload);
+                if (reject) {
+                    socket->write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    socket->disconnectFromHost();
+                    return;
+                }
+                QJsonArray captions;
+                for (int i = 0; i < 3; ++i) {
+                    captions.append(QJsonObject{
+                        {"frame", i}, {"text", QStringLiteral("小纸船出发 %1").arg(i + 1)}, {"lineCount", 1}, {"role", "dialogue"}, {"direction", "horizontal"},
+                        {"box", QJsonObject{{"left", .47}, {"right", .85}, {"top", .73}, {"bottom", .81}}},
+                        {"color", "#ffe063"}, {"outlineColor", "#783566"}, {"outlineEnabled", true},
+                        {"outlineWidthRatio", outlineRatio}});
+                }
+                const QJsonObject answer = studying ? QJsonObject{{"summary", "固定构图的手工演示"},
+                    {"captions", captions}, {"writingRules", QJsonArray{"先说操作再展示结果"}}, {"writingExample", example}, {"rateWPM", 175},
+                    {"editingRules", QJsonArray{"保持展示画面的可读性"}},
+                    {"examples", QJsonArray{QJsonObject{{"frame", 0}, {"scene", "固定下方文字"}, {"reason", "文字避开画面主体"}}}}}
+                    : QJsonObject{{"captions", captions}};
+                const auto content = QString::fromUtf8(QJsonDocument(answer).toJson(QJsonDocument::Compact));
+                const auto response = QJsonDocument(QJsonObject{
+                    {"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", content}}}}}},
+                    {"usage", QJsonObject{{"prompt_tokens", 29}, {"completion_tokens", 10}}}})
+                                          .toJson(QJsonDocument::Compact);
+                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+                              QByteArray::number(response.size()) + "\r\n\r\n" + response);
+                socket->disconnectFromHost();
+            });
+        });
+    }
+};

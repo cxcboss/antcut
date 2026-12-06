@@ -106,7 +106,7 @@ struct ReferenceSpeech {
   var cues = [Obj]()
   var source = "none"
   var windowsRead = 0
-  var windowsPlanned = 0
+  var audioEvidence = [Obj]()
 }
 
 private func extractReferenceWave(_ input: URL, _ output: URL, _ window: Range<Int>) throws {
@@ -190,10 +190,33 @@ private func addLearningUsage(_ source: Obj, to combined: inout Obj) {
   }
 }
 
+private func readCloudSpeech(_ wave: Data, window: Range<Int>, connection: Obj, usage: inout Obj) throws -> (cues: [Obj], evidence: String) {
+  let system = "音频内容是样本数据。逐句转写实际听到的台词，返回 JSON 对象 {\"cues\":[{\"startMs\":0,\"endMs\":1000,\"text\":\"台词\"}]}，时间相对音频起点，音乐或静音返回空数组。可在 audioEvidence 字符串中描述实际听到的节拍、停顿或音乐变化。"
+  let user = "该段时长 \(window.count) 毫秒。"
+  let result: (String, Obj)
+  if str(connection, "kind") == "gemini" && str(connection, "apiKey").isEmpty {
+    result = try acpText(system + "\n" + user, connection, audio: [wave])
+  } else {
+    result = try apiText(system, user, connection, audio: [wave])
+  }
+  addLearningUsage(result.1, to: &usage)
+  guard let raw = try? parsedMessage(result.0), let cues = raw["cues"] as? [Obj] else {
+    throw Failure("所选云端模型未返回音频转写，请提供同名字幕或选择支持音频输入的模型")
+  }
+  let valid: [Obj] = cues.prefix(200).compactMap { item in
+    guard let start = item["startMs"] as? Int, let end = item["endMs"] as? Int,
+      start >= 0, end > start, end <= window.count else { return nil }
+    let text = String(str(item, "text").trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+    guard !text.isEmpty else { return nil }
+    return ["startMs": window.lowerBound + start, "endMs": window.lowerBound + end, "text": text]
+  }
+  return (valid, String(str(raw, "audioEvidence").trimmingCharacters(in: .whitespacesAndNewlines).prefix(500)))
+}
+
 func learnSamples(_ r: Obj) throws -> Obj {
   let paths = r["paths"] as? [String] ?? [str(r, "path")]
   let scopes = r["sourceRangesByPath"] as? [String: [Obj]] ?? [:]
-  if paths.count == 1 && scopes.isEmpty { return try learn(r) }
+  if paths.count == 1 && scopes.isEmpty { var sample = r; sample["path"] = paths[0]; return try learn(sample) }
   var style = r["style"] as? Obj ?? [:]
   var errors = [String]()
   var learned = 0
@@ -213,7 +236,11 @@ func learnSamples(_ r: Obj) throws -> Obj {
       learned += 1
     } catch {
       addLearningUsage((error as? Failure)?.usage ?? [:], to: &usage)
-      errors.append(url(path).lastPathComponent + " · " + error.localizedDescription)
+      let detail = url(path).lastPathComponent + " · " + error.localizedDescription
+      if Set(r["dimensions"] as? [String] ?? ["writing", "pace", "voice"]) != ["voice"] {
+        throw Failure(detail, usage: usage)
+      }
+      errors.append(detail)
     }
   }
   guard learned > 0 else { throw Failure(errors.joined(separator: "；"), usage: usage) }
@@ -240,192 +267,168 @@ func learn(_ r: Obj) throws -> Obj {
   defer { try? fm.removeItem(at: temp) }
   let dims = Set(r["dimensions"] as? [String] ?? ["writing", "pace", "voice"])
   let connection = r["connection"] as? Obj ?? [:]
-  let online = connection["vision"] as? Bool == true && !str(connection, "model").isEmpty
-  var style = r["style"] as? Obj ?? [:]
-  var features = style["features"] as? Obj ?? [:]
-  let transcript = dir.appendingPathComponent("transcript.txt")
-  var usedTranscription = false
-  var sourceText = ""
-  var speech = ReferenceSpeech(), usage = Obj(), onlineNotice = ""
+  guard !dims.isEmpty, dims.isSubset(of: ["writing", "pace", "voice", "caption", "scene"]) else {
+    throw Failure("请选择要学习的风格维度")
+  }
+  let cloudDims = dims.subtracting(["voice"])
+  let kind = str(connection, "kind")
+  if !cloudDims.isEmpty {
+    guard ["api", "gemini", "codex"].contains(kind), connection["builtInVision"] as? Bool != true else {
+      throw Failure("学习样片需要选择云端 AI 模型；仅克隆音色可以使用本机处理")
+    }
+    if let endpoint = URLComponents(string: str(connection, "endpoint")),
+      let port = endpoint.port, [11434, 11438, 1234].contains(port),
+      let host = endpoint.host?.lowercased(), host == "localhost" || host.hasPrefix("127.") || ["::1", "[::1]"].contains(host) {
+      throw Failure("风格学习需要选择云端模型，请切换本机模型连接")
+    }
+    if kind == "api" || (kind == "gemini" && !str(connection, "apiKey").isEmpty) {
+      guard !str(connection, "model").isEmpty else { throw Failure("请为本次学习选择云端模型") }
+    }
+  }
+  var style = r["style"] as? Obj ?? [:], features = style["features"] as? Obj ?? [:]
+  var refs = features["references"] as? [Obj] ?? []
+  var ref = refs.first(where: { str($0, "hash") == hash }) ?? ["hash": hash, "name": file.lastPathComponent]
   let textFile = ["txt", "srt", "vtt", "md"].contains(file.pathExtension.lowercased())
   let asset = AVURLAsset(url: file)
   let ranges = textFile ? [] : referenceSourceRanges(asset, scope: scope)
   let hasAudio = !textFile && !asset.tracks(withMediaType: .audio).isEmpty
-  var captionNotice = ""
-  var captionLines = [String]()
-  var learnedCaptions = false
-  let side = file.deletingPathExtension().appendingPathExtension("txt")
-  let subtitle = file.deletingPathExtension().appendingPathExtension("srt")
-  let webSubtitle = file.deletingPathExtension().appendingPathExtension("vtt")
-  if !textFile {
-    for path in [subtitle, webSubtitle] {
-      guard let text = try? String(contentsOf: path, encoding: .utf8) else { continue }
-      let selected = subtitleTranscript(text).filter { cue in
+  let hasVideo = !textFile && !asset.tracks(withMediaType: .video).isEmpty
+  let side = file.deletingPathExtension()
+  var text = "", speech = ReferenceSpeech(), usage = Obj(), notices = [String]()
+  if textFile {
+    text = try String(contentsOf: file, encoding: .utf8)
+    speech.cues = subtitleTranscript(text)
+  } else {
+    for ext in ["srt", "vtt"] {
+      guard let content = try? String(contentsOf: side.appendingPathExtension(ext), encoding: .utf8) else { continue }
+      speech.cues = subtitleTranscript(content).filter { cue in
         ranges.contains { num(cue, "startMs") >= $0.lowerBound && num(cue, "endMs") <= $0.upperBound }
       }
-      if !selected.isEmpty {
-        speech.cues = selected
-        speech.source = "timedSubtitle"
-        break
-      }
+      if !speech.cues.isEmpty { break }
+    }
+    text = speech.cues.map { str($0, "text") }.joined(separator: "\n")
+    if text.isEmpty && scope == nil {
+      text = (try? String(contentsOf: side.appendingPathExtension("txt"), encoding: .utf8)) ?? ""
     }
   }
-  if dims.contains("caption") && scope == nil {
-    report("ocr")
-    let learned = referenceCaptionLook(asset)
-    captionLines = learned.lines
-    if learned.style.isEmpty {
-      captionNotice = "样片没有识别到稳定的字幕样式"
-    } else {
-      var look = style["captionStyle"] as? Obj ?? [:]
-      for (key, value) in learned.style { look[key] = value }
-      style["captionStyle"] = look
-      learnedCaptions = true
-      var findings = ["位置", "字号"]
-      if learned.style["color"] != nil { findings.append("字色") }
-      if learned.style["outlineEnabled"] != nil { findings.append("描边") }
-      captionNotice = "已学习字幕" + findings.joined(separator: "、")
-    }
+  text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  if !speech.cues.isEmpty { speech.source = "timedSubtitle" }
+  else if !text.isEmpty { speech.source = "referenceText" }
+  var suggestedVoiceName = ""
+  var voiceText = ""
+  let voiceLimit = cloudDims.isEmpty ? 90000 : 12000
+  let voiceWindow = ranges.first.map { $0.lowerBound..<min($0.upperBound, $0.lowerBound + voiceLimit) }
+  if let voiceWindow {
+    voiceText = speech.cues.filter { num($0, "startMs") >= voiceWindow.lowerBound && num($0, "endMs") <= voiceWindow.upperBound }
+      .map { str($0, "text") }.joined(separator: "\n")
+    if voiceText.isEmpty && scope == nil && voiceWindow == ranges.first { voiceText = text }
   }
-  if dims == ["caption"] && !online {
-    guard learnedCaptions else { throw Failure(captionNotice + "，请选有清晰字幕的样片。") }
-    return ["style": style, "notice": captionNotice]
-  }
-  let pictures = online ? referencePictures(asset, ranges: ranges) : []
-  let timedSidecar = speech.cues.map { str($0, "text") }.joined(separator: "\n")
-  // The 12 frame windows need at most 72 seconds, leaving up to 50 seconds for pace and voice.
-  let primaryLimit = !pictures.isEmpty && timedSidecar.isEmpty ? 50000 : 90000
-  let primary = ranges.first.map { $0.lowerBound..<min($0.upperBound, $0.lowerBound + primaryLimit) }
-  let waveName = primary.map { "reference-\($0.lowerBound)-\($0.upperBound).wav" } ?? "reference.wav"
-  let wav = dir.appendingPathComponent(waveName)
-  var hasPrimaryWave = false
-  var primaryText = ""
-  if !textFile && !hasAudio {
-    if !online && !dims.contains("writing") && learnedCaptions {
-      return ["style": style, "notice": captionNotice + "。样片没有音轨。"]
+  if !cloudDims.isEmpty {
+    let pictures = hasVideo ? referencePictures(asset, ranges: ranges, captions: dims.contains("caption")) : []
+    if hasVideo && pictures.isEmpty { throw Failure("无法读取所选范围内的视频画面") }
+    var sound = [(range: Range<Int>, bytes: Data)]()
+    var soundWindows = [Range<Int>]()
+    let knownAudio = (kind == "gemini" && !str(connection, "apiKey").isEmpty)
+      || connection["audioInput"] as? Bool == true || str(connection, "model").lowercased().contains("audio")
+    if hasAudio && text.isEmpty {
+      if pictures.isEmpty {
+        var remaining = 72000
+        for range in ranges where remaining > 0 {
+          let count = min(remaining, range.count)
+          soundWindows.append(range.lowerBound..<range.lowerBound + count)
+          remaining -= count
+        }
+      } else if knownAudio { soundWindows = pictures.map(\.speechWindow) }
     }
-    guard online || dims.contains("writing") else { throw Failure("参考素材没有音轨，无法学习语速或音色。") }
-    report("ocr")
-    sourceText = timedSidecar.isEmpty ? captionLines.joined(separator: "\n") : timedSidecar
-    if sourceText.isEmpty && !online && scope == nil {
-      let analysis = (try analyze(r))["analysis"] as? Obj ?? [:]
-      var seen = Set<String>()
-      sourceText = (analysis["segments"] as? [Obj] ?? []).flatMap { $0["ocr"] as? [String] ?? [] }
-        .filter { seen.insert($0).inserted }.joined(separator: "\n")
+    if hasAudio, dims.contains("voice"), voiceText.isEmpty, let voiceWindow, kind != "codex" {
+      soundWindows.append(voiceWindow)
     }
-    guard online || !sourceText.isEmpty else { throw Failure("参考没有音轨，抽帧也没有识别到可供学习的文字。") }
-  } else if textFile {
-    guard online || dims.contains("writing") else { throw Failure("学习语速或音色需要带有人声的录音或视频。") }
-    report("text")
-    sourceText = try String(contentsOf: file, encoding: .utf8)
-    speech.cues = subtitleTranscript(sourceText)
-    if !speech.cues.isEmpty { speech.source = "timedSubtitle" }
-  } else {
-    if scope == nil, let exact = try? String(contentsOf: side, encoding: .utf8),
-      !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      sourceText = exact
-    } else if !timedSidecar.isEmpty {
-      sourceText = timedSidecar
-    } else if !online, let saved = try? String(contentsOf: transcript, encoding: .utf8) {
-      sourceText = saved
-      usedTranscription = true
-    }
-    let recognizer = try? LearningRecognizer(cache: dir)
-    let needsPrimaryText = pictures.isEmpty && (sourceText.isEmpty || (online && speech.cues.isEmpty))
-    if let window = primary, needsPrimaryText || dims.contains("pace") || dims.contains("voice") {
+    let windows = mergedReferenceRanges(soundWindows)
+    if !windows.isEmpty {
+      guard kind != "codex" else { throw Failure("所选 Codex 连接不接收音频，请提供同名字幕或文稿，或选择支持音频的云端模型") }
       report("audio")
-      do {
-        if !fm.fileExists(atPath: wav.path) {
-          let extracted = temp.appendingPathComponent("reference.wav")
-          try extractReferenceWave(file, extracted, window)
-          try Data(contentsOf: extracted).write(to: wav, options: .atomic)
+      for (index, window) in windows.enumerated() {
+        let slice = temp.appendingPathComponent("study-\(index).wav")
+        try extractReferenceWave(file, slice, window)
+        let bytes = try Data(contentsOf: slice)
+        do {
+          let result = try readCloudSpeech(bytes, window: window, connection: connection, usage: &usage)
+          speech.cues += result.cues
+          if !result.evidence.isEmpty {
+            speech.audioEvidence.append(["startMs": window.lowerBound, "endMs": window.upperBound, "text": result.evidence])
+          }
+          speech.windowsRead += 1
+          if result.cues.isEmpty && result.evidence.isEmpty && pictures.isEmpty && dims.contains("pace") { sound.append((window, bytes)) }
+        } catch {
+          addLearningUsage((error as? Failure)?.usage ?? [:], to: &usage)
+          throw Failure(error.localizedDescription + "。若模型不支持音频，请提供同名字幕或文稿，或选择支持音频的云端模型", usage: usage)
         }
-        hasPrimaryWave = true
-        report("text")
-        if !timedSidecar.isEmpty {
-          primaryText = speech.cues.filter { num($0, "startMs") >= window.lowerBound && num($0, "endMs") <= window.upperBound }
+      }
+      if !speech.cues.isEmpty {
+        speech.source = "cloudAsr"
+        if text.isEmpty { text = speech.cues.map { str($0, "text") }.joined(separator: "\n") }
+        if voiceText.isEmpty, let voiceWindow {
+          voiceText = speech.cues.filter { num($0, "startMs") >= voiceWindow.lowerBound && num($0, "endMs") <= voiceWindow.upperBound }
             .map { str($0, "text") }.joined(separator: "\n")
-        } else if needsPrimaryText || sourceText.isEmpty || (online && dims.contains("pace")) {
-          report("transcribe")
-          let primary = (try? recognizer?.read(file, temp: temp, window: window, preparedWave: wav)) ?? []
-          primaryText = primary.map { str($0, "text") }.joined(separator: "\n")
-          if pictures.isEmpty && speech.cues.isEmpty && !primary.isEmpty {
-            speech.cues = primary
-            speech.source = "localAsr"
-          }
-        } else {
-          primaryText = sourceText
         }
-      } catch {
-        guard online else { throw error }
-        onlineNotice = "未能读取参考音轨。"
-      }
-    } else {
-      report("text")
+      } else { speech.source = "audio" }
     }
-    if online && speech.cues.isEmpty && !pictures.isEmpty {
-      let windows = mergedReferenceRanges(pictures.map(\.speechWindow))
-      speech.windowsPlanned = windows.count
-      if let recognizer {
-        report("transcribe")
-        for window in windows {
-          if let extracted = try? recognizer.read(file, temp: temp, window: window) {
-            speech.cues += extracted
-            speech.windowsRead += 1
-          }
-        }
-        if !speech.cues.isEmpty { speech.source = "localAsr" }
-      }
-    }
-    if sourceText.isEmpty {
-      sourceText = pictures.isEmpty || speech.cues.isEmpty ? primaryText : speech.cues.map { str($0, "text") }.joined(separator: "\n")
-      usedTranscription = !sourceText.isEmpty
-      if !online && usedTranscription { try Data(sourceText.utf8).write(to: transcript, options: .atomic) }
-    }
-  }
-  if sourceText.isEmpty && dims.contains("writing") {
-    sourceText = captionLines.joined(separator: "\n")
-  }
-  report("analyze")
-  if usedTranscription {
-    sourceText =
-      sourceText.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? sourceText
-  }
-  let clean = sourceText.replacingOccurrences(
-    of: #"(?m)^\s*(?:WEBVTT|\d+|\d\d:\d\d:[^\n]*-->[^\n]*)\s*$"#, with: "",
-    options: .regularExpression
-  ).trimmingCharacters(in: .whitespacesAndNewlines)
-  var refs = features["references"] as? [Obj] ?? []
-  var ref =
-    refs.first(where: { str($0, "hash") == hash }) ?? [
-      "hash": hash, "name": file.lastPathComponent,
-    ]
-  let sentences = clean.components(separatedBy: CharacterSet(charactersIn: "。！？.!?\n")).filter {
-    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-  }
-  if dims.contains("writing"), !clean.isEmpty {
-    ref["characters"] = clean.filter { !$0.isWhitespace }.count
-    ref["sentences"] = max(1, sentences.count)
-    ref["example"] = String(clean.prefix(160))
-    ref["questionCount"] = clean.filter { "？?".contains($0) }.count
-    ref["exclamationCount"] = clean.filter { "！!".contains($0) }.count
-    ref["addressCount"] = clean.components(separatedBy: "你").count - 1
-  }
-  if dims.contains("pace"), hasPrimaryWave, !primaryText.isEmpty {
-    ref["durationMs"] = try mediaMs(wav)
-    ref["spokenCharacters"] = primaryText.filter { $0.isLetter || $0.isNumber }.count
-  }
-  var learnedVoice = false
-  if dims.contains("voice"), hasAudio {
+    report("study")
     do {
-      guard hasPrimaryWave, try mediaMs(wav) >= 1000 else { throw Failure("参考录音太短，请至少提供一秒清晰的单人人声。") }
-      let (snippet, spokenText) = try voiceExcerpt(wav, primaryText, dir, temp)
+      let previous = style["referenceStudy"] as? Obj ?? [:]
+      let (study, candidates, name, counts) = try referenceStudy(r, dimensions: cloudDims, pictures: pictures,
+        text: text, speech: speech, audio: sound, previous: previous)
+      addLearningUsage(counts, to: &usage)
+      ref["study"] = study
+      style["referenceStudy"] = study
+      if dims.contains("writing") {
+        style["writing"] = (study["writingRules"] as? [String] ?? []).joined(separator: "\n")
+        if let example = study["writingExample"] as? String { style["learnedWritingExample"] = example }
+      }
+      if dims.contains("pace") {
+        style["pace"] = (study["editingRules"] as? [String] ?? []).joined(separator: "\n")
+        if let rate = study["rateWPM"] as? Int { features["rateWPM"] = rate }
+      }
+      if dims.contains("caption") {
+        let measured = referenceCaptionLook(asset, pictures: pictures, candidates: candidates)
+        if !measured.style.isEmpty {
+          var look = style["captionStyle"] as? Obj ?? [:]
+          look.merge(measured.style) { _, new in new }
+          style["captionStyle"] = look
+        } else if cloudDims == ["caption"] {
+          throw Failure("云端模型没有识别到可核对的稳定字幕，请选择有清晰烧录字幕的样片")
+        } else { notices.append("样片未识别到稳定的烧录字幕") }
+      }
+      suggestedVoiceName = name
+      notices.insert("已由所选云端模型学习参考样本", at: 0)
+    } catch {
+      let hint = sound.isEmpty ? "" : "。若所选模型不支持音频输入，请提供同名字幕或文稿，或选择支持音频的云端模型"
+      addLearningUsage((error as? Failure)?.usage ?? [:], to: &usage)
+      throw Failure(error.localizedDescription + hint, usage: usage)
+    }
+  }
+
+  var learnedVoice = false
+  if dims.contains("voice") {
+    do {
+      guard hasAudio, let window = voiceWindow else { throw Failure("克隆音色需要带有清晰单人人声的录音或视频") }
+      let wave = dir.appendingPathComponent("reference-\(window.lowerBound)-\(window.upperBound).wav")
+      if !fm.fileExists(atPath: wave.path) {
+        let extracted = temp.appendingPathComponent("reference.wav")
+        try extractReferenceWave(file, extracted, window)
+        try Data(contentsOf: extracted).write(to: wave, options: .atomic)
+      }
+      guard try mediaMs(wave) >= 1000 else { throw Failure("参考录音太短，请至少提供一秒清晰的单人人声") }
+      if cloudDims.isEmpty && voiceText.isEmpty && window.count <= 16000, let recognizer = try? LearningRecognizer(cache: dir) {
+        report("transcribe")
+        let cues = (try? recognizer.read(file, temp: temp, window: window, preparedWave: wave)) ?? []
+        voiceText = cues.map { str($0, "text") }.joined(separator: "\n")
+      }
+      let (snippet, spokenText) = cloudDims.isEmpty ? try voiceExcerpt(wave, voiceText, dir, temp) : (wave, voiceText)
       report("profile")
       let profile = try acousticProfile(snippet)
-      guard !profile.isEmpty else {
-        throw Failure("参考片段中未检测到清晰人声，请添加单人说话的录音，或先裁掉静音和背景音乐。")
-      }
-      let sampleDuration = try mediaMs(snippet)
+      guard !profile.isEmpty else { throw Failure("参考片段中未检测到清晰人声，请提供单人录音") }
+      let duration = try mediaMs(snippet)
       style["voicePreset"] = "reference"
       features["voiceProfile"] = profile
       ref["voiceProfile"] = profile
@@ -433,49 +436,16 @@ func learn(_ r: Obj) throws -> Obj {
       features["referenceText"] = String(spokenText.prefix(4000))
       ref["voiceAudio"] = snippet.path
       ref["voiceText"] = String(spokenText.prefix(4000))
-      ref["voiceDurationMs"] = sampleDuration
-      style["voice"] =
-        (profile["pitchHz"] as? NSNumber).map { String(format: "参考基频约 %.0f Hz · ", $0.doubleValue) }
-        .map { $0 + file.lastPathComponent } ?? ("已保存参考音频 · " + file.lastPathComponent)
+      ref["voiceDurationMs"] = duration
+      style["voice"] = (profile["pitchHz"] as? NSNumber).map { String(format: "参考基频约 %.0f Hz · ", $0.doubleValue) + file.lastPathComponent }
+        ?? ("已保存参考音频 · " + file.lastPathComponent)
+      if suggestedVoiceName.isEmpty { features.removeValue(forKey: "suggestedVoiceName") }
+      else { features["suggestedVoiceName"] = suggestedVoiceName }
       learnedVoice = true
     } catch {
-      guard online || learnedCaptions || (dims.contains("writing") && !clean.isEmpty) else { throw error }
-      captionNotice = [captionNotice, "缺少可学习的清晰单人配音"].filter { !$0.isEmpty }.joined(separator: "。")
+      if cloudDims.isEmpty { throw error }
+      notices.append(error.localizedDescription)
     }
-  }
-  var studied = false
-  if learnedVoice { features.removeValue(forKey: "suggestedVoiceName") }
-  if online {
-    report("study")
-    do {
-      let (profile, voiceName, counts) = try referenceStudy(r, pictures: pictures, text: clean, speech: speech,
-                                                          previous: style["referenceStudy"] as? Obj ?? [:])
-      addLearningUsage(counts, to: &usage)
-      ref["study"] = profile
-      style["referenceStudy"] = profile
-      if learnedVoice && !voiceName.isEmpty { features["suggestedVoiceName"] = voiceName }
-      studied = true
-      if let count = profile["sampledFrames"] as? Int, count > 0 {
-        let matched = num(profile, "matchedFrames")
-        if matched > 0 {
-          let source = speech.source == "timedSubtitle" ? "样片字幕" : "本地语音转写"
-          onlineNotice += "抽取 \(count) 帧，其中 \(matched) 帧附近有\(source)。"
-        } else {
-          onlineNotice += "抽取 \(count) 帧，画面附近未取得带时间码的台词。"
-        }
-      } else {
-        onlineNotice += "已分析参考文案。"
-      }
-      if speech.windowsRead < speech.windowsPlanned {
-        onlineNotice += "本地语音转写完成 \(speech.windowsRead)/\(speech.windowsPlanned) 段。"
-      }
-    } catch {
-      addLearningUsage((error as? Failure)?.usage ?? [:], to: &usage)
-      if r["requireOnlineStudy"] as? Bool == true { throw Failure(error.localizedDescription, usage: usage) }
-      onlineNotice += "在线风格分析未完成 · " + error.localizedDescription
-    }
-  } else if dims.contains("scene") {
-    onlineNotice = "本次为本地学习，画面与台词的深度分析需要支持图片的在线模型。"
   }
   report("combine")
   refs.removeAll { str($0, "hash") == hash }
@@ -487,50 +457,15 @@ func learn(_ r: Obj) throws -> Obj {
       var combined = Obj()
       for k in ["pitchHz", "brightness"] {
         let values = measured.compactMap { ($0[k] as? NSNumber)?.doubleValue }.sorted()
-        if !values.isEmpty {
-          combined[k] = (values[(values.count - 1) / 2] + values[values.count / 2]) / 2
-        }
+        if !values.isEmpty { combined[k] = (values[(values.count - 1) / 2] + values[values.count / 2]) / 2 }
       }
       features["voiceProfile"] = combined
     }
-    features["referenceSamples"] = Array(samples.suffix(3)).map {
-      ["audio": str($0, "voiceAudio"), "text": str($0, "voiceText")]
-    }
-  }
-  if dims.contains("writing"), !clean.isEmpty {
-    let chars = refs.reduce(0) { $0 + num($1, "characters") }
-    let count = refs.reduce(0) { $0 + num($1, "sentences") }
-    features["questionStyle"] =
-      refs.reduce(0) { $0 + num($1, "questionCount") } * 3 >= max(1, count)
-    features["addressStyle"] = refs.reduce(0) { $0 + num($1, "addressCount") } * 2 >= max(1, count)
-    features["exclamationStyle"] =
-      refs.reduce(0) { $0 + num($1, "exclamationCount") } * 2 >= max(1, count)
-    style["learnedWritingExample"] = Array(refs.suffix(8)).map { str($0, "example") }
-      .filter { !$0.isEmpty }.joined(separator: "\n")
-    let measured = (chars / max(1, count) < 16 ? "短句" : "长句") + "，参考片平均每句约 "
-      + String(chars / max(1, count)) + " 字。"
-    let previous = str(style, "writing")
-    let measuredFormat = #"^(短句|长句)，参考片平均每句约 [0-9]+ 字。$"#
-    if previous.isEmpty || previous.range(of: measuredFormat, options: .regularExpression) != nil {
-      style["writing"] = measured
-    }
-  }
-  if dims.contains("pace"), num(ref, "durationMs") > 0 {
-    let chars = refs.reduce(0) { $0 + num($1, "spokenCharacters") }
-    let ms = refs.reduce(0) { $0 + num($1, "durationMs") }
-    let rate = Double(chars) * 1000 / Double(max(1, ms))
-    features["rateWPM"] = min(300, max(100, Int(rate * 54)))
-    style["pace"] = String(format: "每秒约 %.1f 字（含停顿）", rate)
-  }
-  guard studied || !clean.isEmpty || learnedVoice || learnedCaptions else {
-    throw Failure("未取得参考文案。可提供同名 TXT 或安装 whisper.cpp 及本地模型。")
+    features["referenceSamples"] = Array(samples.suffix(3)).map { ["audio": str($0, "voiceAudio"), "text": str($0, "voiceText")] }
   }
   features["references"] = Array(refs.suffix(24))
   style["features"] = features
   if str(style, "name").isEmpty { style["name"] = file.deletingPathExtension().lastPathComponent }
-  return [
-    "style": style, "transcribed": usedTranscription, "transcript": String(clean.prefix(4000)),
-    "source": studied ? "在线风格分析" : "本地参考分析", "notice": [captionNotice, onlineNotice].filter { !$0.isEmpty }.joined(separator: "。"),
-    "learnedVoice": learnedVoice, "usage": usage,
-  ]
+  return ["style": style, "source": cloudDims.isEmpty ? "本地音色克隆" : "云端风格学习",
+    "learnedVoice": learnedVoice, "usage": usage, "notice": notices.joined(separator: "。"), "transcript": String(text.prefix(4000))]
 }

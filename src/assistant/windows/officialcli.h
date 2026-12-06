@@ -11,5 +11,5 @@ QJsonObject codexModels();
 void checkCodexLogin(const QJsonObject &connection);
 Reply codex(const QJsonObject &connection, const QString &instructions, const QString &user,
             const QList<QByteArray> &images);
-Reply antigravity(const QJsonObject &connection, const QString &prompt = {}, const QList<QByteArray> &images = {});
+Reply antigravity(const QJsonObject &connection, const QString &prompt = {}, const QList<QByteArray> &images = {}, const QByteArray &audio = {});
 }

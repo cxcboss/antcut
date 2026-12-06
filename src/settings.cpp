@@ -5,6 +5,7 @@
 #include "studio.h"
 #include <QCoreApplication>
 #include <QFile>
+#include <QHostAddress>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
 #include <QTimer>
@@ -15,6 +16,15 @@
 #endif
 
 namespace {
+bool voiceOnly(const QVariantList &dimensions) {
+    return dimensions.size() == 1 && dimensions.first().toString() == "voice";
+}
+bool needsVisualReference(const QList<QUrl> &urls) {
+    return std::any_of(urls.begin(), urls.end(), [](const QUrl &url) {
+        const auto kind = pathKind(url.toLocalFile());
+        return kind == "video" || kind == "image";
+    });
+}
 double median(QVector<double> values) {
     if (values.isEmpty())
         return 0;
@@ -825,16 +835,19 @@ void Studio::learnStyle(const QString &id, const QUrl &url, const QVariantList &
 QString Studio::learnNewStyle(const QString &name, const QUrl &url, const QVariantList &dimensions) {
     return learnNewStyleFiles(name, {url}, dimensions);
 }
-QJsonObject Studio::learningConnection(const QString &connectionId, const QString &model) const {
-    if (connectionId == "offline") return {};
+QJsonObject Studio::learningConnection(const QString &connectionId, const QString &model, bool needsVision) const {
     auto choose = [&](const QJsonObject &row, QString name, bool explicitChoice) -> QJsonObject {
         const auto kind = row["kind"].toString();
         const auto id = row["id"].toString();
         const bool supported = kind == "api" || kind == "gemini" || kind == "codex";
         if (!supported || id.isEmpty()) return {};
+        const QUrl url(row["endpoint"].toString());
+        const bool loopback = url.host().compare("localhost", Qt::CaseInsensitive) == 0 || QHostAddress(url.host()).isLoopback();
+        if (kind == "api" && loopback && (url.port() == 11434 || url.port() == 11438 || url.port() == 1234)) return {};
+
         if (name.isEmpty()) name = chatModel(id, false);
         const auto knownVision = row["visionModels"].toArray();
-        if (!explicitChoice && kind == "api" && !knownVision.contains(name)) {
+        if (needsVision && !explicitChoice && kind == "api" && !knownVision.contains(name)) {
             const auto visual = row["visionModel"].toString();
             if (!visual.isEmpty()) name = visual;
             else if (!knownVision.isEmpty()) name = knownVision.first().toString();
@@ -844,28 +857,35 @@ QJsonObject Studio::learningConnection(const QString &connectionId, const QStrin
         if ((!officialDefault && name.isEmpty()) || name.size() > 256) return {};
         auto connection = connectionConfig(id);
         connection["model"] = name;
-        connection["vision"] = true;
+        connection["vision"] = needsVision;
         connection.remove("visionModel");
         return connection;
     };
+    const QString hint = needsVision ? QStringLiteral("请在「模型连接」配置支持图片的云端 AI，再学习参考画面")
+                                     : QStringLiteral("请在「模型连接」配置云端 AI，再学习参考文案或节奏");
     if (!connectionId.isEmpty()) {
         const auto selected = choose(db.get("connections", connectionId), model.trimmed(), !model.trimmed().isEmpty());
-        require(!selected.isEmpty(), "请选择可用于学习的模型，或选择本地学习");
+        require(!selected.isEmpty(), hint);
         return selected;
     }
     for (const auto &id : {activeConnectionId(), prefs["managerConnectionId"].toString()}) {
-        try {
-            if (const auto selected = choose(db.get("connections", id), {}, false); !selected.isEmpty()) return selected;
-        } catch (const std::exception &) { continue; }
+        const auto row = db.get("connections", id);
+        if (row["kind"] != "api" && row["kind"] != "gemini" && row["kind"] != "codex") continue;
+        const auto selected = choose(row, {}, false);
+        require(!selected.isEmpty(), hint);
+        return selected;
     }
+    QJsonObject candidate;
     for (const auto &entry : db.list("connections")) {
         const auto row = entry.toObject();
-        if (row["kind"] != "api" && row["kind"] != "gemini") continue;
-        try {
-            if (const auto selected = choose(row, {}, false); !selected.isEmpty()) return selected;
-        } catch (const std::exception &) { continue; }
+        if (row["builtIn"].toBool() && row["lastTest"].toString().isEmpty()) continue;
+        const auto usable = choose(row, {}, false);
+        if (usable.isEmpty()) continue;
+        require(candidate.isEmpty(), "已配置多个云端 AI，请在学习窗口选择本次使用的模型");
+        candidate = usable;
     }
-    return {};
+    require(!candidate.isEmpty(), hint);
+    return candidate;
 }
 void Studio::learnStyleFiles(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions,
                              const QString &connectionId, const QString &model) {
@@ -879,7 +899,7 @@ QString Studio::learnNewStyleFiles(const QString &name, const QList<QUrl> &urls,
         const QFileInfo file(urls.first().toLocalFile());
         require(file.isFile(), "参考视频不存在");
         require(!dimensions.isEmpty(), "请选择学习维度");
-        if (!connectionId.isEmpty()) learningConnection(connectionId, model);
+        if (!voiceOnly(dimensions)) learningConnection(connectionId, model, needsVisualReference(urls));
         const QString id = newId();
         saveStyle({{"id", id}, {"name", name.trimmed().isEmpty() ? file.completeBaseName() : name.trimmed()}});
         if (db.get("styles", id).isEmpty())
@@ -929,10 +949,11 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
                             {"paths", paths}, {"style", style},
                             {"dimensions", QJsonArray::fromVariantList(dimensions)}, {"cacheDir", directory + "/analysis"}};
         QJsonObject route;
-        const auto connection = useForCloning ? QJsonObject{} : learningConnection(connectionId, model);
+        const auto connection = useForCloning || voiceOnly(dimensions) ? QJsonObject{}
+                               : learningConnection(connectionId, model, needsVisualReference(urls));
         if (!connection.isEmpty()) {
             request["connection"] = connection;
-            request["requireOnlineStudy"] = !connectionId.isEmpty() && connectionId != "offline";
+            request["requireOnlineStudy"] = true;
             route = {{"id", taskId}, {"connectionId", connection["id"]}, {"connectionName", connection["name"]},
                      {"model", connection["model"]}};
         }
@@ -974,7 +995,12 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
                              return;
                          }
                          const QString defaultResult = useForCloning ? "已保存参考音色" : "已保存参考风格";
-                         const QString notice = res["notice"].toString();
+                         QString notice = res["notice"].toString();
+                         if (!route.isEmpty()) {
+                             const auto label = route["connectionName"].toString() + (route["model"].toString().isEmpty()
+                                 ? QString() : QStringLiteral(" · ") + route["model"].toString());
+                             notice = notice.isEmpty() ? label : label + " · " + notice;
+                         }
                          const QString result = notice.isEmpty() ? defaultResult : defaultResult + " · " + notice;
                          emit settingsChanged();
                          if (referenceStates.value(id).toMap().value("taskId") != taskId) return;

@@ -161,28 +161,35 @@ def check(executables, folder):
                     prompt="按这个风格处理当前素材", project={"clips": [], "assets": []}, style=style)
                 request = dict(learning, path=str(long_video), paths=[str(long_video)],
                                connection=dict(route, model="fixture-long"))
-                fail_window = Path(long_env["ANT_TEST_FAIL_WINDOW"])
-                fail_window.touch()
-                first = run(executable, env=long_env, **request)["style"]["referenceStudy"]
-                assert first["matchedFrames"] == 10, first
-                assert first["matchedExamples"] == 6 and first["speechSource"] == "localAsr", first
-                assert first["speechWindowsRead"] == 11 and first["speechWindowsPlanned"] == 12, first
-                fail_window.unlink()
+                # Without a transcript, a visual study may only claim evidence from its frames.
+                # The old fake local Whisper must never supply captions to this cloud request.
+                subtitle = long_video.with_suffix(".srt")
+                subtitle.unlink(missing_ok=True)
                 log = Path(long_env["ANT_TEST_WHISPER_LOG"])
-                log.write_text("")
+                log.unlink(missing_ok=True)
+                visual = run(executable, env=long_env, **request)["style"]["referenceStudy"]
+                assert visual["sampledFrames"] == 12 and visual["matchedFrames"] == 0, visual
+                assert not visual["timedSpeech"] and visual["speechSource"] != "localAsr", visual
+                assert all(not row.get("line") for row in visual["examples"]), visual
+                assert not log.exists(), "Cloud learning invoked local ASR"
+
+                def stamp(ms):
+                    return f"00:{ms // 60000:02}:{ms // 1000 % 60:02},{ms % 1000:03}"
+
+                subtitle.write_text("\n\n".join(
+                    f"{i + 1}\n{stamp(9500 + i * 20000)} --> {stamp(10500 + i * 20000)}\n" +
+                    ("(upbeat music)" if i == 11 else f"Tone {i}") for i in range(12)), encoding="utf8")
                 complete = run(executable, env=long_env, **request)["style"]["referenceStudy"]
                 assert complete["matchedFrames"] == 11 and complete["sampledFrames"] == 12, complete
+                assert complete["matchedExamples"] == 6 and complete["speechSource"] == "timedSubtitle", complete
                 assert [item["line"] for item in complete["examples"]] == [f"Tone {i}" for i in range(6)], complete
-                reads = [line.split() for line in log.read_text().splitlines()]
-                assert reads and sum(int(ms) for _, ms in reads) <= 72000, reads
-                log.write_text("")
                 clipped = run(executable, env=long_env, **request, sourceRangesByPath={str(long_video): [
                     {"startMs": 189000, "endMs": 191000}, {"startMs": 29000, "endMs": 31000},
                 ]})["style"]["referenceStudy"]
                 assert clipped["matchedFrames"] == 2 and clipped["sampledFrames"] == 2, clipped
                 assert [item["line"] for item in clipped["examples"]] == ["Tone 1", "Tone 9"], clipped
-                assert [line.split() for line in log.read_text().splitlines()] == [["1", "2000"], ["9", "2000"]]
-                print(f"{Path(executable).name}: timed visual/script evidence, failed-window retry, scoped sampling and editor handoff passed")
+                assert not log.exists(), "Scoped cloud learning invoked local ASR"
+                print(f"{Path(executable).name}: cloud visual/script evidence, scoped sampling and editor handoff passed")
         finally:
             server.shutdown()
 

@@ -38,6 +38,9 @@ def check(executable, folder):
             if "referenceText" in parts[0]["text"]:
                 answer = {"summary": "合成回归素材", "writingRules": ["使用观察式旁白"],
                           "examples": [{"frame": 0, "scene": "合成画面", "reason": "保持节奏"}]}
+                observed = json.loads(parts[0]["text"])["referenceText"]
+                if observed:
+                    answer["writingExample"] = observed
             else:
                 self.server.caption_requests += 1
                 rows = []

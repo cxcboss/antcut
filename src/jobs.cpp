@@ -1,3 +1,4 @@
+#include "chatstylelearning.h"
 #include "common.h"
 #include "core/analysisinput.h"
 #include "core/managercontext.h"
@@ -260,20 +261,50 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
     }
     if (const auto learning = projectStyleRequest(p); s != "home" && att.isEmpty() && learning) {
         const auto mid = m["id"].toString();
+        const auto finish = [this, s, mid](const QString &error = {}) {
+            if (db.get("chat/" + s, mid)["status"] != "stopped") {
+                setMessageStatus(s, mid, error.isEmpty() ? "done" : "error");
+                if (!error.isEmpty()) say(s, error);
+            }
+            dispatching.remove(s);
+            emit conversationChanged();
+            emit jobsChanged();
+            QTimer::singleShot(0, this, [this, s] { safe([&] { dispatchNext(s); }); });
+        };
         try {
-            const auto style = learnProjectStyle(s, *learning);
-            if (scope() == s)
-                setActiveStyleId(style["id"].toString());
-            setMessageStatus(s, mid, "done");
-            say(s, QStringLiteral("已从当前时间线保存「%1」。%2可在「剪辑风格」查看和编辑。")
-                       .arg(style["name"].toString(), style["learnedSummary"].toString()));
+            const auto style = learnProjectStyle(s, *learning, false);
+            const auto ref = ChatStyleLearning::projectReference(db.get("documents", s), style);
+            const auto route = ChatStyleLearning::cloudId(m);
+            const auto conn = learningConnection(route, route.isEmpty() ? QString{} : m["requestedModel"].toString(), ref.needsVision);
+            const QJsonObject request{{"op", "learn"}, {"path", ref.paths.first()}, {"paths", QJsonArray::fromStringList(ref.paths)},
+                {"style", style}, {"dimensions", ref.needsVision ? QJsonArray{"scene", "writing"} : QJsonArray{"writing"}},
+                {"sourceRangesByPath", ref.ranges}, {"timelineStyleEvidence", ref.evidence}, {"cacheDir", directory + "/analysis"},
+                {"connection", conn}, {"requireOnlineStudy", true}};
+            const QJsonObject usageRoute{{"id", mid}, {"projectId", s}, {"connectionId", conn["id"]},
+                                         {"connectionName", conn["name"]}, {"model", conn["model"]}};
+            launchWorker("reference/" + mid, request,
+                [this, s, mid, style, temp = ref.textDirectory, usageRoute, finish](QJsonObject result, QString error) {
+                    if (db.get("chat/" + s, mid)["status"] == "stopped") { finish(); return; }
+                    try {
+                        logUsage(result, usageRoute, "reference");
+                        require(error.isEmpty(), error);
+                        auto learned = result["style"].toObject();
+                        require(!learned["referenceStudy"].toObject().isEmpty(), "云端未返回可保存的项目风格");
+                        learned["id"] = style["id"];
+                        learned["name"] = style["name"];
+                        learned["updatedAt"] = nowISO();
+                        db.put("styles", learned["id"].toString(), learned);
+                        if (scope() == s) setActiveStyleId(learned["id"].toString());
+                        emit settingsChanged();
+                        say(s, QStringLiteral("已学习当前时间线并保存「%1」。").arg(learned["name"].toString()));
+                        finish();
+                    } catch (const std::exception &e) {
+                        finish(QString::fromUtf8(e.what()));
+                    }
+                });
         } catch (const std::exception &e) {
-            setMessageStatus(s, mid, "error");
-            say(s, QString::fromUtf8(e.what()));
+            finish(QString::fromUtf8(e.what()));
         }
-        dispatching.remove(s);
-        emit jobsChanged();
-        QTimer::singleShot(0, this, [this, s] { safe([&] { dispatchNext(s); }); });
         return;
     }
     QStringList sources, roots;
@@ -416,21 +447,24 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
                    : kind == "audio" ? QJsonArray{"writing", "pace", "voice"}
                    : QJsonArray{"writing"};
     }
-    if (kind == "video")
-        dimensions << "scene";
+    if (ChatStyleLearning::voiceOnly(prompt)) dimensions = QJsonArray{"voice"};
+    const bool voiceOnly = dimensions == QJsonArray{"voice"};
+    if (kind == "video" && !voiceOnly) dimensions << "scene";
     const auto styleId = style["id"].toString();
     const int previousVersion = style["version"].toInt();
-    const auto connectionId = m["connectionId"].toString(activeConnectionId());
-    const auto requestedModel = m["requestedModel"].toString();
-    const auto selected = db.get("connections", connectionId);
-    const bool requestedVision = selected["visionModels"].toArray().contains(requestedModel) ||
-        (!requestedModel.isEmpty() && selected["visionModel"] == requestedModel);
     QJsonObject connection;
-    if (selected["kind"] == "api" || selected["kind"] == "gemini" || selected["kind"] == "codex") {
+    if (!voiceOnly) {
+        const auto route = ChatStyleLearning::cloudId(m);
         try {
-            connection = learningConnection(connectionId, requestedVision ? requestedModel : QString{});
-        } catch (const std::exception &) {
-            // Keep this attachment on the device when the selected chat route cannot learn from it.
+            connection = learningConnection(route, route.isEmpty() ? QString{} : m["requestedModel"].toString(), kind == "video");
+        } catch (const std::exception &e) {
+            dispatching.remove(s);
+            setMessageStatus(s, mid, "error");
+            say(s, QString::fromUtf8(e.what()));
+            emit conversationChanged();
+            emit jobsChanged();
+            dispatchNext(s);
+            return;
         }
     }
     const QJsonObject usageRoute{{"id", mid}, {"projectId", s}, {"connectionId", connection["id"]},
@@ -442,6 +476,7 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
                   {"path", references[index]},
                   {"style", style},
                   {"dimensions", dimensions},
+                  {"requireOnlineStudy", !voiceOnly},
                   {"cacheDir", directory + "/analysis"},
                   {"connection", connection}},
                  [this, s, m, files, batch, mid, index, styleId, previousVersion, usageRoute](QJsonObject result,

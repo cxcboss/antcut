@@ -197,7 +197,8 @@ Item {
                 dialog.reject()
                 tryCompare(dialog, "visible", false)
                 const url = inspectorFixture.captionedVideo()
-                id = studio.learnNewStyleFiles("样片新风格", [url, inspectorFixture.referenceFixture(false)], ["writing", "caption"])
+                const route = inspectorFixture.configureStyleCloud()
+                id = studio.learnNewStyleFiles("样片新风格", [url, inspectorFixture.referenceFixture(false)], ["writing", "caption"], route, "style")
                 verify(!!id)
                 tryVerify(() => ["saved", "failed"].includes(studio.referenceTasks[id]?.status), 15000)
                 compare(studio.referenceTasks[id].status, "saved", studio.referenceTasks[id].phase)
@@ -253,6 +254,7 @@ Item {
                 dialog?.close()
                 app.closeManager()
                 if (id) studio.deleteStyle(id)
+                if (studio.connections.some(c => c.id === "sample-style-cloud")) studio.deleteConnection("sample-style-cloud")
                 studio.clearError()
                 studio.goHome()
             }
@@ -260,7 +262,9 @@ Item {
         function test_learnCurrentTimelineStyle() {
             studio.newProject("苔藓观察")
             let id = ""
+            const route = inspectorFixture.configureStyleCloud()
             try {
+                studio.selectChatModel(route, "style", false)
                 studio.importUrls([inspectorFixture.captionedVideo()])
                 tryVerify(() => studio.project.clips.length === 1)
                 studio.perform("subtitle", {text:"应该已删去", startMs:0, durationMs:1500})
@@ -275,7 +279,9 @@ Item {
                 id = style.id
                 compare(studio.activeStyleId, id)
                 compare(JSON.stringify(studio.project.clips), before)
-                compare(style.learnedWritingExample, "你看，苔藓冒出嫩芽了！")
+                compare(style.referenceStudy.model, "style")
+                verify(style.learnedWritingExample.includes("paint the leaf"))
+                verify(!style.learnedWritingExample.includes("应该已删去"))
                 compare(style.captionStyle.fontSize, 46)
                 compare(style.captionStyle.outlineColor, "#783566")
                 verify(style.editNotes.includes("镜头"))
@@ -296,6 +302,8 @@ Item {
                 studio.deleteStyle(studio.styles.find(s => s.name === "手工旁白").id)
             } finally {
                 if (id) studio.deleteStyle(id)
+                studio.selectChatConnection("local", false)
+                studio.deleteConnection(route)
                 studio.clearError()
                 studio.goHome()
             }

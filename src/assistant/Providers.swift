@@ -152,7 +152,7 @@ final class RejectRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendabl
     completionHandler: @escaping (URLRequest?) -> Void
   ) { completionHandler(nil) }
 }
-func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = [], planDeadline: DispatchTime? = nil) throws -> (
+func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = [], audio: [Data] = [], planDeadline: DispatchTime? = nil) throws -> (
   String, Obj
 ) {
   let gem = str(c, "kind") == "gemini"
@@ -196,6 +196,7 @@ func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = [], pl
     let parts: [Obj] =
       [["text": user]]
       + images.map { ["inlineData": ["mimeType": "image/jpeg", "data": $0.base64EncodedString()]] }
+      + audio.map { ["inlineData": ["mimeType": "audio/wav", "data": $0.base64EncodedString()]] }
     req.httpBody = try data([
       "systemInstruction": ["parts": [["text": system]]],
       "contents": [["role": "user", "parts": parts]],
@@ -217,7 +218,8 @@ func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = [], pl
           ],
         ]
       }
-    let content: Any = images.isEmpty ? user as Any : parts as Any
+    let allParts = parts + audio.map { ["type": "input_audio", "input_audio": ["format": "wav", "data": $0.base64EncodedString()]] as Obj }
+    let content: Any = images.isEmpty && audio.isEmpty ? user as Any : allParts as Any
     var payload: Obj = [
       "model": model, "stream": false,
       "messages": [["role": "system", "content": system], ["role": "user", "content": content]],

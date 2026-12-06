@@ -1,3 +1,4 @@
+#include "reference_model_fixture.h"
 #include "media/mediaengine.h"
 #include "core/edits.h"
 #include "studio.h"
@@ -220,55 +221,6 @@ void verifyFinishing(const QString &directory) {
 }
 
 #ifdef Q_OS_WIN
-class SampleEndpoint {
-public:
-    QTcpServer server;
-    QList<QJsonObject> captionRequests, studyRequests;
-
-    SampleEndpoint() {
-        check(server.listen(QHostAddress::LocalHost), server.errorString());
-        QObject::connect(&server, &QTcpServer::newConnection, &server, [this] {
-            auto *socket = server.nextPendingConnection();
-            QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket, bytes = QByteArray()]() mutable {
-                bytes += socket->readAll();
-                const auto end = bytes.indexOf("\r\n\r\n");
-                if (end < 0) return;
-                int length = 0;
-                for (const auto &line : bytes.left(end).split('\n'))
-                    if (line.toLower().startsWith("content-length:")) length = line.mid(15).trimmed().toInt();
-                if (bytes.size() < end + 4 + length || length <= 0) return;
-                const auto payload = QJsonDocument::fromJson(bytes.mid(end + 4, length)).object();
-                const auto message = payload["messages"].toArray().last().toObject().value("content");
-                const auto parts = message.toArray();
-                const auto input = parts.isEmpty() ? message.toString() : parts.first().toObject()["text"].toString();
-                const bool studying = input.contains("referenceText");
-                (studying ? studyRequests : captionRequests).append(payload);
-                QJsonArray captions;
-                for (int i = 0; i < 3; ++i) {
-                    captions.append(QJsonObject{
-                        {"frame", i}, {"text", QStringLiteral("小纸船出发 %1").arg(i + 1)}, {"lineCount", 1},
-                        {"box", QJsonObject{{"left", .47}, {"right", .85}, {"top", .73}, {"bottom", .81}}},
-                        {"color", "#ffe063"}, {"outlineColor", "#783566"}, {"outlineEnabled", true},
-                        {"outlineWidthRatio", .012}});
-                }
-                const QJsonObject answer = studying ? QJsonObject{{"summary", "固定构图的手工演示"},
-                    {"writingRules", QJsonArray{"先说操作再展示结果"}},
-                    {"editingRules", QJsonArray{"保持展示画面的可读性"}},
-                    {"examples", QJsonArray{QJsonObject{{"frame", 0}, {"scene", "固定下方文字"}, {"reason", "文字避开画面主体"}}}}}
-                    : QJsonObject{{"captions", captions}};
-                const auto content = QString::fromUtf8(QJsonDocument(answer).toJson(QJsonDocument::Compact));
-                const auto response = QJsonDocument(QJsonObject{
-                    {"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", content}}}}}},
-                    {"usage", QJsonObject{{"prompt_tokens", 29}, {"completion_tokens", 10}}}})
-                                          .toJson(QJsonDocument::Compact);
-                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
-                              QByteArray::number(response.size()) + "\r\n\r\n" + response);
-                socket->disconnectFromHost();
-            });
-        });
-    }
-};
-
 void verifyPackagedAudio(const QString &library, const QString &reference) {
     QString project, voice;
     {
@@ -312,6 +264,11 @@ void verifyReference(Studio &studio, const QString &sample) {
     run("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=25:d=3",
                    "-vf", "drawbox=x=150:y=131:w=124:h=16:color=0x783566:t=fill,"
                           "drawbox=x=155:y=134:w=114:h=10:color=0xffe063:t=fill", "-c:v", "mpeg4", sample});
+    const auto initialCount = studio.styles().size();
+    const auto localOnly = studio.learnNewStyleFiles("未配置", {QUrl::fromLocalFile(sample)}, {"writing"}, "offline");
+    check(localOnly.isEmpty() && studio.styles().size() == initialCount && studio.error().contains("云端"),
+          "云端风格学习不能悄悄切换到本地识别或创建空风格");
+    studio.clearError();
     SampleEndpoint endpoint;
     QVariantMap config{{"id", "fixture-model"}, {"name", "本地测试服务"}, {"kind", "api"},
                        {"model", "plan-model"}, {"visionModel", "caption-model"}, {"visionAuto", false},
@@ -322,7 +279,7 @@ void verifyReference(Studio &studio, const QString &sample) {
     const auto status = [&studio](const auto &id) {
         return studio.referenceTasks().value(id).toMap();
     };
-    const auto learned = studio.learnNewStyle("参考字幕", url, {"caption", "writing"});
+    const auto learned = studio.learnNewStyle("参考字幕", url, {"caption", "writing", "pace"});
     check(!learned.isEmpty(), "无法创建参考风格");
     waitFor("完成模型识别参考字幕", [&] {
         const auto state = status(learned).value("status");
@@ -350,6 +307,31 @@ void verifyReference(Studio &studio, const QString &sample) {
                   found.value("learnedWritingExample").toString().contains("小纸船出发") &&
                   found.value("referenceStudy").toMap()["summary"] == "固定构图的手工演示",
               "模型返回的数据未生成可用的字幕外观、文案和剪辑风格");
+        const auto script = QFileInfo(sample).absoluteDir().filePath("参考文稿.txt");
+        QFile text(script);
+        check(text.open(QIODevice::WriteOnly), "无法生成参考文稿样本");
+        text.write("纸船漂过桥洞，镜头跟着它转弯。");
+        text.close();
+        endpoint.example = "桥洞外，纸船转了个弯。";
+        const auto scriptUrl = QUrl::fromLocalFile(script);
+        const auto textStyle = studio.learnNewStyleFiles("云端文稿", {scriptUrl}, {"writing", "pace"}, "fixture-model", "plan-model");
+        check(!textStyle.isEmpty(), studio.error());
+        waitFor("云端学习纯文稿", [&] { return status(textStyle)["status"] != "running"; });
+        check(status(textStyle)["status"] == "saved", status(textStyle)["phase"].toString());
+        auto getStyle = [&] {
+            for (const auto &row : studio.styles()) if (row.toMap()["id"] == textStyle) return row.toMap();
+            return QVariantMap{};
+        };
+        const auto fromCloud = getStyle();
+        check(fromCloud["writing"].toString().contains("先说操作再展示结果") &&
+              fromCloud["pace"].toString().contains("保持展示画面的可读性") &&
+              fromCloud["learnedWritingExample"].toString() == endpoint.example &&
+              endpoint.studyRequests.last()["model"] == "plan-model", "纯文稿与节奏未采用指定云模型的输出");
+        endpoint.reject = true;
+        studio.learnStyleFiles(textStyle, {scriptUrl}, {"writing"}, "fixture-model", "plan-model");
+        waitFor("报告云端学习失败", [&] { return status(textStyle)["status"] != "running"; });
+        check(status(textStyle)["status"] == "failed" && getStyle() == fromCloud, "云端报错后不应改写原有风格");
+        studio.clearError();
         return;
     }
     check(false, "找不到保存的参考风格");

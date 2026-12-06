@@ -1,5 +1,5 @@
 import AVFoundation
-import Vision
+import ImageIO
 
 private struct CaptionColor: Hashable {
   var r: Int
@@ -261,40 +261,29 @@ private func captionInk(_ image: CGImage, _ bounds: CGRect) -> CaptionInk? {
                     strokePixels: metrics.strokeWidth, glyphHeight: metrics.glyphHeight)
 }
 
-func referenceCaptionLook(_ asset: AVURLAsset) -> (style: Obj, lines: [String]) {
-  let length = CMTimeGetSeconds(asset.duration)
-  guard length.isFinite, length >= 0.5, let video = asset.tracks(withMediaType: .video).first else { return ([:], []) }
+// Validate the cloud model's dialogue boxes against the supplied frame sequence,
+// then measure the pixels in those boxes at the source aspect ratio.
+func referenceCaptionLook(_ asset: AVURLAsset, pictures: [ReferencePicture], candidates: [Obj]) -> (style: Obj, lines: [String]) {
+  guard let video = asset.tracks(withMediaType: .video).first else { return ([:], []) }
   let source = video.naturalSize.applying(video.preferredTransform)
   let sourceHeight = abs(source.height), shortEdge = min(abs(source.width), sourceHeight)
   guard shortEdge > 0 else { return ([:], []) }
-  let frames = AVAssetImageGenerator(asset: asset)
-  frames.appliesPreferredTrackTransform = true
-  frames.maximumSize = CGSize(width: 1280, height: 1280)
-  frames.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 10)
-  frames.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 10)
-  let count = min(20, max(5, Int(min(length, 40) / 1.3)))
-  var found = [CaptionObservation]()
-  var samples = [Int: CGImage]()
-  for i in 0..<count {
-    let at = CMTime(seconds: length * (Double(i) + 0.5) / Double(count), preferredTimescale: 600)
-    guard let frame = try? frames.copyCGImage(at: at, actualTime: nil) else { continue }
-    let request = VNRecognizeTextRequest()
-    request.recognitionLevel = .accurate
-    request.recognitionLanguages = ["zh-Hans", "en-US"]
-    request.usesLanguageCorrection = true
-    guard (try? VNImageRequestHandler(cgImage: frame).perform([request])) != nil else { continue }
-    for line in request.results ?? [] {
-      let box = line.boundingBox
-      let aspect = box.width * Double(frame.width) / max(1, box.height * Double(frame.height))
-      guard let candidate = line.topCandidates(1).first, candidate.confidence >= 0.4,
-        captionTextKey(candidate.string).count >= 2,
-        box.height >= 0.009, box.height <= 0.18, box.width >= 0.055, aspect >= 1.7,
-        (0.14...0.86).contains(box.midX) || box.width >= 0.22
-      else { continue }
-      found.append(CaptionObservation(line: candidate.string, bounds: box, sample: i,
-                                      confidence: Double(candidate.confidence)))
-      samples[i] = frame
+  var found = [CaptionObservation](), samples = [Int: CGImage]()
+  for row in candidates.prefix(48) {
+    guard let index = row["frame"] as? Int, pictures.indices.contains(index),
+      ["dialogue", "narration"].contains(str(row, "role")), str(row, "direction") != "vertical",
+      let box = row["box"] as? Obj, let left = box["left"] as? Double, let right = box["right"] as? Double,
+      let top = box["top"] as? Double, let bottom = box["bottom"] as? Double,
+      left >= 0, top >= 0, right <= 1, bottom <= 1, left < right, top < bottom else { continue }
+    let bounds = CGRect(x: left, y: 1 - bottom, width: right - left, height: bottom - top)
+    let line = String(str(row, "text").trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+    guard captionTextKey(line).count >= 2, bounds.height >= 0.009, bounds.height <= 0.18,
+      bounds.width >= 0.055, bounds.width * abs(source.width) >= 1.7 * bounds.height * sourceHeight else { continue }
+    if samples[index] == nil, let src = CGImageSourceCreateWithData(pictures[index].bytes as CFData, nil) {
+      samples[index] = CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
+    guard samples[index] != nil else { continue }
+    found.append(CaptionObservation(line: line, bounds: bounds, sample: index, confidence: 1))
   }
   let group = dialogueGroup(found)
   guard !group.isEmpty else { return ([:], []) }

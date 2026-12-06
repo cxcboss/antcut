@@ -320,7 +320,7 @@ Reply codex(const QJsonObject &connection, const QString &instructions, const QS
     return {answer, usage};
 }
 
-Reply antigravity(const QJsonObject &connection, const QString &prompt, const QList<QByteArray> &images) {
+Reply antigravity(const QJsonObject &connection, const QString &prompt, const QList<QByteArray> &images, const QByteArray &audio) {
     const auto cli = runtime(connection);
     QTemporaryDir temp;
     if (!temp.isValid()) fail("无法创建 Google 官方工具的临时目录");
@@ -332,7 +332,9 @@ Reply antigravity(const QJsonObject &connection, const QString &prompt, const QL
     const auto hello = session.request(1, "initialize", {{"protocolVersion", 1}, {"clientCapabilities", QJsonObject{}},
         {"clientInfo", QJsonObject{{"name", "AntEditor"}, {"version", "1"}}}});
     if (hello["protocolVersion"].toInt() != 1) fail("Google 运行时未协商 ACP 协议版本 1");
-    if (!images.isEmpty() && !hello["agentCapabilities"].toObject()["promptCapabilities"].toObject()["image"].toBool())
+    const auto caps = hello["agentCapabilities"].toObject()["promptCapabilities"].toObject();
+    if (!audio.isEmpty() && !caps["audio"].toBool()) fail("所选 Google 官方运行时不支持音频，请提供同名字幕或文稿");
+    if (!images.isEmpty() && !caps["image"].toBool())
         fail("该 Google 运行时未报告图像输入能力");
     const auto opened = session.request(2, "session/new", {{"cwd", temp.path()}, {"mcpServers", QJsonArray{}}});
     const auto id = opened["sessionId"].toString();
@@ -354,6 +356,7 @@ Reply antigravity(const QJsonObject &connection, const QString &prompt, const QL
         usage["model"] = model;
     }
     QJsonArray parts{QJsonObject{{"type", "text"}, {"text", prompt}}};
+    if (!audio.isEmpty()) parts.append(QJsonObject{{"type", "audio"}, {"mimeType", "audio/wav"}, {"data", QString::fromLatin1(audio.toBase64())}});
     for (const auto &image : images)
         parts.append(QJsonObject{{"type", "image"}, {"mimeType", "image/jpeg"}, {"data", QString::fromLatin1(image.toBase64())}});
     const auto response = session.request(4, "session/prompt", {{"sessionId", id}, {"prompt", parts}});
