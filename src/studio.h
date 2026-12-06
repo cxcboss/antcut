@@ -7,6 +7,7 @@
 #include <QSet>
 #include <QQueue>
 #include <QThreadPool>
+#include <QTimer>
 #include <QTemporaryDir>
 #include <QVariant>
 #include <functional>
@@ -275,6 +276,7 @@ class Studio : public QObject {
     void transcriptionTasksChanged();
     void stemsSeparated(QString projectId, QString clipId);
     void feedbackChanged();
+    void feedbackPosted(QString message, bool error);
     void reduceMotionChanged();
     void panelChanged();
     void selectionChanged();
@@ -286,6 +288,9 @@ class Studio : public QObject {
     bool reducedMotion = false;
     QString directory;
     Store db;
+    QTimer draftWriteTimer;
+    QHash<QString, QString> pendingDrafts;
+    void flushDrafts();
     MediaEngine *media;
     AudioCatalog *audioCatalog = nullptr;
     VoicePlayer *audioPlayer = nullptr;
@@ -347,7 +352,7 @@ class Studio : public QObject {
     bool proxyActive = false, proxyTimelinePending = false;
     void scheduleProxy(const QString &source, const QString &target);
     void pumpProxies();
-    void prepareProxies(QJsonObject &document);
+    void prepareProxies(QJsonObject &document, const QString &onlySource = {});
     void notifyProxyChange(const QString &source, bool ready);
     void restoreProxyQueue();
     bool pumping = false, shuttingDown = false;
@@ -357,6 +362,7 @@ class Studio : public QObject {
     void failure(const QString &text);
     void persistPrefs();
     QString createDocument(const QString &name, bool manualName = false);
+    QString uniqueGeneratedTitle(const QString &title, const QString &projectId) const;
     void suggestProjectTitle(QJsonObject &job, bool allowAutomaticName);
     QString editIntent(const QJsonObject &job) const;
     void configureEditReview(QJsonObject &job, const QJsonArray &commands, int completed);
@@ -399,6 +405,7 @@ class Studio : public QObject {
     void remember(QString text, QString scope, QString source = QString(), QString id = QString());
     void logUsage(const QJsonObject &result, const QJsonObject &job, const QString &operation);
     void saveSource(const QString &path);
+    void saveSources(const QStringList &paths);
     void recordMessage(const QString &scope, QJsonObject message);
     void setMessageStatus(const QString &scope, const QString &id, const QString &status);
     void say(const QString &scope, const QString &text, const QJsonObject &job = {});

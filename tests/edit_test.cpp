@@ -1,5 +1,6 @@
 #include "edits.h"
 #include "core/transitions.h"
+#include "core/projectnaming.h"
 #include <QDebug>
 #include <QTemporaryFile>
 #include <QTemporaryDir>
@@ -17,6 +18,55 @@ QJsonObject asset(QString id, QString kind, int n) {
 int main() {
     auto fresh = Edit::newDocument("草稿"), d = fresh;
     auto v = asset("v", "video", 1000), w = asset("w", "video", 2000), a = asset("a", "audio", 3000);
+    {
+        CHECK(ProjectNaming::videoTitle("项目名：《🏂 滑雪·初体验（完整版）》.mp4") == "滑雪初体验");
+        CHECK(ProjectNaming::videoTitle("画面中可以看到雪山和人物") == "");
+        CHECK(ProjectNaming::videoTitle("蓝色背景与方块") == "");
+        CHECK(ProjectNaming::videoTitle("标题设计入门") == "标题设计入门");
+        const auto frame = [](int time, const QString &description) {
+            return QJsonObject{{"sampleMs", time}, {"description", description}};
+        };
+        const auto picture = [](const QString &id, int start, int in, int duration, bool disabled) {
+            return QJsonObject{{"assetId", id}, {"track", "video"}, {"startMs", start}, {"inMs", in},
+                               {"durationMs", duration}, {"disabled", disabled}};
+        };
+        const QJsonObject cut{{"clips", QJsonArray{picture("end", 1000, 500, 1000, false),
+            picture("deleted", 0, 0, 1000, true), picture("opening", 0, 1000, 1000, false)}}};
+        const auto evidence = [](const QString &id, const QJsonArray &frames) {
+            return QJsonObject{{"assetId", id}, {"analysis", QJsonObject{{"segments", frames}}}};
+        };
+        const auto observations = ProjectNaming::timelineObservations(cut, {
+            evidence("end", {frame(600, "教学示范滑雪转弯"), frame(1300, "滑雪结束")}),
+            evidence("deleted", {frame(0, "露营"), frame(500, "帐篷")}),
+            evidence("opening", {frame(200, "露营画面"), frame(1100, "穿上滑雪板开始练习")})
+        });
+        CHECK(observations.size() == 3);
+        CHECK(observations.first().toObject()["timeMs"] == 100);
+        CHECK(observations.last().toObject()["timeMs"] == 1800);
+        CHECK(ProjectNaming::localVideoTitle(observations) == "滑雪记录");
+        CHECK(ProjectNaming::localVideoTitle({QJsonObject{{"timeMs", 100}, {"description", "滑雪板特写"}},
+               QJsonObject{{"timeMs", 900}, {"description", "画面偏暗"}},
+               QJsonObject{{"timeMs", 1700}, {"description", "蓝色背景"}}}).isEmpty());
+    }
+    {
+        auto project = fresh;
+        QTemporaryFile original;
+        CHECK(original.open());
+        auto source = asset("unused", "video", 10000);
+        source["path"] = original.fileName();
+        Edit::apply(project, "importAssets", {{"assets", QJsonArray{source}}, {"append", false}});
+        const auto before = project;
+        const auto shot = [](int from) {
+            return QJsonArray{QJsonObject{{"assetId", "unused"}, {"inMs", from}, {"durationMs", 1500}}};
+        };
+        Edit::apply(project, "assembleVideo", {{"segments", shot(4000)}});
+        CHECK(project["clips"].toArray().first().toObject()["inMs"] == 4000);
+        bool rejected = false;
+        try { Edit::apply(project, "assembleVideo", {{"segments", shot(1000)}}); }
+        catch (const std::exception &) { rejected = true; }
+        CHECK(rejected);
+        CHECK(Edit::replay(project, Edit::diff(before, project), true) == 0 && project == before);
+    }
     {
         auto montage = fresh;
         auto first = asset("first", "video", 75000);

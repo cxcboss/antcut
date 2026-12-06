@@ -62,6 +62,9 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
         reducedMotion = value;
         emit reduceMotionChanged();
     });
+    draftWriteTimer.setSingleShot(true);
+    draftWriteTimer.setInterval(350);
+    connect(&draftWriteTimer, &QTimer::timeout, this, [this] { safe([&] { flushDrafts(); }); });
     prefs = db.get("app", "preferences");
     projectOrdering = db.get("app", "projectOrdering");
     media->setPreviewLimit(previewQuality() == "480" ? 854 : previewQuality() == "original" ? 0 : 1280);
@@ -130,6 +133,7 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
 }
 Studio::~Studio() {
     shuttingDown = true;
+    safe([&] { flushDrafts(); });
     delete audioCatalog;
     stopProxy->store(true);
     for (auto p : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
@@ -336,26 +340,36 @@ void Studio::safe(const std::function<void()> &fn) {
 void Studio::feedback(const QString &msg) {
     statusText = msg;
     emit feedbackChanged();
+    emit feedbackPosted(msg, false);
 }
 void Studio::failure(const QString &msg) {
     errorText = msg;
     statusText = msg;
     emit feedbackChanged();
+    emit feedbackPosted(msg, true);
 }
 void Studio::clearError() {
     errorText.clear();
     emit feedbackChanged();
 }
 void Studio::setDraft(const QString &text) {
-    safe([&] {
-        if (connectionFromMessage(text).isEmpty())
-            db.put("draftText", scope(), {{"text", text}});
-        else
-            db.erase("draftText", scope());
+    const auto id = scope();
+    pendingDrafts.insert(id, connectionFromMessage(text).isEmpty() ? text : QString{});
+    draftWriteTimer.start();
+}
+void Studio::flushDrafts() {
+    if (pendingDrafts.isEmpty()) return;
+    db.transaction([&] {
+        for (auto it = pendingDrafts.cbegin(); it != pendingDrafts.cend(); ++it) {
+            if (it.value().isEmpty()) db.erase("draftText", it.key());
+            else db.put("draftText", it.key(), {{"text", it.value()}});
+        }
     });
+    pendingDrafts.clear();
 }
 QString Studio::draft() const {
-    return db.get("draftText", scope())["text"].toString();
+    const auto pending = pendingDrafts.constFind(scope());
+    return pending != pendingDrafts.cend() ? pending.value() : db.get("draftText", scope())["text"].toString();
 }
 QString Studio::createDocument(const QString &name, bool manualName) {
     const auto entered = name.trimmed();
@@ -476,7 +490,10 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
         persisted = true;
         if (id != scope() && (type == "importAssets" || type == "dropAssets" || type == "relinkAsset" || type == "pasteClips"))
             prepareProxies(after);
-        refreshProject(id, type != "rename" && type != "favorite" && type != "moveProject" &&
+        const bool libraryOnly = type == "importAssets" && !args["append"].toBool(true) &&
+            (before["clips"].toArray().isEmpty() || (before["width"] == after["width"] &&
+                before["height"] == after["height"] && before["fps"] == after["fps"]));
+        refreshProject(id, !libraryOnly && type != "rename" && type != "favorite" && type != "moveProject" &&
                            type != "setWorkRange" && type != "addMarker" && !type.endsWith("ExportSegment") &&
                            type != "clearExportSegments");
         feedback("已保存 · " + label);
@@ -626,17 +643,28 @@ void Studio::undoRound() {
     reverseEdit(false, true);
 }
 void Studio::saveSource(const QString &path) {
-    QFileInfo fi(path);
-    auto dir = fi.isDir() ? fi.canonicalFilePath() : fi.dir().canonicalPath();
-    if (!dir.isEmpty()) {
-        auto row = db.get("sources", dir);
-        row["path"] = dir;
-        row["updatedAt"] = nowISO();
-        if (fi.isDir())
-            row["explicitDirectory"] = true;
-        db.put("sources", dir, row);
-        emit settingsChanged();
+    saveSources({path});
+}
+void Studio::saveSources(const QStringList &paths) {
+    QHash<QString, bool> directories;
+    for (const auto &path : paths) {
+        const QFileInfo file(path);
+        const bool explicitDirectory = file.isDir();
+        const auto directoryPath = explicitDirectory ? file.canonicalFilePath() : file.dir().canonicalPath();
+        if (!directoryPath.isEmpty())
+            directories[directoryPath] = explicitDirectory || directories.value(directoryPath);
     }
+    if (directories.isEmpty()) return;
+    db.transaction([&] {
+        for (auto it = directories.cbegin(); it != directories.cend(); ++it) {
+            auto row = db.get("sources", it.key());
+            row["path"] = it.key();
+            row["updatedAt"] = nowISO();
+            if (it.value()) row["explicitDirectory"] = true;
+            db.put("sources", it.key(), row);
+        }
+    });
+    emit settingsChanged();
 }
 void Studio::updateImport(const QString &key, const QVariantMap &changes) {
     for (auto &value : importRows) {
@@ -686,8 +714,7 @@ void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination 
                                 edit(id, "subtitle", line.toObject());
                     }
             }
-            for (const auto &p : paths)
-                saveSource(p);
+            saveSources(paths);
             const auto last = arr.last().toObject();
             QString assetId;
             const auto document = id == scope() ? current : db.get("documents", id);

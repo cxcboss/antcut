@@ -10,6 +10,7 @@ bool continuous(const QString &intent);
 bool requestsMusic(const QString &intent);
 bool requestsTransition(const QString &intent);
 QPair<qint64, qint64> durationGoal(const QString &intent);
+QJsonArray localLibraryCut(const QJsonObject &project, const QJsonArray &analysis, const QString &intent);
 QJsonObject namedMusic(const QString &intent, const QJsonArray &catalog);
 QString musicClip(const QJsonObject &document, const QString &musicId);
 QJsonArray preferNamedMusic(const QJsonArray &commands, const QJsonObject &music);

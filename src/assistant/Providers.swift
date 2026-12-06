@@ -78,7 +78,7 @@ func remotePlan(_ r: Obj, _ conn: Obj) throws -> Obj {
     catalog = "指令 type 对应必需字段：" + tools + "；可选字段：" + optional + "。"
   }
   let system = instruction + "\n" + managerConsultation + "\n" + separateExports + "\n" + catalog
-    + "。仅在画面分析或保留的字幕能确定主题时，可用 suggestedProjectName 提供一个 24 字内的项目标题。标题依据剪辑后仍保留的内容。除非用户明确要求改名，不要输出 rename 指令。"
+    + "。根据剪后仍保留的开头、中段、结尾与字幕理解整片主题。主题明确时才填 suggestedProjectName，给一个像文件名的短名词短语，最多10个字，只用文字、数字和必要空格，例如滑雪初体验、纸船折法、海边日落。不要用单帧描述、书名号、Emoji、版本号、扩展名或没有证据的信息。除非用户明确要求改名，不要输出 rename 指令。"
     + "。新建字幕传 text、startMs、durationMs。修改已有字幕传 clipId 和改动项。朗读已有字幕或更换已有旁白的发音人调用 readClip，传字幕或配音 clipId，可指定 library.voices 的 voicePreset 或 library.styles 的 styleId。"
     + "detachAudio 分离视频的原声到独立音轨。separateVocals 使用本机模型进行人声分离，keep 取 both、vocals、backing 表示分成两轨、仅留人声、仅留背景声。"
     + "用 autoMixAudio 测量音轨的有效电平和峰值，压低配音期间的配乐和原声，保持旁白居前。只有原声口播或人物对白是主体时设置 prioritizeDialogue:true。可依据已经测量的 mixMeasures 读音量数据，不能从截图判断实际响度。单轨精调用 volume、setAudioFade、setAudioEffects，用户给出精确值优先。画面构图用 framePicture(mode:fit或fill) 和 setTransform 调缩放与位置；请求统一色调时用 unifyPicture，相邻镜头按实际画面亮度和偏色微调，明确要填满全片时可用 mode:fill。"
@@ -90,7 +90,8 @@ func remotePlan(_ r: Obj, _ conn: Obj) throws -> Obj {
     + "manualContinuation 表示用户暂停后手剪了当前项目，当前时间线优先。只处理 remainingCommands 中尚未完成且仍适用的工作，按手剪后的位置重新定位。不可重建已有的配乐、标题或镜头，也不可再次执行已完成的步骤。"
     + "editorSkill 是适配当前视频题材的流程和验收条件。按原始要求与画面证据应用其中的选材、节奏、转场、字幕、配乐和音量规则。style 为空时按照用户本轮明确要求决定表现。"
     + "library.onlineAudio.online 为 true 时，音乐和音效可以在线搜索。library.audio 只列已缓存项目，空列表表示尚未缓存。用户明确要求音乐时用 addLibraryAudio，优先库里的场景关键词，继续完成视频，不等用户上传曲目。仅在用户明确要求或剪辑任务确实需要时加素材。"
-    + "用 project.assets 中的 editRef（如 A1）作为 assetId，用 project.clips 中的 editRef（如 C1）作为 clipId，避免手写长编号。整片重剪先按画面证据选内容，处理好开头、推进、结果和收尾。只有主轨有画面且没有已编排的其他轨时，用一条 assembleVideo 完成画面，segments 按片中顺序写 [{assetId,inMs,durationMs}]，时间用源片毫秒，不与 trim 或 remove 混用。已有字幕、配音、叠轨或标记时，逐段编辑保留对应关系。连续成片不要落空，必要时 closeVideoGaps。"
+    + "project.assets 是本轮可用的项目素材库，文件可以尚未上时间线。inTimeline 表示已有片段引用，sourceAvailable=false 表示原片缺失，禁止引用该文件。analysis 以 assetId 关联原片，sourceRanges 是可用证据范围。针对用户要求主动比较画面、音频和图片，挑合适的素材并决定顺序、入点和长度。analysisStatus=unavailable 时可使用可信元数据，不能臆测画面。只询问用途时给建议；授权剪辑时直接执行。空时间线可直接用库内视频和图片执行 assembleVideo，也可用 addClip 添加指定素材。已有时间线时遵守启用的原片区间，用户指定素材库选片时可混用尚未上轨的素材。"
+    + "用 project.assets 中的 editRef（如 A1）作为 assetId，用 project.clips 中的 editRef（如 C1）作为 clipId，避免手写长编号。整片重剪先按画面证据选内容，处理好开头、推进、结果和收尾。时间线为空或只有主轨画面时，用一条 assembleVideo 完成画面，segments 按片中顺序写 [{assetId,inMs,durationMs}]，时间用源片毫秒，不与 trim 或 remove 混用。已有字幕、配音、叠轨或标记时，逐段编辑保留对应关系。连续成片不要落空，必要时 closeVideoGaps。"
     + "需要转场时先完成镜头编排，再用 setTransition(transitionId,atMs,durationMs)，ID 从 library.transitions 选择，atMs 对准剪后相邻主轨交界。设计自定义运镜时用 camera-move，附 motion:{zoom,x,y}，zoom 是 0.05 至 0.65 的最大放大量，x/y 是出镜方向上水平和垂直画幅比例，正数向右和向下，入镜从相反方向回中。根据画面相邻动作选方向并控制强度。转场不改变片长；淡黑只用于段落结束。"
     + "editingTargets 是用户给的成片时长范围和点名的曲目。用 assembleVideo 剪片时先核算各段 durationMs 之和，使用已指明的 namedMusic.audioId。素材不足以达到目标才需要确认。planFeedback 是上一个方案的真实校验错误，重新给出能执行的方案。reviewRevision 是审片对原任务的返修意见，基于已经生效的时间线做最小改动，禁止重复添加已有配乐、转场、字幕。"
     + "用户要求用音乐或素材音效时，调用 addLibraryAudio。kind 为 music（配乐）或 effect（声音素材），startMs 使用剪完后的时间。结合 analysis 里的画面、节奏、对白和事件选情绪或声响。已缓存曲目可根据 library.audio 的 title、scenes、tags 和 durationMs 选择 audioId；否则用简短英文关键词 query，例如 upbeat instrumental、tense cinematic、whoosh、footsteps。背景音乐优先无歌词，用 durationMs 控制覆盖长度，默认约 -18 dB，保留原声和旁白；瞬时音效卡在事件或切点。用户要求换现有配乐时先定位旧音轨。只在当前要求或指定的剪辑风格需要时添加，禁止编造素材 ID、URL 或把素材音效写成 setAudioEffects。"

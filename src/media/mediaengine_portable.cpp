@@ -822,6 +822,12 @@ QList<QImage> MediaEngine::reviewFrames(const QJsonObject &document, const QList
     for (const auto at : times) frames.append(decode(timeline, size, at, true, cancel));
     return frames;
 }
+QImage MediaEngine::sourceVideoFrame(const QString &path, qint64 atMs, int edge) {
+    auto frame = readFrame(path, atMs, edge);
+    if (frame.isNull() && atMs > 0)
+        frame = readFrame(path, qMax<qint64>(0, atMs - 100), edge);
+    return frame;
+}
 bool MediaEngine::thumbnail(const QString &path, const QString &destination) {
     auto image = readImage(path);
     if (image.isNull()) image = readFrame(path, 0, 480);
@@ -1411,6 +1417,7 @@ private:
 
 void registerMediaTypes() {
     Sticker::registerTypes();
+    registerSourcePreviewTypes();
     qmlRegisterAnonymousType<MediaEngine>("Ant.Media", 1);
     qmlRegisterType<PortablePreviewSurface>("Ant.Media", 1, 0, "PreviewSurface");
 }

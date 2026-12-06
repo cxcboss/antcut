@@ -7,6 +7,7 @@
 #include "media/motiongraphics.h"
 #include "core/exportselection.h"
 #include "core/analysisinput.h"
+#include "core/projectnaming.h"
 #include "core/managercontext.h"
 #include "core/edits.h"
 #include "core/files.h"
@@ -304,9 +305,17 @@ void Studio::planJob(QJsonObject j) {
         attached.append(a);
     }
     QJsonArray assets;
+    const auto placed = placedAssets(doc);
+    const auto analysisFailed = j["failedLibraryAnalysis"].toArray();
+    const auto libraryScope = usesSourceLibrary(j, !Edit::videoTimelineRanges(doc).isEmpty());
     for (auto v : doc["assets"].toArray()) {
         auto asset = without(v.toObject(), {"thumbnail", "waveform", "filmstrip", "proxyPath", "size"});
+        const auto assetId = asset["id"].toString();
         asset["editRef"] = QString("A%1").arg(assets.size() + 1);
+        asset["inTimeline"] = placed.contains(assetId);
+        asset["sourceAvailable"] = QFileInfo(asset["path"].toString()).isFile();
+        if (analysisFailed.contains(assetId)) asset["analysisStatus"] = "unavailable";
+        else if (ready.contains(assetId)) asset["analysisStatus"] = "observed";
         assets.append(asset);
     }
     if (!doc.isEmpty()) {
@@ -421,6 +430,10 @@ void Studio::planJob(QJsonObject j) {
         if (!chosen.isEmpty())
             targets["namedMusic"] = QJsonObject{{"audioId", chosen["id"]}, {"title", chosen["title"]}};
         if (!targets.isEmpty()) req["editingTargets"] = targets;
+        if (libraryScope && !guiding && connCfg["kind"] == "local" && doc["clips"].toArray().isEmpty()) {
+            const auto selection = EditPlan::localLibraryCut(doc, refs, intent);
+            if (!selection.isEmpty()) req["localLibraryCut"] = selection;
+        }
         const auto listAudio = [&soundtrack](const QJsonObject &audio) {
             soundtrack.append(QJsonObject{{"id", audio["id"]}, {"title", audio["title"]}, {"kind", audio["kind"]},
                                           {"tags", audio["tags"]}, {"scenes", audio["scenes"]},
@@ -603,7 +616,25 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
         command["motion"]=motion;
         commands[i]=command;
     }
-    const auto message = reply["reply"].toString();
+    bool skippedGeneratedName = false;
+    QJsonArray normalizedCommands;
+    const auto namingInstruction = editIntent(j);
+    for (const auto &entry : commands) {
+        auto command = entry.toObject();
+        const auto proposed = command["name"].toString().trimmed();
+        if (command["type"] == "rename" && (proposed.isEmpty() || !namingInstruction.contains(proposed))) {
+            const auto title = ProjectNaming::videoTitle(proposed);
+            if (title.isEmpty()) {
+                skippedGeneratedName = true;
+                continue;
+            }
+            command["name"] = title;
+        }
+        normalizedCommands.append(command);
+    }
+    commands = normalizedCommands;
+    const auto message = skippedGeneratedName && commands.isEmpty()
+        ? QStringLiteral("整段视频的主题还不够明确，已保留原名。") : reply["reply"].toString();
     const bool clarification = commands.isEmpty() && containsAny(message, {"？", "?"}) &&
         !containsAny(message, {"没有可用的音乐", "没有找到配乐", "等你提供音乐", "先提供一段音乐", "没有音乐素材"});
     if (!clarification && !j["manager"].toBool() && !j["projectId"].toString().isEmpty()) {
@@ -1377,7 +1408,7 @@ void Studio::finishJob(QJsonObject j) {
     const auto review = j["editReview"].toObject();
     j["phase"] = j["analysisOnly"].toBool() ? "画面分析已保存"
                  : review["requested"].toBool() ? "复检完成"
-                 : j["nameFromContent"].toBool() && !j["manager"].toBool() ? "已命名"
+                 : j["nameFromContent"].toBool() && !j["manager"].toBool() ? (j["titleUnchanged"].toBool() ? "已保留原名" : "已命名")
                  : j["expertReview"].toObject()["status"] == "needsChanges" ? "审片待处理"
                  : !j["outputPath"].toString().isEmpty() ? "已导出"
                  : j["commands"].toArray().isEmpty() && !j["analysis"].toArray().isEmpty() ? "未修改时间线"
@@ -1388,6 +1419,7 @@ void Studio::finishJob(QJsonObject j) {
     bool grouped = !j["batchId"].toString().isEmpty();
     bool others = false, failed = false;
     int count = 0;
+    int retainedNames = 0;
     QStringList delivered;
     for (auto v : db.list("jobHeads")) {
         auto c = v.toObject();
@@ -1395,6 +1427,7 @@ void Studio::finishJob(QJsonObject j) {
             continue;
         if (!c["manager"].toBool() && !c["analysisOnly"].toBool() && !c["exportOnly"].toBool())
             ++count;
+        if (c["phase"] == "已保留原名") ++retainedNames;
         if (c["stage"] == "export" && c["status"] == "completed" && !c["outputPath"].toString().isEmpty())
             delivered.append(c["outputPath"].toString());
         if (c["status"] == "failed" && !c["analysisOnly"].toBool())
@@ -1412,6 +1445,8 @@ void Studio::finishJob(QJsonObject j) {
                               : j["reply"].toString();
         if (grouped && j["nameFromContent"].toBool())
             msg = failed ? QStringLiteral("项目命名已处理，未完成的项目可单独重试。")
+                         : retainedNames ? QString("已更新 %1 个项目的名称，%2 个保留原名。")
+                                               .arg(count - retainedNames).arg(retainedNames)
                          : QString("已按视频内容命名 %1 个项目。").arg(count);
         if (!grouped && review["done"].toBool() && (review["warning"].toBool() || !j["audioNotices"].toArray().isEmpty()) &&
             !review["requested"].toBool() && !j["commands"].toArray().isEmpty())

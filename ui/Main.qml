@@ -19,6 +19,15 @@ ApplicationWindow {
         target: studio
         function onAppearanceRequested(mode) { Theme.mode = mode }
         function onUpdateCheckRequested() { if (app.updateService) app.updateService.check() }
+        function onFeedbackPosted(message, error) {
+            if (error) app.showNotice(message, "error", 6800)
+            else if (message !== "已保存" && !message.startsWith("已保存 · ") &&
+                     !message.startsWith("正在") && !studio.busy)
+                app.showNotice(message)
+        }
+        function onFeedbackChanged() {
+            if (notice.tone === "error" && !studio.error) notice.dismiss()
+        }
     }
     title: editing ? studio.project.name + " · 剪辑蚁" : "项目文件 · 剪辑蚁"
     font.family: macTitleBar ? "PingFang SC" : "Microsoft YaHei UI"
@@ -32,6 +41,7 @@ ApplicationWindow {
     property bool loadManagerPanel: false
     readonly property var managerPanel: managerLoader.item
     property bool attaching: false
+    property bool importIntoBin: false
     property string promptTitle: ""
     property bool optionalPrompt: false
     property var applyPrompt
@@ -40,6 +50,11 @@ ApplicationWindow {
     property string learnName: ""
     property string learnConnectionId: ""
     property string learnModel: ""
+    readonly property alias notification: notice
+    function showNotice(message, tone = "info", duration = 3300) {
+        return notice.present(message, tone, duration)
+    }
+    function dismissNotice(id) { notice.dismiss(id) }
     function showSettings() { settingsDialog.open() }
     Shortcut {
         sequences: [StandardKey.Preferences]
@@ -58,8 +73,9 @@ ApplicationWindow {
         promptField.forceActiveFocus()
         promptField.selectAll()
     }
-    function pick(attach) {
+    function pick(attach, toBin = false) {
         attaching = attach
+        importIntoBin = toBin
         files.open()
     }
     property string relinkId: ""
@@ -167,7 +183,11 @@ ApplicationWindow {
         id: files
         title: app.attaching ? "添加到对话" : "导入本地素材"
         fileMode: FileDialog.OpenFiles
-        onAccepted: app.attaching ? studio.attachUrls(selectedFiles) : studio.importUrls(selectedFiles)
+        onAccepted: {
+            if (app.attaching) studio.attachUrls(selectedFiles)
+            else if (app.importIntoBin) studio.importBinUrls(selectedFiles)
+            else studio.importUrls(selectedFiles)
+        }
     }
     FileDialog {
         id: sample
@@ -547,31 +567,13 @@ ApplicationWindow {
             host: app
         }
     }
-    Rectangle {
-        visible: studio.error.length > 0
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: 18
-        radius: 8
-        color: Theme.primary
-        width: Math.min(parent.width - 60, errorLine.implicitWidth + 70)
-        height: 52
-        z: 10
-        LabelText {
-            id: errorLine
-            anchors.fill: parent
-            anchors.leftMargin: 14
-            anchors.rightMargin: 40
-            color: Theme.inverseText
-            text: studio.error
-            wrapMode: Text.Wrap
-            maximumLineCount: 2
-        }
-        ActionButton {
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            text: "×"
-            onClicked: studio.clearError()
+    NoticeCard {
+        id: notice
+        objectName: "appNotification"
+        parent: Overlay.overlay?.visible ? Overlay.overlay : app.contentItem
+        topOffset: 52 + (workspaceLoader.item?.assistantStatusHeight || 0)
+        onCloseRequested: (message, tone) => {
+            if (tone === "error" && studio.error === message) studio.clearError()
         }
     }
     EditorKeys {

@@ -400,15 +400,18 @@ Panel {
         return index < 0 ? null : trackLabels.itemAt(index)
     }
     property var resultMatches: null
+    property int resultNotice: 0
+    readonly property string resultText: resultNotice && host.notification.visible &&
+        host.notification.noticeId === resultNotice ? host.notification.message : ""
+    onResultTextChanged: if (!resultText) resultMatches = null
     function showResult(text, stillApplies = null) {
+        resultNotice = host.showNotice(text)
         resultMatches = stillApplies
-        resultLabel.text = text
-        readoutTime.restart()
     }
     function clearResult() {
+        if (resultNotice) host.dismissNotice(resultNotice)
+        resultNotice = 0
         resultMatches = null
-        readoutTime.stop()
-        resultLabel.text = ""
     }
     function canSplit() {
         return !!selected.id && media.positionMs > selected.startMs && media.positionMs < selected.startMs + selected.durationMs
@@ -1384,30 +1387,6 @@ Panel {
                     }
                 }
             }
-        }
-    }
-    Timer {
-        id: readoutTime
-        interval: 1950
-        onTriggered: root.clearResult()
-    }
-    Rectangle {
-        visible: !!resultLabel.text
-        anchors.right: parent.right
-        anchors.rightMargin: 6
-        y: trackScroll.parent.y + 2
-        width: Math.min(root.width - 16, resultLabel.implicitWidth + 16)
-        height: 20
-        radius: 5
-        color: Theme.raised
-        border.color: Theme.line
-        LabelText {
-            id: resultLabel
-            objectName: "timelineResultText"
-            anchors.centerIn: parent
-            width: parent.width - 16
-            font.pixelSize: 11
-            color: Theme.text
         }
     }
 }

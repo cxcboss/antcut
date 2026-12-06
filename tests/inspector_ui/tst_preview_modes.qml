@@ -29,6 +29,48 @@ Item {
         }
         function cleanup() { studio.goHome() }
 
+        function test_batchImportKeepsBinScrollable() {
+            const total = 48
+            studio.importBinUrls(inspectorFixture.binImages(total))
+            const bin = item("assetBin")
+            tryCompare(bin, "count", total + 1, 16000)
+            compare(studio.project.clips.length, 1)
+            bin.positionViewAtEnd()
+            const last = item("assetTile-" + studio.assets[studio.assets.length - 1].id)
+            tryVerify(() => last.mapToItem(bin, 0, 0).y < bin.height)
+            mouseClick(last, last.width / 2, 20)
+            tryCompare(item("playerPane"), "sourceAssetId", studio.assets[studio.assets.length - 1].id)
+            tryCompare(item("assetSkimFrame"), "decodedPositionMs", 0)
+            bin.positionViewAtBeginning()
+            tryCompare(bin, "atYBeginning", true)
+            compare(media.positionMs, 400)
+        }
+
+        function test_binSkimsAndPinsWithoutMovingPlayhead() {
+            studio.importBinUrls([fixtureFiles[1]])
+            tryVerify(() => studio.assets.length === 2, 8000)
+            const asset = studio.assets.find(a => a.name !== studio.assets[0].name)
+            compare(studio.project.clips.length, 1)
+            const tile = item("assetTile-" + asset.id)
+            const stage = item("playerPane")
+            mouseMove(tile, tile.width * .25, 20)
+            tryCompare(stage, "sourceAssetId", asset.id)
+            const first = stage.sourcePositionMs
+            mouseMove(tile, tile.width * .80, 20)
+            tryVerify(() => stage.sourcePositionMs > first + 500)
+            const skim = item("assetSkimFrame")
+            tryVerify(() => skim.decodedPositionMs > first + 500, 5000)
+            mouseMove(stage, 10, 10)
+            tryCompare(stage, "sourceAssetId", "")
+            mouseClick(tile, tile.width / 2, 20)
+            mouseMove(stage, 10, 10)
+            tryCompare(stage, "sourceAssetId", asset.id)
+            mouseClick(item("returnToTimelinePreview"))
+            compare(stage.sourceAssetId, "")
+            compare(media.positionMs, 400)
+            compare(studio.project.clips.length, 1)
+        }
+
         function test_fullscreenControlsAndExit() {
             mouseClick(item("playerFullscreen"))
             const stage = item("fullscreenPreview")
@@ -87,8 +129,14 @@ Item {
             mouseClick(save)
             compare(save.active, true)
             mouseClick(item("douyinShare"))
-            tryCompare(item("douyinSimulationNotice"), "visible", true)
-            tryCompare(item("douyinSimulationNotice"), "visible", false, 2000)
+            tryCompare(app.notification, "visible", true)
+            compare(app.notification.message, "转发预览")
+            tryCompare(app.notification, "visible", false, 2200)
+            mouseClick(item("douyinShare"))
+            tryCompare(app.notification, "visible", true)
+            mouseClick(findChild(app.notification.contentItem, "dismissNotification"))
+            tryCompare(app.notification, "visible", false)
+            verify(phone.visible)
             mouseClick(item("douyinSafeAreaToggle"))
             tryCompare(item("douyinSafeArea"), "visible", true)
             capture("抖音预览-横屏素材")

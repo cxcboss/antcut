@@ -319,7 +319,12 @@ int main(int argc, char **argv) {
               "typing shield");
         win->contentItem()->forceActiveFocus();
         Store database(sandbox.path());
-        database.put("jobHeads", "key-test", {{"projectId", project}, {"status", "running"}});
+        const auto *previewCanvas = win->findChild<QQuickItem *>("playerPreviewCanvas");
+        check(previewCanvas, "main preview canvas");
+        const auto originalPreviewBounds = previewCanvas->mapRectToScene(previewCanvas->boundingRect());
+        const auto originalTimelineBounds = timeline->mapRectToScene(timeline->boundingRect());
+        database.put("jobHeads", "key-test", {{"id", "key-test"}, {"projectId", project}, {"status", "running"},
+                     {"phase", "准备剪辑"}, {"stage", "plan"}});
         studio.jobsChanged();
         QTest::qWait(20);
         check(studio.busy(), "busy fixture");
@@ -330,26 +335,31 @@ int main(int argc, char **argv) {
         check(clips().size() == count && !clip(first)["disabled"].toBool() &&
                   studio.project()["markers"].toList().size() == 1 && !media.playing(),
               "busy shield");
-        const auto clipAsset = clip(first)["assetId"].toString();
-        const auto *scan = win->findChild<QQuickItem *>("visualAnalysisScan");
-        check(scan && !scan->isVisible(), "unrelated AI jobs leave the scan hidden");
+        const auto *activity = win->findChild<QQuickItem *>("assistantEditStatus");
+        const auto *stageTitle = win->findChild<QQuickItem *>("assistantStageTitle");
+        const auto *player = win->findChild<QQuickItem *>("playerPane");
+        check(activity && stageTitle && player && activity->isVisible(), "editing status is visible");
         database.put("jobHeads", "key-test", {{"id", "key-test"}, {"projectId", project}, {"status", "running"},
-                     {"phase", "分析画面"}, {"stage", "analyze"}, {"analysisAssetId", clipAsset}});
-        const int scanStart = hoverFrames;
-        const auto parkBeforeScan = media.positionMs();
+                     {"phase", "分析画面"}, {"stage", "analyze"}});
+        const int framesBeforeAnalysis = hoverFrames;
+        const auto positionBeforeAnalysis = media.positionMs();
         studio.jobsChanged();
-        for (int i = 0; i < 40 && hoverFrames < scanStart + 2; ++i)
-            QTest::qWait(30);
-        check(scan->isVisible() && hoverFrames >= scanStart + 2 && !media.playing() &&
-                  media.positionMs() == parkBeforeScan, "analysis shows advancing muted frames and preserves playhead");
+        QTest::qWait(180);
+        const auto hintBounds = activity->mapRectToScene(activity->boundingRect());
+        const auto previewBounds = previewCanvas->mapRectToScene(previewCanvas->boundingRect());
+        check(stageTitle->property("text").toString() == "正在分析画面" && !hintBounds.intersects(previewBounds) &&
+                  previewBounds == originalPreviewBounds &&
+                  timeline->mapRectToScene(timeline->boundingRect()) == originalTimelineBounds &&
+                  hoverFrames == framesBeforeAnalysis && !media.playing() &&
+                  media.positionMs() == positionBeforeAnalysis, "floating analysis status leaves the editing layout and playhead in place");
         if (const auto folder = qEnvironmentVariable("ANT_KEYBOARD_CAPTURE_DIR"); !folder.isEmpty()) {
             const auto preview = win->grabWindow();
-            check(!preview.isNull() && preview.save(QDir(folder).filePath("visual-analysis.png")), "save scan appearance");
+            check(!preview.isNull() && preview.save(QDir(folder).filePath("visual-analysis.png")), "save analysis status appearance");
         }
         database.erase("jobHeads", "key-test");
         studio.jobsChanged();
         QTest::qWait(280);
-        check(!scan->isVisible() && media.hoverPositionMs() < 0, "leaving analysis clears the scan frames");
+        check(!activity->isVisible() && media.hoverPositionMs() < 0, "leaving analysis hides the status");
         check(digest(movie) == hash, "original changed");
 
         studio.newProject("拖放验收");

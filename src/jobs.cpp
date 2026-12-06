@@ -222,6 +222,7 @@ void Studio::send(const QString &input) {
                 db.erase("attachment/" + s, v.toObject()["id"].toString());
             db.erase("draftText", s);
         });
+        pendingDrafts.remove(s);
         if (!credentials.isEmpty())
             pendingConnections.insert(id, credentials);
         emit conversationChanged();
@@ -316,7 +317,10 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
         if (QFileInfo(p).isFile())
             directFiles.insert(QFileInfo(p).canonicalFilePath());
     const bool hasProjectMedia = s != "home" && !db.get("documents", s)["assets"].toArray().isEmpty();
-    const bool search = sources.isEmpty() && att.isEmpty() && (hasProjectMedia ? requestsOtherMedia(p) :
+    const bool throughProjectBin = hasProjectMedia &&
+        containsAny(p, {"素材库", "从素材里", "挑素材", "选材"}) && !p.contains("文件夹") &&
+        !p.contains("素材目录") && !p.contains("本地目录");
+    const bool search = sources.isEmpty() && att.isEmpty() && !throughProjectBin && (hasProjectMedia ? requestsOtherMedia(p) :
         containsAny(p, {"找", "搜索", "导入"}) && containsAny(p, {"录", "视频", "素材", "片段", "文件"}));
     auto w = new QFutureWatcher<QPair<QStringList, bool>>(this);
     connect(w, &QFutureWatcherBase::finished, this, [this, s, m, w] {
@@ -566,8 +570,10 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
     }
     db.transaction([&] {
         auto add = [&](QString pid, QStringList reads, QString name, bool automatic) {
-            if (pid.isEmpty() && (!reads.isEmpty() || !looseName.isEmpty()))
-                pid = createDocument(reads.isEmpty() ? looseName : name);
+            if (pid.isEmpty() && (!reads.isEmpty() || !looseName.isEmpty())) {
+                name = uniqueGeneratedTitle(reads.isEmpty() ? looseName : name, {});
+                pid = createDocument(name);
+            }
             QString id = newId();
             auto st = style;
             auto doc = db.get("documents", pid);
@@ -937,6 +943,7 @@ void Studio::beginAnalysis(QJsonObject j) {
     const auto id = j["id"].toString(), pid = j["projectId"].toString();
     const auto doc = db.get("documents", pid);
     const auto required = requiredVideoRanges(j, doc);
+    const auto placed = placedAssets(doc);
     if (j["analysisOnly"].toBool() && required.isEmpty()) {
         failJob(id, "找不到可读取的视频原片，请先重新关联素材");
         return;
@@ -963,6 +970,7 @@ void Studio::beginAnalysis(QJsonObject j) {
             const auto a = v.toObject();
             const auto aid = a["id"].toString();
             const auto ranges = required[aid].toArray();
+            const bool libraryOnly = !j["analysisOnly"].toBool() && !placed.contains(aid);
             if (ranges.isEmpty())
                 continue;
             bool has = false;
@@ -1004,18 +1012,21 @@ void Studio::beginAnalysis(QJsonObject j) {
                                                                  : connection["endpoint"].toString();
             QFileInfo original(a["path"].toString());
             require(original.isFile(), "原素材已移动，请重新关联后继续");
-            const QString variant =
+            const bool titleScan = j["nameFromContent"].toBool() || j["autoName"].toBool();
+            const QString variant = (titleScan ? QStringLiteral("title-v1/") : libraryOnly ? QStringLiteral("bin-v1/") : QString{}) +
+                (
                 vision ? "adaptive-frames-v1/" + connection["id"].toString() + "/" + endpoint + "/" + model
-                       : QString("AppleVision-adaptive-v1");
+                       : QString("AppleVision-adaptive-v1"));
             const auto scopeKey = QString::fromUtf8(QJsonDocument(ranges).toJson(QJsonDocument::Compact));
             const auto identity = original.canonicalFilePath() + "|" + variant + "|" + scopeKey,
                        signature = analysisFileSignature(original.filePath());
             const auto known = db.get("analysisIndex", identity);
             auto useResult = [this, id, epoch = epochs.value(id), a, aid, pid, identity, signature,
-                              variant, ranges, automaticVision, routeId=vision ? connection["id"].toString() : QStringLiteral("local"),
+                              variant, ranges, automaticVision, libraryOnly,
+                              routeId=vision ? connection["id"].toString() : QStringLiteral("local"),
                               routeName=vision ? connection["name"].toString() : db.get("connections", "local")["name"].toString(),
                               routeModel=vision ? model : QStringLiteral("Apple Vision")](QJsonObject result, QString err) {
-                if (err.isEmpty() && variant == "AppleVision-adaptive-v1") {
+                if (err.isEmpty() && routeId == "local") {
                     auto usage = result["usage"].toObject();
                     usage["remoteRequests"] = 0;
                     result["usage"] = usage;
@@ -1025,12 +1036,21 @@ void Studio::beginAnalysis(QJsonObject j) {
                 if (epochs.value(id) != epoch || !activeJobs.contains(id))
                     return;
                 auto job = db.get("jobs", id);
+                const auto skipUnreadable = [&] {
+                    auto failed = job["failedLibraryAnalysis"].toArray();
+                    failed.append(aid);
+                    job["failedLibraryAnalysis"] = failed;
+                    updateJob(job);
+                    queueAdvance(id);
+                };
                 if (!err.isEmpty()) {
                     if (automaticVision) {
                         job["automaticVisionUnavailable"] = true;
                         job["visionNotice"] = err;
                         updateJob(job);
                         queueAdvance(id);
+                    } else if (libraryOnly) {
+                        skipUnreadable();
                     } else {
                         failJob(id, err);
                     }
@@ -1051,6 +1071,10 @@ void Studio::beginAnalysis(QJsonObject j) {
                             !segment["ocr"].toArray().isEmpty());
                     });
                     if (!observed) {
+                        if (libraryOnly) {
+                            skipUnreadable();
+                            return;
+                        }
                         failJob(id, QString("素材 %1 在 %2 至 %3 秒没有可用的画面分析")
                             .arg(a["name"].toString()).arg(first / 1000., 0, 'f', 2).arg(end / 1000., 0, 'f', 2));
                         return;
@@ -1086,23 +1110,6 @@ void Studio::beginAnalysis(QJsonObject j) {
                 if (ranges.size() == 1 && ranges.first().toObject()["startMs"].toInteger() == 0 &&
                     ranges.first().toObject()["endMs"].toInteger() >= a["durationMs"].toInteger())
                     db.put("facts", a["path"].toString(), {{"path", a["path"]}, {"text", text.left(8000)}});
-                if (job["autoName"].toBool() && !data["title"].toString().trimmed().isEmpty() &&
-                    !data["title"].toString().endsWith("色画面")) {
-                    QString name = cleanFilename(data["title"].toString());
-                    const QString base = name;
-                    int suffix = 2;
-                    QSet<QString> used;
-                    for (auto v : db.list("projects")) {
-                        auto p = v.toObject();
-                        if (p["id"] != pid)
-                            used.insert(p["name"].toString());
-                    }
-                    while (used.contains(name))
-                        name = base + QString(" %1").arg(suffix++, 2, 10, QChar('0'));
-                    edit(pid, "rename", {{"name", name}, {"manual", false}}, "AI", id, id + "/name");
-                    job["name"] = db.get("documents", pid)["name"];
-                    job["autoName"] = false;
-                }
                 updateJob(job);
                 queueAdvance(id);
             };
@@ -1127,16 +1134,16 @@ void Studio::beginAnalysis(QJsonObject j) {
                                 {"sourceKey", QString::fromLatin1(QCryptographicHash::hash((identity + "|" + signature).toUtf8(),
                                                                                          QCryptographicHash::Sha256).toHex())},
                                 {"sampling", analysisSampling(ranges, qMax(a["width"].toInt(), a["height"].toInt()),
-                                                            QThread::idealThreadCount(), physicalMemoryBytes())},
+                                                            QThread::idealThreadCount(), physicalMemoryBytes(), libraryOnly, titleScan)},
                                 {"cacheDir", directory + "/analysis"},
                                 {"progressToken", newId()},
                                 {"connection", connection}};
-            const auto onStage = [this, id, aid, epoch = epochs.value(id)](const QString &event) {
+            const auto onStage = [this, id, aid, libraryOnly, epoch = epochs.value(id)](const QString &event) {
                 if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
                 auto job = db.get("jobs", id);
                 if (job["stage"] != "analyze" || job["analysisAssetId"] != aid) return;
                 QString phase;
-                if (event == "analysis-reading") phase = "读取时间线选中的画面";
+                if (event == "analysis-reading") phase = libraryOnly ? "读取素材库原片" : "读取时间线选中的画面";
                 else if (event == "analysis-observing") phase = "已抽取画面，正在识别物体和动作";
                 else if (event.startsWith("frames:")) {
                     const auto parts = event.split(':');

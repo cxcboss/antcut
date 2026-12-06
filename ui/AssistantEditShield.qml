@@ -1,70 +1,39 @@
 import QtQuick
-import Ant.Media 1.0
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
 
 Item {
     id: root
     required property string projectId
     required property var jobs
-    required property var clips
-    required property var assets
+    signal blockedInteraction()
     property string observedProject: ""
     property string runningId: ""
+    property string confirmationJobId: ""
+    readonly property alias interruptConfirmation: confirmation
     property bool blocksInput: false
     property bool succeeded: false
     property real shade: 0
     readonly property var activeJob: jobs.find(j => j.projectId === projectId && j.status === "running") || ({})
-    readonly property var scanRanges: {
-        const assetId = activeJob.stage === "analyze" ? activeJob.analysisAssetId : ""
-        if (!assetId || !assets.some(asset => asset.id === assetId && asset.kind === "video" && !asset.missing)) return []
-        return clips.filter(c => c.assetId === assetId && c.track === "video" && !c.disabled
-                            && (c.opacity ?? 1) > 0 && c.durationMs > 0)
-            .map(c => ({start: c.startMs, length: c.durationMs})).sort((a, b) => a.start - b.start)
-    }
-    readonly property string scanKey: scanRanges.length ? activeJob.id + ":" + activeJob.analysisAssetId + ":"
-        + scanRanges.map(range => range.start + "+" + range.length).join(",") : ""
-    readonly property int scanDuration: scanRanges.reduce((sum, range) => sum + range.length, 0)
-    property double scanStarted: 0
-    property bool scanning: false
-    property real scanPosition: 0
+    readonly property bool analyzing: activeJob.stage === "analyze"
+    readonly property bool reviewing: ["review", "expertReview"].includes(activeJob.stage)
+    readonly property int statusHeight: activity.visible ? activity.height + 7 : 0
     visible: blocksInput
+    onVisibleChanged: if (visible) blocker.hideTooltip()
 
-    function showScanFrame() {
-        if (!scanDuration || media.playing) return
-        let offset = Theme.reduceMotion ? 0 : (Date.now() - scanStarted) % scanDuration
-        scanPosition = offset / scanDuration
-        for (const range of scanRanges) {
-            if (offset < range.length) {
-                media.hoverPreview(range.start + offset)
-                break
-            }
-            offset -= range.length
-        }
+    function askToInterrupt() {
+        if (!activeJob.id || activeJob.id !== runningId) return
+        confirmationJobId = activeJob.id
+        confirmation.open()
     }
-    onScanKeyChanged: {
-        if (scanning) media.clearHoverPreview()
-        scanning = !!scanKey
-        if (scanning) {
-            if (media.playing) media.playPause()
-            scanStarted = Date.now()
-            showScanFrame()
-        }
-    }
-    Timer {
-        running: root.scanning && root.visible && !Theme.reduceMotion
-        interval: 58
-        repeat: true
-        onTriggered: root.showScanFrame()
-    }
-    Component.onDestruction: if (scanning && media) media.clearHoverPreview()
-
     function sync() {
+        if (confirmation.visible && activeJob.id !== confirmationJobId) confirmation.close()
         if (observedProject !== projectId) {
             observedProject = projectId
             runningId = ""
             hold.stop()
             enter.stop()
             fade.stop()
-            reminder.stop()
             shade = 0
             succeeded = false
             blocksInput = false
@@ -73,7 +42,6 @@ Item {
             if (runningId === activeJob.id) return
             hold.stop()
             fade.stop()
-            reminder.stop()
             runningId = activeJob.id
             succeeded = false
             blocksInput = true
@@ -82,7 +50,6 @@ Item {
         } else if (runningId) {
             const finished = jobs.find(j => j.id === runningId && j.projectId === projectId)
             runningId = ""
-            reminder.stop()
             enter.stop()
             succeeded = finished?.status === "completed" && finished.phase !== "未修改时间线" &&
                         (finished.index > 0 || !!finished.outputPath || !!finished.sourcePath)
@@ -118,191 +85,145 @@ Item {
         }
     }
     Timer { id: hold; interval: 1000; onTriggered: root.dismiss() }
-    Timer { id: reminder; interval: 950 }
     Rectangle {
+        objectName: "assistantEditShade"
         anchors.fill: parent
         color: Theme.canvas
-        opacity: .60 * root.shade
+        opacity: (Theme.dark ? .36 : .32) * root.shade
     }
     MouseArea {
         id: blocker
+        objectName: "assistantEditPointerBlocker"
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons
-        cursorShape: Qt.ArrowCursor
-        function notify(x, y) {
-            if (!root.runningId) return
-            attempt.x = Math.max(8, Math.min(root.width - attempt.width - 8, x + 12))
-            attempt.y = Math.max(8, Math.min(root.height - attempt.height - 8, y + 14))
-            reminder.restart()
+        hoverEnabled: true
+        cursorShape: Qt.ForbiddenCursor
+        function hideTooltip() { ToolTip.hide() }
+        onEntered: hideTooltip()
+        onPressed: if (root.runningId) root.blockedInteraction()
+        onWheel: event => {
+            event.accepted = true
+            if (root.runningId) root.blockedInteraction()
         }
-        onPressed: event => notify(event.x, event.y)
-        onWheel: event => { event.accepted = true; notify(event.x, event.y) }
+        HoverHandler { blocking: true }
     }
     DropArea {
         anchors.fill: parent
-        onEntered: drag => blocker.notify(drag.x, drag.y)
-        onDropped: drop => { drop.acceptProposedAction(); blocker.notify(drop.x, drop.y) }
-    }
-    Rectangle {
-        id: scanCard
-        objectName: "visualAnalysisScan"
-        visible: root.scanning
-        opacity: root.shade
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.rightMargin: 16
-        anchors.topMargin: 60
-        width: Math.min(292, parent.width * .46)
-        height: 42 + viewport.height
-        radius: 10
-        color: Theme.raised
-        border.color: Theme.strongLine
-        Accessible.role: Accessible.StaticText
-        Accessible.name: "画面分析的静音预览"
-        Rectangle {
-            id: viewport
-            anchors.top: parent.top
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.margins: 8
-            height: width * 9 / 16
-            radius: 5
-            color: Theme.inset
-            clip: true
-            PreviewSurface {
-                anchors.fill: parent
-                engine: media
-                visible: media.hoverPositionMs >= 0
-            }
-            Repeater {
-                model: [ [0,0], [1,0], [0,1], [1,1] ]
-                Item {
-                    required property var modelData
-                    x: modelData[0] ? viewport.width - width - 9 : 9
-                    y: modelData[1] ? viewport.height - height - 9 : 9
-                    width: 12
-                    height: 12
-                    Rectangle { width: parent.width; height: 2; y: parent.modelData[1] ? parent.height - height : 0; color: Theme.focus }
-                    Rectangle { width: 2; height: parent.height; x: parent.modelData[0] ? parent.width - width : 0; color: Theme.focus }
-                }
-            }
-            Item {
-                id: scanLine
-                property real progress: .5
-                x: 9
-                y: 9 + (viewport.height - 26) * progress
-                width: parent.width - 18
-                height: 7
-                Rectangle {
-                    anchors.fill: parent
-                    gradient: Gradient {
-                        GradientStop { position: 0; color: "transparent" }
-                        GradientStop { position: 1; color: Theme.focus }
-                    }
-                    opacity: .38
-                }
-                Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.focus }
-                SequentialAnimation on progress {
-                    running: scanCard.visible && root.visible && !Theme.reduceMotion
-                    loops: Animation.Infinite
-                    NumberAnimation { from: 0; to: 1; duration: 1600; easing.type: Easing.InOutSine }
-                    NumberAnimation { from: 1; to: 0; duration: 1600; easing.type: Easing.InOutSine }
-                }
-            }
-        }
-        ThemedIcon {
-            id: scanIcon
-            x: 10
-            anchors.top: viewport.bottom
-            anchors.topMargin: 10
-            width: 14; height: 14
-            color: Theme.accent
-            source: "icons/editFilm.svg"
-        }
-        LabelText {
-            anchors.left: scanIcon.right
-            anchors.leftMargin: 6
-            anchors.verticalCenter: scanIcon.verticalCenter
-            text: "静音预览"
-            color: Theme.secondary
-            font.pixelSize: 11
-        }
-        Rectangle {
-            anchors.right: parent.right
-            anchors.rightMargin: 12
-            anchors.verticalCenter: scanIcon.verticalCenter
-            width: Math.min(58, parent.width * .25)
-            height: 3
-            radius: 2
-            color: Theme.line
-            Rectangle {
-                height: parent.height
-                width: Math.min(parent.width, Math.max(4, parent.width * root.scanPosition))
-                radius: 2
-                color: Theme.accent
-            }
+        onDropped: drop => {
+            drop.acceptProposedAction()
+            if (root.runningId) root.blockedInteraction()
         }
     }
     Rectangle {
-        id: attempt
-        objectName: "assistantEditReminder"
-        visible: reminder.running
-        width: note.implicitWidth + 20
-        height: 28
-        color: Theme.primary
-        radius: 8
-        LabelText {
-            id: note
-            anchors.centerIn: parent
-            text: "AI 正在操作"
-            color: Theme.inverseText
-        }
-    }
-    Rectangle {
+        id: activity
         objectName: "assistantEditStatus"
         visible: !!root.runningId || root.succeeded
         opacity: root.shade
-        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.right: parent.right
         anchors.top: parent.top
-        anchors.topMargin: 14
-        width: Math.min(parent.width - 24, status.implicitWidth + 44)
-        height: 34
-        color: Theme.raised
-        border.color: root.succeeded ? Theme.success : Theme.strongLine
-        radius: 10
-        Accessible.role: Accessible.StaticText
-        Accessible.name: status.text
-        LabelText {
-            id: status
+        anchors.rightMargin: 5
+        anchors.topMargin: 4
+        width: Math.min(310, parent.width - 10)
+        height: 38
+        radius: 8
+        color: Qt.alpha(Theme.raised, .94)
+        border.color: root.succeeded ? Theme.success : Theme.line
+
+        RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: root.succeeded ? 30 : 10
-            anchors.rightMargin: 10
-            verticalAlignment: Text.AlignVCenter
-            horizontalAlignment: Text.AlignHCenter
-            elide: Text.ElideRight
-            text: root.succeeded ? "操作成功完成" : (root.activeJob.phase || "AI 正在操作")
-            color: root.succeeded ? Theme.success : Theme.text
+            anchors.leftMargin: 9
+            anchors.rightMargin: 7
+            anchors.bottomMargin: 2
+            spacing: 7
+            ThemedIcon {
+                Layout.preferredWidth: 15
+                Layout.preferredHeight: 15
+                color: root.succeeded ? Theme.success : Theme.accent
+                source: (root.succeeded || root.reviewing) ? "icons/editCheckCircle.svg"
+                    : root.analyzing ? "icons/editFilm.svg" : "icons/editAssist.svg"
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 1
+                LabelText {
+                    objectName: "assistantStageTitle"
+                    Layout.fillWidth: true
+                    text: root.succeeded ? "剪辑已完成" : root.reviewing ? "正在审片"
+                        : root.analyzing ? "正在分析画面" : "AI 正在剪辑"
+                    color: root.succeeded ? Theme.success : Theme.text
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                }
+                LabelText {
+                    visible: !!root.runningId
+                    Layout.fillWidth: true
+                    text: root.activeJob.phase || "正在处理剪辑任务"
+                    textFormat: Text.PlainText
+                    font.pixelSize: 10
+                    color: Theme.secondary
+                }
+            }
+            ActionButton {
+                objectName: "assistantInterrupt"
+                visible: !!root.runningId
+                text: "中断"
+                plain: true
+                implicitHeight: 25
+                onClicked: root.askToInterrupt()
+            }
         }
-        ThemedIcon {
-            visible: root.succeeded
-            anchors.left: parent.left
-            anchors.leftMargin: 10
-            anchors.verticalCenter: parent.verticalCenter
-            width: 16
-            height: 16
-            color: Theme.success
-            source: "icons/editCheckCircle.svg"
-        }
-        Rectangle {
+        AntProgressBar {
             visible: !!root.runningId
-            anchors.bottom: parent.bottom
             anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
             anchors.leftMargin: 7
-            anchors.bottomMargin: 3
-            width: Math.max(0, parent.width - 14) * Math.min(1, root.activeJob.progress || 0)
+            anchors.rightMargin: 7
+            anchors.bottomMargin: 2
             height: 2
-            radius: 1
-            color: Theme.accent
+            value: root.activeJob.progress || 0
+            indeterminate: root.activeJob.stage === "plan" || root.analyzing || root.reviewing
+        }
+    }
+    AntDialog {
+        id: confirmation
+        objectName: "assistantInterruptConfirm"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        dim: false
+        closePolicy: Popup.CloseOnEscape
+        width: Math.min(355, root.width)
+        title: "中断这轮剪辑？"
+        onOpened: continueEditing.forceActiveFocus()
+        onAccepted: {
+            if (root.activeJob.id === root.confirmationJobId && root.projectId === studio.project.id)
+                studio.stopTask()
+        }
+        contentItem: LabelText {
+            text: "已完成的修改会保存到草稿，剩余步骤会停止。"
+            color: Theme.secondary
+            elide: Text.ElideNone
+            wrapMode: Text.Wrap
+        }
+        footer: RowLayout {
+            spacing: 8
+            Item { Layout.fillWidth: true }
+            ActionButton {
+                id: continueEditing
+                objectName: "assistantContinueEditing"
+                Layout.bottomMargin: 10
+                text: "继续剪辑"
+                onClicked: confirmation.reject()
+            }
+            ActionButton {
+                objectName: "confirmAssistantInterrupt"
+                Layout.rightMargin: 16
+                Layout.bottomMargin: 10
+                text: "确认中断"
+                primary: true
+                primaryColor: Theme.danger
+                onClicked: confirmation.accept()
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ class MediaEngine final : public QObject {
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(bool scrubbing READ scrubbing NOTIFY scrubbingChanged)
     Q_PROPERTY(qint64 durationMs READ durationMs NOTIFY durationChanged)
+    Q_PROPERTY(bool hasPreviewFrame READ hasPreviewFrame NOTIFY frameChanged)
     Q_PROPERTY(bool exporting READ exporting NOTIFY exportChanged)
     Q_PROPERTY(double exportProgress READ exportProgress NOTIFY exportChanged)
   public:
@@ -25,6 +26,7 @@ class MediaEngine final : public QObject {
     bool playing() const;
     bool scrubbing() const { return scrubActive; }
     qint64 durationMs() const;
+    bool hasPreviewFrame() const { return !previewSize().isEmpty(); }
     bool exporting() const;
     double exportProgress() const;
     Q_INVOKABLE void seek(qint64);
@@ -36,6 +38,8 @@ class MediaEngine final : public QObject {
     Q_INVOKABLE void playPause();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void cancelExport();
+    Q_INVOKABLE bool openSource(const QVariantMap &asset);
+    Q_INVOKABLE void closeSource() { setTimeline({}); }
     void setPreviewLimit(int longEdge);
     void setTimeline(const QJsonObject &, bool preservePreviewFrame = false);
     static QJsonObject probe(const QString &path);
@@ -46,6 +50,7 @@ class MediaEngine final : public QObject {
     static QJsonObject timelineArtwork(const QString &path, const QString &cacheDir);
     static QList<QImage> reviewFrames(const QJsonObject &document, const QList<qint64> &times, int longEdge = 320);
     static bool thumbnail(const QString &path, const QString &destination);
+    static QImage sourceVideoFrame(const QString &path, qint64 atMs, int edge);
     void exportProject(const QJsonObject &, const QString &outputPath);
     // CPU access is lazy. The Qt Quick Metal surface samples the native buffer directly.
     const QImage &previewFrame() const;
@@ -79,3 +84,4 @@ class MediaEngine final : public QObject {
 };
 
 void registerMediaTypes();
+void registerSourcePreviewTypes();

@@ -4,6 +4,7 @@
 #include <QFutureWatcher>
 #include <QTimer>
 #include <QtConcurrent>
+#include <algorithm>
 
 void Studio::scheduleProxy(const QString &source, const QString &target) {
     if (previewProxies.contains(target) || shuttingDown)
@@ -15,25 +16,31 @@ void Studio::scheduleProxy(const QString &source, const QString &target) {
         QTimer::singleShot(0, this, &Studio::pumpProxies);
 }
 
-void Studio::prepareProxies(QJsonObject &document) {
+void Studio::prepareProxies(QJsonObject &document, const QString &onlySource) {
     auto assets = document.value("assets").toArray();
+    QList<QPair<QString, QString>> pending;
+    QSet<QString> pendingTargets;
     bool changed = false;
     for (int i = 0; i < assets.size(); ++i) {
         auto asset = assets.at(i).toObject();
         if (asset.value("kind") != "video" || asset.value("alpha").toBool())
             continue;
         const QString source = asset.value("path").toString();
+        if (!onlySource.isEmpty() && source != onlySource) continue;
         const bool available = QFileInfo::exists(source);
         const QString target = MediaEngine::proxyFilePath(source, directory + "/proxies");
         if (previewProxies.value(target).state == "ready" && !QFileInfo::exists(target))
             previewProxies.remove(target);
-        if (available)
-            scheduleProxy(source, target);
+        if (available && !previewProxies.contains(target) && !pendingTargets.contains(target)) {
+            pendingTargets.insert(target);
+            pending.append({source, target});
+        }
         const auto &task = previewProxies.value(target);
         // Derived metadata stays outside the saved edit history and never changes a human undo step.
         asset.remove("proxyPath");
         asset.remove("proxyError");
-        asset["proxyState"] = available ? task.state : QStringLiteral("failed");
+        asset["proxyState"] = !available ? QStringLiteral("failed")
+            : pendingTargets.contains(target) ? QStringLiteral("queued") : task.state;
         if (task.state == "ready")
             asset["proxyPath"] = target;
         if (!asset.contains("hasAudio") && task.hasAudio >= 0)
@@ -45,14 +52,24 @@ void Studio::prepareProxies(QJsonObject &document) {
     }
     if (changed)
         document.insert("assets", assets);
+    if (!pending.isEmpty())
+        db.transaction([&] {
+            for (const auto &[source, target] : pending) scheduleProxy(source, target);
+        });
 }
 
 void Studio::notifyProxyChange(const QString &source, bool ready) {
     for (const auto &entry : current.value("assets").toArray()) {
         if (entry.toObject().value("path") != source)
             continue;
-        prepareProxies(current);
-        if (ready) {
+        const auto assetId = entry.toObject().value("id");
+        prepareProxies(current, source);
+        const auto clips = current["clips"].toArray();
+        const bool usedOnTimeline = std::any_of(clips.begin(), clips.end(), [&](const auto &value) {
+            const auto clip = value.toObject();
+            return clip["assetId"] == assetId && !clip["disabled"].toBool();
+        });
+        if (ready && usedOnTimeline) {
             if (media->playing() || media->scrubbing())
                 proxyTimelinePending = true;
             else

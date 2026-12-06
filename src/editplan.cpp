@@ -175,6 +175,78 @@ QPair<qint64, qint64> durationGoal(const QString &intent) {
     return goal;
 }
 
+QJsonArray localLibraryCut(const QJsonObject &project, const QJsonArray &analysis, const QString &intent) {
+    const bool startFromStyle = intent == "按照选择的风格剪辑视频";
+    const bool makeFilm = montage(intent) || containsAny(intent, {"智能剪辑", "自动剪辑", "剪一条视频", "剪一段视频"});
+    if ((!startFromStyle && !makeFilm) ||
+        containsAny(intent, {"哪些", "有什么", "怎么", "如何", "只给方案", "只给建议", "别剪", "不要剪", "不用剪", "先别动", "不修改"}))
+        return {};
+
+    struct Candidate {
+        QString id;
+        qint64 duration;
+        qint64 sample;
+        int score;
+        bool still;
+    };
+    QHash<QString, QJsonObject> observations;
+    for (const auto &entry : analysis)
+        observations.insert(entry.toObject()["assetId"].toString(), entry.toObject()["analysis"].toObject());
+    QList<Candidate> candidates;
+    bool hasNamedSource = false;
+    for (const auto &entry : project["assets"].toArray()) {
+        const auto asset = entry.toObject();
+        const bool still = asset["kind"] == "image";
+        if (!asset["sourceAvailable"].toBool() || (!still && asset["kind"] != "video")) continue;
+        const auto id = asset["id"].toString();
+        const auto duration = still ? 3000 : asset["durationMs"].toInteger();
+        if (duration < 250) continue;
+        const QString name = QFileInfo(asset["name"].toString()).completeBaseName();
+        const bool named = name.size() >= 2 && intent.contains(name, Qt::CaseInsensitive);
+        hasNamedSource |= named;
+        Candidate candidate{id, duration, duration / 2, named ? 100 : 0, still};
+        int best = -1;
+        for (const auto &value : observations.value(id)["segments"].toArray()) {
+            const auto segment = value.toObject();
+            const int evidence = (!segment["description"].toString().isEmpty() ? 1 : 0) +
+                (!segment["ocr"].toArray().isEmpty() ? 2 : 0) +
+                (!segment["labels"].toArray().isEmpty() ? 3 : 0);
+            if (evidence <= best) continue;
+            best = evidence;
+            candidate.sample = segment["sampleMs"].toInteger(candidate.sample);
+        }
+        candidate.score += qMax(0, best);
+        candidates.append(candidate);
+    }
+    if (hasNamedSource)
+        candidates.removeIf([](const Candidate &candidate) { return candidate.score < 100; });
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const Candidate &a, const Candidate &b) { return a.score > b.score; });
+
+    const auto [minimum, maximum] = durationGoal(intent);
+    qint64 remaining = maximum > 0 ? (minimum + maximum) / 2 : 0;
+    qsizetype count = qMin<qsizetype>(6, candidates.size());
+    if (remaining > 0) {
+        count = qMin<qsizetype>(qBound(qint64(1), (remaining + 4399) / 4400, qint64(120)), candidates.size());
+        qint64 capacity = 0;
+        for (qsizetype i = 0; i < count; ++i) capacity += candidates[i].duration;
+        while (capacity < remaining && count < qMin<qsizetype>(120, candidates.size()))
+            capacity += candidates[count++].duration;
+    }
+    QJsonArray segments;
+    for (qsizetype i = 0; i < count; ++i) {
+        const auto &candidate = candidates[i];
+        qint64 laterCapacity = 0;
+        for (qsizetype j = i + 1; j < count; ++j) laterCapacity += candidates[j].duration;
+        const auto preferred = maximum > 0 ? qMax(remaining - laterCapacity, remaining / (count - i)) : 4400;
+        const auto length = qMin(candidate.duration, preferred);
+        const auto from = candidate.still ? 0 : qBound<qint64>(0, candidate.sample - length / 2, candidate.duration - length);
+        segments.append(QJsonObject{{"assetId", candidate.id}, {"inMs", from}, {"durationMs", length}});
+        remaining -= length;
+    }
+    return segments;
+}
+
 QJsonObject namedMusic(const QString &intent, const QJsonArray &catalog) {
     if (!requestsMusic(intent)) return {};
     static const QRegularExpression suffix(QStringLiteral(R"(\s+(?:[-–—]\s+|[（(]))"));

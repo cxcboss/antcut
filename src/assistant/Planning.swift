@@ -50,8 +50,20 @@ func plan(_ r: Obj) throws -> Obj {
   if let revised = revisedQueue(r) { return revised }
   let p = str(r, "prompt")
   let project = r["project"] as? Obj ?? [:]
-  let clips = project["clips"] as? [Obj] ?? []
+  var clips = project["clips"] as? [Obj] ?? []
   var commands = workspaceCommands(p, r)
+  if let segments = r["localLibraryCut"] as? [Obj], !segments.isEmpty,
+    !commands.contains(where: { str($0, "type") == "addClip" }) {
+    commands.append(["type": "assembleVideo", "segments": segments])
+    var position = 0
+    clips = segments.map { shot in
+      var clip = shot
+      clip["track"] = "video"
+      clip["startMs"] = position
+      position += num(shot, "durationMs")
+      return clip
+    }
+  }
   let clean = CharacterSet(charactersIn: " “『「《」』”》。！\n")
   if let name = extract(p, #"(?:改名为?|改成项目名|重命名为?|命名为|项目名改成|项目名改为)\s*[为成叫]?\s*([^，,。\n]+)"#) {
     commands.append([
@@ -108,7 +120,7 @@ func plan(_ r: Obj) throws -> Obj {
     commands.isEmpty && (voice || captions)
       ? "抽帧里没有足够明确、适合朗读的新内容，本次留白。可直接提供旁白文案。"
       : commands.isEmpty
-        ? "本地助手未找到可执行的修改。请指定项目名、旁白、字幕或提供要导入的素材；生成画面解说需要时间线上已有视频和分析结果。"
+        ? "本地助手未找到可执行的修改。请指定项目名、旁白、字幕或提供要导入的素材；可使用素材库原片，也可以在模型设置中选择支持画面分析的模型处理更具体的任务。"
         : "本地助手已根据指令生成 " + String(commands.count) + " 项编辑操作。")
   if !narrationUsage.isEmpty { answer["usage"] = narrationUsage }
   return answer

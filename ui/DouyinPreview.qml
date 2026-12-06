@@ -7,6 +7,8 @@ AntDialog {
     id: dialog
     objectName: "douyinPreviewDialog"
     required property real videoAspect
+    required property var host
+    property int simulationNotice: 0
     readonly property bool canRotate: videoAspect > 1
     property bool landscape: false
     readonly property bool wide: landscape && canRotate
@@ -25,7 +27,6 @@ AntDialog {
         likeButton.checked = false
         followButton.checked = false
         saveButton.checked = false
-        simulatedAction = ""
         media.clearHoverPreview()
     }
     onCanRotateChanged: if (!canRotate) landscape = false
@@ -60,15 +61,12 @@ AntDialog {
         color: "#f8fafc"
         Accessible.ignored: true
     }
-    property string simulatedAction: ""
     function showAction(action) {
-        simulatedAction = action
-        noticeTimer.restart()
+        simulationNotice = host.showNotice(action, "info", 1350)
     }
-    Timer {
-        id: noticeTimer
-        interval: 1200
-        onTriggered: dialog.simulatedAction = ""
+    onClosed: {
+        if (simulationNotice) host.dismissNotice(simulationNotice)
+        simulationNotice = 0
     }
 
     component PhoneAction: AbstractButton {
@@ -490,23 +488,6 @@ AntDialog {
                                 radius: width / 2
                                 color: "#73a898"
                             }
-                        }
-                    }
-                    Rectangle {
-                        objectName: "douyinSimulationNotice"
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        anchors.bottom: attribution.top
-                        anchors.bottomMargin: 13
-                        width: simulationText.implicitWidth + 16
-                        height: 24
-                        radius: 6
-                        color: "#d920282f"
-                        visible: !dialog.wide && dialog.simulatedAction !== ""
-                        ScreenLabel {
-                            id: simulationText
-                            anchors.centerIn: parent
-                            text: dialog.simulatedAction
-                            font.pixelSize: 10
                         }
                     }
                 }

@@ -5,8 +5,10 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSet>
 
-inline QJsonObject analysisSampling(const QJsonArray &ranges, int sourceEdge, int threads, quint64 memoryBytes) {
+inline QJsonObject analysisSampling(const QJsonArray &ranges, int sourceEdge, int threads, quint64 memoryBytes,
+                                    bool libraryScan = false, bool titleScan = false) {
     const bool constrained = threads <= 4 || (memoryBytes > 0 && memoryBytes <= (quint64(8) << 30));
     qint64 duration = 0;
     for (const auto &value : ranges) {
@@ -18,10 +20,15 @@ inline QJsonObject analysisSampling(const QJsonArray &ranges, int sourceEdge, in
                                                                           : (constrained ? 384 : 512);
     const int edge = sourceEdge > 0 ? qMin(sourceEdge, maxEdge) : maxEdge;
     const int spacing = constrained ? 6000 : shortClip ? 2500 : 4000;
-    const int budget = constrained ? 12 : 20;
+    const int budget = libraryScan ? (constrained ? 3 : 5) : (constrained ? 12 : 20);
     QList<int> counts(ranges.size(), 1);
+    if (titleScan && ranges.size() == 1) {
+        const auto range = ranges.first().toObject();
+        const auto span = range["endMs"].toInteger() - range["startMs"].toInteger();
+        counts[0] = span >= 1400 ? 3 : span >= 700 ? 2 : 1;
+    }
     // Give every retained interval a frame, then distribute remaining samples over the largest gaps.
-    for (auto total = ranges.size(); total < budget; ++total) {
+    for (auto total = titleScan && ranges.size() == 1 ? counts.first() : ranges.size(); total < budget; ++total) {
         qint64 widest = spacing;
         qsizetype which = -1;
         for (qsizetype i = 0; i < ranges.size(); ++i) {
@@ -68,16 +75,36 @@ inline bool requestsProjectMetadata(const QJsonObject &job) {
     return metadata.match(job["prompt"].toString().trimmed()).hasMatch();
 }
 
+bool usesSourceLibrary(const QJsonObject &job, bool hasTimelinePicture);
+
+inline QSet<QString> placedAssets(const QJsonObject &document) {
+    QSet<QString> ids;
+    for (const auto &entry : document["clips"].toArray())
+        ids.insert(entry.toObject()["assetId"].toString());
+    return ids;
+}
+
 inline QJsonObject requiredVideoRanges(const QJsonObject &job, const QJsonObject &document) {
-    if (!job["analysisOnly"].toBool())
-        return requestsProjectMetadata(job) ? QJsonObject{} : Edit::videoSourceRanges(document);
+    // Keep the active source ranges for timeline clips and inspect whole, unused files
+    // only when the request also involves the media bin.
+    const bool explicitAnalysis = job["analysisOnly"].toBool();
+    if (!explicitAnalysis && requestsProjectMetadata(job)) return {};
     QJsonObject ranges;
+    QSet<QString> placed;
+    if (!explicitAnalysis) {
+        ranges = Edit::videoSourceRanges(document);
+        if (!usesSourceLibrary(job, !ranges.isEmpty())) return ranges;
+        placed = placedAssets(document);
+    }
     const auto selected = job["analysisRequest"].toObject()["assetId"].toString();
+    const auto failed = job["failedLibraryAnalysis"].toArray();
     for (const auto &entry : document["assets"].toArray()) {
         const auto asset = entry.toObject();
         const auto id = asset["id"].toString();
-        const auto duration = asset["durationMs"].toInteger();
-        if (asset["kind"] != "video" || id.isEmpty() || duration <= 0 || (!selected.isEmpty() && id != selected))
+        const bool image = !explicitAnalysis && asset["kind"] == "image";
+        const auto duration = image ? 3000 : asset["durationMs"].toInteger();
+        if ((!image && asset["kind"] != "video") || id.isEmpty() || duration <= 0 ||
+            (!selected.isEmpty() && id != selected) || placed.contains(id) || failed.contains(id))
             continue;
         if (!QFileInfo(asset["path"].toString()).isFile()) continue;
         ranges[id] = QJsonArray{QJsonObject{{"startMs", 0}, {"endMs", duration}}};

@@ -1,8 +1,26 @@
 #include "studio.h"
 #include "common.h"
 #include "core/analysisinput.h"
+#include "core/projectnaming.h"
 
 #include <algorithm>
+
+QString Studio::uniqueGeneratedTitle(const QString &title, const QString &projectId) const {
+    const auto original = ProjectNaming::shortFileLabel(title);
+    if (original.isEmpty() || original == "未命名项目") return QStringLiteral("未命名项目");
+    QSet<QString> used;
+    for (const auto &entry : db.list("projects")) {
+        const auto project = entry.toObject();
+        if (project["id"] != projectId && project["trashedAt"].toString().isEmpty())
+            used.insert(project["name"].toString());
+    }
+    auto name = original;
+    for (int number = 2; used.contains(name); ++number) {
+        const auto suffix = QString(" %1").arg(number);
+        name = ProjectNaming::shortFileLabel(original, ProjectNaming::maximumLength - int(suffix.size())) + suffix;
+    }
+    return name;
+}
 
 void Studio::suggestProjectTitle(QJsonObject &job, bool allowAutomaticName) {
     const auto pid = job["projectId"].toString(), id = job["id"].toString();
@@ -20,58 +38,32 @@ void Studio::suggestProjectTitle(QJsonObject &job, bool allowAutomaticName) {
     for (int i = 0; i < applied; ++i)
         if (commands[i].toObject()["type"] == "rename") return;
 
-    auto retained = Edit::videoSourceRanges(document);
-    if (retained.isEmpty() && job["analysisOnly"].toBool())
-        retained = requiredVideoRanges(job, document);
+    const auto retained = Edit::videoSourceRanges(document);
     const auto assets = document["assets"].toArray();
-    QString observation;
+    QJsonArray analysis;
     for (const auto &entry : job["analysis"].toArray()) {
         const auto record = entry.toObject();
         const auto assetId = record["assetId"].toString();
-        const auto ranges = retained[assetId].toArray();
         const int index = indexOfId(assets, assetId);
-        if (ranges.isEmpty() || index < 0) continue;
-        const auto source = assets[index].toObject()["path"].toString();
+        if (!retained.contains(assetId) || index < 0) continue;
+        const auto source = assets.at(index).toObject()["path"].toString();
         const auto signature = analysisFileSignature(source);
         if (signature.isEmpty() || source != record["path"].toString() || record["signature"] != signature) continue;
-        const auto analysis = db.get("analysisData", record["ref"].toString());
-        for (const auto &value : analysis["segments"].toArray()) {
-            const auto segment = value.toObject();
-            const auto time = segment["sampleMs"].toInteger(segment["startMs"].toInteger(-1));
-            if (!std::any_of(ranges.begin(), ranges.end(), [time](const QJsonValue &value) {
-                    const auto range = value.toObject();
-                    return time >= range["startMs"].toInteger() && time < range["endMs"].toInteger();
-                })) continue;
-            observation = segment["description"].toString().simplified();
-            for (const auto *prefix : {"画面中可以看到", "画面中有", "画面中是", "画面里有", "这一段画面"})
-                if (observation.startsWith(QString::fromUtf8(prefix)))
-                    observation.remove(0, QString::fromUtf8(prefix).size());
-            observation = observation.section(QRegularExpression(QStringLiteral("[。！？；]")), 0, 0).trimmed();
-            if (!observation.isEmpty()) break;
-        }
-        if (!observation.isEmpty()) break;
+        const auto data = db.get("analysisData", record["ref"].toString());
+        analysis.append(QJsonObject{{"assetId", assetId}, {"analysis", data}});
     }
-    QString caption;
-    if (applied > 0 && observation.isEmpty()) {
-        for (const auto &value : document["clips"].toArray()) {
-            const auto clip = value.toObject();
-            if (clip["track"] != "subtitle" || clip["disabled"].toBool()) continue;
-            caption = clip["text"].toString().simplified();
-            if (!caption.isEmpty() && caption != "默认字幕") break;
-            caption.clear();
-        }
-    }
-    if (observation.isEmpty() && caption.isEmpty()) return;
-    const bool planCoversRetainedContent = !observation.isEmpty() && job["analysisRanges"] == retained;
-    auto proposed = cleanFilename(planCoversRetainedContent ? job["suggestedProjectName"].toString().left(32) : QString());
-    if (proposed == "未命名项目")
-        proposed = cleanFilename((observation.isEmpty() ? caption : observation).left(28));
-    if (proposed == "未命名项目" || proposed == "未命名草稿" || proposed == currentName) return;
+    const auto observations = ProjectNaming::timelineObservations(document, analysis);
+    if (observations.size() < 2) return;
+    const bool originalCoverage = job["analysisRanges"] == retained;
+    auto proposed = originalCoverage ? ProjectNaming::videoTitle(job["suggestedProjectName"].toString()) : QString{};
+    if (proposed.isEmpty()) proposed = ProjectNaming::localVideoTitle(observations);
+    if (proposed.isEmpty() || proposed == currentName) return;
 
-    const bool unnamed = !document["nameManual"].toBool() &&
-        (currentName == "未命名项目" || currentName == "未命名草稿");
-    if (unnamed) {
-        if (!allowAutomaticName || applied == 0) return;
+    const bool automatic = !document["nameManual"].toBool() && (job["autoName"].toBool() ||
+        currentName == "未命名项目" || currentName == "未命名草稿");
+    if (automatic) {
+        if (!allowAutomaticName || (applied == 0 && !job["autoName"].toBool())) return;
+        proposed = uniqueGeneratedTitle(proposed, pid);
         if (edit(pid, "rename", {{"name", proposed}, {"manual", false}}, "AI", id, id + "/auto-title")) {
             job["name"] = proposed;
             job["automaticTitle"] = proposed;
@@ -109,8 +101,8 @@ void Studio::resolveProjectTitle(const QString &messageId, bool adopt) {
             } else if (document["name"] != suggestion["original"] || document["revision"] != suggestion["revision"]) {
                 suggestion["state"] = "expired";
             } else {
-                const auto title = suggestion["name"].toString();
-                require(!title.isEmpty(), "项目名称不能为空");
+                const auto title = ProjectNaming::videoTitle(suggestion["name"].toString());
+                require(!title.isEmpty(), "建议标题缺少明确主题，请重新生成");
                 edit(pid, "rename", {{"name", title}, {"manual", true}}, "用户", {}, step);
                 suggestion["state"] = "adopted";
             }

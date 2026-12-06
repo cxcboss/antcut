@@ -4,7 +4,7 @@ func homeManagementPlan(_ request: Obj) throws -> Obj {
   let connection = request["connection"] as? Obj ?? [:]
   let system = str(request, "managementRules")
   let payload = request.filter {
-    ["prompt", "videos", "attachments", "library", "conversation", "focusProjects", "memories", "lookupResults", "analysisOutcomes"]
+    ["prompt", "videos", "videoCaptions", "attachments", "library", "conversation", "focusProjects", "memories", "lookupResults", "analysisOutcomes"]
       .contains($0.key)
   }
   let input = String(decoding: try data(payload), as: UTF8.self)

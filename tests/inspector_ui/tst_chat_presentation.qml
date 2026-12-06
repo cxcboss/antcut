@@ -115,9 +115,12 @@ Item {
             compare(reply.replyTo, sent.id)
             verify(reply.execution.steps.some(s => s.label === "分割片段" && s.status === "completed"))
             verify(!JSON.stringify(reply.execution).includes("clipId"))
-            const userBubble = item("chatBubble-" + sent.id)
             const assistantBubble = item("chatBubble-" + reply.id)
-            verify(userBubble.x > assistantBubble.x)
+            const thread = item("assistantConversation")
+            thread.positionViewAtIndex(0, ListView.Contain)
+            const userBubble = item("chatBubble-" + sent.id)
+            compare(userBubble.x, assistantBubble.x)
+            compare(userBubble.width, assistantBubble.width)
             verify(userBubble.color.toString() !== assistantBubble.color.toString())
             verify(item("assistantConversation").spacing >= 14)
             const copyMenu = findChild(assistantBubble, "textActionsMenu")
@@ -148,6 +151,64 @@ Item {
             studio.goHome()
         }
 
+        function test_draftGrowsAndFollowsTheCaret() {
+            studio.newProject("长文输入验收")
+            const draft = item("assistantDraft")
+            const scroll = item("assistantDraftScroll")
+            draft.forceActiveFocus()
+            const initial = scroll.height
+            draft.text = "第一行\n第二行\n第三行\n第四行"
+            tryVerify(() => scroll.height > initial + 20)
+            const longDraft = "可编辑的剪辑要求\n".repeat(60) + "最后一行"
+            draft.text = longDraft
+            draft.cursorPosition = draft.length
+            tryVerify(() => scroll.contentY > 300 &&
+                draft.cursorRectangle.y + draft.cursorRectangle.height <= scroll.contentY + scroll.height + 1)
+            draft.cursorPosition = 0
+            tryCompare(scroll, "contentY", 0)
+            compare(studio.draft(), draft.text)
+            const pid = studio.project.id
+            studio.goHome()
+            studio.openProject(pid)
+            tryCompare(item("assistantDraft"), "text", longDraft)
+        }
+
+        function test_readingPositionHoldsWhileAssistantUpdates() {
+            studio.newProject("边执行边读历史")
+            const pid = studio.project.id
+            inspectorFixture.seedChatStartupHistory(46, pid)
+            const thread = item("assistantConversation")
+            tryVerify(() => thread.contentHeight > thread.height && thread.atYEnd)
+            const jobId = "scroll-active-job"
+            try {
+                thread.flick(0, 1800)
+                tryVerify(() => !thread.moving && !thread.atYEnd && !thread.followingLatest)
+                const readingOffset = thread.contentY
+                inspectorFixture.setEditJobStatus(jobId, pid, "running", .15)
+                tryCompare(thread, "count", 31)
+                for (let i = 2; i <= 8; ++i) {
+                    inspectorFixture.setEditJobStatus(jobId, pid, "running", i / 10)
+                    wait(55)
+                }
+                verify(Math.abs(thread.contentY - readingOffset) <= 2)
+                verify(!thread.atYEnd)
+                thread.showLatest()
+                tryCompare(thread, "atYEnd", true)
+                verify(item("chatBubble-live/" + jobId).visible)
+                const send = item("assistantSend")
+                const draftScroll = item("assistantDraftScroll")
+                const sendRight = send.mapToItem(draftScroll, send.width, 0).x
+                verify(sendRight <= draftScroll.width + 1, "执行期间发送按钮应留在输入框内")
+                if (captureDirectory) {
+                    waitForRendering(thread)
+                    grabImage(app.contentItem).save(captureDirectory + "/chat.png")
+                }
+            } finally {
+                inspectorFixture.setEditJobStatus(jobId, pid, "")
+                studio.goHome()
+            }
+        }
+
         function test_styleStarterInEmptyProject() {
             const previousStyle = studio.activeStyleId
             const style = studio.styles.find(entry => entry.id !== previousStyle)
@@ -159,8 +220,9 @@ Item {
             const starter = item("assistantStyleStarter")
             tryCompare(starter, "visible", true)
             compare(starter.enabled, false)
-            studio.importUrls([fixtureFiles[0]])
+            studio.importBinUrls([fixtureFiles[0]])
             tryCompare(starter, "enabled", true, 12000)
+            compare(studio.project.clips.length, 0)
             const draft = item("assistantDraft")
             draft.text = "还没发送的剪辑备注"
             waitForPolish(app.contentItem)
@@ -175,9 +237,7 @@ Item {
             const body = findChild(item("chatBubble-" + message.id), "chatMessageText")
             verify(!!body && body.text.includes(style.name))
             tryVerify(() => studio.jobs.some(job => job.messageId === message.id && job.projectId === projectId), 10000)
-            if (studio.busy)
-                studio.stopTask()
-            tryVerify(() => !studio.busy, 10000)
+            tryVerify(() => !studio.busy && studio.project.clips.some(clip => clip.track === "video"), 15000)
 
             studio.goHome()
             studio.openProject(projectId)

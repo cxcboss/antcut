@@ -72,7 +72,8 @@ class InspectorTest final : public QObject {
     }
 
   public:
-    Q_INVOKABLE void setEditJobStatus(const QString &jobId, const QString &projectId, const QString &status) {
+    Q_INVOKABLE void setEditJobStatus(const QString &jobId, const QString &projectId, const QString &status,
+                                      double progress = 0, const QString &stage = QStringLiteral("plan")) {
         Store store(sandbox.path());
         if (status.isEmpty()) {
             store.erase("jobHeads", jobId);
@@ -86,14 +87,17 @@ class InspectorTest final : public QObject {
                        {"createdAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
             }
             job["status"] = status;
-            job["phase"] = status == "running" ? "等待模型生成剪辑计划" : QString();
+            job["progress"] = progress;
+            job["stage"] = stage;
+            job["phase"] = status != "running" ? QString() : stage == "analyze" ? QStringLiteral("正在读取素材画面")
+                : stage == "expertReview" ? QStringLiteral("检查成片质量") : QStringLiteral("等待模型生成剪辑计划");
             job["error"] = status == "failed" ? "模型响应超时" : QString();
             store.put("jobs", jobId, job);
             store.put("jobHeads", jobId, job);
         }
         emit studio->jobsChanged();
     }
-    Q_INVOKABLE void seedChatStartupHistory(int count) {
+    Q_INVOKABLE void seedChatStartupHistory(int count, const QString &scope = QStringLiteral("home")) {
         Store store(sandbox.path());
         store.transaction([&] {
             for (int i = 0; i < count; ++i) {
@@ -101,10 +105,11 @@ class InspectorTest final : public QObject {
                 const bool fromUser = i % 2 == 0;
                 const auto text = i % 3 == 0 ? QStringLiteral("请查看这段素材。").repeated(18)
                                              : QStringLiteral("已整理项目。").repeated(i % 5 + 1);
-                store.put("chat/home", id, {{"id", id}, {"role", fromUser ? "user" : "assistant"},
+                store.put("chat/" + scope, id, {{"id", id}, {"role", fromUser ? "user" : "assistant"},
                                            {"status", "completed"}, {"text", text}});
             }
         });
+        emit studio->conversationChanged();
     }
     Q_INVOKABLE void removeChatStartupHistory(int count) {
         Store store(sandbox.path());
@@ -143,6 +148,16 @@ class InspectorTest final : public QObject {
         ffmpeg({"-framerate", "1/2", "-i", sandbox.filePath("style%d.png"), "-vf", "fps=24",
                 "-c:v", "libx264", "-pix_fmt", "yuv420p", result});
         return QUrl::fromLocalFile(result);
+    }
+    Q_INVOKABLE QVariantList binImages(int count) {
+        QVariantList urls;
+        for (int i = 0; i < count; ++i) {
+            const auto path = sandbox.filePath(QString("批量素材-%1.png").arg(i, 2, 10, QChar('0')));
+            if (!QFileInfo::exists(path) && !QFile::copy(sandbox.filePath("图片.png"), path))
+                qFatal("Could not build the batch import fixture");
+            urls.append(QUrl::fromLocalFile(path));
+        }
+        return urls;
     }
     Q_INVOKABLE QUrl referenceFixture(bool voice) const {
         const QString line = QStringLiteral("今天天气很好，我们在公园散步，听见了树上的鸟叫。");

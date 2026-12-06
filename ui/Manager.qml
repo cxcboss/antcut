@@ -691,15 +691,6 @@ Item {
                 }
             }
         }
-        LabelText {
-            visible: ["模型连接", "剪辑风格"].includes(root.section) && !!studio.status && studio.status !== "已保存"
-                     && !(root.section === "剪辑风格" && Object.values(studio.referenceTasks).some(t => t.phase === studio.status))
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            text: studio.status || ""
-            font.pixelSize: 12
-            color: Theme.secondary
-        }
     }
     AntDialog {
         id: installVision

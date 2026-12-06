@@ -33,8 +33,11 @@ Item {
             verify(!findChild(thread, "chatBubble-startup-message-0"))
             thread.contentY = 0
             loadEarlier.clicked()
-            tryVerify(() => !!findChild(thread, "chatBubble-startup-message-0"), 3000, "可以查看早期记录")
             tryVerify(() => thread.contentY > 0 && !thread.atYEnd, 3000, "加载后保持当前阅读位置")
+            const firstSaved = studio.messages.findIndex(message => message.id === "startup-message-0")
+            verify(firstSaved >= 0)
+            thread.positionViewAtIndex(firstSaved, ListView.Beginning)
+            tryVerify(() => !!findChild(thread, "chatBubble-startup-message-0"), 3000, "可以查看早期记录")
         }
 
         function cleanupTestCase() {

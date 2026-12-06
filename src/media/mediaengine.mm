@@ -1932,6 +1932,20 @@ QList<QImage> MediaEngine::reviewFrames(const QJsonObject &document, const QList
         return frames;
     }
 }
+QImage MediaEngine::sourceVideoFrame(const QString &path, qint64 atMs, int edge) {
+    @autoreleasepool {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL(path) options:nil];
+        AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        generator.appliesPreferredTrackTransform = YES;
+        generator.maximumSize = CGSizeMake(edge, edge);
+        generator.requestedTimeToleranceBefore = ms(42);
+        generator.requestedTimeToleranceAfter = kCMTimeZero;
+        CGImageRef image = [generator copyCGImageAtTime:ms(atMs) actualTime:nullptr error:nil];
+        const auto result = qtImage(image);
+        if (image) CGImageRelease(image);
+        return result;
+    }
+}
 bool MediaEngine::thumbnail(const QString &path, const QString &destination) {
     @autoreleasepool {
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL(path) options:nil];
@@ -2320,6 +2334,7 @@ void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
 void MediaEngine::cancelExport() { [d->session cancelExport]; }
 void registerMediaTypes() {
     Sticker::registerTypes();
+    registerSourcePreviewTypes();
     qmlRegisterAnonymousType<MediaEngine>("Ant.Media", 1);
     qmlRegisterType<PreviewSurface>("Ant.Media", 1, 0, "PreviewSurface");
 }

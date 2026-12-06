@@ -742,8 +742,10 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         const auto assets = doc["assets"].toArray();
         QJsonArray remaining;
         QHash<QString, QList<QJsonObject>> originals;
+        QSet<QString> placed;
         for (const auto &entry : clips) {
             const auto current = entry.toObject();
+            placed.insert(current["assetId"].toString());
             const bool primary = current["track"] == "video" && current["videoLane"].toString().isEmpty();
             if (primary && !current["disabled"].toBool() && current["opacity"].toDouble(1) > 0) {
                 if (current["audioDetached"].toBool())
@@ -775,7 +777,14 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
                     break;
                 }
             }
-            if (selected.isEmpty() || (media["kind"] != "image" && in + length > media["durationMs"].toInteger()))
+            if (in < 0 || (media["kind"] == "image" ? in != 0 : in + length > media["durationMs"].toInteger()))
+                fail(QStringLiteral("连续剪辑超出原片时长，请核对源时间"));
+            if (selected.isEmpty() && !placed.contains(assetId)) {
+                if (!QFileInfo(media["path"].toString()).isFile())
+                    fail(QStringLiteral("连续剪辑引用了缺失的素材，请重新关联原片"));
+                selected = clip(assetId, "video", length);
+            }
+            if (selected.isEmpty())
                 fail(QStringLiteral("连续剪辑超出启用的原片区间，请核对素材和源时间"));
             auto id = selected["id"].toString();
             if (reused.contains(id)) id = newId();

@@ -82,6 +82,7 @@ class Endpoint {
     int groundedFollowups = 0;
     int delegatedAnalyses = 0, projectConsultations = 0, isolatedConversations = 0;
     bool holdEdits = true;
+    bool returnSceneDescription = false;
     static constexpr auto testKey = "synthetic-fixture-apikey-local-only";
 
     Endpoint() {
@@ -124,14 +125,17 @@ class Endpoint {
                         segments.append(QJsonObject{{"description", "画面中有浅色方块和蓝色背景"}, {"ocr", QJsonArray{}}});
                     }
                     answer(socket, {{"descriptions", descriptions}, {"segments", segments}});
-                } else if (system.contains("给项目起一个短标题")) {
+                } else if (system.contains("根据 videos 中已识别的画面和画面文字")) {
                     const auto payload = json(client.toString().toUtf8());
-                    if (model != "fixture-manager" ||
-                        !payload["videos"].isArray() || !client.toString().contains("浅色方块"))
-                        violations << "命名模型没有收到项目视频的画面证据";
+                    const auto shots = payload["videos"].toArray();
+                    if (model != "fixture-manager" || shots.size() < 3 ||
+                        shots.first().toObject()["timeMs"].toInteger() >= shots.last().toObject()["timeMs"].toInteger() ||
+                        !system.contains("开头、中段和结尾") || !client.toString().contains("浅色方块"))
+                        violations << "命名模型没有收到按成片时间排列的画面证据";
                     ++contentTitles;
                     answer(socket, {{"reply", ""}, {"commands", QJsonArray{
-                        QJsonObject{{"type", "renameProject"}, {"name", "蓝色背景与浅色方块"}}
+                        QJsonObject{{"type", "renameProject"}, {"name", returnSceneDescription
+                            ? "画面中有蓝色背景和白色方块" : "《蓝底✨浅色方块展示（完整版）》.mp4"}}
                     }}});
                 } else if (system.contains("给剪辑蚁未归档的项目按题材")) {
                     const auto projects = json(client.toString().toUtf8())["library"].toObject()["projects"].toArray();
@@ -439,7 +443,7 @@ int main(int argc, char **argv) {
         {
             const Store selected(area.filePath("library"), Store::Access::ReadOnly);
             require(endpoint.contentTitles == 3 && selected.get("projects", unnamed.first())["name"] == "未命名项目" &&
-                selected.get("projects", unnamed.last())["name"].toString().startsWith("蓝色背景与浅色方块"),
+                selected.get("projects", unnamed.last())["name"].toString().startsWith("蓝底浅色方块展示"),
                 "序号确认越过了用户指定的项目范围");
         }
         studio.send("先不要按视频内容重命名");
@@ -462,7 +466,7 @@ int main(int argc, char **argv) {
                 QStringLiteral("只应读取两个有效项目的画面并生成名称：") + endpoint.violations.join("、"));
         const Store catalog(area.filePath("library"), Store::Access::ReadOnly);
         for (const auto &id : unnamed)
-            require(catalog.get("projects", id)["name"].toString().startsWith("蓝色背景与浅色方块"),
+            require(catalog.get("projects", id)["name"].toString().startsWith("蓝底浅色方块展示"),
                     "有效项目没有按视频内容改名");
         require(catalog.get("projects", empty)["name"] == "未命名项目" &&
                     catalog.get("projects", trashed)["name"] == "未命名项目",
@@ -563,6 +567,20 @@ int main(int argc, char **argv) {
             require(latest.get("projects", endpoint.inspectedProject)["name"] != "不应修改",
                     "读取历史记录时执行了修改命令");
         }
+        const auto nameBeforeWeakEvidence = Store(area.filePath("library"), Store::Access::ReadOnly)
+            .get("projects", unnamed.first())["name"].toString();
+        const auto titleRequests = endpoint.contentTitles;
+        endpoint.returnSceneDescription = true;
+        studio.attachProject(unnamed.first());
+        studio.send("给这个项目按视频内容命名");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "弱证据命名结果");
+        {
+            const Store selected(area.filePath("library"), Store::Access::ReadOnly);
+            require(endpoint.contentTitles == titleRequests + 1 &&
+                    selected.get("projects", unnamed.first())["name"] == nameBeforeWeakEvidence,
+                    "模型返回单帧描述时应保留原名");
+        }
+        endpoint.returnSceneDescription = false;
         Store(area.filePath("library")).erase("chat/home", "legacy-test-credential");
         const auto paste = QString("请检测并接入\n%1\nAPI Key: %2\n模型 ID: fixture-link").arg(endpoint.url(), Endpoint::testKey);
         studio.setDraft(paste);

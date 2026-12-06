@@ -5,6 +5,7 @@ import QtQuick.Layouts
 Panel {
     id: root
     required property var host
+    signal stopRequested()
     readonly property alias resultAnchor: assistantIcon
     property bool projectChat: host.editing
     readonly property bool activeScope: projectChat === host.editing
@@ -12,16 +13,17 @@ Panel {
     property string scopeKey: studio.project.id || "home"
     property var expandedMessages: ({})
     property double currentClock: Date.now()
-    readonly property var history: activeScope ? studio.messages : []
+    property var history: []
     readonly property int historyCount: history.length
     readonly property int historyPageSize: 30
     property int historyLimit: historyPageSize
-    readonly property var liveMessages: projectChat ? (studio.activeAssistantMessages || []) : []
+    property var liveMessages: []
     readonly property var activeStyle: studio.styles.find(style => style.id === studio.activeStyleId) || ({})
     readonly property string styleStarterPrompt: "按照选择的风格剪辑视频"
     readonly property bool showStyleStarter: projectChat && scopeKey !== "home" && historyCount === 0 && liveMessages.length === 0
     readonly property bool hasStarterVideo: showStyleStarter && ((studio.project.clips || []).some(clip =>
-        clip.track === "video" && !clip.disabled && (clip.opacity ?? 1) > 0) || studio.attachments.some(attachment =>
+        clip.track === "video" && !clip.disabled && (clip.opacity ?? 1) > 0) || studio.assets.some(asset =>
+        ["video", "image"].includes(asset.kind) && !asset.missing) || studio.attachments.some(attachment =>
         attachment.role !== "reference" && (attachment.kind === "video" || attachment.kind === "directory")))
     readonly property var plans: projectChat ? [] : studio.homePlans
     readonly property var attachmentRoles: [["auto", "自动识别"], ["source", "主素材"], ["reference", "参考"],
@@ -32,26 +34,67 @@ Panel {
         draft.text.slice(0, draft.cursorPosition).match(/@([^\s@，,。！？：:「」]{0,28})$/)
     readonly property var matchingStyles: mention ?
         studio.styles.filter(style => style.name.toLowerCase().includes(mention[1].toLowerCase())).slice(0, 6) : []
-    property var liveMessageIds: []
-    onHistoryCountChanged: if (conversation) conversation.showLatest()
-    onLiveMessagesChanged: {
-        const ids = liveMessages.map(message => message.id)
-        if (ids.join(",") === liveMessageIds.join(","))
-            return
-        liveMessageIds = ids
-        if (ids.length && conversation)
-            conversation.showLatest()
-    }
-    onScopeKeyChanged: if (scopeReset) scopeReset.restart()
+    property bool historyDirty: true
+    property bool liveDirty: true
+    property bool restoringDraft: false
+    readonly property int columnWidth: Math.max(0, Math.min(width - 32, 660))
+    readonly property bool compact: columnWidth < 260
+    readonly property bool hasQueuedMessages: history.some(m => m.status === "queued" || m.status === "pending")
 
+    ListModel { id: messageRows }
+    Connections {
+        target: studio
+        function onConversationChanged() {
+            if (!root.activeScope) return
+            root.historyDirty = true
+            if (!refreshThread.running) refreshThread.start()
+        }
+        function onJobsChanged() {
+            if (!root.activeScope || !root.projectChat) return
+            root.liveDirty = true
+            if (!refreshThread.running) refreshThread.start()
+        }
+    }
+    Timer { id: refreshThread; interval: 50; onTriggered: root.refreshMessages() }
+    function refreshMessages() {
+        if (historyDirty) history = activeScope ? studio.messages : []
+        if (liveDirty) liveMessages = activeScope && projectChat ? studio.activeAssistantMessages : []
+        historyDirty = false
+        liveDirty = false
+        const entries = history.slice(-historyLimit).concat(liveMessages)
+        const desired = new Set(entries.map(entry => entry.id))
+        for (let i = messageRows.count - 1; i >= 0; --i)
+            if (!desired.has(messageRows.get(i).messageId)) messageRows.remove(i)
+        for (let i = 0; i < entries.length; ++i) {
+            const entry = entries[i]
+            const progress = entry.progress ?? -1
+            const payload = JSON.stringify(entry, (key, value) => key === "progress" ? undefined : value)
+            if (i >= messageRows.count || messageRows.get(i).messageId !== entry.id)
+                messageRows.insert(i, {messageId: entry.id, payload: payload, progressValue: progress})
+            else {
+                const saved = messageRows.get(i)
+                if (saved.payload !== payload) messageRows.setProperty(i, "payload", payload)
+                if (saved.progressValue !== progress) messageRows.setProperty(i, "progressValue", progress)
+            }
+        }
+    }
+    onScopeKeyChanged: scopeReset.restart()
+    Component.onCompleted: scopeReset.start()
     Timer {
         id: scopeReset
         interval: 0
         onTriggered: {
+            refreshThread.stop()
+            messageRows.clear()
             root.expandedMessages = ({})
             root.historyLimit = root.historyPageSize
+            root.historyDirty = true
+            root.liveDirty = true
+            root.refreshMessages()
             conversation.showLatest()
-            if (root.activeScope) draft.text = studio.draft()
+            root.restoringDraft = true
+            draft.text = root.activeScope ? studio.draft() : ""
+            root.restoringDraft = false
         }
     }
     function setExpanded(id, expanded) {
@@ -87,6 +130,7 @@ Panel {
             return
         let t = draft.text
         draft.clear()
+        conversation.showLatest()
         studio.send(t)
     }
     function receive(drop) {
@@ -105,14 +149,15 @@ Panel {
     component MessageBubble: Column {
         id: row
         required property var message
+        required property real progressValue
         readonly property bool fromUser: message.role === "user"
         readonly property var attachments: message.attachments || []
         readonly property var execution: message.execution || ({})
         readonly property var titleSuggestion: message.titleSuggestion || ({})
         readonly property bool hasExecution: !fromUser && (execution.steps || []).length > 0
-        readonly property bool live: message.progress !== undefined
+        readonly property bool live: progressValue >= 0
         readonly property bool expanded: root.expandedMessages[message.id] ?? row.live
-        readonly property int elapsed: message.createdAt ? Math.max(0,
+        readonly property int elapsed: message.planning && message.createdAt ? Math.max(0,
             Math.floor((root.currentClock - Date.parse(message.createdAt)) / 1000)) : 0
         readonly property string styleName: root.projectChat && fromUser && message.text === root.styleStarterPrompt
             ? (studio.styles.find(style => style.id === message.styleId)?.name || "") : ""
@@ -120,32 +165,41 @@ Panel {
             "queued": "等待中", "pending": "待处理", "steering": "正在引导",
             "received": "已接收", "running": "处理中", "error": "执行失败", "stopped": "已停止"
         })[message.status] || ""
-        spacing: 4
+        spacing: 6
 
+        Row {
+            x: 2
+            spacing: 7
+            width: parent.width - 4
+            Rectangle {
+                width: 5
+                height: 5
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: row.fromUser ? Theme.focus : Theme.secondary
+            }
+            LabelText {
+                text: row.fromUser ? "你" : (root.projectChat ? "剪辑助手" : "项目助手")
+                font.pixelSize: 11
+                font.weight: Font.DemiBold
+                color: Theme.secondary
+            }
+        }
         Rectangle {
             id: bubble
             objectName: "chatBubble-" + row.message.id
-            anchors.left: row.fromUser ? undefined : parent.left
-            anchors.right: row.fromUser ? parent.right : undefined
-            width: Math.min(row.width * (row.fromUser ? .84 : .94),
-                Math.max(row.hasExecution ? 248 : 56, row.attachments.length ? 234 : 0, measure.implicitWidth + 24))
-            height: contents.implicitHeight + 18
-            radius: 10
+            width: row.width
+            height: contents.implicitHeight + 22
+            radius: 9
             color: row.fromUser ? Theme.selected : Theme.inset
+            border.color: Theme.line
 
-            Text {
-                id: measure
-                visible: false
-                text: body.text
-                textFormat: Text.PlainText
-                font: body.font
-            }
             Column {
                 id: contents
                 x: 12
-                y: 9
+                y: 11
                 width: parent.width - 24
-                spacing: 6
+                spacing: 8
                 TextEdit {
                     id: body
                     objectName: "chatMessageText"
@@ -154,7 +208,7 @@ Panel {
                     selectByMouse: true
                     text: row.styleName ? row.message.text + "\n风格 · " + row.styleName : (row.message.text || "")
                     wrapMode: TextEdit.Wrap
-                    font.pixelSize: 13
+                    font.pixelSize: 14
                     color: Theme.text
                     textFormat: TextEdit.PlainText
                     TextActions { target: body; pointerArea: bubble; copyWhole: true }
@@ -220,7 +274,7 @@ Panel {
                 AntProgressBar {
                     visible: row.live
                     width: parent.width
-                    value: row.live ? row.message.progress : 0
+                    value: Math.max(0, row.progressValue)
                     indeterminate: !!row.message.planning
                     implicitHeight: 4
                 }
@@ -333,8 +387,7 @@ Panel {
             }
         }
         Row {
-            anchors.right: row.fromUser ? parent.right : undefined
-            anchors.left: row.fromUser ? undefined : parent.left
+            x: 3
             spacing: 5
             visible: row.statusText.length > 0
             LabelText { text: row.statusText; color: Theme.secondary; font.pixelSize: 11 }
@@ -366,7 +419,8 @@ Panel {
             }
             ActionButton {
                 objectName: root.projectChat ? "editorModelSettings" : "assistantModelSettings"
-                text: "模型设置"
+                text: root.compact ? "" : "模型设置"
+                hint: "模型设置"
                 glyph: "editTune"
                 plain: true
                 onClicked: root.host.showManager("模型连接")
@@ -475,47 +529,49 @@ Panel {
                 }
             }
         }
-        Flickable {
+        ListView {
             id: conversation
             objectName: root.activeScope ? "assistantConversation" : ""
             Layout.fillWidth: true
             Layout.fillHeight: true
-            contentWidth: width
-            contentHeight: thread.implicitHeight
-            flickableDirection: Flickable.VerticalFlick
             boundsBehavior: Flickable.DragAndOvershootBounds
             clip: true
-            readonly property int spacing: 16
+            spacing: 17
+            cacheBuffer: 220
+            model: messageRows
             property bool followingLatest: true
 
             function positionAtLatest() {
-                if (followingLatest)
-                    contentY = Math.max(0, contentHeight - height)
+                if (!followingLatest || dragging || flicking || chatScrollbar.pressed)
+                    return
+                forceLayout()
+                positionViewAtEnd()
             }
             function showLatest() {
                 followingLatest = true
                 Qt.callLater(positionAtLatest)
             }
             function loadEarlier() {
+                const previousCount = Math.min(root.historyCount, root.historyLimit)
                 followingLatest = false
-                const previousHeight = contentHeight
-                const previousOffset = contentY
                 root.historyLimit += root.historyPageSize
-                thread.forceLayout()
-                contentY = Math.max(0, previousOffset + contentHeight - previousHeight)
+                root.refreshMessages()
+                forceLayout()
+                positionViewAtIndex(Math.min(root.historyCount, root.historyLimit) - previousCount, ListView.Beginning)
             }
-            Component.onCompleted: showLatest()
-            onHeightChanged: Qt.callLater(positionAtLatest)
-            onContentHeightChanged: Qt.callLater(positionAtLatest)
+            onHeightChanged: if (followingLatest) Qt.callLater(positionAtLatest)
+            onContentHeightChanged: if (followingLatest) Qt.callLater(positionAtLatest)
+            onCountChanged: if (followingLatest) Qt.callLater(positionAtLatest)
             onMovementStarted: followingLatest = false
+            onMovementEnded: if (atYEnd) followingLatest = true
             ScrollBar.vertical: ScrollBar {
-                onPressedChanged: if (pressed) conversation.followingLatest = false
+                id: chatScrollbar
+                onPressedChanged: conversation.followingLatest = !pressed && conversation.atYEnd
             }
 
-            Column {
-                id: thread
-                width: Math.max(0, conversation.width - 8)
-                spacing: conversation.spacing
+            header: Column {
+                width: conversation.width
+                bottomPadding: root.showStyleStarter || earlier.visible ? 12 : 0
                 Column {
                     visible: root.showStyleStarter
                     width: parent.width
@@ -524,7 +580,7 @@ Panel {
                         id: styleStarter
                         objectName: root.projectChat ? "assistantStyleStarter" : ""
                         anchors.horizontalCenter: parent.horizontalCenter
-                        width: Math.min(parent.width, implicitWidth)
+                        width: Math.min(root.columnWidth, implicitWidth)
                         text: root.styleStarterPrompt
                         hint: root.activeStyle.name ? "剪辑风格 · " + root.activeStyle.name : "选择剪辑风格"
                         enabled: root.hasStarterVideo
@@ -534,6 +590,7 @@ Panel {
                                 return
                             }
                             const unsent = draft.text
+                            conversation.showLatest()
                             studio.send(root.styleStarterPrompt)
                             if (unsent.length) studio.setDraft(unsent)
                         }
@@ -541,12 +598,13 @@ Panel {
                     LabelText {
                         visible: !styleStarter.enabled
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "先添加视频素材"
+                        text: "先导入视频或图片"
                         color: Theme.secondary
                         font.pixelSize: 11
                     }
                 }
                 ActionButton {
+                    id: earlier
                     objectName: root.activeScope ? "loadEarlierChatMessages" : ""
                     visible: root.historyCount > root.historyLimit
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -554,23 +612,22 @@ Panel {
                     plain: true
                     onClicked: conversation.loadEarlier()
                 }
-                Repeater {
-                    model: root.history.slice(-root.historyLimit)
-                    delegate: MessageBubble {
-                        required property var modelData
-                        message: modelData
-                        width: thread.width
-                    }
-                }
-                Repeater {
-                    model: root.liveMessageIds
-                    delegate: MessageBubble {
-                        required property string modelData
-                        message: root.liveMessages.find(entry => entry.id === modelData) || ({})
-                        width: thread.width
-                    }
+            }
+            delegate: Item {
+                id: messageItem
+                required property string payload
+                required property real progressValue
+                width: ListView.view.width
+                height: bubbleContent.implicitHeight + 8
+                MessageBubble {
+                    id: bubbleContent
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: root.columnWidth
+                    message: JSON.parse(messageItem.payload)
+                    progressValue: messageItem.progressValue
                 }
             }
+            footer: Item { width: conversation.width; height: messageRows.count ? 46 : 0 }
         }
         Flickable {
             visible: studio.attachments.length > 0
@@ -612,80 +669,107 @@ Panel {
             }
         }
         Rectangle {
-            Layout.fillWidth: true
-            Layout.preferredHeight: root.width < 240 ? 148 : 130
-            radius: 8
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: root.columnWidth
+            Layout.preferredHeight: composer.implicitHeight + 14
+            radius: 10
             color: Theme.control
             border.color: draft.activeFocus ? Theme.focus : Theme.strongLine
             ColumnLayout {
+                id: composer
                 anchors.fill: parent
-                anchors.margins: 5
-                spacing: 2
-                AntTextArea {
-                    id: draft
-                    objectName: root.activeScope ? "assistantDraft" : ""
-                    Component.onCompleted: if (root.activeScope) text = studio.draft()
-                    onTextChanged: {
-                        root.mentionDismissed = false
-                        styleSuggestions.choice = 0
-                        if (root.activeScope) studio.setDraft(text)
-                    }
+                anchors.margins: 7
+                spacing: 4
+                ScrollView {
+                    id: draftScroll
+                    objectName: root.activeScope ? "assistantDraftScroll" : ""
+                    readonly property real contentY: contentItem.contentY
                     Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    wrapMode: TextEdit.Wrap
-                    verticalAlignment: TextEdit.AlignTop
-                    color: Theme.text
-                    placeholderTextColor: Theme.muted
-                    placeholderText: root.projectChat ? "描述你的剪辑需求…" : "拖入素材或项目，输入要求。用 @ 提及风格。"
-                    font.pixelSize: 12
-                    background: null
-                    selectByMouse: true
-                    function submit(event) {
-                        if (!(event.modifiers & Qt.ShiftModifier)) {
-                            if (styleSuggestions.visible)
+                    Layout.preferredHeight: Math.min(Math.max(38, draft.contentHeight + draft.topPadding + draft.bottomPadding),
+                        Math.max(64, Math.min(220, root.height * .32)))
+                    contentWidth: availableWidth
+                    clip: true
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical.policy: ScrollBar.AsNeeded
+                    function revealCaret() {
+                        if (!draft.activeFocus || !contentItem) return
+                        const caret = draft.cursorRectangle
+                        const minY = Math.max(0, caret.y + caret.height + draft.bottomPadding - availableHeight)
+                        const maxY = Math.max(0, caret.y - draft.topPadding)
+                        const endY = Math.max(0, contentHeight - availableHeight)
+                        contentItem.contentY = Math.min(endY, Math.max(minY, Math.min(maxY, contentItem.contentY)))
+                    }
+                    onHeightChanged: Qt.callLater(revealCaret)
+                    AntTextArea {
+                        id: draft
+                        objectName: root.activeScope ? "assistantDraft" : ""
+                        onTextChanged: {
+                            root.mentionDismissed = false
+                            styleSuggestions.choice = 0
+                            if (root.activeScope && !root.restoringDraft) studio.setDraft(text)
+                        }
+                        onCursorRectangleChanged: Qt.callLater(draftScroll.revealCaret)
+                        onActiveFocusChanged: if (activeFocus) Qt.callLater(draftScroll.revealCaret)
+                        rightPadding: 15
+                        wrapMode: TextEdit.Wrap
+                        verticalAlignment: TextEdit.AlignTop
+                        color: Theme.text
+                        placeholderTextColor: Theme.muted
+                        placeholderText: root.projectChat ? "描述你的剪辑需求…" : "拖入素材或项目，输入要求。用 @ 提及风格。"
+                        font.pixelSize: 14
+                        background: null
+                        selectByMouse: true
+                        function submit(event) {
+                            if (inputMethodComposing) {
+                                event.accepted = false
+                                return
+                            }
+                            if (!(event.modifiers & Qt.ShiftModifier)) {
+                                if (styleSuggestions.visible)
+                                    root.insertStyle(root.matchingStyles[styleSuggestions.choice])
+                                else root.sendDraft()
+                                event.accepted = true
+                            } else
+                                event.accepted = false
+                        }
+                        Keys.onReturnPressed: event => submit(event)
+                        Keys.onEnterPressed: event => submit(event)
+                        Keys.onPressed: event => {
+                            if (!styleSuggestions.visible) return
+                            if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
+                                const count = root.matchingStyles.length
+                                styleSuggestions.choice = (styleSuggestions.choice + count +
+                                    (event.key === Qt.Key_Down ? 1 : -1)) % count
+                            } else if (event.key === Qt.Key_Tab) {
                                 root.insertStyle(root.matchingStyles[styleSuggestions.choice])
-                            else root.sendDraft()
+                            } else if (event.key === Qt.Key_Escape) {
+                                root.mentionDismissed = true
+                            } else return
                             event.accepted = true
-                        } else
-                            event.accepted = false
-                    }
-                    Keys.onReturnPressed: event => submit(event)
-                    Keys.onEnterPressed: event => submit(event)
-                    Keys.onPressed: event => {
-                        if (!styleSuggestions.visible) return
-                        if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
-                            const count = root.matchingStyles.length
-                            styleSuggestions.choice = (styleSuggestions.choice + count +
-                                (event.key === Qt.Key_Down ? 1 : -1)) % count
-                        } else if (event.key === Qt.Key_Tab) {
-                            root.insertStyle(root.matchingStyles[styleSuggestions.choice])
-                        } else if (event.key === Qt.Key_Escape) {
-                            root.mentionDismissed = true
-                        } else return
-                        event.accepted = true
-                    }
-                    Popup {
-                        id: styleSuggestions
-                        objectName: root.activeScope ? "assistantStyleMentions" : ""
-                        parent: draft
-                        y: -height - 4
-                        width: Math.min(240, draft.width)
-                        padding: 4
-                        property int choice: 0
-                        visible: draft.activeFocus && root.matchingStyles.length > 0
-                        closePolicy: Popup.NoAutoClose
-                        background: Rectangle { color: Theme.raised; border.color: Theme.strongLine; radius: 7 }
-                        contentItem: Column {
-                            Repeater {
-                                model: root.matchingStyles
-                                ActionButton {
-                                    required property var modelData
-                                    required property int index
-                                    width: parent.width
-                                    active: styleSuggestions.choice === index
-                                    plain: true
-                                    text: modelData.name
-                                    onClicked: root.insertStyle(modelData)
+                        }
+                        Popup {
+                            id: styleSuggestions
+                            objectName: root.activeScope ? "assistantStyleMentions" : ""
+                            parent: draftScroll
+                            y: -height - 4
+                            width: Math.min(240, draft.width)
+                            padding: 4
+                            property int choice: 0
+                            visible: draft.activeFocus && root.matchingStyles.length > 0
+                            closePolicy: Popup.NoAutoClose
+                            background: Rectangle { color: Theme.raised; border.color: Theme.strongLine; radius: 7 }
+                            contentItem: Column {
+                                Repeater {
+                                    model: root.matchingStyles
+                                    ActionButton {
+                                        required property var modelData
+                                        required property int index
+                                        width: parent.width
+                                        active: styleSuggestions.choice === index
+                                        plain: true
+                                        text: modelData.name
+                                        onClicked: root.insertStyle(modelData)
+                                    }
                                 }
                             }
                         }
@@ -701,6 +785,30 @@ Panel {
                     ToolTip.visible: catalogHint.hovered
                     ToolTip.text: chatModels.selected.catalogError || ""
                     HoverHandler { id: catalogHint }
+                }
+                RowLayout {
+                    visible: studio.busy || !!root.pausedJob.id || root.hasQueuedMessages
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Item { Layout.fillWidth: true }
+                    ActionButton {
+                        visible: studio.busy
+                        text: root.projectChat ? "中断" : "停止"
+                        implicitHeight: 24
+                        onClicked: root.projectChat ? root.stopRequested() : studio.stopTask()
+                    }
+                    ActionButton {
+                        visible: !studio.busy && !!root.pausedJob.id
+                        text: "恢复任务"
+                        implicitHeight: 24
+                        onClicked: studio.retryJob(root.pausedJob.id)
+                    }
+                    ActionButton {
+                        visible: !studio.busy && root.hasQueuedMessages
+                        text: "继续队列"
+                        implicitHeight: 24
+                        onClicked: studio.resumeQueue()
+                    }
                 }
                 RowLayout {
                     Layout.fillWidth: true
@@ -730,7 +838,8 @@ Panel {
                     ActionButton {
                         visible: root.projectChat
                         objectName: "editorStylePicker"
-                        text: studio.activeStyleId === "none" ? "不选择风格" : (root.activeStyle.name || "风格").slice(0, 10)
+                        text: root.compact ? "风格"
+                            : studio.activeStyleId === "none" ? "不选择风格" : (root.activeStyle.name || "风格").slice(0, 10)
                         plain: true
                         implicitHeight: 24
                         hint: studio.activeStyleId === "none" ? "不选择风格" : "剪辑风格 · " + (root.activeStyle.name || "")
@@ -800,28 +909,11 @@ Panel {
                         Layout.fillWidth: true
                     }
                     ActionButton {
-                        visible: studio.busy
-                        text: "停止"
-                        implicitHeight: 24
-                        onClicked: studio.stopTask()
-                    }
-                    ActionButton {
-                        visible: !studio.busy && !!root.pausedJob.id
-                        text: "恢复任务"
-                        implicitHeight: 24
-                        onClicked: studio.retryJob(root.pausedJob.id)
-                    }
-                    ActionButton {
-                        visible: !studio.busy && studio.messages.some(m => m.status === "queued" || m.status === "pending")
-                        text: "继续队列"
-                        implicitHeight: 24
-                        onClicked: studio.resumeQueue()
-                    }
-                    ActionButton {
                         objectName: root.activeScope ? "assistantSend" : ""
                         glyph: root.projectChat && !studio.busy ? "editSend" : ""
-                        hint: "发送消息"
+                        hint: studio.busy ? "发送并排入队列" : "发送消息"
                         text: root.projectChat ? (studio.busy ? "排队" : "") : "发送"
+                        primary: true
                         implicitHeight: 24
                         enabled: draft.text.trim().length > 0
                         onClicked: root.sendDraft()

@@ -64,11 +64,12 @@ Item {
         case "import": host.pick(false); break
         case "export": if (media.durationMs > 0) host.exportFile(); break
         case "home": studio.goHome(); break
-        case "play": t.playAtPointer(); break
+        case "play": editor.togglePreviewPlayback(); break
         case "playerFull": editor.togglePlayerFocus(); break
         case "full": host.visibility === Window.FullScreen ? host.showNormal() : host.showFullScreen(); break
         case "escape":
             if (editor.playerFocused) editor.togglePlayerFocus()
+            else if (editor.showSource) editor.clearSourcePreview()
             else if (host.visibility === Window.FullScreen) host.showNormal()
             else t.blade = false
             break

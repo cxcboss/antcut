@@ -419,18 +419,18 @@ int main(int argc, char **argv) {
         require(!seen.isEmpty() && seen.first().toObject()["description"] == observed.first() &&
                 seen.first().toObject()["visualProvider"] == "image-model-z", "规划未收到所选模型返回的分析");
         const auto explicitName = restored.project()["name"].toString();
-        visual.answer(8, 0, R"({"reply":"已分析画面","commands":[],"suggestedProjectName":"彩纸折船"})");
+        visual.answer(8, 0, R"({"reply":"已分析画面","commands":[],"suggestedProjectName":"项目名：《彩纸·折船手工教程（完整版）》.mp4"})");
         awaitCondition(restored, [&] { return !restored.busy(); });
         require(restored.project()["name"].toString() == explicitName, "已有名称被直接覆盖");
         QString titleOffer;
         for (const auto &entry : restored.messages()) {
             const auto message = entry.toMap();
-            if (message["titleSuggestion"].toMap()["name"] == "彩纸折船")
+            if (message["titleSuggestion"].toMap()["name"] == "彩纸折船手工教程")
                 titleOffer = message["id"].toString();
         }
         require(!titleOffer.isEmpty(), "有名称的项目没有在对话里给出改名建议");
         restored.resolveProjectTitle(titleOffer, true);
-        require(restored.project()["name"] == "彩纸折船", "采纳建议后没有重命名");
+        require(restored.project()["name"] == "彩纸折船手工教程", "采纳后没有保存十字以内的标题");
         restored.send("查看项目用量");
         awaitCondition(restored, [&] { return visual.pending; });
         require(visual.imageCount == 0 && visual.lastPlan["analysis"].toArray().isEmpty(), "查询用量读取了视频内容");
@@ -517,7 +517,9 @@ int main(int argc, char **argv) {
         awaitCondition(restored, [&] { return visual.pending; });
         visual.answer(4, 0, R"({"reply":"已添加字幕","commands":[{"type":"subtitle","text":"一起折彩纸船","startMs":0,"durationMs":1500}]})");
         awaitCondition(restored, [&] { return !restored.busy(); });
-        require(restored.project()["name"] == "一起折彩纸船", "未命名的草稿没有按实际剪辑内容命名");
+        require(restored.project()["name"] == "未命名项目" &&
+                restored.project()["clips"].toList().first().toMap()["text"] == "一起折彩纸船",
+                "单句字幕不足以确定整片主题，保留原名时仍须写入字幕");
 
         const auto source = directory.filePath("trim-test.mp4");
         restored.newProject("成片复检验收");
@@ -605,6 +607,41 @@ int main(int argc, char **argv) {
         require(restored.jobs().first().toMap()["status"] == "failed" &&
             restored.messages().last().toMap()["text"].toString().contains("超出目标") &&
             restored.project()["clips"].toList() == reviewed, "目标时长不符的方案不应改动草稿");
+
+        restored.clearError();
+        restored.newProject("从素材库挑片验收");
+        const auto binProject = restored.project()["id"].toString();
+        restored.setActiveConnectionId("second");
+        const auto missingFile = directory.filePath("离线素材.mp4");
+        require(QFile::copy(source, missingFile), "无法创建离线素材验收文件");
+        restored.importBinUrls({QUrl::fromLocalFile(source), QUrl::fromLocalFile(missingFile)});
+        awaitCondition(restored, [&] { return restored.assets().size() == 2; });
+        require(restored.project()["clips"].toList().isEmpty(), "导入素材库时修改了时间线");
+        require(QFile::remove(missingFile), "无法模拟原片被移动");
+        const QString binRequest = "从素材库找出可用视频，选一个镜头放到时间线";
+        restored.send(binRequest);
+        awaitCondition(restored, [&] { return second.pending; });
+        const auto plannedProject = second.lastPlan["project"].toObject();
+        const auto availableAssets = plannedProject["assets"].toArray();
+        const auto libraryEvidence = second.lastPlan["analysis"].toArray();
+        require(plannedProject["clips"].toArray().isEmpty() && availableAssets.size() == 2 &&
+                    libraryEvidence.size() == 1 && availableAssets.first().toObject()["sourceAvailable"] == true &&
+                    availableAssets.last().toObject()["sourceAvailable"] == false &&
+                    availableAssets.first().toObject()["inTimeline"] == false &&
+                    !libraryEvidence.first().toObject()["analysis"].toObject()["segments"].toArray().isEmpty(),
+                "模型未收到可用原片和缺失状态，或素材在模型挑选前已上轨");
+        second.answer(8, 0, R"({"reply":"已挑出可用视频的一个镜头","commands":[
+            {"type":"assembleVideo","segments":[{"assetId":"A1","inMs":1000,"durationMs":1400}]}]})");
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        const auto binClips = restored.project()["clips"].toList();
+        require(binClips.size() == 1 && binClips.first().toMap()["inMs"] == 1000 &&
+                    binClips.first().toMap()["durationMs"] == 1400, "模型选择的库内区间未出现在时间线");
+        restored.goHome();
+        restored.openProject(binProject);
+        require(restored.project()["clips"].toList() == binClips, "从素材库生成的时间线未持久化");
+        restored.undoRound();
+        require(restored.project()["clips"].toList().isEmpty() && restored.assets().size() == 2,
+                "撤销时未恢复空时间线或错误移除了素材");
         return 0;
     } catch (const std::exception &e) {
         qCritical() << e.what();

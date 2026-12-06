@@ -10,6 +10,7 @@ Item {
     required property var host
     property var activeJob: studio.jobs.find(j => j.projectId === studio.project.id && j.status === "running") || ({})
     readonly property bool interactionLocked: shield.blocksInput
+    readonly property int assistantStatusHeight: shield.statusHeight
     property var snapshots: ({})
     property string observedProject: ""
     property string highlightedAsset: ""
@@ -18,6 +19,65 @@ Item {
     readonly property bool canShowEdit: visible && host.editing && !host.editorObscured && !playerFocused && !douyinPreview.visible &&
                                          !canvasDialog.visible && !trim.visible
     readonly property var readingSources: new Map()
+    property var pinnedAsset: ({})
+    property var skimAsset: ({})
+    property int skimPosition: 0
+    readonly property var sourceAsset: skimAsset.id ? skimAsset : pinnedAsset
+    readonly property var sourcePlayer: sourceFrame.player
+    readonly property bool showSource: !!sourceAsset.id
+    function skimSource(asset, fraction) {
+        if (asset.missing || asset.kind !== "video" || assetDrag.Drag.active || bin.moving) return
+        const position = Math.round(Math.max(0, Math.min(1, fraction)) * Math.max(0, asset.durationMs - 1))
+        if (skimAsset.id === asset.id && skimPosition === position) return
+        skimAsset = asset
+        skimPosition = position
+        sourceFrame.requestFrame(asset, position)
+    }
+    function clearSourceSkim(assetId = "") {
+        if (!skimAsset.id || (assetId && skimAsset.id !== assetId)) return
+        skimAsset = ({})
+        if (pinnedAsset.kind === "image") sourceFrame.requestFrame(pinnedAsset, 0)
+        else sourceFrame.clearFrame()
+    }
+    function pinSource(asset) {
+        if (asset.missing || !["video", "image", "audio"].includes(asset.kind)) return
+        const position = skimAsset.id === asset.id ? skimPosition : 0
+        if (asset.kind !== "image" && !sourcePlayer.openSource(asset)) {
+            clearSourcePreview()
+            return
+        }
+        if (media.playing) media.playPause()
+        media.clearHoverPreview()
+        pinnedAsset = asset
+        clearSourceSkim()
+        if (asset.kind === "image") {
+            sourcePlayer.closeSource()
+            sourceFrame.requestFrame(asset, 0)
+        } else sourcePlayer.seek(position)
+    }
+    function clearSourcePreview() {
+        if (pinnedAsset.id) sourcePlayer.closeSource()
+        pinnedAsset = ({})
+        clearSourceSkim()
+        sourceFrame.clearFrame()
+    }
+    function togglePreviewPlayback() {
+        clearSourceSkim()
+        if (pinnedAsset.id && sourcePlayer.durationMs > 0) sourcePlayer.playPause()
+        else timeline.playAtPointer()
+    }
+    Connections {
+        target: media
+        function onPositionChanged() {
+            if (root.pinnedAsset.id) root.clearSourcePreview()
+        }
+        function onPlayingChanged() {
+            if (media.playing && root.pinnedAsset.id) root.clearSourcePreview()
+        }
+        function onHoverPositionChanged() {
+            if (media.hoverPositionMs >= 0 && root.pinnedAsset.id) root.clearSourcePreview()
+        }
+    }
     function insertSticker(templateId, at, placement) {
         if (interactionLocked || studio.busy) return
         const count = (studio.project.clips || []).length
@@ -38,6 +98,7 @@ Item {
         }
     }
     onInteractionLockedChanged: {
+        if (interactionLocked) clearSourcePreview()
         if (interactionLocked && playerFocused) togglePlayerFocus()
         if (interactionLocked && assetDrag.Drag.active) assetDrag.Drag.cancel()
         keepFocusOnChat()
@@ -167,9 +228,14 @@ Item {
         target: studio
         function onProjectChanged() {
             if (root.observedProject !== (studio.project.id || "")) {
+                root.clearSourcePreview()
                 root.readingSources.clear()
                 root.clearEditResult()
             } else {
+                if (root.sourceAsset.id) {
+                    const source = studio.assets.find(asset => asset.id === root.sourceAsset.id)
+                    if (!source || source.missing || source.path !== root.sourceAsset.path) root.clearSourcePreview()
+                }
                 for (const f of [voiceFlight, captionFlight])
                     if (f.destination && !root.sameWrite(f.projectId, f.expected)) f.stop()
                 if (propertyFlight.destination && !propertyFlight.stillApplies()) propertyFlight.stop()
@@ -224,6 +290,7 @@ Item {
             previousFocusItem = null
             return
         }
+        clearSourcePreview()
         previousVisibility = host.visibility
         previousFocusItem = host.activeFocusItem
         media.clearHoverPreview()
@@ -242,6 +309,7 @@ Item {
     }
     DouyinPreview {
         id: douyinPreview
+        host: root.host
         videoAspect: (studio.project.width || 16) / (studio.project.height || 9)
     }
     readonly property var layoutOptions: [
@@ -315,7 +383,12 @@ Item {
             id: assistantDock
             SplitView.minimumWidth: Math.min(178, outer.width * .20)
             SplitView.maximumWidth: outer.width * .40
-            Chat { id: assistantPane; anchors.fill: parent; host: root.host }
+            Chat {
+                id: assistantPane
+                anchors.fill: parent
+                host: root.host
+                onStopRequested: shield.askToInterrupt()
+            }
         }
         Item {
             id: workArea
@@ -431,9 +504,10 @@ Item {
         function onAssetsArrived(projectId, assetId, count) {
             Qt.callLater(() => {
                 if (projectId !== studio.project.id || !bin.visible) return
-                const index = bin.model.findIndex(a => a.id === assetId)
-                if (index >= 0) importFlight.startFrom(binAction, bin.itemAtIndex(index),
-                    count > 1 ? count + " 项素材" : bin.model[index].name, "editFilm")
+                const index = bin.filteredAssets.findIndex(a => a.id === assetId)
+                const tile = index < 0 ? null : bin.itemAtIndex(index)
+                if (tile) importFlight.startFrom(binAction, tile,
+                    count > 1 ? count + " 项素材" : bin.filteredAssets[index].name, "editFilm")
             })
         }
     }
@@ -550,7 +624,7 @@ Item {
                     enabled: !studio.busy
                     hint: studio.panel === "字幕" ? "在播放头处添加字幕" : ""
                     glyph: "editPlus1"
-                    onClicked: studio.panel === "字幕" ? root.addSubtitle() : root.host.pick(false)
+                    onClicked: studio.panel === "字幕" ? root.addSubtitle() : root.host.pick(false, true)
                 }
                 AntField {
                     id: term
@@ -575,7 +649,7 @@ Item {
                     studio.panel = "素材"
                     term.clear()
                     Qt.callLater(() => {
-                        const index = bin.model.findIndex(a => a.id === assetId)
+                        const index = bin.filteredAssets.findIndex(a => a.id === assetId)
                         if (index < 0) return
                         bin.positionViewAtIndex(index, GridView.Contain)
                         Qt.callLater(() => importFlight.startFrom(null, bin.itemAtIndex(index), "", ""))
@@ -591,11 +665,49 @@ Item {
                 clip: true
                 cellWidth: Math.max(90, width / 2)
                 cellHeight: 105
-                model: studio.assets.filter(a => (studio.panel !== "音频" || ["audio", "voice"].includes(a.kind)) && a.name.toLowerCase().includes(term.text.toLowerCase()))
+                reuseItems: true
+                cacheBuffer: cellHeight * 2
+                onMovementStarted: root.clearSourceSkim()
+                onVisibleChanged: if (!visible) root.clearSourceSkim()
+                readonly property var filteredAssets: {
+                    const query = term.text.trim().toLowerCase()
+                    return studio.assets.filter(a => (studio.panel !== "音频" || ["audio", "voice"].includes(a.kind))
+                        && (!query || a.name.toLowerCase().includes(query)))
+                }
+                model: ListModel { id: assetCards }
+                onFilteredAssetsChanged: syncAssets()
+                Component.onCompleted: syncAssets()
+                function syncAssets() {
+                    const ids = new Set(filteredAssets.map(asset => asset.id))
+                    for (let i = assetCards.count - 1; i >= 0; --i)
+                        if (!ids.has(assetCards.get(i).assetKey)) assetCards.remove(i)
+                    for (let i = 0; i < filteredAssets.length; ++i) {
+                        const asset = filteredAssets[i]
+                        const card = Object.assign({}, asset)
+                        delete card.filmstrip
+                        if (card.kind !== "audio") delete card.waveform
+                        const payload = JSON.stringify(card)
+                        if (i >= assetCards.count || assetCards.get(i).assetKey !== asset.id) {
+                            let old = i + 1
+                            while (old < assetCards.count && assetCards.get(old).assetKey !== asset.id) ++old
+                            if (old < assetCards.count) assetCards.move(old, i, 1)
+                            else assetCards.insert(i, {assetKey: asset.id, assetPayload: payload})
+                        }
+                        if (assetCards.get(i).assetPayload !== payload)
+                            assetCards.setProperty(i, "assetPayload", payload)
+                    }
+                }
                 delegate: Item {
-                    required property var modelData
+                    required property string assetPayload
+                    readonly property var modelData: JSON.parse(assetPayload)
                     id: tile
                     objectName: "assetTile-" + modelData.id
+                    property string skimmedId: ""
+                    GridView.onPooled: {
+                        if (skimmedId) root.clearSourceSkim(skimmedId)
+                        skimmedId = ""
+                        menuLoader.active = false
+                    }
                     readonly property int encoded: modelData.proxyState === "encoding" && studio.proxyEncoding.source === modelData.path ? studio.proxyEncoding.percent : -1
                     readonly property string proxyLabel: encoded >= 0 ? "代理生成 " + encoded + "%" : ({"queued":"代理排队中", "encoding":"代理生成中", "ready":"代理就绪", "failed":"代理失败"})[modelData.proxyState] || ""
                     Accessible.role: Accessible.ListItem
@@ -606,7 +718,8 @@ Item {
                         width: parent.width
                         height: 63
                         radius: 5
-                        border.width: root.highlightedAsset === modelData.id && studio.busy ? 2 : 0
+                        border.width: root.pinnedAsset.id === modelData.id ||
+                            (root.highlightedAsset === modelData.id && studio.busy) ? 2 : 0
                         border.color: Theme.focus
                         color: Theme.inset
                         clip: true
@@ -621,12 +734,23 @@ Item {
                         Image {
                             anchors.fill: parent
                             source: modelData.thumbnail || ""
+                            asynchronous: true
+                            sourceSize.width: 320
+                            sourceSize.height: 180
                             fillMode: Image.PreserveAspectCrop
                         }
-                        Waveform {
+                        Loader {
                             anchors.fill: parent
                             anchors.margins: 6
-                            peaks: modelData.kind === "audio" ? (modelData.waveform || []) : []
+                            active: modelData.kind === "audio" && (modelData.waveform || []).length > 0
+                            sourceComponent: Waveform { peaks: modelData.waveform || [] }
+                        }
+                        Rectangle {
+                            visible: root.skimAsset.id === modelData.id
+                            width: 2
+                            height: parent.height
+                            x: Math.min(parent.width - width, parent.width * root.skimPosition / Math.max(1, modelData.durationMs - 1))
+                            color: Theme.focus
                         }
                         Rectangle {
                             anchors.bottom: parent.bottom
@@ -675,13 +799,32 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         id: tileMouse
-                        ToolTip.visible: containsMouse
+                        ToolTip.visible: containsMouse && !pressed
+                        ToolTip.delay: 600
                         acceptedButtons: Qt.LeftButton | Qt.RightButton
                         property bool playable: ["video", "audio", "image"].includes(modelData.kind)
                         property bool placeable: playable || ["subtitle", "text"].includes(modelData.kind)
                         drag.target: placeable && pressedButtons === Qt.LeftButton ? assetDrag : null
                         drag.smoothed: false
-                        ToolTip.text: placeable ? "拖到时间线，右键打开素材菜单" : "双击显示文件"
+                        ToolTip.text: modelData.kind === "video" ? "点击预览，左右移鼠标查看源片，双击加入时间线"
+                            : playable ? "点击预览，双击或拖到时间线" : "双击显示文件"
+                        onPositionChanged: mouse => {
+                            if (pressed || mouse.y > 63) {
+                                if (tile.skimmedId) root.clearSourceSkim(tile.skimmedId)
+                                tile.skimmedId = ""
+                                return
+                            }
+                            tile.skimmedId = modelData.id
+                            root.skimSource(modelData, mouse.x / Math.max(1, width))
+                        }
+                        onExited: {
+                            if (tile.skimmedId) root.clearSourceSkim(tile.skimmedId)
+                            tile.skimmedId = ""
+                        }
+                        function openMenu() {
+                            menuLoader.active = true
+                            if (menuLoader.item) menuLoader.item.popup()
+                        }
                         function moveDrag(x, y) {
                             const point = mapToItem(root, x, y)
                             assetDrag.x = point.x
@@ -698,7 +841,10 @@ Item {
                             }
                         }
                         drag.onActiveChanged: {
-                            if (drag.active && !root.interactionLocked) assetDrag.Drag.start(Qt.CopyAction)
+                            if (drag.active && !root.interactionLocked) {
+                                root.clearSourceSkim()
+                                assetDrag.Drag.start(Qt.CopyAction)
+                            }
                         }
                         onReleased: mouse => {
                             if (assetDrag.Drag.active) {
@@ -708,18 +854,17 @@ Item {
                         }
                         onCanceled: if (assetDrag.Drag.active) assetDrag.Drag.cancel()
                         onClicked: mouse => {
-                            if (mouse.button === Qt.RightButton)
-                                assetMenu.popup()
+                            if (mouse.button === Qt.RightButton) openMenu()
+                            else if (playable) root.pinSource(modelData)
                         }
-                        onPressAndHold: assetMenu.popup()
+                        onPressAndHold: openMenu()
                         onDoubleClicked: mouse => {
                             if (mouse.button !== Qt.LeftButton)
                                 return
-                            if (playable)
-                                studio.perform("addClip", {
-                                    assetId: modelData.id
-                                })
-                            else
+                            if (playable) {
+                                root.clearSourcePreview()
+                                studio.perform("addClip", {assetId: modelData.id})
+                            } else
                                 studio.showFile(modelData.path)
                         }
                     }
@@ -735,34 +880,37 @@ Item {
                         implicitHeight: 23
                         onClicked: studio.retryProxy(modelData.id)
                     }
-                    AntMenu {
-                        id: assetMenu
-                        AntMenuItem {
-                            text: "添加到时间线"
-                            enabled: ["video", "audio", "image"].includes(modelData.kind)
-                            onTriggered: studio.perform("addClip", {
-                                assetId: modelData.id
-                            })
-                        }
-                        AntMenuItem {
-                            text: "添加到新视频轨道"
-                            visible: ["video", "image"].includes(modelData.kind)
-                            onTriggered: studio.perform("addClip", {
-                                assetId: modelData.id, newVideoLane: true, startMs: media.positionMs
-                            })
-                        }
-                        AntMenuItem {
-                            text: "重新关联原片…"
-                            onTriggered: root.host.relink(modelData.id)
-                        }
-                        AntMenuItem {
-                            text: "复制音频署名"
-                            visible: !!modelData.audioLibrary
-                            onTriggered: studio.copyLibraryAudioCredit(modelData.audioLibrary.id)
-                        }
-                        AntMenuItem {
-                            text: "显示文件位置"
-                            onTriggered: studio.showFile(modelData.path)
+                    Loader {
+                        id: menuLoader
+                        active: false
+                        sourceComponent: AntMenu {
+                            AntMenuItem {
+                                text: "添加到时间线"
+                                enabled: ["video", "audio", "image"].includes(modelData.kind)
+                                onTriggered: studio.perform("addClip", {
+                                    assetId: modelData.id
+                                })
+                            }
+                            AntMenuItem {
+                                text: "添加到新视频轨道"
+                                visible: ["video", "image"].includes(modelData.kind)
+                                onTriggered: studio.perform("addClip", {
+                                    assetId: modelData.id, newVideoLane: true, startMs: media.positionMs
+                                })
+                            }
+                            AntMenuItem {
+                                text: "重新关联原片…"
+                                onTriggered: root.host.relink(modelData.id)
+                            }
+                            AntMenuItem {
+                                text: "复制音频署名"
+                                visible: !!modelData.audioLibrary
+                                onTriggered: studio.copyLibraryAudioCredit(modelData.audioLibrary.id)
+                            }
+                            AntMenuItem {
+                                text: "显示文件位置"
+                                onTriggered: studio.showFile(modelData.path)
+                            }
                         }
                     }
                 }
@@ -780,7 +928,7 @@ Item {
                         visible: !term.text
                         glyph: "editPlus1"
                         text: "导入素材"
-                        onClicked: root.host.pick(false)
+                        onClicked: root.host.pick(false, true)
                     }
                 }
                 Rectangle {
@@ -827,6 +975,9 @@ Item {
     Panel {
         id: playerPane
         objectName: "playerPane"
+        readonly property string sourceAssetId: root.sourceAsset.id || ""
+        readonly property real sourcePositionMs: root.skimAsset.id ? root.skimPosition : root.sourcePlayer.positionMs
+        readonly property var controlPlayer: root.showSource ? root.sourcePlayer : media
         HoverHandler {
             onHoveredChanged: if (hovered && !root.interactionLocked) playerPane.forceActiveFocus(Qt.MouseFocusReason)
         }
@@ -840,12 +991,22 @@ Item {
                 Layout.fillWidth: true
                 Layout.margins: 9
                 LabelText {
-                    text: media.durationMs > 0 ? "播放器 · " + studio.project.fps + " fps" : "播放器"
+                    Layout.fillWidth: true
+                    text: root.showSource ? "素材预览 · " + root.sourceAsset.name
+                        : media.durationMs > 0 ? "播放器 · " + studio.project.fps + " fps" : "播放器"
                     font.weight: Font.DemiBold
                 }
-                Item { Layout.fillWidth: true }
+                ActionButton {
+                    objectName: "returnToTimelinePreview"
+                    visible: !!root.pinnedAsset.id
+                    text: "返回时间线"
+                    plain: true
+                    implicitHeight: 26
+                    onClicked: root.clearSourcePreview()
+                }
                 ActionButton {
                     objectName: "douyinPreviewAction"
+                    visible: !root.showSource
                     text: "抖音预览"
                     plain: true
                     implicitHeight: 26
@@ -854,6 +1015,7 @@ Item {
                 }
                 AntComboBox {
                     objectName: "previewQuality"
+                    visible: !root.showSource
                     Accessible.name: "预览画质"
                     implicitWidth: 112
                     implicitHeight: 26
@@ -866,6 +1028,7 @@ Item {
                 }
                 ActionButton {
                     objectName: "playerFullscreen"
+                    visible: !root.showSource
                     hint: "播放器全屏"
                     enabled: media.durationMs > 0
                     glyph: "editFit"
@@ -875,13 +1038,39 @@ Item {
                 }
             }
             Rectangle {
+                objectName: "playerPreviewCanvas"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 color: Theme.inset
                 PreviewSurface {
                     anchors.fill: parent
                     engine: visible ? media : null
-                    visible: media.durationMs > 0 && !douyinPreview.visible
+                    visible: !root.showSource && media.durationMs > 0 && !douyinPreview.visible
+                }
+                Image {
+                    anchors.fill: parent
+                    visible: root.showSource && (sourceFrame.visible ? sourceFrame.decodedPositionMs < 0 : !root.sourcePlayer.hasPreviewFrame)
+                    source: visible ? root.sourceAsset.thumbnail || "" : ""
+                    asynchronous: true
+                    fillMode: Image.PreserveAspectFit
+                }
+                SourceFrame {
+                    id: sourceFrame
+                    objectName: "assetSkimFrame"
+                    anchors.fill: parent
+                    visible: !!root.skimAsset.id || root.pinnedAsset.kind === "image"
+                }
+                PreviewSurface {
+                    anchors.fill: parent
+                    visible: !!root.pinnedAsset.id && !root.skimAsset.id && root.pinnedAsset.kind === "video"
+                    engine: visible ? root.sourcePlayer : null
+                }
+                ThemedIcon {
+                    anchors.centerIn: parent
+                    width: 42; height: 42
+                    visible: root.showSource && root.sourceAsset.kind === "audio"
+                    color: Theme.secondary
+                    source: "icons/editWave.svg"
                 }
                 StickerOverlay {
                     objectName: "stickerCanvasOverlay"
@@ -891,12 +1080,12 @@ Item {
                     height: width / aspect
                     sticker: timeline.selected.track === "sticker" ? timeline.selected : ({})
                     positionMs: media.positionMs
-                    visible: !!sticker.id && !sticker.disabled && !media.playing && !root.interactionLocked
+                    visible: !root.showSource && !!sticker.id && !sticker.disabled && !media.playing && !root.interactionLocked
                         && positionMs >= sticker.startMs && positionMs < sticker.startMs + sticker.durationMs
                 }
                 LabelText {
                     anchors.centerIn: parent
-                    visible: !media.durationMs
+                    visible: !root.showSource && !media.durationMs
                     text: "暂无预览"
                     color: Theme.secondary
                 }
@@ -906,11 +1095,12 @@ Item {
                 Layout.fillWidth: true
                 Layout.leftMargin: 8
                 Layout.rightMargin: 8
+                enabled: !root.skimAsset.id && playerPane.controlPlayer.durationMs > 0
                 from: 0
-                to: Math.max(1, media.durationMs)
-                value: media.positionMs
-                onPressedChanged: pressed ? media.beginScrub() : media.endScrub()
-                onMoved: media.scrubTo(value)
+                to: Math.max(1, root.skimAsset.id ? root.skimAsset.durationMs : playerPane.controlPlayer.durationMs)
+                value: root.showSource ? playerPane.sourcePositionMs : media.positionMs
+                onPressedChanged: pressed ? playerPane.controlPlayer.beginScrub() : playerPane.controlPlayer.endScrub()
+                onMoved: playerPane.controlPlayer.scrubTo(value)
                 implicitHeight: 20
             }
             RowLayout {
@@ -918,7 +1108,8 @@ Item {
                 Layout.margins: 5
                 spacing: 1
                 LabelText {
-                    text: root.timecode(media.hoverPositionMs >= 0 ? media.hoverPositionMs : media.positionMs) + " / " + root.timecode(media.durationMs)
+                    text: root.showSource ? root.timecode(playerPane.sourcePositionMs) + " / " + root.timecode(root.sourceAsset.durationMs || 0)
+                        : root.timecode(media.hoverPositionMs >= 0 ? media.hoverPositionMs : media.positionMs) + " / " + root.timecode(media.durationMs)
                     font.pixelSize: 10
                     Layout.fillWidth: true
                 }
@@ -926,23 +1117,23 @@ Item {
                     glyph: "editPrev"
                     plain: true
                     hint: "上一帧"
-                    enabled: media.durationMs > 0
-                    onClicked: media.seek(Math.max(0, media.positionMs - 1000 / (studio.project.fps || 25)))
+                    enabled: !root.skimAsset.id && playerPane.controlPlayer.durationMs > 0
+                    onClicked: playerPane.controlPlayer.seek(Math.max(0, playerPane.controlPlayer.positionMs - 1000 / ((root.showSource ? root.sourceAsset.fps : studio.project.fps) || 25)))
                 }
                 ActionButton {
-                    glyph: media.playing ? "" : "editPlay"
-                    text: media.playing ? "Ⅱ" : ""
+                    glyph: playerPane.controlPlayer.playing ? "" : "editPlay"
+                    text: playerPane.controlPlayer.playing ? "Ⅱ" : ""
                     primary: true
-                    enabled: media.durationMs > 0
+                    enabled: !root.skimAsset.id && playerPane.controlPlayer.durationMs > 0
                     hint: "播放或暂停"
-                    onClicked: media.playPause()
+                    onClicked: playerPane.controlPlayer.playPause()
                 }
                 ActionButton {
                     glyph: "editNext"
                     plain: true
                     hint: "下一帧"
-                    enabled: media.durationMs > 0
-                    onClicked: media.seek(media.positionMs + 1000 / (studio.project.fps || 25))
+                    enabled: !root.skimAsset.id && playerPane.controlPlayer.durationMs > 0
+                    onClicked: playerPane.controlPlayer.seek(playerPane.controlPlayer.positionMs + 1000 / ((root.showSource ? root.sourceAsset.fps : studio.project.fps) || 25))
                 }
             }
         }
@@ -968,6 +1159,10 @@ Item {
         parent: timelineDock
         anchors.fill: parent
         host: root.host
+        TapHandler {
+            enabled: root.showSource
+            onPressedChanged: if (pressed) root.clearSourcePreview()
+        }
         onStickerDropped: (templateId, at, placement) => root.insertSticker(templateId, at, placement)
         onEditTransition: inspector.tab = "转场"
         interactionLocked: root.interactionLocked || !root.canShowEdit
@@ -994,8 +1189,7 @@ Item {
         z: 10
         projectId: studio.project.id || ""
         jobs: studio.jobs
-        clips: studio.project.clips || []
-        assets: studio.assets
+        onBlockedInteraction: root.host.showNotice("AI 正在操作", "info", 1300)
     }
     AntDialog {
         id: canvasDialog
