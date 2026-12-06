@@ -334,13 +334,23 @@ Reply antigravity(const QJsonObject &connection, const QString &prompt, const QL
     if (hello["protocolVersion"].toInt() != 1) fail("Google 运行时未协商 ACP 协议版本 1");
     if (!images.isEmpty() && !hello["agentCapabilities"].toObject()["promptCapabilities"].toObject()["image"].toBool())
         fail("该 Google 运行时未报告图像输入能力");
-    const auto id = session.request(2, "session/new", {{"cwd", temp.path()}, {"mcpServers", QJsonArray{}}})["sessionId"].toString();
+    const auto opened = session.request(2, "session/new", {{"cwd", temp.path()}, {"mcpServers", QJsonArray{}}});
+    const auto id = opened["sessionId"].toString();
     if (id.isEmpty()) fail("Google 运行时未返回会话");
     QJsonObject usage{{"provider", "gemini-acp"}};
     if (prompt.isNull()) return {"Google 官方运行时会话连接成功。", usage};
     const auto model = connection["model"].toString().trimmed();
     if (!model.isEmpty()) {
-        session.request(3, "session/set_model", {{"sessionId", id}, {"modelId", model}});
+        QString config;
+        for (const auto &value : opened["configOptions"].toArray()) {
+            const auto option = value.toObject();
+            if (option["category"] == "model" && option["type"] == "select") {
+                config = option["id"].toString();
+                break;
+            }
+        }
+        if (config.isEmpty()) session.request(3, "session/set_model", {{"sessionId", id}, {"modelId", model}});
+        else session.request(3, "session/set_config_option", {{"sessionId", id}, {"configId", config}, {"value", model}});
         usage["model"] = model;
     }
     QJsonArray parts{QJsonObject{{"type", "text"}, {"text", prompt}}};

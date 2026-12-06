@@ -48,6 +48,59 @@ void waitFor(const QString &label, const std::function<bool()> &ready, int timeo
     check(ready(), "等待超时：" + label);
 }
 
+void verifyDetailAdjustments(const QString &directory) {
+    QImage fixture(192, 128, QImage::Format_RGB32);
+    for (int y = 0; y < fixture.height(); ++y) {
+        for (int x = 0; x < fixture.width(); ++x) {
+            const int gray = x < 48 ? 24 : x < 96 ? 70 : x < 144 ? 180 : 235;
+            fixture.setPixelColor(x, y, QColor(gray, gray, gray));
+        }
+    }
+    const auto path = directory + "/色阶.png";
+    check(fixture.save(path), "无法生成调色样本");
+    QJsonObject asset{{"id", "image"}, {"kind", "image"}, {"path", path}, {"width", 192}, {"height", 128}};
+    QJsonObject doc{{"width", 192}, {"height", 128}, {"fps", 10}, {"assets", QJsonArray{asset}}};
+    QJsonArray clips;
+    QStringList fields{"neutral", "blacks", "shadows", "highlights", "whites", "sharpness", "vignette"};
+    QList<qint64> times;
+    for (const auto &field : fields) {
+        const auto at = int(clips.size()) * 300;
+        QJsonObject clip{{"id", field}, {"assetId", "image"}, {"track", "video"}, {"startMs", at}, {"durationMs", 300}};
+        if (field != "neutral") clip[field] = 100;
+        clips.append(clip);
+        times << at + 100;
+    }
+    doc["clips"] = clips;
+    const auto verify = [&](const QList<QImage> &frames, int margin) {
+        check(frames.size() == fields.size() && !frames[0].isNull(), "调色测试缺帧");
+        const auto delta = [&](int i, int x, int y) {
+            check(!frames[i].isNull(), "调色测试缺帧 " + fields[i]);
+            return qGray(frames[i].pixel(x, y)) - qGray(frames[0].pixel(x, y));
+        };
+        check(delta(1, 20, 64) > margin, "黑色色阶未提亮");
+        check(delta(2, 65, 64) > margin, "阴影未提亮");
+        check(delta(3, 125, 64) > margin, "高光未提亮");
+        check(delta(4, 165, 64) > margin, "白色色阶未提亮");
+        check(delta(5, 96, 64) > margin && delta(5, 95, 64) < -margin, "锐化没有增加边缘对比度");
+        check(delta(6, 186, 3) < -35 && qAbs(delta(6, 98, 64)) < 8, "暗角没有保留中心亮度");
+    };
+    verify(MediaEngine::reviewFrames(doc, times, 192), 4);
+    const auto out = directory + "/六项调色.mp4";
+    MediaEngine media;
+    QString error;
+    bool done = false;
+    QObject::connect(&media, &MediaEngine::exportFinished, &media, [&](QString, QString reason) {
+        error = reason;
+        done = true;
+    });
+    media.exportProject(doc, out);
+    waitFor("导出六项画面调整", [&] { return done; });
+    check(error.isEmpty(), error);
+    QList<QImage> frames;
+    for (auto ms : times) frames << MediaEngine::sourceVideoFrame(out, ms, 192);
+    verify(frames, 3);
+}
+
 void verifyAudioPreview(const QString &directory) {
     const auto source = directory + "/预听原声.wav";
     const auto makeTone = [&](int hz) {
@@ -419,6 +472,7 @@ int main(int argc, char **argv) {
         qInfo("Verifying editing effects, shot color and timed audio gain");
         verifyFinishing(directory);
         verifyAudioPreview(directory);
+        verifyDetailAdjustments(directory);
         qInfo("Unicode import, trim, caption, preview, H.264/AAC export, and draft reopen passed");
     } catch (const std::exception &error) {
         qCritical("%s", error.what());

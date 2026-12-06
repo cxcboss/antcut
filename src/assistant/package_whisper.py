@@ -12,6 +12,8 @@ from package_media import download
 source_url = "https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.3"
 source_hash = "870ba21409cdf66697dc4db15ebdb13bc67037d76c7cc63756c81471d8f1731a"
 model_url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin"
+license_url = "https://raw.githubusercontent.com/openai/whisper/v20250625/LICENSE"
+license_hash = "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"
 model_hash = "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"
 
 
@@ -33,6 +35,7 @@ def main():
         notices = app / "Contents/Resources/ThirdParty/Whisper"
         notices.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / "LICENSE", notices / "LICENSE.txt")
+        (notices / "model-LICENSE.txt").write_bytes(download(cache, license_url, license_hash))
         (notices / "source.txt").write_text(source_url + "\n" + model_url + "\nhttps://github.com/openai/whisper/blob/main/LICENSE\n")
     models = app / "Contents/Resources/models"
     models.mkdir(parents=True, exist_ok=True)

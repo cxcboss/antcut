@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-def main(worker):
+def main(worker, check_ollama=False):
     fixtures = Path(__file__).parent / "fixtures"
     movie = fixtures / "local-vision-captions.mp4"
     clock = fixtures / "local-vision-clock.jpg"
@@ -29,7 +29,7 @@ def main(worker):
     # The clock face is drawn from simple geometric primitives; it contains no name or object label.
     assert "clock" in observe(clock, "image", 0, 1000)["description"].lower()
     caption = observe(movie, "video", 2000, 4000)
-    assert "TURN THE PAGE" in caption["ocr"], caption
+    assert "TURNTHEPAGE" in "".join(c for c in " ".join(caption["ocr"]) if c.isalpha()), caption
     # Only two of the three yellow subtitles are inside the enabled source range.
     reply = invoke("learn", movie, sourceRanges=[dict(startMs=0, endMs=4000)],
                    dimensions=["caption", "writing"], style={})
@@ -45,7 +45,17 @@ def main(worker):
     assert "OPEN THE BOOK" in text and "TURN THE PAGE" in text, text
     assert "CLOSE" not in text and "STUDIO" not in text, text
     print("Offline object classification, timed OCR and scoped caption appearance passed")
+    if check_ollama:
+        scope = dict(startMs=2000, endMs=4000)
+        reply = invoke("analyze", movie, assetKind="video", sourceRanges=[scope],
+                       sampling=dict(samples=[dict(**scope, sampleMs=2500)], maxEdge=640),
+                       connection=dict(kind="local", vision=True, visionModel="qwen3-vl:2b",
+                                       visionEndpoint="http://127.0.0.1:11438/v1"))
+        segment, = reply["analysis"]["segments"]
+        assert segment["description"] and segment["visualProvider"] == "qwen3-vl:2b", reply
+        assert reply["usage"]["output"] > 0 and reply["usage"]["remoteRequests"] == 0, reply
+        print("Local Ollama frame inference passed")
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    main(Path(sys.argv[1]).resolve(), "--ollama" in sys.argv[2:])

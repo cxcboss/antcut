@@ -87,6 +87,7 @@ function Add-SpeechRuntime([string]$Stage) {
     $licenseDir = (New-Item -ItemType Directory "$Stage/ThirdParty/Whisper").FullName
     Write-Host 'Adding Whisper notices'
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.3/LICENSE' -OutFile "$licenseDir/LICENSE.txt" -TimeoutSec 30
+    Get-VerifiedDownload 'https://raw.githubusercontent.com/openai/whisper/v20250625/LICENSE' "$licenseDir/model-LICENSE.txt" 'b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d'
     @($whisperUrl, $modelUrl, 'https://github.com/openai/whisper/blob/main/LICENSE') |
         Set-Content "$licenseDir/source.txt" -Encoding utf8
 

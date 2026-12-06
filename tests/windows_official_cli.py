@@ -74,7 +74,13 @@ def fake_cli():
         elif method == "session/new":
             assert params["mcpServers"] == [] and Path(params["cwd"]).resolve() == Path.cwd()
             result = {"sessionId": "fixture"}
+            if mode == "config":
+                result["configOptions"] = [{"id": "model-choice", "category": "model", "type": "select"}]
+        elif method == "session/set_config_option":
+            assert mode == "config" and params["configId"] == "model-choice" and params["value"] == "chosen"
+            result = {"configOptions": []}
         elif method == "session/set_model":
+            assert mode != "config"
             assert params["modelId"] == "chosen"
             result = {}
         elif method == "session/prompt":
@@ -184,6 +190,7 @@ def check(worker, folder):
     assert "校验码" in run("codex", "wrong-probe", "test")["error"]
     assert "登录" in run("codex", "logged-out", "test")["error"]
     assert "会话连接成功" in run("gemini", "", "test")["reply"]
+    assert run("gemini", "config", "plan", "chosen", prompt="hello")["usage"]["model"] == "chosen"
     assert "工具" in run("gemini", "permission", "plan", prompt="hello")["error"]
     assert "图像输入能力" in run("gemini", "no-image", "reviewEditor", frameSheet="AQ==")["error"]
     cache = folder / "codex-home/models_cache.json"
