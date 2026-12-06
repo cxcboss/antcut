@@ -64,6 +64,54 @@ QJsonObject validate(const QJsonObject &spec) {
     return result;
 }
 
+QJsonObject edited(const QJsonObject &original, const QJsonObject &fields) {
+    const int operations = int(fields.contains("graphic")) + int(fields.contains("graphicPatch")) +
+                           int(fields.contains("graphicPoint"));
+    require(operations == 1, "请一次提交一种图形修改");
+    if (fields.contains("graphic")) return validate(fields["graphic"].toObject());
+    auto spec = validate(original);
+    QStringList changed;
+    if (fields.contains("graphicPatch")) {
+        const auto patch = fields["graphicPatch"].toObject();
+        require(!patch.isEmpty(), "请提供图形属性");
+        for (auto it = patch.begin(); it != patch.end(); ++it) {
+            const auto key = it.key();
+            require(QStringList{"title","detail","unit","value","data"}.contains(key) && spec.contains(key),
+                    "当前图形不支持这项属性");
+            if (key == "title" || key == "detail" || key == "unit")
+                require(it.value().isString(), "图形文字必须是文本");
+            spec[key] = it.value();
+            changed.append(key);
+        }
+    } else {
+        const auto point = fields["graphicPoint"].toObject();
+        auto data = original["data"].toArray();
+        const int index = point["index"].toInt(-1);
+        require(index >= 0 && index < data.size() && point.size() > 1, "请选择已有的图表数据行");
+        auto row = data.at(index).toObject();
+        for (auto it = point.begin(); it != point.end(); ++it) {
+            if (it.key() == "index") continue;
+            require(it.key() == "label" || it.key() == "value", "图表数据行只支持标签和数值");
+            row[it.key()] = it.value();
+        }
+        data[index] = row;
+        spec["data"] = data;
+        // Restore untouched row metadata after checking the edited series.
+        const auto checkedRows = validate(spec)["data"].toArray();
+        const auto checkedRow = checkedRows.at(index).toObject();
+        for (const auto key : {"label", "value"})
+            if (point.contains(key)) row[key] = checkedRow[key];
+        data[index] = row;
+        auto result = original;
+        result["data"] = data;
+        return result;
+    }
+    const auto checked = validate(spec);
+    auto result = original;
+    for (const auto &key : changed) result[key] = checked[key];
+    return result;
+}
+
 QRectF bounds(const QJsonObject &spec) {
     const auto kind = spec["kind"].toString();
     if (kind == "arrow" || kind == "highlight") return {-50, -39, 100, 78};
@@ -72,10 +120,16 @@ QRectF bounds(const QJsonObject &spec) {
     return {-139, -91, 278, 182};
 }
 
-void paint(QPainter &painter, const QJsonObject &spec, const QColor &accent) {
+void paint(QPainter &painter, const QJsonObject &clip, const QColor &accent) {
+    const auto spec = clip["graphic"].toObject();
     const auto kind = spec["kind"].toString(), title = spec["title"].toString(), detail = spec["detail"].toString();
     const auto box = bounds(spec);
-    const QColor white("#f6fafc"), secondary("#bdd0db"), panel(14, 25, 36, 237);
+    QColor white(clip["stickerTextColor"].toString("#f6fafc"));
+    QColor secondary(clip["stickerTextColor"].toString("#bdd0db"));
+    QColor panel(clip["stickerBackgroundColor"].toString("#0e1924"));
+    white.setAlphaF(clip["stickerTextOpacity"].toDouble(1));
+    secondary.setAlphaF(white.alphaF());
+    panel.setAlphaF(clip["stickerBackgroundOpacity"].toDouble(237. / 255));
     painter.setRenderHint(QPainter::TextAntialiasing);
     if (kind == "arrow" || kind == "highlight") {
         painter.setPen(QPen(accent, 5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));

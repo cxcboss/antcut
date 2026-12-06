@@ -6,6 +6,7 @@ SpinBox {
     required property real amount
     required property real minimum
     required property real maximum
+    property bool mixed: false
     property int decimals: 0
     property real increment: 1
     property string suffix: ""
@@ -34,7 +35,7 @@ SpinBox {
     }
     textFromValue: (v, locale) => (v / precision).toFixed(decimals)
     valueFromText: (s, locale) => Math.round(Number(s.trim()) * precision)
-    onValueModified: edited(value / precision)
+    onValueModified: if (!input.mixedDraft) edited(value / precision)
     background: Rectangle {
         radius: 5
         color: Theme.control
@@ -42,8 +43,15 @@ SpinBox {
     }
     contentItem: TextInput {
         id: input
+        property bool mixedDraft: false
         text: field.displayText
-        color: Theme.text
+        onTextEdited: mixedDraft = field.mixed
+        onEditingFinished: {
+            if (!mixedDraft) return
+            mixedDraft = false
+            if (field.mixed && acceptableInput) field.edited(Number(text))
+        }
+        color: field.mixed && !activeFocus ? "transparent" : Theme.text
         font.pixelSize: 11
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
@@ -54,8 +62,15 @@ SpinBox {
         rightPadding: suffixLabel.visible ? suffixLabel.implicitWidth + 2 : 0
         TextActions { target: input }
         LabelText {
+            anchors.centerIn: parent
+            visible: field.mixed && !input.activeFocus
+            text: "多值"
+            font.pixelSize: 11
+            color: Theme.secondary
+        }
+        LabelText {
             id: suffixLabel
-            visible: !input.activeFocus && !!field.suffix
+            visible: !field.mixed && !input.activeFocus && !!field.suffix
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             text: field.suffix

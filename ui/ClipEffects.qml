@@ -6,6 +6,8 @@ Item {
     id: root
     required property var selectedClip
     implicitHeight: controls.implicitHeight
+    required property var items
+    signal applyFields(string command, var fields)
     property var look: selectedClip.look || ({})
     required property bool transition
     readonly property bool audioOnly: selectedClip.track === "audio" || selectedClip.track === "voice"
@@ -17,17 +19,15 @@ Item {
     function apply(key, value) {
         if (!selectedClip.id || studio.busy)
             return
-        let args = {
-            clipId: selectedClip.id
-        }
+        let args = {}
         args[key] = value
-        studio.perform(transition ? fadeCommand : "setLook", args)
+        applyFields(transition ? fadeCommand : "setLook", args)
     }
     ColumnLayout {
         id: controls
         anchors.fill: parent
         spacing: 7
-        LabelText { visible: !root.transition; text: "滤镜"; color: Theme.secondary }
+        LabelText { visible: !root.transition; text: root.items.some(c => (c.look?.preset || "original") !== (root.look.preset || "original")) ? "滤镜 · 多值" : "滤镜"; color: Theme.secondary }
         Flow {
             visible: !root.transition
             Layout.fillWidth: true
@@ -37,7 +37,7 @@ Item {
                 ActionButton {
                     required property var modelData
                     text: modelData[0]
-                    active: (root.look.preset || "original") === modelData[1]
+                    active: root.items.length > 0 && root.items.every(c => (c.look?.preset || "original") === modelData[1])
                     onClicked: root.apply("preset", modelData[1])
                 }
             }
@@ -50,7 +50,13 @@ Item {
                 Layout.fillWidth: true
                 label: modelData[0]
                 minimum: 0
-                maximum: Math.max(0, (root.selectedClip.durationMs - modelData[3]) / 1000)
+                readonly property bool incoming: modelData[1] === root.inKey
+                function fade(c, useIn) {
+                    const key = useIn ? root.inKey : root.outKey
+                    return c[key] ?? (useIn ? c.fadeInMs : c.fadeOutMs) ?? 0
+                }
+                mixed: root.items.some(c => fade(c, incoming) !== modelData[2])
+                maximum: root.items.reduce((max, c) => Math.min(max, Math.max(0, (c.durationMs - fade(c, !incoming)) / 1000)), 86400)
                 increment: .01; decimals: 2; suffix: "s"
                 amount: modelData[2] / 1000
                 onEdited: n => root.apply(modelData[1], Math.round(n * 1000))
@@ -59,12 +65,12 @@ Item {
         ActionButton {
             visible: root.transition
             text: "清除淡入淡出"
-            enabled: root.fadeIn > 0 || root.fadeOut > 0
+            enabled: root.items.some(c => (c[root.inKey] ?? c.fadeInMs ?? 0) > 0 || (c[root.outKey] ?? c.fadeOutMs ?? 0) > 0)
             onClicked: {
-                let fields = {clipId: root.selectedClip.id}
+                let fields = {}
                 fields[root.inKey] = 0
                 fields[root.outKey] = 0
-                studio.perform(root.fadeCommand, fields)
+                root.applyFields(root.fadeCommand, fields)
             }
         }
     }

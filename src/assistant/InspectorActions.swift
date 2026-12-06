@@ -7,7 +7,7 @@ func inspectorRange(_ command: String, _ field: String) -> ClosedRange<Double>? 
   }
   if command == "addSticker" || command == "setSticker" || command == "createGraphic" {
     switch field {
-    case "stickerX", "stickerY": return 0...1
+    case "stickerX", "stickerY", "stickerOpacity", "stickerTextOpacity", "stickerBackgroundOpacity": return 0...1
     case "stickerScale": return 0.1...4
     case "stickerRotation": return -180...180
     default: return nil

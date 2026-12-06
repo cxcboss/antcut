@@ -226,6 +226,16 @@ function Test-Package([string]$Archive, [string]$Work) {
         $captionClick = Get-Content -LiteralPath "$Work/caption-click.txt" -Raw -Encoding utf8
         if ($captionClick -notmatch 'PASS\s*:\s*.*test_oneClickVideoAndNarration') { throw "Timed caption button did not pass: $captionClick" }
         Write-Output 'Clicked the timeline caption button, recognized video and offset narration, and verified cue times, undo and redo.'
+        foreach ($suite in @('multiselect', 'bulk_properties', 'cut_motion_properties', 'stickers')) {
+            $report = "$Work/inspector-$suite.txt"
+            & "$packageRoot/inspector_ui.exe" -input "$repo/tests/inspector_ui/tst_$suite.qml" -o "$report,txt"
+            $code = $LASTEXITCODE
+            $result = Get-Content -LiteralPath $report -Raw -Encoding utf8
+            Write-Output $result
+            if ($code -ne 0 -or $result -notmatch '0 failed, 0 skipped' -or $result -notmatch 'PASS\s*:\s*.*::test_') {
+                throw "Inspector interaction suite failed: $suite ($code)"
+            }
+        }
         Invoke-Checked "$build\Release\motion_flow.exe" @()
     } finally {
         $env:PATH = $originalPath

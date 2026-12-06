@@ -24,6 +24,44 @@ Panel {
         }
     }
     property var selected: (studio.project.clips || []).find(c => c.id === selection) || ({})
+    readonly property var selectedIds: studio.selectedClipIds
+    readonly property var selectedIdSet: new Set(Array.from(selectedIds))
+    property string selectionAnchor: ""
+    readonly property string selectModifier: Qt.platform.os === "osx" ? "⌘" : "Ctrl"
+    function selectOne(id) {
+        studio.setClipSelection(id ? [id] : [], id)
+        selectionAnchor = id
+    }
+    function toggleClip(id) {
+        const ids = Array.from(selectedIds)
+        const index = ids.indexOf(id)
+        if (index >= 0) ids.splice(index, 1)
+        else ids.push(id)
+        studio.setClipSelection(ids, index < 0 ? id : selection)
+        selectionAnchor = studio.selectedClipId
+    }
+    function extendTo(target) {
+        const clips = studio.project.clips || []
+        const anchorId = selectedIds.includes(selectionAnchor) ? selectionAnchor : selection
+        const anchor = clips.find(c => c.id === anchorId)
+        if (!anchor) { selectOne(target.id); return }
+        const from = laneIndex(anchor.track, anchor.videoLane), to = laneIndex(target.track, target.videoLane)
+        const left = Math.min(anchor.startMs, target.startMs), right = Math.max(anchor.startMs, target.startMs)
+        const ids = Array.from(selectedIds)
+        const known = new Set(ids)
+        for (const clip of clips) {
+            const row = laneIndex(clip.track, clip.videoLane)
+            if (row >= Math.min(from, to) && row <= Math.max(from, to) &&
+                clip.startMs >= left && clip.startMs <= right && !known.has(clip.id)) ids.push(clip.id)
+        }
+        studio.setClipSelection(ids, target.id)
+        selectionAnchor = anchor.id
+    }
+    function selectAllClips() {
+        const ids = (studio.project.clips || []).map(c => c.id)
+        studio.setClipSelection(ids, selection || ids[0] || "")
+        selectionAnchor = studio.selectedClipId
+    }
     property real zoom: 1
     property bool blade: false
     property alias magnetic: preferences.magnetic
@@ -302,7 +340,7 @@ Panel {
         implicitWidth: 205
         AntMenuItem { text: "分割"; enabled: root.canSplit(); onTriggered: root.split() }
         AntMenuItem { text: "复制"; onTriggered: studio.copyTimeline(false, false, false) }
-        AntMenuItem { text: "删除"; onTriggered: root.remove() }
+        AntMenuItem { text: "删除"; enabled: root.selectedIds.length === 1; onTriggered: root.remove() }
         AntMenuItem {
             text: "作为单个视频导出"
             onTriggered: studio.perform("addExportSegment", {inMs: root.selected.startMs, outMs: root.selected.startMs + root.selected.durationMs})
@@ -423,7 +461,7 @@ Panel {
             studio.perform("split", {clipId: target.id, atMs: at})
     }
     function remove() {
-        if (selection)
+        if (selectedIds.length === 1)
             studio.perform("remove", {
                 clipId: selection, ripple: magnetic
             })
@@ -488,7 +526,8 @@ Panel {
                 glyph: root.blade ? "editSplit" : "editCursor"
                 active: root.blade
                 plain: true
-                hint: root.blade ? "分割模式 (B)，点击恢复选择 (A)" : "选择模式 (A)，点击切换分割 (B)"
+                hint: root.blade ? "分割模式 (B)，点击恢复选择 (A)" : "拖动轨道空白处框选片段。" +
+                    root.selectModifier + " 点击增减、拖动追加框选，Shift 点击扩选。\nAlt 拖轨道选导出范围。点击切换分割模式 (B)。"
                 onClicked: root.blade = !root.blade
             }
             ActionButton {
@@ -514,7 +553,7 @@ Panel {
                 glyph: "editTrash"
                 plain: true
                 hint: "移除片段"
-                enabled: !!root.selected.id
+                enabled: root.selectedIds.length === 1
                 onClicked: root.remove()
             }
             Item {
@@ -790,8 +829,58 @@ Panel {
                     }
                 }
                 Item {
+                    id: trackCanvas
                     width: root.rulerWidth
                     height: trackScroll.contentHeight
+                    Rectangle {
+                        id: marquee
+                        objectName: "timelineClipMarquee"
+                        z: 8
+                        visible: active
+                        property bool active: false
+                        property point origin
+                        property point tip
+                        property bool additive: false
+                        property var hits: new Set()
+                        x: Math.min(origin.x, tip.x)
+                        y: Math.min(origin.y, tip.y)
+                        width: Math.abs(tip.x - origin.x)
+                        height: Math.abs(tip.y - origin.y)
+                        color: Qt.alpha(Theme.focus, .16)
+                        border.color: Theme.focus
+                        function begin(point, append) {
+                            active = false
+                            origin = point
+                            tip = point
+                            additive = append
+                            hits = new Set()
+                        }
+                        function dragTo(point) {
+                            if (!active && Math.max(Math.abs(point.x - origin.x), Math.abs(point.y - origin.y)) < 4) return
+                            tip = point
+                            active = true
+                            const ids = new Set()
+                            for (let i = 0; i < laneRows.count; ++i) {
+                                const row = laneRows.itemAt(i)
+                                const top = laneColumn.y + row.y
+                                if (y + height < top || y > top + row.height) continue
+                                for (const [id, block] of row.blocks) {
+                                    if (!block.exiting && block.x <= x + width && block.x + block.width >= x &&
+                                        top + block.y <= y + height && top + block.y + block.height >= y) ids.add(id)
+                                }
+                            }
+                            hits = ids
+                        }
+                        function finish() {
+                            if (!active) return false
+                            const ids = additive ? [...new Set([...root.selectedIds, ...hits])] : Array.from(hits)
+                            const primary = ids.includes(root.selection) ? root.selection : ids[0] || ""
+                            studio.setClipSelection(ids, primary)
+                            root.selectionAnchor = studio.selectedClipId
+                            active = false
+                            return true
+                        }
+                    }
                     Rectangle {
                         objectName: "timelineWorkSelection"
                         visible: (root.rangeFrom >= 0 || root.hasWorkRange) && width > 0
@@ -894,20 +983,31 @@ Panel {
                         height: Math.max(0, parent.height - y)
                         acceptedButtons: Qt.LeftButton | Qt.RightButton
                         preventStealing: true
+                        property bool boxModifier: false
+                        property bool selectingClips: false
                         onPressed: m => {
                             if (m.button === Qt.RightButton) root.showExportMenu(laneBackground, m.x, m.y)
-                            else root.startRange(mapToItem(trackScroll, m.x, m.y).x)
-                        }
-                        onPositionChanged: m => {
-                            if (pressedButtons & Qt.LeftButton) root.updateRange(mapToItem(trackScroll, m.x, m.y).x)
-                        }
-                        onReleased: m => {
-                            if (m.button === Qt.LeftButton && !root.endRange()) {
-                                root.selection = ""
-                                media.seek(m.x / root.scale)
+                            else {
+                                boxModifier = !root.blade && !!(m.modifiers & Qt.ControlModifier)
+                                selectingClips = !root.blade && !(m.modifiers & (Qt.AltModifier | Qt.ShiftModifier))
+                                marquee.begin(mapToItem(trackCanvas, m.x, m.y), boxModifier)
+                                if (!selectingClips) root.startRange(mapToItem(trackScroll, m.x, m.y).x)
                             }
                         }
-                        onCanceled: root.rangeFrom = -1
+                        onPositionChanged: m => {
+                            if (!(pressedButtons & Qt.LeftButton) || root.interactionLocked || studio.busy) return
+                            if (selectingClips) marquee.dragTo(mapToItem(trackCanvas, m.x, m.y))
+                            else root.updateRange(mapToItem(trackScroll, m.x, m.y).x)
+                        }
+                        onReleased: m => {
+                            if (m.button !== Qt.LeftButton || marquee.finish() || root.endRange() || boxModifier) return
+                            root.selectOne("")
+                            media.seek(m.x / root.scale)
+                        }
+                        onCanceled: {
+                            root.rangeFrom = -1
+                            marquee.active = false
+                        }
                     }
                     Column {
                         id: laneColumn
@@ -1024,6 +1124,10 @@ Panel {
                                         objectName: "timelineClip-" + modelData.id
                                         Accessible.role: Accessible.ListItem
                                         Accessible.name: block.clipName
+                                        Accessible.selected: block.marked
+                                        readonly property bool marked: marquee.active
+                                            ? marquee.hits.has(modelData.id) || (marquee.additive && root.selectedIdSet.has(modelData.id))
+                                            : root.selectedIdSet.has(modelData.id)
                                         required property var modelData
                                         property real displayedStart
                                         property real displayedDuration
@@ -1132,7 +1236,7 @@ Panel {
                                         readonly property string clipName: modelData.track === "sticker"
                                             ? (modelData.graphic?.title || modelData.stickerText || StickerCatalog.templates.find(art => art.id === modelData.stickerId)?.name || "贴纸")
                                             : modelData.text || asset.name || "片段"
-                                        z: moving || trimGrip.pressed ? 5 : root.selection === modelData.id ? 2 : 1
+                                        z: moving || trimGrip.pressed ? 5 : root.selection === modelData.id ? 3 : marked ? 2 : 1
                                         x: displayedStart * root.scale + shift +
                                            (exiting ? Math.max(6, displayedDuration * root.scale) * .44 * (1 - reveal) : 0)
                                         y: moving && !Theme.reduceMotion ? 1 : 3
@@ -1208,8 +1312,8 @@ Panel {
                                             anchors.fill: parent
                                             radius: 4
                                             color: "transparent"
-                                            border.width: root.selection === block.modelData.id ? 2 : 1
-                                            border.color: root.selection === block.modelData.id ? Theme.focus : (Theme.dark ? "#637871" : "#aabcb6")
+                                            border.width: !block.marked ? 1 : root.selectedIds.length > 1 && root.selection === block.modelData.id ? 3 : 2
+                                            border.color: block.marked ? Theme.focus : (Theme.dark ? "#637871" : "#aabcb6")
                                         }
                                         Rectangle {
                                             visible: block.replacementProgress < 1 && !Theme.reduceMotion
@@ -1236,17 +1340,20 @@ Panel {
                                             acceptedButtons: Qt.LeftButton | Qt.RightButton
                                             property bool contextual: false
                                             property bool selectingRange: false
+                                            property bool selectingClips: false
                                             property real initialX
                                             property real initialY
                                             onPressed: m => {
                                                 const point = mapToItem(trackScroll, m.x, m.y)
                                                 initialX = point.x + trackScroll.contentX
                                                 initialY = point.y
-                                                root.selection = block.modelData.id
                                                 contextual = m.button === Qt.RightButton ||
                                                     (Qt.platform.os === "osx" && !!(m.modifiers & Qt.MetaModifier))
-                                                selectingRange = !contextual && !!(m.modifiers & Qt.ShiftModifier)
+                                                selectingRange = !contextual && !!(m.modifiers & (Qt.ShiftModifier | Qt.AltModifier))
+                                                selectingClips = !contextual && !selectingRange && !root.blade && !!(m.modifiers & Qt.ControlModifier)
                                                 if (selectingRange) { root.startRange(point.x); return }
+                                                if (selectingClips) { marquee.begin(mapToItem(trackCanvas, m.x, m.y), true); return }
+                                                root.selectOne(block.modelData.id)
                                                 if (contextual && !studio.busy) {
                                                     if (root.showsRangeAt(root.timeAt(point.x))) root.showExportMenu(clipGrip, m.x, m.y)
                                                     else {
@@ -1259,12 +1366,23 @@ Panel {
                                                 if (!pressed || contextual || root.blade || studio.busy) return
                                                 const point = mapToItem(trackScroll, m.x, m.y)
                                                 if (selectingRange) { root.updateRange(point.x); return }
+                                                if (selectingClips) { marquee.dragTo(mapToItem(trackCanvas, m.x, m.y)); return }
                                                 block.shift = Math.max(-block.modelData.startMs * root.scale, point.x + trackScroll.contentX - initialX)
                                                 root.trackMoveY = Math.abs(point.y - initialY) >= 14 ? Math.max(0, point.y) : -1
                                             }
                                             onReleased: m => {
                                                 if (contextual) return
-                                                if (selectingRange) { root.endRange(); selectingRange = false; return }
+                                                if (selectingRange) {
+                                                    if (!root.endRange() && !root.blade && (m.modifiers & Qt.ShiftModifier))
+                                                        root.extendTo(block.modelData)
+                                                    selectingRange = false
+                                                    return
+                                                }
+                                                if (selectingClips) {
+                                                    if (!marquee.finish()) root.toggleClip(block.modelData.id)
+                                                    selectingClips = false
+                                                    return
+                                                }
                                                 const point = mapToItem(trackScroll, m.x, m.y)
                                                 const d = block.shift
                                                 const vertical = Math.abs(point.y - initialY) >= 14
@@ -1294,6 +1412,7 @@ Panel {
                                             }
                                             onCanceled: {
                                                 if (selectingRange) { root.rangeFrom = -1; selectingRange = false }
+                                                if (selectingClips) { marquee.active = false; selectingClips = false }
                                                 root.trackMoveY = -1
                                                 if (block.moving && !Theme.reduceMotion) {
                                                     startMotion.stop()
@@ -1323,7 +1442,13 @@ Panel {
                                             hoverEnabled: true
                                             cursorShape: Qt.SizeHorCursor
                                             property real originX
-                                            onPressed: mouse => originX = mapToItem(lane, mouse.x, mouse.y).x
+                                            onPressed: mouse => {
+                                                if (mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier)) {
+                                                    mouse.accepted = false
+                                                    return
+                                                }
+                                                originX = mapToItem(lane, mouse.x, mouse.y).x
+                                            }
                                             onPositionChanged: mouse => {
                                                 if (!pressed) return
                                                 const offset = (mapToItem(lane, mouse.x, mouse.y).x - originX) / root.scale

@@ -5,10 +5,11 @@ ColumnLayout {
     id: root
     required property var clip
     required property bool timbrePage
+    required property var items
     signal apply(var fields)
+    signal toggleEffect(string effect, bool add)
     readonly property var timbres: [["original", "原声"], ["deep", "低沉"], ["chipmunk", "花栗鼠"], ["robot", "机器人"]]
     readonly property var effects: [["echo", "延迟回声"], ["room", "房间混响"], ["phone", "电话音"], ["tremolo", "颤音"], ["underwater", "水下"]]
-    readonly property var appliedEffects: clip.audioEffects || []
     spacing: 6
 
     RowLayout {
@@ -20,7 +21,7 @@ ColumnLayout {
             Layout.fillWidth: true
         }
         ActionButton {
-            visible: !root.timbrePage && root.appliedEffects.length > 0
+            visible: !root.timbrePage && root.items.some(c => (c.audioEffects || []).length > 0)
             text: "清除效果"
             plain: true
             implicitHeight: 24
@@ -38,20 +39,23 @@ ColumnLayout {
                 required property var modelData
                 readonly property string preset: modelData[0]
                 objectName: "audioPreset-" + preset
-                text: modelData[1]
+                function matches(c) {
+                    return root.timbrePage ? (c.audioTimbre || "original") === preset : (c.audioEffects || []).includes(preset)
+                }
+                readonly property bool mixed: !active && root.items.some(matches)
+                text: modelData[1] + (mixed ? " · 混合" : "")
                 Layout.fillWidth: true
                 Layout.preferredWidth: 1
                 implicitHeight: 30
                 enabled: !studio.busy
-                active: root.timbrePage ? (root.clip.audioTimbre || "original") === preset : root.appliedEffects.includes(preset)
+                active: root.items.length > 0 && root.items.every(matches)
                 Accessible.checkable: true
                 Accessible.checked: active
                 onClicked: {
                     if (root.timbrePage) {
                         if (!active) root.apply({audioTimbre: preset})
                     } else {
-                        const effects = active ? root.appliedEffects.filter(id => id !== preset) : root.appliedEffects.concat([preset])
-                        root.apply({audioEffects: effects})
+                        root.toggleEffect(preset, !active)
                     }
                 }
             }
@@ -61,6 +65,7 @@ ColumnLayout {
         objectName: "audioFxPlayback"
         text: media.playing ? "暂停播放" : "从片段开头播放"
         Layout.fillWidth: true
+        visible: root.items.length === 1
         enabled: !!root.clip.id && !root.clip.disabled
         onClicked: {
             if (!media.playing) media.seek(root.clip.startMs)

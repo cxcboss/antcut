@@ -7,6 +7,7 @@ class QColor;
 
 namespace GeneratedGraphics {
 QJsonObject validate(const QJsonObject &spec);
+QJsonObject edited(const QJsonObject &spec, const QJsonObject &fields);
 QRectF bounds(const QJsonObject &spec);
-void paint(QPainter &painter, const QJsonObject &spec, const QColor &accent);
+void paint(QPainter &painter, const QJsonObject &clip, const QColor &accent);
 }

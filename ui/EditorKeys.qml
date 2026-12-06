@@ -23,6 +23,7 @@ Item {
         ["时间线","分离音频",["Ctrl+Alt+S"],"detachAudio"],
         ["时间线","分割",["Ctrl+B"],"split"], ["时间线","批量分割",["Ctrl+Shift+B"],"all"],
         ["时间线","鼠标选择模式",["A"],"select"], ["时间线","鼠标分割模式",["B"],"blade"],
+        ["时间线","全选时间线片段",["Ctrl+A"],"selectAll"],
         ["时间线","向左裁剪",["Q"],"leftTrim"], ["时间线","向右裁剪",["W"],"rightTrim"],
         ["时间线","主轨磁吸",["P"],"magnetic"], ["时间线","吸附开关",["N"],"snap"],
         ["时间线","轨道放大",["Ctrl++","Ctrl+="],"zoomIn"], ["时间线","轨道缩小",["Ctrl+-"],"zoomOut"],
@@ -42,12 +43,13 @@ Item {
         ["基础","重做",["Ctrl+Shift+Z"],"redo"], ["基础","导入媒体",["Ctrl+I"],"import"],
         ["基础","导出",["Ctrl+E"],"export"], ["基础","新建草稿",["Ctrl+N"],"new"],
         ["基础","切换素材面板",["Tab"],"material"], ["基础","返回草稿页",["Ctrl+Alt+Q"],"home"],
-        ["基础","全屏",["Ctrl+F"],"full"], ["基础","退出全屏",["Escape"],"escape"]
+        ["基础","全屏",["Ctrl+F"],"full"], ["基础","取消选择 / 退出预览或全屏",["Escape"],"escape"]
     ]
     function enabledFor(action) {
         if (blocked || sheet.visible || typing || editor?.interactionLocked) return false
         if (action === "new") return !studio.busy
         if (!editor || !timeline || studio.busy) return false
+        if (["cut","delete"].includes(action) && timeline.selectedIds.length > 1) return false
         if (["copy","cut","copyAttrs","pasteAttrs","delete","leftTrim","rightTrim","clipRange","enable"].includes(action))
             return !!clip.id
         if (action === "detachAudio") return timeline.canDetach
@@ -71,8 +73,9 @@ Item {
             if (editor.playerFocused) editor.togglePlayerFocus()
             else if (editor.showSource) editor.clearSourcePreview()
             else if (host.visibility === Window.FullScreen) host.showNormal()
-            else t.blade = false
+            else { t.selectOne(""); t.blade = false }
             break
+        case "selectAll": t.selectAllClips(); break
         case "material": studio.panel = "素材"; break
         case "speed": editor.inspectorTab = "变速"; break
         case "copy": case "cut": case "copyAttrs": studio.copyTimeline(key === "cut", key === "copyAttrs", t.magnetic); break
@@ -149,6 +152,14 @@ Item {
                     }
                 }
                 Item { Layout.fillWidth: true }
+            }
+            LabelText {
+                visible: sheet.group === 0
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: "从轨道空白处拖动可框选片段。" + (Qt.platform.os === "osx" ? "⌘" : "Ctrl") +
+                    " 点击增减片段，按住拖动追加框选。Shift 点击扩选，Shift 拖时间尺或 Alt 拖轨道可选导出范围。"
+                color: Theme.secondary
             }
             ListView {
                 Layout.fillWidth: true

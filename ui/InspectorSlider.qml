@@ -9,6 +9,7 @@ RowLayout {
     required property real minimum
     required property real maximum
     property real increment: 1
+    property bool mixed: false
     property int decimals: 0
     property string suffix: ""
     property real pivot: NaN
@@ -26,7 +27,7 @@ RowLayout {
         if (pivot > minimum && pivot < maximum)
             n = position <= .25 ? minimum + position / .25 * (pivot - minimum) : pivot + (position - .25) / .75 * (maximum - pivot)
         n = Math.max(minimum, Math.min(maximum, Number((Math.round(n / increment) * increment).toFixed(decimals))))
-        if (Math.abs(n - amount) > Math.pow(10, -decimals) / 3)
+        if (mixed || Math.abs(n - amount) > Math.pow(10, -decimals) / 3)
             edited(n)
     }
     LabelText {
@@ -46,6 +47,7 @@ RowLayout {
         to: 1
         stepSize: 0
         value: root.progress(root.amount)
+        indeterminate: root.mixed
         Behavior on value {
             enabled: studio.busy && !slider.pressed && !Theme.reduceMotion
             NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
@@ -67,6 +69,7 @@ RowLayout {
         Layout.preferredWidth: root.width < 235 ? 99 : 110
         label: root.label
         amount: root.amount
+        mixed: root.mixed
         minimum: root.minimum
         maximum: root.maximum
         decimals: root.decimals

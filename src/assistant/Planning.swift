@@ -191,6 +191,19 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
         cleaned[k] = motion
         continue
       }
+      if ["stickerColor", "stickerTextColor", "stickerBackgroundColor"].contains(k) {
+        let color = str(c, k)
+        guard color.range(of: #"^#[0-9a-fA-F]{6}$"#, options: .regularExpression) != nil else { throw Failure("贴纸颜色格式无效") }
+        cleaned[k] = color
+        continue
+      }
+      if k == "graphicPatch" || k == "graphicPoint" {
+        let fields = k == "graphicPatch" ? ["title", "detail", "value", "unit", "data"] : ["index", "label", "value"]
+        guard let patch = c[k] as? Obj, !patch.isEmpty, patch.keys.allSatisfy({ fields.contains($0) })
+        else { throw Failure("图形修改字段无效") }
+        cleaned[k] = patch
+        continue
+      }
       if k == "graphic" {
         guard let spec = c[k] as? Obj,
           ["label", "badge", "arrow", "highlight", "stat", "progress", "bar", "line", "donut"].contains(str(spec, "kind"))
@@ -323,15 +336,13 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
       let template = catalog.first(where: { str($0, "id") == id })
       guard (generated || template != nil),
             type == "addSticker" || (str(existing ?? [:], "track") == "sticker" && cleaned.count > 2),
-            generated || cleaned["graphic"] == nil
+            generated || ["graphic", "graphicPatch", "graphicPoint"].allSatisfy({ cleaned[$0] == nil })
       else { throw Failure("找不到贴纸或缺少具体的贴纸修改") }
       if let title = c["stickerText"] as? String,
          template?["editableText"] as? Bool != true || title.unicodeScalars.count > 16 || title.contains(where: \.isNewline) {
         throw Failure("贴纸文字必须使用支持文字的模板并保持一行，最多 16 个字")
       }
-      if let color = c["stickerColor"] as? String, color.range(of: #"^#[0-9a-fA-F]{6}$"#, options: .regularExpression) == nil {
-        throw Failure("贴纸颜色格式无效")
-      }
+
     }
     if type == "subtitle" || type == "narrate" {
       for key in ["color", "outlineColor", "backplateColor"] {

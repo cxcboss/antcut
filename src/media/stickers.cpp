@@ -71,7 +71,7 @@ QPainterPath star(int points, qreal outer, qreal inner) {
     return path;
 }
 
-void drawText(QPainter &painter, const QString &text, const QRectF &area) {
+void drawText(QPainter &painter, const QString &text, const QRectF &area, const QColor &color) {
     QFont font;
     font.setWeight(QFont::Bold);
     font.setPixelSize(21);
@@ -79,11 +79,11 @@ void drawText(QPainter &painter, const QString &text, const QRectF &area) {
     if (advance > area.width())
         font.setPixelSize(std::max(1, qFloor(font.pixelSize() * area.width() / advance)));
     painter.setFont(font);
-    painter.setPen(QColor("#18262d"));
+    painter.setPen(color);
     painter.drawText(area, Qt::AlignCenter | Qt::TextSingleLine, text);
 }
 
-void drawArt(QPainter &p, const T &art, const QColor &ink, const QString &text) {
+void drawArt(QPainter &p, const T &art, const QColor &ink, const QString &text, const QColor &textColor) {
     const QColor dark("#24313d");
     const QColor white("#fffdf8");
     p.setPen(Qt::NoPen);
@@ -212,20 +212,20 @@ void drawArt(QPainter &p, const T &art, const QColor &ink, const QString &text) 
         tail.lineTo(-2, 20);
         tail.closeSubpath();
         p.drawPath(outline.united(tail));
-        drawText(p, text, QRectF(-37, -23, 74, 43));
+        drawText(p, text, QRectF(-37, -23, 74, 43), textColor);
         break;
     }
     case T::Tag:
         p.drawRoundedRect(QRectF(-45, -29, 90, 58), 12, 12);
         p.setBrush(ink.darker(110));
         p.drawEllipse(QPointF(0, -22), 3.7, 3.7);
-        drawText(p, text, QRectF(-37, -13, 74, 33));
+        drawText(p, text, QRectF(-37, -13, 74, 33), textColor);
         break;
     case T::Banner:
         p.drawRoundedRect(QRectF(-47, -21, 94, 42), 9, 9);
         p.setBrush(ink.darker(120));
         p.drawRoundedRect(QRectF(-42, -12, 4, 24), 2, 2);
-        drawText(p, text, QRectF(-34, -19, 73, 38));
+        drawText(p, text, QRectF(-34, -19, 73, 38), textColor);
         break;
     }
 }
@@ -313,10 +313,7 @@ QRect Sticker::bounds(const QJsonObject &clip, QSize canvas) {
         .adjusted(-2, -2, 2, 2).toAlignedRect().intersected(QRect(QPoint(), canvas));
 }
 
-void Sticker::paint(QPainter &painter, const QJsonObject &clip, QSize canvas, qint64 timelineMs) {
-    const auto art = find(clip["stickerId"].toString());
-    const auto elapsed = timelineMs - clip["startMs"].toInteger();
-    if (!art || elapsed < 0 || elapsed >= clip["durationMs"].toInteger() || clip["disabled"].toBool()) return;
+static void paintArtwork(QPainter &painter, const QJsonObject &clip, QSize canvas, qint64 elapsed, const T *art) {
     const QColor ink(clip["stickerColor"].toString(QString::fromLatin1(art->color)));
     const auto phaseMs = (elapsed + clip["inMs"].toInteger()) % 1000;
     const qreal phase = phaseMs * (2 * std::numbers::pi / 1000);
@@ -351,8 +348,43 @@ void Sticker::paint(QPainter &painter, const QJsonObject &clip, QSize canvas, qi
     case T::Still:
         break;
     }
-    if (clip["stickerId"] == "generated") GeneratedGraphics::paint(painter, clip["graphic"].toObject(), ink);
-    else drawArt(painter, *art, ink, clip["stickerText"].toString(QString::fromUtf8(art->text)));
+    if (clip["stickerId"] == "generated") {
+        GeneratedGraphics::paint(painter, clip, ink);
+    } else {
+        QColor background = ink;
+        if (art->text) {
+            background = QColor(clip["stickerBackgroundColor"].toString(ink.name()));
+            background.setAlphaF(clip["stickerBackgroundOpacity"].toDouble(1));
+        }
+        QColor textColor(clip["stickerTextColor"].toString("#18262d"));
+        textColor.setAlphaF(clip["stickerTextOpacity"].toDouble(1));
+        drawArt(painter, *art, background, clip["stickerText"].toString(QString::fromUtf8(art->text)), textColor);
+    }
+    painter.restore();
+}
+
+void Sticker::paint(QPainter &painter, const QJsonObject &clip, QSize canvas, qint64 timelineMs) {
+    const auto art = find(clip["stickerId"].toString());
+    const auto elapsed = timelineMs - clip["startMs"].toInteger();
+    const qreal opacity = clip["stickerOpacity"].toDouble(1);
+    if (!art || elapsed < 0 || elapsed >= clip["durationMs"].toInteger() || clip["disabled"].toBool() || opacity <= 0)
+        return;
+    if (opacity >= 1) {
+        paintArtwork(painter, clip, canvas, elapsed, art);
+        return;
+    }
+    // Fade the completed artwork once so overlapping text and shapes retain their relative colors.
+    const auto crop = bounds(clip, canvas);
+    QImage layer(crop.size(), QImage::Format_ARGB32_Premultiplied);
+    if (layer.isNull()) return;
+    layer.fill(Qt::transparent);
+    QPainter offscreen(&layer);
+    offscreen.translate(-crop.topLeft());
+    paintArtwork(offscreen, clip, canvas, elapsed, art);
+    offscreen.end();
+    painter.save();
+    painter.setOpacity(painter.opacity() * opacity);
+    painter.drawImage(crop.topLeft(), layer);
     painter.restore();
 }
 

@@ -976,7 +976,7 @@ Item {
                     text: root.host.formatTime(modelData.startMs) + "   " + modelData.text
                     active: timeline.selection === modelData.id
                     onClicked: {
-                        timeline.selection = modelData.id
+                        timeline.selectOne(modelData.id)
                         media.seek(modelData.startMs)
                     }
                 }

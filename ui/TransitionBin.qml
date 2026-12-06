@@ -7,7 +7,12 @@ ColumnLayout {
     required property var host
     required property bool canEdit
     property string chosenCut: ""
-    readonly property var cuts: studio.transitionCuts
+    readonly property bool multiple: studio.selectedClipIds.length > 1
+    readonly property var cuts: multiple ? studio.transitionCuts.filter(c =>
+        studio.selectedClipIds.includes(c.leftClipId) && studio.selectedClipIds.includes(c.rightClipId)) : studio.transitionCuts
+    readonly property var selectedClips: (studio.project.clips || []).filter(c => studio.selectedClipIds.includes(c.id))
+    readonly property bool canFade: selectedClips.length > 0 && (selectedClips.every(c => c.track === "video")
+        || selectedClips.every(c => c.track === "audio" || c.track === "voice"))
     readonly property int cutIndex: {
         const chosen = cuts.findIndex(c => c.rightClipId === chosenCut)
         if (chosen >= 0) return chosen
@@ -24,7 +29,6 @@ ColumnLayout {
         return index
     }
     readonly property var cut: cuts[cutIndex] || ({})
-    readonly property var selected: (studio.project.clips || []).find(c => c.id === studio.selectedClipId) || ({})
     property int durationOverride: 0
     spacing: 7
 
@@ -35,12 +39,19 @@ ColumnLayout {
         media.seek(Math.max(0, cut.atMs - Math.round(duration / 2)))
     }
     function clipFade(side) {
-        const isVideo = selected.track === "video"
-        const prefix = isVideo ? "fade" : "audioFade"
-        const other = prefix + (side === "In" ? "Out" : "In") + "Ms"
-        const settings = {clipId: selected.id}
-        settings[prefix + side + "Ms"] = Math.max(0, Math.min(350, selected.durationMs - (selected[other] || 0)))
-        studio.perform(isVideo ? "setFade" : "setAudioFade", settings)
+        if (!canFade || !canEdit) return
+        const video = selectedClips[0].track === "video"
+        const prefix = video ? "fade" : "audioFade"
+        const opposite = side === "In" ? "Out" : "In"
+        const edits = selectedClips.map(c => {
+            const other = c[prefix + opposite + "Ms"] ?? c["fade" + opposite + "Ms"] ?? 0
+            const fields = {clipId: c.id}
+            fields[prefix + side + "Ms"] = Math.max(0, Math.min(350, c.durationMs - other))
+            return fields
+        })
+        const command = video ? "setFade" : "setAudioFade"
+        if (multiple) studio.perform("batchClipProperties", {command: command, edits: edits})
+        else studio.perform(command, edits[0])
     }
     Component.onCompleted: chosenCut = ""
 
@@ -100,7 +111,7 @@ ColumnLayout {
     LabelText {
         Layout.fillWidth: true
         visible: root.cuts.length === 0
-        text: "两个主轨镜头贴在一起后即可添加转场"
+        text: root.multiple ? "请选择切点两侧相邻的主轨片段" : "两个主轨镜头贴在一起后即可添加转场"
         wrapMode: Text.Wrap
         color: Theme.secondary
         font.pixelSize: 11
@@ -182,7 +193,7 @@ ColumnLayout {
     }
     RowLayout {
         Layout.fillWidth: true
-        visible: ["video", "audio", "voice"].includes(root.selected.track)
+        visible: root.canFade
         ActionButton { text: "片段淡入"; plain: true; implicitHeight: 25; enabled: root.canEdit; onClicked: root.clipFade("In") }
         ActionButton { text: "片段淡出"; plain: true; implicitHeight: 25; enabled: root.canEdit; onClicked: root.clipFade("Out") }
     }

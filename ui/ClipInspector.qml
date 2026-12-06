@@ -11,7 +11,34 @@ Panel {
     property string audioPage: "基础"
     readonly property string clipId: clip.id || ""
     readonly property var asset: host.assetFor(clip.assetId)
-    readonly property var selectionInfo: describe(clip, asset)
+    readonly property var items: {
+        const ids = studio.selectedClipIds
+        if (!clipId) return []
+        if (ids.length < 2 || !ids.includes(clipId)) return [clip]
+        const chosen = new Set(ids)
+        return (studio.project.clips || []).filter(c => chosen.has(c.id))
+    }
+    readonly property bool multiple: items.length > 1
+    readonly property var selectionInfo: {
+        const main = describe(clip, asset)
+        if (!multiple) return main
+        const info = items.map(c => describe(c, host.assetFor(c.assetId)))
+        const videoCount = items.filter(c => c.track === "video").length
+        const pages = main.pages.filter(page => {
+            if (page === "朗读") return false
+            if (page === "转场" && videoCount > 0 && videoCount < items.length) return false
+            return info.every(entry => entry.pages.includes(page))
+        })
+        return {kind: info.every(entry => entry.kind === main.kind) ? main.kind : "mixed", pages: pages.concat(["片段"])}
+    }
+    function differs(read) {
+        if (!multiple) return false
+        const first = read(items[0])
+        return items.some(c => read(c) !== first)
+    }
+    function mixedField(key, fallback) {
+        return differs(c => c[key] ?? fallback)
+    }
     readonly property string kind: selectionInfo.kind
     readonly property var tabs: selectionInfo.pages
     readonly property bool picture: ["video", "silentVideo", "image"].includes(kind)
@@ -37,7 +64,7 @@ Panel {
         return null
     }
     readonly property var pairedClip: {
-        if (!clip.pairId || !["voice", "subtitle"].includes(kind)) return ({})
+        if (multiple || !clip.pairId || !["voice", "subtitle"].includes(kind)) return ({})
         const other = kind === "voice" ? "subtitle" : "voice"
         return (studio.project.clips || []).find(c => c.track === other && c.pairId === clip.pairId) || ({})
     }
@@ -90,10 +117,10 @@ Panel {
             tab = selectionInfo.pages[0] || ""
         if (bodyScroll && bodyScroll.contentItem) bodyScroll.contentItem.contentY = 0
     }
-    function adjustment(key) {
-        if (clip[key] !== undefined)
-            return clip[key]
-        const legacy = clip.look || {}
+    function adjustment(key, item = clip) {
+        if (item[key] !== undefined)
+            return item[key]
+        const legacy = item.look || {}
         if (key === "brightness")
             return Math.round((legacy.brightness ?? 0) * 100 / .3)
         if (key === "contrast")
@@ -105,9 +132,63 @@ Panel {
     function focusCaption() {
         if (activeTab === "文本") captionEditor.focusText()
     }
+    function applyToEach(command, fieldsFor) {
+        if (!clipId || studio.busy) return
+        if (!multiple) {
+            studio.perform(command, Object.assign({clipId: clipId}, fieldsFor(clip)))
+            return
+        }
+        studio.perform("batchClipProperties", {
+            command: command, edits: items.map(c => Object.assign({clipId: c.id}, fieldsFor(c)))
+        })
+    }
     function apply(command, changes) {
-        if (clipId && !studio.busy)
-            studio.perform(command, Object.assign({clipId: clipId}, changes))
+        applyToEach(command, c => changes)
+    }
+    function sourceSpan(c) {
+        return c.sourceDurationMs ?? Math.round((c.durationMs || 0) * (c.speed || 1))
+    }
+    function audioFade(c, incoming) {
+        return incoming ? c.audioFadeInMs ?? c.fadeInMs ?? 0 : c.audioFadeOutMs ?? c.fadeOutMs ?? 0
+    }
+    function commonLimit(read, highest) {
+        if (!items.length) return 0
+        return items.reduce((value, c) => highest ? Math.max(value, read(c)) : Math.min(value, read(c)), read(items[0]))
+    }
+    readonly property bool mixedVisual: kind === "mixed" && items.some(c => c.track !== clip.track) && items.every(c => ["video", "subtitle", "sticker"].includes(c.track))
+    readonly property bool videoAndSticker: mixedVisual && items.some(c => c.track === "sticker")
+        && items.some(c => c.track === "video") && items.every(c => c.track !== "subtitle")
+    function visualField(c, key) {
+        const sticker = c.track === "sticker"
+        if (key === "scale") return sticker ? "stickerScale" : "scaleX"
+        if (key === "rotation") return sticker ? "stickerRotation" : "rotation"
+        if (key === "opacity") return sticker ? "stickerOpacity" : "opacity"
+        return (sticker ? "sticker" : c.track === "subtitle" ? "caption" : "position") + key
+    }
+    function dimension(axis) {
+        return Math.max(1, (axis === "X" ? studio.project.width : studio.project.height) || 1)
+    }
+    function visualValue(c, key) {
+        const value = c[visualField(c, key)]
+        if (key === "rotation") return value ?? 0
+        if (key === "scale" || key === "opacity") return (value ?? 1) * 100
+        if (c.track === "video") return (0.5 + (value ?? 0) / dimension(key)) * 100
+        if (c.track === "subtitle" && key === "Y")
+            return (value ?? (c.verticalAlign === "top" ? .12 : c.verticalAlign === "center" ? .5 : .88)) * 100
+        return (value ?? .5) * 100
+    }
+    function changeVisual(key, value) {
+        applyToEach("visualProperty", c => {
+            let fields = {}
+            const field = visualField(c, key)
+            if (key === "rotation") fields[field] = value
+            else if (key === "X" || key === "Y")
+                fields[field] = c.track === "video" ? Math.round((value / 100 - .5) * dimension(key)) : value / 100
+            else fields[field] = value / 100
+            if (key === "scale" && c.track === "video")
+                fields.scaleY = value / 100 * (c.scaleY ?? 1) / (c.scaleX ?? 1)
+            return fields
+        })
     }
     function change(command, key, value) {
         let fields = {}
@@ -120,20 +201,27 @@ Panel {
             change("setTransform", "scaleX", next)
             return
         }
-        const ratio = (clip.scaleY ?? 1) / (clip.scaleX ?? 1)
-        const x = Math.max(.01, Math.min(10, Math.max(.01 / ratio, Math.min(10 / ratio, next))))
-        apply("setTransform", {scaleX: x, scaleY: x * ratio})
+        applyToEach("setTransform", c => {
+            const ratio = (c.scaleY ?? 1) / (c.scaleX ?? 1)
+            const x = Math.max(.01, Math.min(10, Math.max(.01 / ratio, Math.min(10 / ratio, next))))
+            return {scaleX: x, scaleY: x * ratio}
+        })
     }
     function alignPicture(axis, direction) {
         const w = studio.project.width, h = studio.project.height
-        const imageWidth = asset.width || w, imageHeight = asset.height || h
-        const fit = Math.min(w / imageWidth, h / imageHeight)
-        const scaledW = imageWidth * fit * (clip.scaleX ?? 1), scaledH = imageHeight * fit * (clip.scaleY ?? 1)
-        const angle = (clip.rotation || 0) * Math.PI / 180
-        const cos = Math.abs(Math.cos(angle)), sin = Math.abs(Math.sin(angle))
-        const extent = axis === "X" ? cos * scaledW + sin * scaledH : sin * scaledW + cos * scaledH
-        const offset = direction * ((axis === "X" ? w : h) - extent) / 2
-        change("setTransform", "position" + axis, Math.max(-32768, Math.min(32768, Math.round(offset))))
+        applyToEach("setTransform", c => {
+            const source = host.assetFor(c.assetId)
+            const imageWidth = source.width || w, imageHeight = source.height || h
+            const fit = Math.min(w / imageWidth, h / imageHeight)
+            const scaledW = imageWidth * fit * (c.scaleX ?? 1), scaledH = imageHeight * fit * (c.scaleY ?? 1)
+            const angle = (c.rotation || 0) * Math.PI / 180
+            const cos = Math.abs(Math.cos(angle)), sin = Math.abs(Math.sin(angle))
+            const extent = axis === "X" ? cos * scaledW + sin * scaledH : sin * scaledW + cos * scaledH
+            const offset = direction * ((axis === "X" ? w : h) - extent) / 2
+            let changes = {}
+            changes["position" + axis] = Math.max(-32768, Math.min(32768, Math.round(offset)))
+            return changes
+        })
     }
     function resetGrade() {
         let fields = {}
@@ -207,10 +295,10 @@ Panel {
                 onClicked: options.popup()
                 AntMenu {
                     id: options
-                    AntMenuItem { visible: root.picture; height: visible ? implicitHeight : 0; text: "片段前移"; onTriggered: root.apply("move", {direction: "left"}) }
-                    AntMenuItem { visible: root.picture; height: visible ? implicitHeight : 0; text: "片段后移"; onTriggered: root.apply("move", {direction: "right"}) }
-                    AntMenuItem { visible: !!root.clipId; height: visible ? implicitHeight : 0; text: "移动到播放头"; onTriggered: root.apply("move", {startMs: media.positionMs}) }
-                    AntMenuItem { visible: !!root.clipId && root.clip.track !== "subtitle"; height: visible ? implicitHeight : 0; text: "修剪片段…"; onTriggered: root.trimClip() }
+                    AntMenuItem { visible: !root.multiple && root.picture; height: visible ? implicitHeight : 0; text: "片段前移"; onTriggered: root.apply("move", {direction: "left"}) }
+                    AntMenuItem { visible: !root.multiple && root.picture; height: visible ? implicitHeight : 0; text: "片段后移"; onTriggered: root.apply("move", {direction: "right"}) }
+                    AntMenuItem { visible: !root.multiple && !!root.clipId; height: visible ? implicitHeight : 0; text: "移动到播放头"; onTriggered: root.apply("move", {startMs: media.positionMs}) }
+                    AntMenuItem { visible: !root.multiple && !!root.clipId && root.clip.track !== "subtitle"; height: visible ? implicitHeight : 0; text: "修剪片段…"; onTriggered: root.trimClip() }
                     AntMenuItem { text: "编辑历史"; onTriggered: root.host.showManager("编辑历史") }
                 }
             }
@@ -221,7 +309,7 @@ Panel {
             Layout.fillWidth: true
             LabelText {
                 objectName: root.activeTab === "音频" ? "audioSourceType" : ""
-                text: root.activeTab === "音频" ? (root.kind === "voice" ? "配音" : root.kind === "video" ? "视频原声" : "音频片段")
+                text: root.multiple ? "已选 " + root.items.length + " 个片段" : root.activeTab === "音频" ? (root.kind === "voice" ? "配音" : root.kind === "video" ? "视频原声" : "音频片段")
                     : root.activeTab === "变速" ? "常规变速" : root.activeTab === "动效" ? "内容" : "基础"
                 font.pixelSize: 12
                 font.weight: Font.DemiBold
@@ -229,7 +317,7 @@ Panel {
             }
             LabelText {
                 objectName: "selectedAssetName"
-                visible: root.kind !== "subtitle" && root.kind !== "sticker"
+                visible: !root.multiple && root.kind !== "subtitle" && root.kind !== "sticker"
                 text: root.asset.name || ""
                 Layout.fillWidth: true
                 Layout.preferredWidth: 20
@@ -247,7 +335,7 @@ Panel {
                 onClicked: root.selectPairedClip()
             }
             ActionButton {
-                visible: root.activeTab === "调节"
+                visible: !root.multiple && root.activeTab === "调节"
                 text: "匹配全片色调"
                 enabled: !studio.busy
                 plain: true
@@ -273,6 +361,57 @@ Panel {
             ColumnLayout {
                 width: bodyScroll.availableWidth
                 spacing: 7
+                ColumnLayout {
+                    visible: root.activeTab === "片段"
+                    Layout.fillWidth: true
+                    RowLayout {
+                        Layout.fillWidth: true
+                        LabelText { text: "启用片段"; Layout.fillWidth: true }
+                        ActionButton {
+                            objectName: "bulkEnabled"
+                            readonly property bool mixed: root.mixedField("disabled", false)
+                            text: mixed ? "多种状态" : active ? "已启用" : "已停用"
+                            active: !mixed && !root.clip.disabled
+                            onClicked: root.change("setClipEnabled", "enabled", !active)
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        LabelText { text: "时长"; Layout.fillWidth: true }
+                        InspectorNumber {
+                            objectName: "bulkDuration"
+                            label: "片段时长"
+                            minimum: .001; maximum: 86400; decimals: 3; increment: .01; suffix: "s"
+                            amount: (root.clip.durationMs || 0) / 1000
+                            mixed: root.mixedField("durationMs", 0)
+                            onEdited: n => root.change("clipDuration", "durationMs", Math.round(n * 1000))
+                        }
+                    }
+                    Repeater {
+                        model: root.mixedVisual ? [
+                            {key:"X", label:"横向位置", min:0, max:100, unit:"%"},
+                            {key:"Y", label:"纵向位置", min:0, max:100, unit:"%"}
+                        ].concat(root.videoAndSticker ? [
+                            {key:"scale", label:"等比缩放", unit:"%",
+                             min: Math.max(10, root.commonLimit(c => c.track === "video" ? (c.scaleX ?? 1) / (c.scaleY ?? 1) : 10, true)),
+                             max: Math.min(400, root.commonLimit(c => c.track === "video" ? 1000 * (c.scaleX ?? 1) / (c.scaleY ?? 1) : 400, false))},
+                            {key:"rotation", label:"旋转", min:-180, max:180, unit:"°"},
+                            {key:"opacity", label:"不透明度", min:0, max:100, unit:"%"}
+                        ] : []) : []
+                        InspectorSlider {
+                            required property var modelData
+                            objectName: "bulkVisual-" + modelData.key
+                            Layout.fillWidth: true
+                            label: modelData.label
+                            amount: root.visualValue(root.clip, modelData.key)
+                            mixed: root.items.some(c => Math.abs(root.visualValue(c, modelData.key) - amount) > .0001)
+                            minimum: modelData.min; maximum: modelData.max
+                            enabled: maximum >= minimum
+                            decimals: 1; increment: .1; suffix: modelData.unit
+                            onEdited: n => root.changeVisual(modelData.key, n)
+                        }
+                    }
+                }
                 ColumnLayout {
                     visible: !root.clipId
                     Layout.fillWidth: true
@@ -301,6 +440,7 @@ Panel {
                         LabelText { text: "图片时长"; font.pixelSize: 11; Layout.fillWidth: true }
                         InspectorNumber {
                             objectName: "stillDuration"
+                            mixed: root.mixedField("durationMs", 0)
                             label: "图片时长"; decimals: 2; increment: .01; suffix: "s"
                             minimum: .01; maximum: 86400
                             amount: (root.clip.durationMs || 0) / 1000
@@ -322,6 +462,7 @@ Panel {
                     }
                     InspectorSlider {
                         objectName: "scaleX"
+                        mixed: root.mixedField("scaleX", 1)
                         Layout.fillWidth: true
                         label: root.proportional ? "缩放" : "水平缩放"
                         amount: (root.clip.scaleX ?? 1) * 100
@@ -331,6 +472,7 @@ Panel {
                     InspectorSlider {
                         visible: !root.proportional
                         objectName: "scaleY"
+                        mixed: root.mixedField("scaleY", 1)
                         Layout.fillWidth: true
                         label: "垂直缩放"
                         amount: (root.clip.scaleY ?? 1) * 100
@@ -384,6 +526,7 @@ Panel {
                                 LabelText { text: modelData; color: Theme.secondary; font.pixelSize: 10 }
                                 InspectorNumber {
                                     objectName: "position" + parent.modelData
+                                    mixed: root.mixedField("position" + parent.modelData, 0)
                                     Layout.fillWidth: true
                                     Layout.preferredWidth: 102
                                     Layout.minimumWidth: 86
@@ -400,6 +543,7 @@ Panel {
                         LabelText { text: "旋转"; font.pixelSize: 11; Layout.preferredWidth: 42 }
                         InspectorNumber {
                             objectName: "rotation"
+                        mixed: root.mixedField("rotation", 0)
                             label: "旋转"; minimum:-360; maximum:360; decimals:2; suffix:"°"
                             amount: root.clip.rotation || 0
                             onEdited: n => root.change("setTransform","rotation",n)
@@ -407,10 +551,11 @@ Panel {
                         Item { Layout.fillWidth: true }
                         ActionButton {
                             objectName: "flipX"
-                            text: "水平镜像"
-                            active: !!root.clip.flipX
+                            readonly property bool mixed: root.mixedField("flipX", false)
+                            text: mixed ? "水平镜像 · 混合" : "水平镜像"
+                            active: !mixed && !!root.clip.flipX
                             implicitHeight: 26
-                            onClicked: root.change("setTransform","flipX",!root.clip.flipX)
+                            onClicked: root.change("setTransform","flipX",!active)
                         }
                     }
                     RowLayout {
@@ -459,6 +604,7 @@ Panel {
                     SectionHead { title: "混合"; canReset:true; onResetRequested: root.change("setTransform","opacity",1) }
                     InspectorSlider {
                         objectName:"opacity"
+                        mixed: root.mixedField("opacity", 1)
                         Layout.fillWidth: true
                         label:"不透明度"; minimum:0; maximum:100; suffix:"%"; amount: (root.clip.opacity ?? 1) * 100
                         onEdited:n => root.change("setTransform","opacity",n / 100)
@@ -486,7 +632,7 @@ Panel {
                         }
                     }
                     RowLayout {
-                        visible: root.audioPage === "基础" && (root.canDetachAudio || root.canSeparateStems)
+                        visible: !root.multiple && root.audioPage === "基础" && (root.canDetachAudio || root.canSeparateStems)
                         Layout.fillWidth: true
                         ActionButton {
                             objectName: "inspectorDetachAudio"
@@ -511,7 +657,7 @@ Panel {
                     }
                     ClipSpeech {
                         objectName: "voiceSpeech"
-                        visible: root.audioPage === "换音色" && root.kind === "voice" && !!(root.clip.text || root.pairedClip.text)
+                        visible: !root.multiple && root.audioPage === "换音色" && root.kind === "voice" && !!(root.clip.text || root.pairedClip.text)
                         Layout.fillWidth: true
                         clip: root.clip
                         onReadingRequested: (clipId, source) => root.readingRequested(clipId, source)
@@ -521,11 +667,16 @@ Panel {
                         visible: root.audioPage !== "基础"
                         Layout.fillWidth: true
                         clip: root.clip
+                        items: root.items
+                        onToggleEffect: (effect, add) => root.applyToEach("setAudioEffects", c => {
+                            const effects = c.audioEffects || []
+                            return {audioEffects: add ? (effects.includes(effect) ? effects : effects.concat([effect])) : effects.filter(e => e !== effect)}
+                        })
                         timbrePage: root.audioPage === "换音色"
                         onApply: fields => root.apply("setAudioEffects", fields)
                     }
                     RowLayout {
-                        visible: root.audioPage === "基础"
+                        visible: !root.multiple && root.audioPage === "基础"
                         Layout.fillWidth: true
                         ActionButton {
                             text: "平衡全片声音"
@@ -541,6 +692,7 @@ Panel {
                     }
                     InspectorSlider {
                         objectName:"volumeDb"
+                        mixed: root.mixedField("volume", 1)
                         visible: root.audioPage === "基础"
                         Layout.fillWidth:true
                         label:"音量"; minimum:-60; maximum:12; increment:.1; decimals:1; suffix:"dB"
@@ -556,8 +708,9 @@ Panel {
                             objectName: modelData[1]
                             Layout.fillWidth: true
                             label: modelData[0]
+                            mixed: root.differs(c => root.audioFade(c, incoming))
                             minimum: 0
-                            maximum: Math.max(0, ((root.clip.durationMs || 0) - (incoming ? root.fadeOutMs : root.fadeInMs)) / 1000)
+                            maximum: Math.max(0, root.commonLimit(c => (c.durationMs - root.audioFade(c, !incoming)) / 1000, false))
                             increment: .01; decimals: 2; suffix: "s"
                             amount: (incoming ? root.fadeInMs : root.fadeOutMs) / 1000
                             onEdited: n => root.change("setAudioFade",modelData[1],Math.round(n * 1000))
@@ -568,46 +721,12 @@ Panel {
                     active: root.activeTab === "动效" && !!root.asset.motion
                     visible: active
                     Layout.fillWidth: true
-                    sourceComponent: ColumnLayout {
-                        id: motionControls
-                        readonly property var design: root.asset.motion || ({})
-                        readonly property var themes: [
-                            {label:"自然纪实", value:"documentary"}, {label:"暖色叙事", value:"editorial"},
-                            {label:"清晰数据", value:"technical"}, {label:"活泼明亮", value:"playful"},
-                            {label:"电影氛围", value:"cinematic"}, {label:"简洁", value:"minimal"}
-                        ]
-                        LabelText { text: "标题" }
-                        AntField {
-                            id: motionTitle
-                            objectName: "motionTitle"
-                            Layout.fillWidth: true
-                            text: motionControls.design.title || ""
-                            maximumLength: motionControls.design.mode === "insert" ? 38 : 30
-                        }
-                        LabelText { text: "副标题" }
-                        AntField {
-                            id: motionSubtitle
-                            Layout.fillWidth: true
-                            text: motionControls.design.subtitle || ""
-                            maximumLength: motionControls.design.mode === "insert" ? 66 : 50
-                        }
-                        LabelText { text: "风格" }
-                        AntComboBox {
-                            id: motionTheme
-                            Layout.fillWidth: true
-                            model: motionControls.themes
-                            textRole: "label"
-                            valueRole: "value"
-                            currentIndex: Math.max(0, motionControls.themes.findIndex(t => t.value === motionControls.design.theme))
-                        }
-                        ActionButton {
-                            objectName: "applyMotionDesign"
-                            text: "重新渲染"
-                            enabled: !studio.busy && !!motionTitle.text.trim()
-                            onClicked: studio.reviseMotionGraphic(root.clipId, {
-                                title: motionTitle.text, subtitle: motionSubtitle.text, theme: motionTheme.currentValue
-                            })
-                        }
+                    sourceComponent: MotionInspector {
+                        designs: studio.selectedClipIds.map(id => {
+                            const clip = (studio.project.clips || []).find(item => item.id === id)
+                            return root.host.assetFor(clip?.assetId).motion || ({})
+                        })
+                        clipIds: studio.selectedClipIds
                     }
                 }
                 ColumnLayout {
@@ -616,6 +735,7 @@ Panel {
                     spacing: 10
                     InspectorSlider {
                         objectName: "speed"
+                        mixed: root.mixedField("speed", 1)
                         Layout.fillWidth: true
                         label:"倍数"; minimum:.1; maximum:10; increment:.01; decimals:2; suffix:"x"; pivot:1
                         amount:root.clip.speed ?? 1
@@ -625,15 +745,18 @@ Panel {
                         Layout.fillWidth: true
                         LabelText { text:"时长"; font.pixelSize:11; Layout.preferredWidth:42 }
                         LabelText {
-                            text:(root.inputSpanMs / 1000).toFixed(2) + " s  →"
+                            text:root.differs(c => root.sourceSpan(c)) ? "多种源时长 →" : (root.inputSpanMs / 1000).toFixed(2) + " s  →"
                             font.pixelSize:11; color:Theme.secondary; Layout.fillWidth:true
                         }
                         InspectorNumber {
                             objectName:"speedDuration"
                             label:"变速后时长"; decimals:2; suffix:"s"; increment:.01
-                            minimum:Math.max(.01, root.inputSpanMs / 10000); maximum:Math.max(minimum, root.inputSpanMs / 100)
+                            minimum: Math.max(.01, root.commonLimit(c => root.sourceSpan(c) / 10000, true))
+                            maximum: root.commonLimit(c => root.sourceSpan(c) / 100, false)
+                            enabled: maximum >= minimum
+                            mixed: root.mixedField("durationMs", 0)
                             amount:(root.clip.durationMs || 0) / 1000
-                            onEdited:n => root.change("setSpeed","speed",Math.max(.1,Math.min(10,root.inputSpanMs / (n * 1000))))
+                            onEdited:n => root.applyToEach("setSpeed", c => ({speed: Math.max(.1, Math.min(10, root.sourceSpan(c) / (n * 1000)))}))
                         }
                     }
                     ActionButton {
@@ -641,10 +764,13 @@ Panel {
                         onClicked:root.change("setSpeed","speed",1)
                     }
                 }
+                CutInspector { visible: root.activeTab === "转场" && hasCuts; Layout.fillWidth: true }
                 ClipEffects {
                     visible: root.activeTab === "调节" || root.activeTab === "转场"
                     Layout.fillWidth: true
                     selectedClip: root.clip
+                    items: root.items
+                    onApplyFields: (command, fields) => root.apply(command, fields)
                     transition: root.activeTab === "转场"
                 }
                 Repeater {
@@ -665,6 +791,7 @@ Panel {
                                 minimum: group.modelData.name === "效果" ? 0 : -100
                                 maximum: 100
                                 amount: root.adjustment(modelData[1])
+                                mixed: root.differs(c => root.adjustment(modelData[1], c))
                                 onEdited: n => root.change("setAdjustments", modelData[1], n)
                             }
                         }
@@ -683,6 +810,7 @@ Panel {
                     visible: root.activeTab === "文本"
                     Layout.fillWidth: true
                     caption: root.kind === "subtitle" ? root.clip : ({})
+                    captions: root.kind === "subtitle" ? root.items : []
                     hasVoice: !!root.pairedClip.id
                     onGoToVoice: root.selectPairedClip()
                 }
@@ -691,6 +819,7 @@ Panel {
                     visible: root.activeTab === "贴纸"
                     Layout.fillWidth: true
                     sticker: root.kind === "sticker" ? root.clip : ({})
+                    stickers: root.kind === "sticker" ? root.items : []
                 }
             }
         }

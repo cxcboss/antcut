@@ -10,22 +10,26 @@ QtObject {
         interval: 0
         onTriggered: root.flush()
     }
-    function enqueue(projectId, clipId, text) {
-        if (!projectId || !clipId || !text.trim()) return
-        pending.set(projectId + "/" + clipId, {projectId: projectId, clipId: clipId, text: text})
+    function enqueue(projectId, ids, text) {
+        if (!projectId || !ids.length || !text.trim()) return
+        pending.set(JSON.stringify([projectId, ids]), {projectId: projectId, ids: ids, text: text})
         deferred.start()
     }
-    function write(projectId, clipId, text) {
-        pending.delete(projectId + "/" + clipId)
-        if (!projectId || !clipId || !text.trim()) return
+    function write(projectId, ids, text) {
+        pending.delete(JSON.stringify([projectId, ids]))
+        if (!projectId || !ids.length || !text.trim()) return
         if (studio.project.id === projectId) {
-            const entry = (studio.project.clips || []).find(c => c.id === clipId && c.track === "subtitle")
-            if (!entry || entry.text === text || studio.busy) return
+            const clips = studio.project.clips || []
+            if (studio.busy || ids.every(id => clips.some(c => c.id === id && c.text === text))) return
         }
-        studio.perform("subtitle", {projectId: projectId, clipId: clipId, text: text})
+        if (ids.length === 1)
+            studio.perform("subtitle", {projectId: projectId, clipId: ids[0], text: text})
+        else
+            studio.perform("batchClipProperties", {projectId: projectId, command: "subtitle",
+                edits: ids.map(id => ({clipId: id, text: text}))})
     }
     function flush() {
         const updates = Array.from(pending.values())
-        for (const item of updates) write(item.projectId, item.clipId, item.text)
+        for (const item of updates) write(item.projectId, item.ids, item.text)
     }
 }

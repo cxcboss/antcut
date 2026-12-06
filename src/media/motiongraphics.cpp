@@ -179,7 +179,31 @@ QJsonObject plan(const QJsonObject &document, const QJsonObject &command) {
         require(source >= 0 && assets.at(source).toObject()["motion"].isObject(), "请选择时间线中的生成动效");
         const auto asset = assets.at(source).toObject();
         auto previous = asset["motion"].toObject();
-        for (auto it=spec.constBegin();it!=spec.constEnd();++it) previous[it.key()]=it.value();
+        if (spec.contains("itemChanges")) {
+            auto rows = previous["items"].toArray();
+            const auto patches = spec.take("itemChanges").toObject();
+            require(!patches.isEmpty() && !spec.contains("items"), "请指定要修改的动效数据行");
+            for (auto patch = patches.begin(); patch != patches.end(); ++patch) {
+                bool ok = false;
+                const int index = patch.key().toInt(&ok);
+                require(ok && index >= 0 && index < rows.size(), "找不到动效数据行");
+                auto row = rows[index].toObject();
+                const auto fields = patch.value().toObject();
+                require(!fields.isEmpty(), "缺少动效数据行修改");
+                for (auto field = fields.begin(); field != fields.end(); ++field) {
+                    require(field.key() == "label" || field.key() == "value", "动效数据行只支持名称和数值");
+                    row[field.key()] = field.value();
+                }
+                rows[index] = row;
+            }
+            spec["items"] = rows;
+        }
+        for (auto it=spec.constBegin();it!=spec.constEnd();++it) {
+            if (it.key() == "pattern" && it.value().isString() && it.value().toString().isEmpty())
+                previous.remove("pattern");
+            else
+                previous[it.key()]=it.value();
+        }
         previous["mode"]=asset["motion"].toObject()["mode"];
         spec=previous;
         at=clip["startMs"].toInteger();

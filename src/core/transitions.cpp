@@ -108,6 +108,35 @@ QJsonArray cutRows(const QJsonObject &doc) {
     return result;
 }
 
+QString editSelection(QJsonObject &document, const QJsonObject &args) {
+    const auto ids = args["rightClipIds"].toArray();
+    require(!ids.isEmpty(), "请选择相邻镜头的切点");
+    const auto rows = cutRows(document);
+    auto updated = document;
+    for (const auto &id : ids) {
+        auto found = std::find_if(rows.begin(), rows.end(), [&](const QJsonValue &row) {
+            return row.toObject()["rightClipId"] == id;
+        });
+        require(found != rows.end(), "切点已改变，请重新选择镜头");
+        const auto cut = (*found).toObject();
+        QJsonObject edit{{"rightClipId",id},{"transitionId",args.value("transitionId").toString(cut["transitionId"].toString())}};
+        if (args.contains("durationMs"))
+            edit["durationMs"] = args["durationMs"];
+        else if (!args.contains("transitionId") && cut["durationMs"].toInt() > 0)
+            edit["durationMs"] = cut["durationMs"];
+        if (args.contains("motion")) {
+            auto motion = cut["motion"].toObject();
+            const auto fields = args["motion"].toObject();
+            for (auto field = fields.begin(); field != fields.end(); ++field)
+                motion[field.key()] = field.value();
+            edit["motion"] = motion;
+        }
+        apply(updated, edit);
+    }
+    document = updated;
+    return ids.size() == 1 ? QStringLiteral("调整转场") : QStringLiteral("批量调整转场");
+}
+
 QString apply(QJsonObject &doc, const QJsonObject &args) {
     const auto id = args["transitionId"].toString();
     const auto preset = find(id);

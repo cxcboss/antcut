@@ -60,6 +60,7 @@ class Studio : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY feedbackChanged)
     Q_PROPERTY(QString panel READ panel WRITE setPanel NOTIFY panelChanged)
     Q_PROPERTY(QString selectedClipId READ selectedClipId WRITE setSelectedClipId NOTIFY selectionChanged)
+    Q_PROPERTY(QStringList selectedClipIds READ selectedClipIds NOTIFY selectionChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY jobsChanged)
     Q_PROPERTY(bool reduceMotion READ reduceMotion NOTIFY reduceMotionChanged)
     Q_PROPERTY(bool saved READ saved NOTIFY feedbackChanged)
@@ -156,10 +157,13 @@ class Studio : public QObject {
         return selection;
     }
     void setSelectedClipId(const QString &id);
+    QStringList selectedClipIds() const { return clipSelection; }
+    Q_INVOKABLE void setClipSelection(const QStringList &ids, const QString &primary);
     void setPanel(const QString &);
     Q_INVOKABLE void newProject(const QString &name);
     Q_INVOKABLE void openProject(const QString &id);
     Q_INVOKABLE void goHome();
+    Q_INVOKABLE void reviseMotionGraphics(const QStringList &clipIds, const QVariantMap &design);
     Q_INVOKABLE void reviseMotionGraphic(const QString &clipId, const QVariantMap &design);
     Q_INVOKABLE void perform(const QString &type, const QVariantMap &args);
     Q_INVOKABLE void copyTimeline(bool cut, bool attributes, bool ripple = false);
@@ -336,6 +340,7 @@ class Studio : public QObject {
     std::shared_ptr<QTemporaryDir> auditionDir;
     quint64 auditionRevision = 0;
     QString selection;
+    QStringList clipSelection;
     QString statusText = QStringLiteral("已保存"), errorText, activePanel = QStringLiteral("素材");
     bool persisted = true;
     QHash<QString, QPointer<AssistantProcess>> workers;

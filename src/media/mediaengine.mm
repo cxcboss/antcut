@@ -1375,7 +1375,8 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
             entry.insert(key, clip.value(key));
         if (clip["track"] == "sticker")
             for (const auto key : {"stickerId", "stickerX", "stickerY", "stickerScale", "stickerRotation",
-                                   "stickerText", "stickerColor", "graphic"})
+                                   "stickerText", "stickerColor", "stickerTextColor", "stickerBackgroundColor",
+                                   "stickerTextOpacity", "stickerBackgroundOpacity", "stickerOpacity", "graphic"})
                 entry.insert(key, clip.value(key));
         needed.insert(clip["assetId"].toString());
         timeline.append(entry);

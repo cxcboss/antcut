@@ -26,6 +26,7 @@ QJsonArray catalog();
 QJsonArray cutRows(const QJsonObject &document);
 QList<Cut> cuts(const QJsonObject &document);
 QJsonArray renderClips(const QJsonObject &document, const QList<Cut> &cuts);
+QString editSelection(QJsonObject &document, const QJsonObject &args);
 QString apply(QJsonObject &document, const QJsonObject &args);
 QString preferred(const QString &intent);
 QString label(Kind kind);

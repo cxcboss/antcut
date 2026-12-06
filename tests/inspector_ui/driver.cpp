@@ -1,4 +1,5 @@
 #include "media/mediaengine.h"
+#include "media/motiongraphics.h"
 #include "studio.h"
 #include "../reference_model_fixture.h"
 #include <QDateTime>
@@ -208,6 +209,19 @@ class InspectorTest final : public QObject {
         if (!decoder.waitForFinished(10000) || decoder.exitCode() != 0) return {};
         return portraitCaptionStats(QImage::fromData(decoder.readAllStandardOutput(), "PNG"));
     }
+    Q_INVOKABLE void insertMotionFixture(int index) {
+        const auto doc = QJsonObject::fromVariantMap(studio->project());
+        const QString title = QStringLiteral("卡片 %1").arg(index);
+        const QJsonObject command{{"atMs", 0}, {"durationMs",1200},
+            {"motion", QJsonObject{{"mode","insert"},{"kind","bars"},{"title",title},
+                                   {"unit","分"},{"items",QJsonArray{QJsonObject{{"label","A"},{"value",index}},
+                                                                    QJsonObject{{"label",title},{"value",index+2}}}},{"theme",index == 1 ? "playful" : "technical"}}}};
+        auto asset = MotionGraphics::placeholder(doc, MotionGraphics::plan(doc, command), QStringLiteral("test-motion-%1").arg(index));
+        const auto path = sandbox.filePath(QStringLiteral("motion-%1.mp4").arg(index));
+        if (!QFile::copy(sandbox.filePath("无声.mp4"), path)) qFatal("Cannot copy motion fixture");
+        asset["path"] = path;
+        studio->perform("placeMotionClip", QVariantMap{{"command",command.toVariantMap()},{"asset",asset.toVariantMap()}});
+    }
     Q_INVOKABLE QUrl outputFile() const { return QUrl::fromLocalFile(sandbox.filePath("字幕验收.mp4")); }
     Q_INVOKABLE bool exportHasTopCaption() const {
         QProcess decoder;
@@ -268,6 +282,7 @@ class InspectorTest final : public QObject {
         context->setContextProperty("studio", studio.get());
         context->setContextProperty("nativePlaybackAvailable", QGuiApplication::platformName() == "cocoa");
         context->setContextProperty("fixtureFiles", urls);
+        context->setContextProperty("motionRuntimeAvailable", !qEnvironmentVariableIsEmpty("ANT_MOTION_RUNTIME"));
         context->setContextProperty("portraitPreviewFixture", QUrl::fromLocalFile(portrait));
         context->setContextProperty("asrPreviewFixture", qEnvironmentVariableIsEmpty("ANTCUT_ASR_UI_SAMPLE")
             ? QUrl{} : QUrl::fromLocalFile(qEnvironmentVariable("ANTCUT_ASR_UI_SAMPLE")));

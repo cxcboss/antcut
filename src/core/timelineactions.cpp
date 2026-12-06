@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <QSet>
 
 namespace {
 void shiftFollowing(QJsonArray &clips, qint64 from, qint64 delta, const QJsonObject &clip) {
@@ -105,6 +106,55 @@ QJsonObject Edit::transcriptionSource(const QJsonObject &doc, const QString &cli
 }
 
 QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const QJsonObject &args) {
+    if (type == "batchClipProperties") {
+        const auto command = args["command"].toString();
+        static const QSet<QString> properties{"setTransform", "setAdjustments", "setLook", "framePicture",
+            "setFade", "volume", "setAudioFade", "setAudioEffects", "setSpeed", "subtitle", "setSticker",
+            "setClipEnabled", "clipDuration", "visualProperty", "trim"};
+        require(properties.contains(command), "此属性不支持批量修改");
+        const auto edits = args["edits"].toArray();
+        require(!edits.isEmpty(), "请先选择片段");
+        auto updated = doc;
+        QSet<QString> seen;
+        QString label;
+        for (const auto &entry : edits) {
+            auto fields = entry.toObject();
+            const auto id = fields["clipId"].toString();
+            const auto clips = updated["clips"].toArray();
+            const auto index = indexOfId(clips, id);
+            require(!id.isEmpty() && index >= 0 && !seen.contains(id), "选区包含无效或重复的片段");
+            seen.insert(id);
+            const auto clip = clips.at(index).toObject();
+            const auto track = clip["track"].toString();
+            auto action = command;
+            if (action == "visualProperty") {
+                require(track == "video" || track == "subtitle" || track == "sticker", "请选择画面、字幕或贴纸片段");
+                action = track == "video" ? "setTransform" : track == "subtitle" ? "subtitle" : "setSticker";
+            }
+            if (action == "clipDuration") {
+                action = track == "subtitle" ? "subtitle" : track == "sticker" ? "setSticker" : "trim";
+            }
+            if (action == "volume" || action == "setAudioFade" || action == "setAudioEffects") {
+                require(track == "audio" || track == "voice" || track == "video", "请选择带声音的片段");
+                const auto assets = updated["assets"].toArray();
+                const auto source = indexOfId(assets, clip["assetId"].toString());
+                require(source >= 0, "找不到片段原始素材");
+                const auto asset = assets.at(source).toObject();
+                const bool audio = asset.contains("hasAudio") ? asset["hasAudio"].toBool()
+                    : asset.contains("audio") ? asset["audio"].toBool()
+                    : !asset["waveform"].isArray() || !asset["waveform"].toArray().isEmpty();
+                require(!clip["audioDetached"].toBool() && asset["kind"] != "image" &&
+                        (track != "video" || audio), "请选择带声音的片段");
+            }
+            if (action == "setFade") require(track == "video", "请选择画面片段");
+            if (action == "setClipEnabled") label = Edit::applyTimelineAction(updated, action, fields);
+            else label = Edit::apply(updated, action, fields);
+        }
+        doc = updated;
+        return edits.size() == 1 ? label : QStringLiteral("批量%1（%2 个片段）")
+            .arg(command == "clipDuration" ? QStringLiteral("设置时长") :
+                 command == "visualProperty" ? QStringLiteral("设置画面属性") : label).arg(edits.size());
+    }
     if (type == "applyAudioMix") {
         auto clips = doc["clips"].toArray();
         for (const auto &entry : args["changes"].toArray()) {

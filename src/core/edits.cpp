@@ -807,8 +807,18 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         for (const auto &entry : remaining) assembled.append(entry);
         clips = assembled;
         label = QStringLiteral("连续编排主轨镜头");
+    } else if (type == "editCutProperties") {
+        return Transition::editSelection(doc, args);
     } else if (type == "setTransition") {
         return Transition::apply(doc, args);
+    } else if (type == "placeMotionClips") {
+        const auto entries = args["placements"].toArray();
+        if (entries.isEmpty()) fail(QStringLiteral("缺少动效素材"));
+        auto next = doc;
+        for (const auto &entry : entries)
+            label = Edit::apply(next, "placeMotionClip", entry.toObject());
+        doc = next;
+        return entries.size() == 1 ? label : QStringLiteral("批量修改动效");
     } else if (type == "placeMotionClip") {
         const auto requested = MotionGraphics::plan(doc, args["command"].toObject());
         const auto incoming = args["asset"].toObject();
@@ -981,10 +991,10 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             }
             assignLane(sticker, clips, args);
         }
-        if (!adding && args.contains("graphic")) {
-            if (sticker["stickerId"] != "generated" || !args["graphic"].isObject())
+        if (!adding && (args.contains("graphic") || args.contains("graphicPatch") || args.contains("graphicPoint"))) {
+            if (sticker["stickerId"] != "generated")
                 fail(QStringLiteral("请先选择生成的图形"));
-            sticker["graphic"] = GeneratedGraphics::validate(args["graphic"].toObject());
+            sticker["graphic"] = GeneratedGraphics::edited(sticker["graphic"].toObject(), args);
         }
         const auto artwork = Sticker::find(sticker["stickerId"].toString());
         if (!artwork)
@@ -996,14 +1006,15 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
                 fail(QStringLiteral("请输入一行、最多 16 个字的贴纸文字"));
             sticker["stickerText"] = value.trimmed();
         }
-        if (args.contains("stickerColor")) {
+        for (const auto field : {"stickerColor", "stickerTextColor", "stickerBackgroundColor"}) {
+            if (!args.contains(field)) continue;
             static const QRegularExpression pattern(QStringLiteral("^#[0-9a-fA-F]{6}$"));
-            const auto color = args["stickerColor"].toString();
+            const auto color = args[field].toString();
             if (!pattern.match(color).hasMatch())
                 fail(QStringLiteral("贴纸颜色需要六位十六进制颜色"));
-            sticker["stickerColor"] = color.toLower();
+            sticker[field] = color.toLower();
         }
-        for (const auto field : {"stickerX", "stickerY"})
+        for (const auto field : {"stickerX", "stickerY", "stickerOpacity", "stickerTextOpacity", "stickerBackgroundOpacity"})
             if (args.contains(field))
                 sticker[field] = bounded(args, field, 0, 1);
         if (args.contains("stickerScale"))

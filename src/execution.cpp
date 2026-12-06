@@ -915,8 +915,9 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         executeAudioTiming(j, cmd, step, done);
         return;
     }
-    require(type != "placeMotionClip", "请通过动效生成工具写入片段");
-    if (type == "createMotionGraphic") {
+    require(type != "placeMotionClip" && type != "placeMotionClips", "请通过动效生成工具写入片段");
+    if (type == "reviseMotionGraphics") require(j["manualTechnical"].toBool(), "批量动效需要在属性面板中修改");
+    if (type == "createMotionGraphic" || type == "reviseMotionGraphics") {
         executeMotion(j,cmd,step,done);
         return;
     }

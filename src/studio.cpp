@@ -315,9 +315,23 @@ void Studio::selectChatConnection(const QString &id, bool management) {
     });
 }
 void Studio::setSelectedClipId(const QString &id) {
-    if (selection == id || (!id.isEmpty() && indexOfId(current["clips"].toArray(), id) < 0))
+    if (!id.isEmpty() && indexOfId(current["clips"].toArray(), id) < 0)
         return;
-    selection = id;
+    setClipSelection(id.isEmpty() ? QStringList{} : QStringList{id}, id);
+}
+void Studio::setClipSelection(const QStringList &ids, const QString &primary) {
+    QSet<QString> available;
+    if (!ids.isEmpty())
+        for (const auto &clip : current["clips"].toArray())
+            available.insert(clip.toObject()["id"].toString());
+    QStringList next;
+    for (const auto &id : ids)
+        if (!id.isEmpty() && available.remove(id))
+            next.append(id);
+    const QString nextPrimary = next.contains(primary) ? primary : next.value(next.size() - 1);
+    if (next == clipSelection && nextPrimary == selection) return;
+    clipSelection = next;
+    selection = nextPrimary;
     emit selectionChanged();
 }
 void Studio::setPanel(const QString &p) {
@@ -432,8 +446,7 @@ void Studio::refreshProject(const QString &id, bool mediaChanged) {
     if (!id.isEmpty() && current.value("id") == id) {
         current = db.get("documents", id);
         prepareProxies(current);
-        if (indexOfId(current["clips"].toArray(), selection) < 0)
-            setSelectedClipId({});
+        setClipSelection(clipSelection, selection);
         if (mediaChanged)
             media->setTimeline(current, true);
         emit projectChanged();

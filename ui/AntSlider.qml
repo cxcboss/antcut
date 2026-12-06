@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 
 Slider {
     id: slider
+    property bool indeterminate: false
     implicitHeight: 26
     implicitWidth: 90
     leftPadding: 5
@@ -17,6 +18,7 @@ Slider {
         radius: 2
         color: Theme.line
         Rectangle {
+            visible: !slider.indeterminate || slider.pressed
             width: slider.visualPosition * parent.width
             height: parent.height
             radius: parent.radius
@@ -24,6 +26,7 @@ Slider {
         }
     }
     handle: Rectangle {
+        visible: !slider.indeterminate || slider.pressed
         x: slider.leftPadding + slider.visualPosition * (slider.availableWidth - width)
         y: (slider.height - height) / 2
         width: 10
