@@ -496,6 +496,20 @@ Item {
             tryVerify(() => !clip(id)?.audioTimbre && !clip(id)?.audioEffects)
             studio.goHome()
         }
+        function test_inspectorDetachAudio() {
+            studio.newProject("属性面板分离原声")
+            studio.importUrls(fixtureFiles)
+            tryVerify(() => (studio.project.clips || []).length === 4, 16000)
+            const asset = studio.assets.find(a => a.name === "有声.mp4")
+            const id = studio.project.clips.find(c => c.assetId === asset.id).id
+            pick(id, ["画面", "音频", "变速", "调节", "转场"], "画面")
+            clickTab("音频")
+            verify(item("inspectorSeparateStems").enabled)
+            mouseClick(item("inspectorDetachAudio"))
+            tryVerify(() => clip(id).audioDetached && studio.project.clips.some(c => c.separatedFrom === id))
+            studio.undo()
+            tryVerify(() => !clip(id).audioDetached && !studio.project.clips.some(c => c.separatedFrom === id))
+        }
         function test_selection_data() {
             return [{tag:"light", mode:"light"}, {tag:"dark", mode:"dark"}]
         }

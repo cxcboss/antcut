@@ -777,7 +777,7 @@ void Studio::deleteStyle(const QString &id) {
 void Studio::installVoiceModel(const QString &) {
     safe([&] {
         require(!workers.contains("voiceModel/install"), "模型正在安装");
-        feedback("正在下载本地音色模型，约 1.7 GB");
+        feedback("正在下载本地音色模型");
         modelState["busy"] = true;
         modelState["phase"] = "正在安装";
         emit voiceModelChanged();

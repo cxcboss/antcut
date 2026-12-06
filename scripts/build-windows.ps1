@@ -43,6 +43,13 @@ function Add-SpeechRuntime([string]$Stage) {
         Expand-Archive -LiteralPath $nodeArchive -DestinationPath $build -Force
     }
     Copy-Item "$nodeRoot/node.exe" "$Stage/Helpers/"
+    $qwenTag = 'qwentts-2edb35f-b2-windows'
+    $qwenZip = 'qwentts-2edb35f-b2-win-cpu-x64.zip'
+    $qwenArchive = Join-Path $build $qwenZip
+    Get-VerifiedDownload "https://github.com/Ise-Kaey/Remi-AI-Services/releases/download/$qwenTag/$qwenZip" $qwenArchive 'd464e7fc2a47b60f57caa35061893ace75ba20655e6a4a4b06c617399230ad38'
+    Expand-Archive -LiteralPath $qwenArchive -DestinationPath "$Stage/Helpers/QwenVoice"
+    Remove-Item -LiteralPath "$Stage/Helpers/QwenVoice/tts-server.exe"
+    Copy-Item "$repo/src/assistant/windows/qwen-voice.cjs" "$Stage/Voices/"
     $adapter = (New-Item -ItemType Directory "$Stage/EdgeSpeech").FullName
     Copy-Item "$repo/mac/EdgeSpeech/package.json", "$repo/mac/EdgeSpeech/package-lock.json", "$repo/mac/EdgeSpeech/speak.cjs" $adapter
     Copy-Item "$nodeRoot/LICENSE" "$adapter/node-license.txt"
@@ -127,6 +134,27 @@ function Test-Package([string]$Archive, [string]$Work) {
     if ($LASTEXITCODE -ne 0 -or $speech.error -or $speech.durationMs -lt 1000 -or !(Test-Path $spoken)) {
         throw "Packaged Windows speech synthesis failed: $($speech.error)"
     }
+    $assistant = "$packageRoot/AntAssistant.exe"
+    $install = '{"op":"installVoiceModel"}' | & $assistant | ConvertFrom-Json
+    if (!$install.installed -or $install.error) { throw "Qwen model install failed: $($install.error)" }
+    $status = '{"op":"voiceModelStatus"}' | & $assistant | ConvertFrom-Json
+    if (!$status.installed) { throw 'The Qwen installation did not survive a helper restart' }
+    $clonePath = Join-Path $Work '参考克隆.wav'
+    $cloneRequest = @{
+        op = 'speak'; text = '欢迎来听这段配音。'; output = $clonePath
+        style = @{ voicePreset = 'reference'; features = @{
+            referenceAudio = $spoken; referenceText = 'This is a test of video editing and subtitle recognition.'
+        }}
+    }
+    $clone = $cloneRequest | ConvertTo-Json -Depth 5 -Compress | & $assistant | ConvertFrom-Json
+    if ($clone.error -or $clone.source -ne '本地 Qwen3-TTS' -or $clone.durationMs -lt 400 -or
+        $clone.usage.remoteRequests -ne 0 -or !(Test-Path -LiteralPath $clonePath)) {
+        throw "Packaged offline Qwen voice cloning failed: $($clone.error)"
+    }
+    $cloneRequest.style.features.referenceAudio = "$Work/missing.wav"
+    $missing = $cloneRequest | ConvertTo-Json -Depth 5 -Compress | & $assistant | ConvertFrom-Json
+    if (!$missing.error) { throw 'Missing Qwen reference silently produced a voice' }
+    Write-Output "Packaged Qwen3-TTS generated $($clone.durationMs) ms with a local reference recording."
     $speech16 = Join-Path $Work 'speech16.wav'
     $transcript = Join-Path $Work 'transcript'
     Invoke-Checked "$packageRoot\Helpers\ffmpeg.exe" @('-nostdin', '-v', 'error', '-i', $spoken, '-ar', '16000', '-ac', '1', $speech16)

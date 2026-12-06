@@ -1145,6 +1145,9 @@ Item {
         anchors.fill: parent
         host: root.host
         clip: timeline.selected
+        canDetachAudio: timeline.canDetach
+        canSeparateStems: timeline.canSeparate && !timeline.selected.audioStem
+        onSeparateStems: keep => timeline.requestStem(keep)
         onReadingRequested: (clipId, source) => root.readingSources.set(clipId, source)
         onEditCanvas: root.editCanvas()
         onTrimClip: {

@@ -70,6 +70,9 @@ Panel {
         {name: "明度", controls: [["亮度","brightness"],["对比度","contrast"],["高光","highlights"],["阴影","shadows"],["白色","whites"],["黑色","blacks"]]},
         {name: "效果", controls: [["锐化","sharpness"],["暗角","vignette"]]}
     ]
+    property bool canDetachAudio: false
+    property bool canSeparateStems: false
+    signal separateStems(string keep)
     signal editCanvas()
     signal trimClip()
     signal readingRequested(string clipId, var source)
@@ -479,6 +482,30 @@ Panel {
                                 Layout.fillWidth: true
                                 implicitHeight: 28
                                 onClicked: root.audioPage = modelData
+                            }
+                        }
+                    }
+                    RowLayout {
+                        visible: root.audioPage === "基础" && (root.canDetachAudio || root.canSeparateStems)
+                        Layout.fillWidth: true
+                        ActionButton {
+                            objectName: "inspectorDetachAudio"
+                            text: "分离音频"
+                            visible: root.canDetachAudio
+                            enabled: !studio.busy
+                            onClicked: root.apply("detachAudio", {})
+                        }
+                        ActionButton {
+                            objectName: "inspectorSeparateStems"
+                            text: "人声分离"
+                            visible: root.canSeparateStems
+                            enabled: !studio.busy && studio.stemTasks[root.clipId]?.status !== "running"
+                            onClicked: stemMenu.popup()
+                            AntMenu {
+                                id: stemMenu
+                                AntMenuItem { text: "仅保留人声"; onTriggered: root.separateStems("vocals") }
+                                AntMenuItem { text: "仅保留背景声"; onTriggered: root.separateStems("backing") }
+                                AntMenuItem { text: "分离为人声和背景声两轨"; onTriggered: root.separateStems("both") }
                             }
                         }
                     }

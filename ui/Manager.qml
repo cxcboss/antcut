@@ -69,7 +69,7 @@ Item {
         if (!presetId)
             return false
         return presetId === "system" || presetId.startsWith("fish:") || presetId.startsWith("azure:") ||
-            (Qt.platform.os !== "windows" && (!!studio.voiceModel.installed || !!style.cloneModel))
+            !!studio.voiceModel.installed || (Qt.platform.os !== "windows" && !!style.cloneModel)
     }
     function auditionFor(style) {
         if (!style.ttsConnectionId)
@@ -277,7 +277,7 @@ Item {
             text: {
                 const model = studio.voiceModel
                 if (!model.busy)
-                    return "自然音色和声音克隆需要本机模型（约 1.7 GB）"
+                    return Qt.platform.os === "windows" ? "本地千问声音克隆需下载约 920 MB" : "自然音色和声音克隆需要本机模型（约 1.7 GB）"
                 const bytes = Number(model.downloadedBytes) || 0
                 const total = Number(model.totalBytes) || 0
                 const amount = bytes && total ? " · " + Math.min(100, Math.floor(bytes * 100 / total)) + "%" : ""
@@ -362,7 +362,7 @@ Item {
         }
         ModelInstall {
             objectName: "voiceModelInstall"
-            visible: Qt.platform.os !== "windows" && root.section === "剪辑风格" && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
+            visible: root.section === "剪辑风格" && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
             Layout.fillWidth: true
         }
         RowLayout {
@@ -1013,7 +1013,7 @@ Item {
                 }
                 ModelInstall {
                     objectName: "editModelInstall"
-                    visible: Qt.platform.os !== "windows" && fieldVoice.visible && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
+                    visible: fieldVoice.visible && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
                     Layout.fillWidth: true
                 }
                 AntCheckBox {

@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QLockFile>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -586,13 +587,30 @@ void fishSpeech(const QJsonObject &connection, const QJsonObject &features, cons
     saveBytes(path, bytes);
 }
 
+QJsonObject localVoice(QJsonObject request) {
+    const auto dir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
+                     "/AntCut/VoiceRuntime/qwen3-0.6b-v1";
+    const auto op = request["op"].toString();
+    QLockFile lock(dir + "/install.lock");
+    if (op == "installVoiceModel") {
+        if (!QDir().mkpath(dir)) fail("无法创建本地配音模型目录");
+        lock.setStaleLockTime(0);
+        if (!lock.tryLock()) fail("另一个窗口正在安装配音模型");
+    }
+    request["dir"] = dir;
+    const auto adapter = QCoreApplication::applicationDirPath() + "/Voices/qwen-voice.cjs";
+    return jsonObject(run("node", {adapter}, op == "installVoiceModel" ? 3600000 : 900000,
+                          QJsonDocument(request).toJson(QJsonDocument::Compact)));
+}
+
 QJsonObject speak(const QJsonObject &r, const QJsonObject &connection) {
     const auto line = r["text"].toString().trimmed();
     const auto destination = r["output"].toString();
     if (line.isEmpty() || line.size() > 16000 || destination.isEmpty()) fail("缺少配音文案或输出路径");
     const auto style = r["style"].toObject();
-    auto voice = style["voicePreset"].toString("system");
     const auto feature = style["features"].toObject();
+    auto voice = style["voicePreset"].toString();
+    if (voice.isEmpty()) voice = feature["referenceAudio"].toString().isEmpty() ? "system" : "reference";
     const auto declaredRate = r["rateWPM"].toInt();
     const auto rate = declaredRate > 0 ? qBound(95, declaredRate, 330)
                                        : qBound(157, feature["rateWPM"].toInt(185), 218);
@@ -618,6 +636,10 @@ QJsonObject speak(const QJsonObject &r, const QJsonObject &connection) {
         saveBytes(raw, audio);
         source = QStringLiteral("Azure Speech");
         remote = true;
+    } else if (voice == "reference" || voice.startsWith("antbot:")) {
+        localVoice({{"op", "speak"}, {"voice", voice}, {"text", line}, {"output", raw},
+                    {"reference", feature["referenceAudio"]}, {"transcript", feature["referenceText"]}});
+        source = QStringLiteral("本地 Qwen3-TTS");
     } else if (voice.startsWith("azure:")) {
         static const QRegularExpression microsoftVoice(R"(^azure:[A-Za-z0-9-]+$)");
         if (!microsoftVoice.match(voice).hasMatch()) fail("微软语音音色 ID 无效");
@@ -644,7 +666,7 @@ QJsonObject speak(const QJsonObject &r, const QJsonObject &connection) {
     const auto original = mediaLength(trimmed);
     if (!original) fail("语音合成未产生有效录音");
     const auto slot = r["durationMs"].toInteger();
-    const double desired = remote ? qBound(.65, rate / 185., 1.8) : 1.;
+    const double desired = voice != "system" ? qBound(.65, rate / 185., 1.8) : 1.;
     const double speed = slot > 0 ? qMax(desired, qMin(1.16, original / double(slot))) : desired;
     const auto result = std::abs(speed - 1) > .005 ? temp.filePath("result.wav") : trimmed;
     if (result != trimmed) {
@@ -1647,7 +1669,7 @@ QJsonObject worker(const QJsonObject &r) {
     if (op == "speak") return speak(r, connection);
     if (op == "analyze") return analyze(r, connection);
     if (op == "learn") return learnSamples(r);
-    if (op == "voiceModelStatus") return {{"ready", false}, {"phase", "可用微软神经语音及 Windows 系统语音"}};
+    if (op == "voiceModelStatus" || op == "installVoiceModel") return localVoice({{"op", op}});
     if (op == "test") {
         if (kind.isEmpty() || kind == "local")
             return {{"reply", "Windows 本机剪辑规划与 FFmpeg 已就绪。"}, {"ffmpeg", executable("ffmpeg")}};
@@ -1667,7 +1689,6 @@ QJsonObject worker(const QJsonObject &r) {
         return {{"reply", "模型请求已成功。"}, {"usage", usage}};
     }
     if (op == "codexRuntime") fail("Windows 版请使用兼容 API 或 Gemini API 连接");
-    if (op == "installVoiceModel") fail("Windows 可通过已配置的 Fish Audio 合成参考音色");
     if (op == "separateVocals") return separateVocals(r);
     fail("未知助手操作");
 }

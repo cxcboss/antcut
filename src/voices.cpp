@@ -41,11 +41,7 @@ QString voiceNameKey(const QString &name) {
 QVariantMap learnedVoiceOption(const QJsonObject &voice) {
     if (voice.isEmpty())
         return {};
-#ifdef Q_OS_WIN
-    const auto detail = QStringLiteral("已学习 · 需在剪辑风格设置 Fish Audio");
-#else
     const auto detail = QStringLiteral("已学习 · 本地配音");
-#endif
     return {{"id", voice["id"].toString()}, {"name", voice["name"].toString()},
             {"detail", detail}, {"backend", "learned"}};
 }
@@ -150,7 +146,7 @@ void Studio::initializeVoices() {
         for (const auto &item : QJsonDocument::fromJson(file.readAll()).array()) {
             auto v = item.toObject();
 #ifdef Q_OS_WIN
-            if (v["backend"] != "azure" && v["backend"] != "edge") continue;
+            if (v["backend"] == "system") continue;
 #endif
             if (!v["id"].toString().isEmpty() && !v["name"].toString().isEmpty())
                 voices.append(QVariantMap{{"id", v["id"].toString()}, {"name", v["name"].toString()},
@@ -197,10 +193,6 @@ QJsonObject Studio::speechConnection(const QJsonObject &style) const {
     }
     const auto id = style["ttsConnectionId"].toString();
     const auto service = id.isEmpty() ? QJsonObject{{"id", "local"}, {"kind", "local"}} : connectionConfig(id);
-#ifdef Q_OS_WIN
-    if (style["voicePreset"] == "reference")
-        require(service["kind"] == "fish", "Windows 未提供本地克隆音色，请在剪辑风格选择 Fish Audio 配音服务");
-#endif
     return service;
 }
 

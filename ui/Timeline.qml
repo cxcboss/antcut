@@ -235,7 +235,7 @@ Panel {
         installStem.keep = keep
         installStem.sourceClip = selection
         shownTask = selection
-        if (studio.stemModelReady) studio.separateVocals(selection, keep)
+        if (Qt.platform.os === "windows" || studio.stemModelReady) studio.separateVocals(selection, keep)
         else installStem.open()
     }
     Connections {

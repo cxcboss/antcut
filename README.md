@@ -8,7 +8,7 @@
 
 ## 平台能力
 
-Windows 版支持 Windows 系统语音、微软 Edge 音色和 Azure Speech。Windows ZIP 随包部署本机 Whisper 字幕识别与 UVR 人声分离组件。参考音色可通过 Fish Audio 合成，烧录字幕外观通过视觉 API 学习。Apple Vision、Qwen3-TTS 本机克隆音色和 Codex 官方 CLI 路由由 macOS 版提供。
+Windows 版支持 Windows 系统语音、微软 Edge 音色和 Azure Speech。Windows ZIP 随包部署本机 Whisper 字幕识别与 UVR 人声分离组件。参考音色可用 CPU 在本机运行 Qwen3-TTS 合成，也可在风格中选择 Fish Audio。烧录字幕外观通过视觉 API 学习。Apple Vision 和 Codex 官方 CLI 路由由 macOS 版提供。
 
 ## 开始剪辑
 
@@ -51,7 +51,7 @@ Windows 版支持 Windows 系统语音、微软 Edge 音色和 Azure Speech。Wi
 
 选中字幕后，右侧「文本 → 字体与排版」支持本机字体、斜体、下划线、水平对齐、字间距和行间距。新建字幕默认白字、黑色圆角描边、无底板。可调整描边颜色、粗细及圆角、尖角、斜角样式，也可开关和调整底板。点击「样式应用到全部字幕」可统一外观，保留每条文字与时间。改动同时用于预览和导出。朗读可以试听、生成或更换音色。改写已经配音的字幕后，朗读面板会提示重新生成。
 
-右键带原声的视频，点击「分离音频」会拆出可单独调音、移动或删除的原声，画面与声音保持时间同步。要从混合音频中提取人声或伴奏，在轨道右键菜单直接选择「仅保留人声」「仅保留背景声」或「分离为人声和背景声两轨」。Mac 首次使用需下载约 87 MB 的模型和运行库。Windows ZIP 中包含人声分离组件。两端均在本机处理。时间线显示下载、解码、分离、写入进度，支持取消和撤销。助手也识别「分离音频」「仅保留背景声」等操作。[sherpa-onnx 人声分离](https://k2-fsa.github.io/sherpa/onnx/source-separation/models.html)
+选中时间线片段后，可在右侧「音频 → 基础」找到「分离音频」和「人声分离」。右键带原声的视频，点击「分离音频」会拆出可单独调音、移动或删除的原声，画面与声音保持时间同步。要从混合音频中提取人声或伴奏，在轨道右键菜单直接选择「仅保留人声」「仅保留背景声」或「分离为人声和背景声两轨」。Mac 首次使用需下载约 87 MB 的模型和运行库。Windows ZIP 中包含人声分离组件。两端均在本机处理。时间线显示下载、解码、分离、写入进度，支持取消和撤销。助手也识别「分离音频」「仅保留背景声」等操作。[sherpa-onnx 人声分离](https://k2-fsa.github.io/sherpa/onnx/source-separation/models.html)
 
 把指针移过轨道即可预览该处。细线和播放器时间码指示当前预览帧，移出后回到原来的播放头。悬停解码只保留最新待处理位置，同一帧去重，最多一个解码请求在途。悬停画面长边最高 960 像素，最近帧的内存缓存上限为 6 MiB。素材胶片、波形和代理均在磁盘复用。双指捏合以触点为中心缩放时间线，按钮和滑杆缩放以播放头为锚点。[Shotcut 时间线缩放参考](https://github.com/mltframework/shotcut/blob/bdf31cfb8684b77ac07185d523d9ca51cfd89403/src/qml/views/timeline/timeline.qml#L73-L110) · [Qt SplitView](https://doc.qt.io/qt-6/qml-qtquick-controls-splitview.html)
 
@@ -89,8 +89,8 @@ Windows 版支持 Windows 系统语音、微软 Edge 音色和 Azure Speech。Wi
 - **通用 API** 在「模型设置 → 添加连接」选择「通用 API · Chat Completions」。填写显示名称、服务地址、模型 ID，以及服务商要求的 API Key。地址支持基础路径或完整的 `/chat/completions` 路径，查询参数会保留。远程地址使用 HTTPS，本机服务也可使用 HTTP。连接方式预设包含小米 MiMo 按量 API、MiMo Token 套餐、OpenCode Console / Zen、OpenCode Go 和 DeepSeek。Token 套餐预填中国集群，可按套餐切换服务地址。选择预设会填入对应的官方地址，填写密钥后可获取模型目录。保存后可在连接编辑页测试。也可在首页项目助手粘贴包含兼容接口地址、API Key 和可选模型 ID 的 API 文档片段，验证通过后加入连接列表。密钥单独保存在应用的本地资料目录。升级前使用系统凭据的连接，需要在原连接补填一次。[DeepSeek 官方接入文档](https://api-docs.deepseek.com/zh-cn/)
 - **Google Antigravity** 通过官方工具的 ACP 接入，在连接的编辑页点「登录」完成授权。
 - **剪辑风格**可在剪辑助手输入框选择，首页用 @ 也可指定。内置「儿童动画」「儿童手工」「探店博主」均可编辑，包含剪辑规则、示例文案、字幕外观和默认配音。「从视频学习风格…」支持多选样片，弹窗里可自动选用视觉模型、指定连接和模型，或选择本地学习。在线学习发送抽样画面及参考文案，保存带时间点的画面、台词和剪辑动机。实际剪辑会结合新素材的画面分析使用这些规则。字幕外观按画面比例记录，TXT、SRT 和 VTT 也可用作文案参考。
-- **配音音色**可用于剪辑风格、AI 旁白和字幕朗读。搬运蚁的 10 个本地预设使用 Qwen3-TTS，首次使用需安装约 1.7 GB 的本机模型，缺少的参考录音按需从发布音库下载。8 个微软 Edge 音色只需联网。晓涵、晓辰、云枫通过 Azure Speech 合成，在「模型设置 → 添加连接」填写资源地址和密钥。macOS 系统语音可以离线使用。[搬运蚁音库 v1.0](https://github.com/cxcboss/antbot-voice-models/releases/tag/v1.0) · [Azure Speech 支持的语音](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/language-support?tabs=text-to-speech)
-- **参考音色**可在学习时勾选「配音」，也可从风格卡片导入清晰的单人人声。模型生成的短名保存前会查重，音色可在「朗读」和风格的配音列表中独立选用。可以附同名 TXT 逐字稿，或使用已安装的本机 Whisper。Mac 可用本机 Qwen3-TTS 合成，Windows 可在风格中明确选择 Fish Audio 服务。选择该服务时，相应文案和参考音频由其处理。
+- **配音音色**可用于剪辑风格、AI 旁白和字幕朗读。搬运蚁的 10 个本地预设使用 Qwen3-TTS，首次使用在「剪辑风格」安装本机模型（Mac 约 1.7 GB，Windows 约 920 MB），缺少的参考录音按需从发布音库下载。8 个微软 Edge 音色只需联网。晓涵、晓辰、云枫通过 Azure Speech 合成，在「模型设置 → 添加连接」填写资源地址和密钥。macOS 系统语音可以离线使用。[搬运蚁音库 v1.0](https://github.com/cxcboss/antbot-voice-models/releases/tag/v1.0) · [Azure Speech 支持的语音](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/language-support?tabs=text-to-speech)
+- **参考音色**可在学习时勾选「配音」，也可从风格卡片导入清晰的单人人声。模型生成的短名保存前会查重，音色可在「朗读」和风格的配音列表中独立选用。可以附同名 TXT 逐字稿，或使用已安装的本机 Whisper。两个平台均可用本机 Qwen3-TTS 合成，也可在风格中明确选择 Fish Audio 服务。选择该服务时，相应文案和参考音频由其处理。
 - **本地记忆与用量**可向项目助手查询，用量统计也可从首页打开。素材分析按源文件、保留区间与分析模型保存，原片不变时后续修改复用已有记录。用量按服务实际返回的数据累计，单独记录本地复用。模型连接、素材目录和草稿均保存在本机。
 
 ## 草稿与恢复
