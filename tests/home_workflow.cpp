@@ -116,6 +116,9 @@ class Endpoint {
                 if (model == "fixture-link") {
                     if (headers.contains(QByteArray("Bearer ") + testKey)) ++verifiedCredentials;
                     answer(socket, {{"ok", true}});
+                } else if (system.contains("识别视频抽帧里的可读烧录字幕")) {
+                    if (model != "fixture-manager") violations << "字幕观察没有使用指定的学习模型";
+                    answer(socket, {{"captions", QJsonArray{}}}); // The fixture contains a square and no burned-in text.
                 } else if (system.contains("学习中文短视频") || system.contains("referenceText")
                            || (client.isArray() && client.toArray().first().toObject()["text"].toString().contains("referenceText"))) {
                     styleModels << model;
@@ -678,7 +681,8 @@ int main(int argc, char **argv) {
         studio.send("学习这个视频的风格");
         waitFor([&] { return studio.homePlans().isEmpty(); }, "学习普通拖入的视频");
         require(endpoint.styleModels.size() > beforeStyleCalls && endpoint.styleModels.last() == "fixture-manager",
-                "首页学习没有使用本轮指定的云端模型");
+                QStringLiteral("首页学习没有使用本轮指定的云端模型（请求模型：%1，消息：%2）")
+                    .arg(endpoint.styleModels.join(", "), studio.messages().last().toMap()["text"].toString()));
         const auto learned = studio.styles();
         require(std::any_of(learned.cbegin(), learned.cend(), [](const QVariant &entry) {
             const auto style = entry.toMap();
