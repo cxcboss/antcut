@@ -37,10 +37,10 @@ QByteArray run(const QString &program, const QStringList &args) {
     return process.readAllStandardOutput();
 }
 
-void waitFor(const QString &label, const std::function<bool()> &ready) {
+void waitFor(const QString &label, const std::function<bool()> &ready, int timeoutMs = 20000) {
     QElapsedTimer clock;
     clock.start();
-    while (!ready() && clock.elapsed() < 20000) {
+    while (!ready() && clock.elapsed() < timeoutMs) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         QThread::msleep(8);
     }
@@ -165,6 +165,45 @@ public:
     }
 };
 
+void verifyPackagedAudio(const QString &library, const QString &reference) {
+    QString project, voice;
+    {
+        MediaEngine media;
+        Studio studio(library, &media);
+        studio.newProject("声音克隆");
+        project = studio.project()["id"].toString();
+        studio.importVoiceReference("plain", QUrl::fromLocalFile(reference));
+        waitFor("导入参考音色", [&] { return studio.referenceTasks()["plain"].toMap()["status"] != "running"; });
+        for (const auto &entry : studio.voiceOptions()) {
+            const auto option = entry.toMap();
+            if (option["backend"] == "learned") voice = option["id"].toString();
+        }
+        check(voice.startsWith("learned:"), "参考录音未注册成独立音色：" + studio.error());
+        check(studio.addCaption("今天我们一起出发。", 0), studio.error());
+        studio.readClip(studio.selectedClipId(), voice);
+        waitFor("生成已学习音色的旁白", [&] { return studio.speakingClipIds().isEmpty(); }, 180000);
+        check(studio.error().isEmpty(), studio.error());
+    }
+    MediaEngine media;
+    Studio studio(library, &media);
+    studio.openProject(project);
+    QString clipId;
+    for (const auto &entry : studio.project()["clips"].toList()) {
+        const auto clip = entry.toMap();
+        if (clip["speechChoice"] == voice && clip["speechSource"] == "本地 Qwen3-TTS")
+            clipId = clip["id"].toString();
+    }
+    check(!clipId.isEmpty(), "重开后未恢复本地克隆旁白");
+    check(studio.stemModelReady(), "缺少随包人声分离组件");
+    studio.separateVocals(clipId, "both");
+    waitFor("分离克隆旁白", [&] { return studio.stemTasks()[clipId].toMap()["status"] != "running"; }, 90000);
+    check(studio.stemTasks()[clipId].toMap()["status"] == "saved", studio.error());
+    check(studio.project()["clips"].toList().size() == 3, "双轨分离数量错误");
+    studio.undo();
+    check(studio.project()["clips"].toList().size() == 2, "无法撤销人声分离");
+    qInfo("Restored locally cloned narration and split/undid both stems through Studio.");
+}
+
 void verifyReference(Studio &studio, const QString &sample) {
     run("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x180:r=25:d=3",
                    "-vf", "drawbox=x=150:y=131:w=124:h=16:color=0x783566:t=fill,"
@@ -224,6 +263,12 @@ int main(int argc, char **argv) {
         const auto fixture = directory + "/示例输入.mp4";
         const auto exportPath = directory + "/剪辑导出.mp4";
         const auto library = directory + "/资料库";
+#ifdef Q_OS_WIN
+        if (app.arguments().size() == 3 && app.arguments()[1] == "--packaged-audio") {
+            verifyPackagedAudio(library, app.arguments()[2]);
+            return 0;
+        }
+#endif
         verifyStickerFrames(directory + "/贴纸输出.mp4", check,
                             [](const auto &ready) { waitFor("贴纸预览或导出", ready); },
                             [](const auto &path, double position) {

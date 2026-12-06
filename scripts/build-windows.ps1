@@ -155,13 +155,20 @@ function Test-Package([string]$Archive, [string]$Work) {
     $missing = $cloneRequest | ConvertTo-Json -Depth 5 -Compress | & $assistant | ConvertFrom-Json
     if (!$missing.error) { throw 'Missing Qwen reference silently produced a voice' }
     Write-Output "Packaged Qwen3-TTS generated $($clone.durationMs) ms with a local reference recording."
+    # Run the real editor commands against the helpers and catalog in the unpacked ZIP.
+    Copy-Item "$build/Release/windows_media.exe" "$packageRoot/windows_media.exe"
+    try {
+        Invoke-Checked "$packageRoot/windows_media.exe" @('--packaged-audio', $spoken)
+    } finally {
+        Remove-Item -LiteralPath "$packageRoot/windows_media.exe"
+    }
     $speech16 = Join-Path $Work 'speech16.wav'
     $transcript = Join-Path $Work 'transcript'
     Invoke-Checked "$packageRoot\Helpers\ffmpeg.exe" @('-nostdin', '-v', 'error', '-i', $spoken, '-ar', '16000', '-ac', '1', $speech16)
     Invoke-Checked "$packageRoot\Helpers\whisper-cli.exe" @('-m', "$packageRoot\models\ggml-tiny.bin", '-f', $speech16, '-l', 'en', '-ng', '-oj', '-of', $transcript)
     $cues = (Get-Content "$transcript.json" -Raw | ConvertFrom-Json).transcription
     if (!($cues | Where-Object { $_.text.Trim() })) { throw 'Packaged Whisper produced no transcript' }
-    $stemOutput = (New-Item -ItemType Directory (Join-Path $Work 'stems')).FullName
+    $stemOutput = (New-Item -ItemType Directory (Join-Path $Work '人声 分离')).FullName
     $stemRequest = @{
         op = 'separateVocals'
         path = $spoken

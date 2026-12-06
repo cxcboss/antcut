@@ -505,8 +505,8 @@ Item {
             pick(id, ["画面", "音频", "变速", "调节", "转场"], "画面")
             clickTab("音频")
             verify(item("inspectorSeparateStems").enabled)
-            mouseClick(item("inspectorDetachAudio"))
-            tryVerify(() => clip(id).audioDetached && studio.project.clips.some(c => c.separatedFrom === id))
+            clickAudioChoice("inspectorDetachAudio")
+            tryVerify(() => clip(id).audioDetached && studio.project.clips.some(c => c.separatedFrom === id), 2000, studio.error || "未拆出音轨")
             studio.undo()
             tryVerify(() => !clip(id).audioDetached && !studio.project.clips.some(c => c.separatedFrom === id))
         }

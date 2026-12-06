@@ -65,8 +65,9 @@ QString executable(const QString &name) {
 }
 
 QByteArray run(const QString &tool, const QStringList &args, int timeout = 45000, const QByteArray &input = {},
-               QByteArray *diagnostics = nullptr) {
+               QByteArray *diagnostics = nullptr, const QString &workingDir = {}) {
     QProcess process;
+    if (!workingDir.isEmpty()) process.setWorkingDirectory(workingDir);
     process.start(executable(tool), args);
     const bool started = process.waitForStarted();
     if (started) {
@@ -597,6 +598,35 @@ QJsonObject localVoice(QJsonObject request) {
         lock.setStaleLockTime(0);
         if (!lock.tryLock()) fail("另一个窗口正在安装配音模型");
     }
+#ifdef Q_OS_WIN
+    // Studio cancels the helper on timeout or when an audition is stopped.
+    // Keep its model download and CPU inference in the same lifetime.
+    if (op != "voiceModelStatus") {
+        const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+            !AssignProcessToJobObject(job, GetCurrentProcess())) {
+            if (job) CloseHandle(job);
+            fail("无法启动可取消的本地配音任务");
+        }
+        // This one-request helper owns the only handle until process exit.
+    }
+#endif
+    QLockFile first(dir + "/speech-0.lock"), second(dir + "/speech-1.lock");
+    if (op == "speak" && QFileInfo(dir).isDir()) {
+        first.setStaleLockTime(0);
+        second.setStaleLockTime(0);
+        if (request["speechMode"] == "fast") {
+            while (!first.tryLock() && !second.tryLock()) {
+                if (first.error() != QLockFile::LockFailedError || second.error() != QLockFile::LockFailedError)
+                    fail("无法访问本地配音目录");
+                QThread::msleep(150);
+            }
+        } else if (!first.tryLock(120000) || !second.tryLock(120000)) {
+            fail("本地配音引擎正忙，请稍后重试");
+        }
+    }
     request["dir"] = dir;
     const auto adapter = QCoreApplication::applicationDirPath() + "/Voices/qwen-voice.cjs";
     return jsonObject(run("node", {adapter}, op == "installVoiceModel" ? 3600000 : 900000,
@@ -638,7 +668,8 @@ QJsonObject speak(const QJsonObject &r, const QJsonObject &connection) {
         remote = true;
     } else if (voice == "reference" || voice.startsWith("antbot:")) {
         localVoice({{"op", "speak"}, {"voice", voice}, {"text", line}, {"output", raw},
-                    {"reference", feature["referenceAudio"]}, {"transcript", feature["referenceText"]}});
+                    {"reference", feature["referenceAudio"]}, {"transcript", feature["referenceText"]},
+                    {"speechMode", r["speechMode"]}});
         source = QStringLiteral("本地 Qwen3-TTS");
     } else if (voice.startsWith("azure:")) {
         static const QRegularExpression microsoftVoice(R"(^azure:[A-Za-z0-9-]+$)");
@@ -1552,10 +1583,20 @@ QJsonObject separateVocals(const QJsonObject &r) {
         fail("缺少可分离的原声或输出位置");
     QTemporaryDir work(output.filePath("work-XXXXXX"));
     if (!work.isValid()) fail("无法创建原声缓存");
+    // Sherpa receives narrow argv on Windows. Relative ASCII filenames also
+    // work when the portable ZIP or the project lives in a Unicode folder.
+    const auto localModel = work.filePath("model.onnx");
+#ifdef Q_OS_WIN
+    const auto targetPath = QDir::toNativeSeparators(localModel).toStdWString();
+    const auto modelPath = QDir::toNativeSeparators(model).toStdWString();
+    if (!CreateHardLinkW(targetPath.c_str(), modelPath.c_str(), nullptr))
+#endif
+        if (!QFile::copy(model, localModel)) fail("无法准备人声分离模型，请检查临时目录的空间和权限");
     const auto source = work.filePath("source.wav");
     stage(r, "decode");
     const auto seconds = [](qint64 ms) { return QString::number(ms / 1000., 'f', 3); };
-    run("ffmpeg", {"-nostdin", "-v", "error", "-copyts", "-i", path, "-map", "0:a:0", "-vn",
+    run("ffmpeg", {"-nostdin", "-v", "error", "-copyts", "-i", path, "-map",
+                   "0:a:" + QString::number(qMax(0, r["audioStream"].toInt())), "-vn",
                    "-af", "aresample=44100:async=1:first_pts=0,apad", "-ac", "2", "-c:a", "pcm_s16le",
                    "-t", seconds(duration), source}, 180000);
     const bool fast = r["speechMode"] == "fast";
@@ -1573,9 +1614,9 @@ QJsonObject separateVocals(const QJsonObject &r) {
         const auto vocals = work.filePath("vocals.wav"), backing = work.filePath("backing.wav");
         QFile::remove(vocals);
         QFile::remove(backing);
-        run(program, {"--uvr-model=" + model, fast ? "--num-threads=6" : "--num-threads=3",
-                      "--input-wav=" + wave, "--output-vocals-wav=" + vocals,
-                      "--output-accompaniment-wav=" + backing}, 180000);
+        run(program, {"--uvr-model=model.onnx", fast ? "--num-threads=6" : "--num-threads=3",
+                      "--input-wav=chunk.wav", "--output-vocals-wav=vocals.wav",
+                      "--output-accompaniment-wav=backing.wav"}, 180000, {}, nullptr, work.path());
         for (const auto &name : names) {
             if (keep != "both" && keep != name) continue;
             const auto piece = name + "-" + QString::number(offset) + ".wav";

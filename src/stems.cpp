@@ -94,6 +94,7 @@ void Studio::runStemSeparation(const QString &pid, const QString &clipId, const 
         if (stemStates.value(clipId).toMap().value("status") == "cancelled") return;
         launchWorker(key,
                      {{"op", "separateVocals"}, {"progressToken", token}, {"path", path}, {"durationMs", sourceDuration},
+                      {"audioStream", probe["audioStream"].toInt(0)},
                       {"outputDir", output->path()}, {"runtimeDir", directory + engineVersion}, {"keep", keep}},
                      [=, this](QJsonObject result, QString err) {
             const auto state = stemStates.value(clipId).toMap();
