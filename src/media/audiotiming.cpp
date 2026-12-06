@@ -9,6 +9,10 @@
 #include <algorithm>
 #include <cmath>
 
+#ifdef Q_OS_WIN
+#include "windowswhisper.h"
+#endif
+
 namespace AudioTiming {
 namespace {
 constexpr int rate = 16000;
@@ -205,7 +209,12 @@ QJsonObject speech(const QJsonObject &source, bool fillers) {
         QProcess process;
         process.setStandardOutputFile(QProcess::nullDevice());
         process.setStandardErrorFile(QProcess::nullDevice());
-        process.start(whisper, {"-m", model, "-f", input, "-l", "auto", "-ng", "-oj", "-of", output});
+        QStringList args{"-m", model, "-f", input, "-l", "auto", "-ng", "-oj", "-of", output};
+#ifdef Q_OS_WIN
+        process.setWorkingDirectory(work.path());
+        args = WindowsWhisper::relativeArguments(args, QDir(work.path()));
+#endif
+        process.start(whisper, args);
         if (!process.waitForFinished(50000)) { process.kill(); process.waitForFinished(2000); }
         QFile file(output + ".json");
         if (process.exitCode() == 0 && file.open(QIODevice::ReadOnly) && file.size() < 16 * 1024 * 1024) {

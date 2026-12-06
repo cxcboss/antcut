@@ -579,7 +579,7 @@ void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, con
     const auto source = qMax<qint64>(0, clip["inMs"].toInteger());
     QStringList filters;
     if (still) {
-        filters << QString("fps=%1").arg(fps) << "tpad=stop_mode=clone:stop_duration=" + seconds(length)
+        filters << "tpad=stop_mode=clone:stop_duration=" + seconds(length) << QString("fps=%1").arg(fps)
                 << "trim=duration=" + seconds(length) << "setpts=PTS-STARTPTS";
     } else {
         if (clip["transitionHold"].toBool()) {

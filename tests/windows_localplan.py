@@ -11,7 +11,7 @@ def main(worker):
         "clips": [{"id": "two", "track": "video", "startMs": 2000, "durationMs": 5000,
                    "inMs": 400, "speed": 2, "assetId": "a"},
                   {"id": "one", "track": "video", "startMs": 0, "durationMs": 2000, "assetId": "a"},
-                  {"id": "music", "track": "audio", "startMs": 0, "durationMs": 4000, "assetId": "a"},
+                  {"id": "music", "track": "audio", "startMs": 0, "durationMs": 4000, "audioEffects": ["room"], "assetId": "a"},
                   {"id": "noSound", "track": "video", "startMs": 7000, "durationMs": 1000, "assetId": "still"},
                   {"id": "stem", "track": "audio", "startMs": 5000, "durationMs": 1000,
                    "audioStem": "vocals", "assetId": "a"}]}
@@ -24,6 +24,21 @@ def main(worker):
     def edit(kind, clip, **fields):
         return [dict(type=kind, clipId=clip, **fields)]
 
+    check("给选中片段加回声，然后添加颤音", [
+        *edit("setAudioEffects", "music", audioEffects=["room", "echo"]),
+        *edit("setAudioEffects", "music", audioEffects=["room", "echo", "tremolo"])], selectedClipId="music")
+    check("取消混响", edit("setAudioEffects", "music", audioEffects=[]), selectedClipId="music")
+    check("音色改成机器人", edit("setAudioEffects", "music", audioTimbre="robot"), selectedClipId="music")
+    check("旋转90度", edit("setTransform", "one", rotation=90))
+    check("缩放到125％", edit("setTransform", "one", scaleX=1.25, scaleY=1.25))
+    check("取消镜像", edit("setTransform", "one", flipX=False))
+    check("高光调到30", edit("setAdjustments", "one", highlights=30))
+    check("阴影调到-20", edit("setAdjustments", "one", shadows=-20))
+    check("锐化到-10", [])
+    check("角度旋转90度", [], selectedClipId="music")
+    check("不要添加回声", [])
+    check("加回声", [], selectedClipId="noSound")
+    check("调成暖色", edit("setLook", "one", preset="warm"))
     check("分离音频", edit("detachAudio", "one"))
     check("音画分离", [], selectedClipId="music")
     check("分离人声", edit("separateVocals", "one", keep="both"))

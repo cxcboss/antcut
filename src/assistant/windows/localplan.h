@@ -5,6 +5,7 @@
 #include <QRegularExpression>
 #include <algorithm>
 #include <optional>
+#include <utility>
 
 namespace WindowsLocalPlan {
 
@@ -68,6 +69,69 @@ inline QJsonObject targetClip(const QString &text, const QJsonObject &request) {
     return candidates.size() == 1 ? candidates.first() : QJsonObject{};
 }
 
+inline QJsonObject inspectorEdit(const QString &text, const QJsonObject &clip, bool hasAudio) {
+    QJsonObject edit{{"clipId", clip["id"]}};
+    if (hasAudio) {
+        const bool adding = text.contains(QRegularExpression("添加|加上|加入|加点|加|开启|使用|叠加|应用|设置|改成|切换"));
+        const bool removing = text.contains(QRegularExpression("取消|去掉|移除|删除|去除|清除|关闭"));
+        auto effects = clip["audioEffects"].toArray();
+        if (removing && text.contains(QRegularExpression("(?:取消|去掉|移除|删除|去除|清除|关闭)(?:全部|所有)?(?:声音效果|音效)")))
+            edit["audioEffects"] = QJsonArray{};
+        else if (adding || removing) {
+            for (const auto &[name, key] : {std::pair{"回声", "echo"}, {"混响", "room"}, {"电话音", "phone"},
+                                            {"颤音", "tremolo"}, {"水下", "underwater"}}) {
+                if (!text.contains(name)) continue;
+                if (removing) {
+                    for (auto i = effects.size(); i-- > 0;) if (effects.at(i) == key) effects.removeAt(i);
+                } else if (!effects.contains(key)) effects.append(key);
+                edit["audioEffects"] = effects;
+            }
+        }
+        for (const auto &[name, key] : {std::pair{"原声", "original"}, {"低沉", "deep"},
+                                        {"花栗鼠", "chipmunk"}, {"机器人", "robot"}}) {
+            if (text.contains(QRegularExpression(QStringLiteral("(?:换|变|改|调|恢复|使用|设)(?:成|为|到|回|音色|声音|得|更)*") + name)))
+                edit["audioTimbre"] = key;
+        }
+        if (edit.size() > 1) {
+            edit["type"] = "setAudioEffects";
+            return edit;
+        }
+    }
+    if (clip["track"] != "video") return {};
+    const auto read = [&](const QString &name, double min, double max, const QString &unit = {}) -> std::optional<double> {
+        const auto value = capture(text, name + R"(\s*(?:设为|调至|调到|设成|改成|到|为)?\s*([+-]?\d+(?:\.\d+)?))" + unit);
+        if (value.isEmpty()) return {};
+        const auto number = value.toDouble();
+        if (number < min || number > max) return {};
+        return number;
+    };
+    if (const auto scale = read("缩放", 1, 1000, R"(\s*[%％])")) {
+        edit["scaleX"] = *scale / 100;
+        edit["scaleY"] = *scale / 100;
+    }
+    if (const auto rotation = read("旋转", -360, 360)) edit["rotation"] = *rotation;
+    if (text.contains("镜像")) edit["flipX"] = !text.contains("取消") && !text.contains("关闭");
+    if (edit.size() > 1) {
+        edit["type"] = "setTransform";
+        return edit;
+    }
+    for (const auto &[name, key] : {std::pair{"色温", "temperature"}, {"色调", "tint"}, {"高光", "highlights"},
+                                    {"阴影", "shadows"}, {"白色", "whites"}, {"黑色", "blacks"},
+                                    {"锐化", "sharpness"}, {"暗角", "vignette"}}) {
+        const auto lower = QString(key) == "sharpness" || QString(key) == "vignette" ? 0 : -100;
+        if (const auto amount = read(name, lower, 100)) edit[key] = *amount;
+    }
+    if (edit.size() > 1) {
+        edit["type"] = "setAdjustments";
+        return edit;
+    }
+    for (const auto &[name, key] : {std::pair{"黑白", "mono"}, {"暖色", "warm"}, {"冷色", "cool"},
+                                    {"原片滤镜", "original"}, {"取消滤镜", "original"}}) {
+        if (text.contains(name)) return {{"type", "setLook"}, {"clipId", clip["id"]}, {"preset", key}};
+    }
+    return {};
+}
+
 inline QJsonObject clipEdit(const QString &text, const QJsonObject &request) {
     if (text.contains(QRegularExpression("不要|不用|无需|不需要|先别|别(?:分|删|切|改|动|移)|如何|怎么|能否|可以吗|能不能|[？?]")))
         return {};
@@ -106,6 +170,7 @@ inline QJsonObject clipEdit(const QString &text, const QJsonObject &request) {
         const auto at = time.value_or(request["playheadMs"].toInteger());
         return at > clip["startMs"].toInteger() && covers(clip, at) ? edit("split", {{"atMs", at}}) : QJsonObject{};
     }
+    if (const auto inspector = inspectorEdit(text, clip, hasAudio); !inspector.isEmpty()) return inspector;
     if (text.contains("取消") && !text.contains("淡入") && !text.contains("淡出")) return {};
     if (text.contains("移到") || text.contains("移动到"))
         return time ? edit("move", {{"startMs", *time}}) : QJsonObject{};
@@ -164,9 +229,25 @@ inline QJsonArray clipCommands(const QString &prompt, const QJsonObject &request
     if (prompt.contains(QRegularExpression("字幕内容|字幕写|旁白内容|配音内容|旁白文案|记住|记一下|重命名|命名为|改名")))
         return {};
     QJsonArray result;
+    auto context = request;
     for (const auto &clause : prompt.split(QRegularExpression("[，,。；;\n]|然后|并且"), Qt::SkipEmptyParts)) {
-        const auto command = clipEdit(clause.trimmed(), request);
-        if (!command.isEmpty()) result.append(command);
+        const auto command = clipEdit(clause.trimmed(), context);
+        if (command.isEmpty()) continue;
+        result.append(command);
+        if (command.contains("audioEffects")) {
+            // Each command supplies the entire effects list, including changes from previous clauses.
+            auto project = context["project"].toObject();
+            auto clips = project["clips"].toArray();
+            for (auto i = 0; i < clips.size(); ++i) {
+                auto clip = clips.at(i).toObject();
+                if (clip["id"] != command["clipId"]) continue;
+                clip["audioEffects"] = command["audioEffects"];
+                clips[i] = clip;
+                break;
+            }
+            project["clips"] = clips;
+            context["project"] = project;
+        }
     }
     return result;
 }

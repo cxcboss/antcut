@@ -2,6 +2,7 @@
 #include "officialcli.h"
 #include "localplan.h"
 #include "narration.h"
+#include "../../media/windowswhisper.h"
 #include <QElapsedTimer>
 #include <QThread>
 #include <QColor>
@@ -1193,7 +1194,10 @@ QString referenceWhisperExecutable() {
 
 QString whisperTranscript(const QString &model, const QString &cli, const QString &wave,
                           const QString &output, QJsonArray &cues, qint64 offset) {
-    run(cli, {"-m", model, "-f", wave, "-l", "auto", "-ng", "-oj", "-of", output}, 180000);
+    const auto work = QFileInfo(output).absoluteDir();
+    const auto args = WindowsWhisper::relativeArguments(
+        {"-m", model, "-f", wave, "-l", "auto", "-ng", "-oj", "-of", output}, work);
+    run(cli, args, 180000, {}, nullptr, work.path());
     QFile json(output + ".json");
     if (!json.open(QIODevice::ReadOnly)) fail("无法读取本地语音识别结果");
     const auto decoded = jsonObject(json.readAll());

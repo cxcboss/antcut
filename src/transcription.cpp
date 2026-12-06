@@ -4,6 +4,10 @@
 #include "media/audiotiming.h"
 #include "media/mediaengine.h"
 
+#ifdef Q_OS_WIN
+#include "media/windowswhisper.h"
+#endif
+
 #include <QCoreApplication>
 #include <QFile>
 #include <QStandardPaths>
@@ -97,7 +101,21 @@ void Studio::cancelCaptions(const QString &clipId) {
 void Studio::launchTranscriptionProcess(const QString &projectId, const QString &clipId, const QString &program,
                                         const QStringList &arguments,
                                         std::function<void(const QString &, const QByteArray &)> completed) {
+#ifdef Q_OS_WIN
+    auto launchArgs = arguments;
+    QString workDir;
+    if (arguments.contains("-oj")) {
+        const auto work = QFileInfo(arguments.value(arguments.indexOf("-of") + 1)).absoluteDir();
+        launchArgs = WindowsWhisper::relativeArguments(arguments, work);
+        workDir = work.path();
+    }
+#else
+    const auto &launchArgs = arguments;
+#endif
     auto *process = new QProcess(this);
+#ifdef Q_OS_WIN
+    if (!workDir.isEmpty()) process->setWorkingDirectory(workDir);
+#endif
     transcriptionProcess = process;
     process->setStandardOutputFile(QProcess::nullDevice());
     auto stderrTail = std::make_shared<QByteArray>();
@@ -131,8 +149,8 @@ void Studio::launchTranscriptionProcess(const QString &projectId, const QString 
         if (scope() != projectId || !current["trashedAt"].toString().isEmpty() ||
             (clipId != timelineTask && indexOfId(current["clips"].toArray(), clipId) < 0)) cancelCaptions(clipId);
     });
-    QTimer::singleShot(0, process, [this, process, program, arguments] {
-        if (transcriptionProcess == process) process->start(program, arguments);
+    QTimer::singleShot(0, process, [this, process, program, launchArgs] {
+        if (transcriptionProcess == process) process->start(program, launchArgs);
     });
 }
 

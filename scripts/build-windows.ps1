@@ -116,8 +116,8 @@ function Add-SpeechRuntime([string]$Stage) {
 }
 
 function Test-Package([string]$Archive, [string]$Work) {
-    Expand-Archive -LiteralPath $Archive -DestinationPath "$Work\Unpacked"
-    $packageRoot = Join-Path $Work 'Unpacked\AntCut'
+    Expand-Archive -LiteralPath $Archive -DestinationPath "$Work\剪辑 工作区"
+    $packageRoot = Join-Path $Work '剪辑 工作区\AntCut'
     $fixture = Join-Path $Work '试剪 素材.mp4'
     $library = Join-Path $Work '试剪 资料库'
     Invoke-Checked "$packageRoot\Helpers\ffmpeg.exe" @(
@@ -169,7 +169,10 @@ function Test-Package([string]$Archive, [string]$Work) {
     $speech16 = Join-Path $Work 'speech16.wav'
     $transcript = Join-Path $Work 'transcript'
     Invoke-Checked "$packageRoot\Helpers\ffmpeg.exe" @('-nostdin', '-v', 'error', '-i', $spoken, '-ar', '16000', '-ac', '1', $speech16)
-    Invoke-Checked "$packageRoot\Helpers\whisper-cli.exe" @('-m', "$packageRoot\models\ggml-tiny.bin", '-f', $speech16, '-l', 'en', '-ng', '-oj', '-of', $transcript)
+    Push-Location "$packageRoot/models"
+    try {
+        Invoke-Checked "$packageRoot\Helpers\whisper-cli.exe" @('-m', 'ggml-tiny.bin', '-f', $speech16, '-l', 'en', '-ng', '-oj', '-of', $transcript)
+    } finally { Pop-Location }
     $cues = (Get-Content "$transcript.json" -Raw | ConvertFrom-Json).transcription
     if (!($cues | Where-Object { $_.text.Trim() })) { throw 'Packaged Whisper produced no transcript' }
     $stemOutput = (New-Item -ItemType Directory (Join-Path $Work '人声 分离')).FullName
