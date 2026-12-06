@@ -116,20 +116,101 @@ function captionInk(image, box) {
             outlineWidthRatio: best.metric.thickness / Math.min(image.width, image.height)};
 }
 
+function recognizedLines(data) {
+    return (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines))
+        .filter(l => l.confidence >= 50 && l.text.trim());
+}
+
+// Text outlines can merge with their colored fill in the full-frame OCR pass. Find rows
+// with repeated horizontal edges, then isolate the lighter or darker glyph ink on white.
+async function readMissedLines(ocr, image, known) {
+    const {width, height} = image;
+    const gray = new Uint8Array(width * height);
+    const rows = [];
+    for (let y = 0; y < height; ++y) {
+        let edges = 0, first = width, last = 0;
+        for (let x = 0; x < width; ++x) {
+            const i = y * width + x, p = i * 4;
+            gray[i] = (image.data[p] * .299 + image.data[p + 1] * .587 + image.data[p + 2] * .114);
+            if (x > 1 && Math.abs(gray[i] - gray[i - 2]) > 55) {
+                ++edges; first = Math.min(first, x - 2); last = x;
+            }
+        }
+        if (edges >= Math.max(8, width * .015) && last - first >= width * .06)
+            rows.push({y, first, last});
+    }
+    const bands = [];
+    for (const row of rows) {
+        const last = bands[bands.length - 1];
+        if (!last || row.y > last.bottom + 2) {
+            bands.push({left: row.first, right: row.last, top: row.y, bottom: row.y});
+        } else {
+            last.left = Math.min(last.left, row.first); last.right = Math.max(last.right, row.last);
+            last.bottom = row.y;
+        }
+    }
+    let attempts = 0;
+    for (const band of bands) {
+        const w = band.right - band.left + 1, h = band.bottom - band.top + 1;
+        if (h < 6 || h > height * .15 || w < 2.2 * h) continue;
+        if (known.some(line => {
+            const b = line.bbox;
+            return Math.abs((b.y0 + b.y1) / 2 - (band.top + band.bottom) / 2) < h / 2 &&
+                Math.min(b.x1, band.right) - Math.max(b.x0, band.left) > w * .7;
+        })) continue;
+        if (++attempts > 4) break;
+        const histogram = new Uint32Array(256);
+        for (let y = band.top; y <= band.bottom; ++y)
+            for (let x = band.left; x <= band.right; ++x) ++histogram[gray[y * width + x]];
+        let total = 0;
+        for (let v = 0; v < 256; ++v) total += histogram[v] * v;
+        let best = 0, threshold = 0, count = 0, sum = 0;
+        for (let v = 0; v < 255; ++v) {
+            count += histogram[v]; sum += histogram[v] * v;
+            if (count === 0 || count === w * h) continue;
+            const variance = (total * count - sum * w * h) ** 2 / (count * (w * h - count));
+            if (variance > best) { best = variance; threshold = v; }
+        }
+        const dark = histogram.slice(0, threshold + 1).reduce((a, b) => a + b, 0);
+        const inkIsDark = dark < w * h / 2;
+        const scale = Math.min(3, Math.max(1, Math.ceil(42 / h))), pad = 12;
+        const outWidth = w * scale + 2 * pad, outHeight = h * scale + 2 * pad;
+        const input = Buffer.alloc(outWidth * outHeight * 4, 255);
+        for (let y = 0; y < h * scale; ++y) for (let x = 0; x < w * scale; ++x) {
+            const v = gray[(band.top + Math.floor(y / scale)) * width + band.left + Math.floor(x / scale)];
+            if ((v <= threshold) === inkIsDark) {
+                const i = ((y + pad) * outWidth + x + pad) * 4;
+                input[i] = input[i + 1] = input[i + 2] = 0;
+            }
+        }
+        await ocr.setParameters({tessedit_pageseg_mode: PSM.SINGLE_LINE});
+        const bytes = jpeg.encode({data: input, width: outWidth, height: outHeight}, 95).data;
+        const {data} = await ocr.recognize(bytes, {}, {blocks: true});
+        for (const line of recognizedLines(data)) {
+            const b = line.bbox;
+            const X = v => Math.max(0, Math.min(width, band.left + (v - pad) / scale));
+            const Y = v => Math.max(0, Math.min(height, band.top + (v - pad) / scale));
+            const bbox = {x0: Math.floor(X(b.x0)), x1: Math.ceil(X(b.x1)),
+                          y0: Math.floor(Y(b.y0)), y1: Math.ceil(Y(b.y1))};
+            if (line.text.trim().length > 1) known.push({...line, bbox});
+        }
+    }
+}
+
 async function main() {
     const request = JSON.parse(fs.readFileSync(0, 'utf8'));
     const captionsOnly = request.op === 'captions';
     const classify = captionsOnly ? null : await classifier();
     const ocr = await createWorker(['chi_sim', 'eng'], 1, {langPath: __dirname, gzip: false, cacheMethod: 'none'});
     try {
-        await ocr.setParameters({tessedit_pageseg_mode: PSM.SPARSE_TEXT});
         const segments = [], captions = [];
         for (const encoded of request.images) {
             const bytes = Buffer.from(encoded, 'base64');
             const image = jpeg.decode(bytes, {useTArray: true});
+            await ocr.setParameters({tessedit_pageseg_mode: PSM.SPARSE_TEXT});
             const {data} = await ocr.recognize(bytes, {}, {blocks: true});
-            const lines = (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines))
-                .filter(l => l.confidence >= 50 && l.text.trim());
+            const lines = recognizedLines(data);
+            await readMissedLines(ocr, image, lines);
             if (captionsOnly) for (const line of lines) {
                 const {x0, y0, x1, y1} = line.bbox;
                 captions.push({frame: segments.length, text: line.text.trim(), lineCount: 1,

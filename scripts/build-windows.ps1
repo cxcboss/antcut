@@ -136,9 +136,6 @@ function Test-Package([string]$Archive, [string]$Work) {
         throw "Packaged Windows speech synthesis failed: $($speech.error)"
     }
     $assistant = "$packageRoot/AntAssistant.exe"
-    Invoke-Checked python @("$repo/tests/windows_local_vision.py", $assistant)
-    Invoke-Checked python @("$repo/tests/windows_localplan.py", $assistant)
-    Invoke-Checked python @("$repo/tests/windows_official_cli.py", $assistant)
     $install = '{"op":"installVoiceModel"}' | & $assistant | ConvertFrom-Json
     if (!$install.installed -or $install.error) { throw "Qwen model install failed: $($install.error)" }
     $status = '{"op":"voiceModelStatus"}' | & $assistant | ConvertFrom-Json
@@ -232,6 +229,16 @@ function Test-Package([string]$Archive, [string]$Work) {
         $env:QML_IMPORT_PATH = $previousImports
         Remove-Item Env:ANT_MOTION_RUNTIME, Env:QT_QPA_PLATFORM, Env:ANTCUT_ASR_UI_SAMPLE, Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue
     }
+
+    $failures = @()
+    foreach ($script in @('windows_localplan.py', 'windows_official_cli.py', 'windows_local_vision.py')) {
+        try { Invoke-Checked python @("$repo/tests/$script", $assistant) }
+        catch {
+            $failures += $script
+            Write-Warning "$script failed: $_"
+        }
+    }
+    if ($failures.Count) { throw ("Packaged assistant checks failed: " + ($failures -join ', ')) }
 
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = "$packageRoot\AntCut.exe"
