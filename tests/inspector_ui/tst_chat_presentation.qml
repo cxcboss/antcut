@@ -10,10 +10,15 @@ Item {
         name: "ChatPresentation"
         when: windowShown
         property bool sawRunningStep: false
+        property bool stopDuringDispatch: false
 
         Connections {
             target: studio
             function onJobsChanged() {
+                if (chatTest.stopDuringDispatch && studio.busy && !studio.activeJobsView.some(job => job.projectId === studio.project.id)) {
+                    chatTest.stopDuringDispatch = false
+                    chatTest.findChild(app.contentItem, "chatInterrupt").clicked()
+                }
                 if (studio.activeAssistantMessages.some(m => m.execution?.steps?.some(s => s.status === "running")))
                     chatTest.sawRunningStep = true
             }
@@ -27,6 +32,23 @@ Item {
         function attachmentText(bubble, index) {
             const chip = findChild(bubble, "chatAttachment-" + index)
             return chip ? findChild(chip, "chatAttachmentLabel").text : ""
+        }
+
+        function test_stopDuringDispatch() {
+            studio.newProject("中断准备中的消息")
+            const draft = item("assistantDraft")
+            const button = item("assistantSend")
+            tryVerify(() => !!item("assistantStyleStarter").visible)
+            stopDuringDispatch = true
+            draft.text = "请准备这条剪辑任务"
+            button.clicked()
+            tryVerify(() => !stopDuringDispatch && !studio.busy)
+            compare(studio.messages[0].status, "stopped")
+            verify(!studio.activeJobsView.some(job => job.projectId === studio.project.id))
+            draft.text = "稍后处理这条"
+            button.clicked()
+            compare(studio.messages[1].status, "pending")
+            studio.goHome()
         }
 
         function test_sendKeepsRejectedDraftAndPreventsDuplicate() {

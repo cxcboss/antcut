@@ -658,7 +658,7 @@ bool Studio::isLocked(const QString &id) const {
 }
 bool Studio::busy() const {
     const auto s = scope();
-    if (dispatching.contains(s) && !db.get("paused", s)["value"].toBool()) return true;
+    if (dispatching.contains(s)) return true;
     if (s != "home") return isLocked(s);
     for (const auto &entry : db.activeJobHeads()) {
         const auto job = entry.toObject();

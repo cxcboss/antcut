@@ -156,6 +156,8 @@ QString errorCode(const QString &message) {
     if (reason.startsWith(u"镜头太短，无法添加此转场")) return "transition_clips_too_short";
     if (reason.startsWith(u"转场需要两个相邻、启用的主轨画面") || reason.startsWith(u"切点已改变"))
         return "transition_cut_unavailable";
+    if (reason == u"请输入消息") return "chat_empty";
+    if (reason == u"请在首页项目助手中添加 API 连接") return "chat_credentials_require_home";
     if (reason.startsWith(u"保存失败")) return "store_error";
     if (reason.startsWith(u"方案画面长度")) return "target_duration_out_of_bounds";
     if (reason.startsWith(u"无法创建日志目录")) return "log_directory_unavailable";

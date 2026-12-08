@@ -235,7 +235,7 @@ function Test-Package([string]$Archive, [string]$Work) {
             workbench = @()
             shot_search = @()
             preview_modes = @('PreviewModes::test_importedMaterialCategories')
-            chat_presentation = @('ChatPresentation::test_sendKeepsRejectedDraftAndPreventsDuplicate')
+            chat_presentation = @('ChatPresentation::test_sendKeepsRejectedDraftAndPreventsDuplicate', 'ChatPresentation::test_stopDuringDispatch')
         }
         foreach ($suite in $checks.Keys) {
             $report = "$Work/inspector-$suite.txt"
@@ -345,9 +345,10 @@ Invoke-Checked cmake @(
 Invoke-Checked cmake @('--build', $build, '--config', 'Release', '--parallel')
 if (!$Test -and !$Package) { return }
 
-$ffmpegTag = 'autobuild-2026-11-22-12-36'
-$ffmpegName = 'ffmpeg-n8.1.3-39-g660b5aa7db-win64-lgpl-shared-8.1'
-$ffmpegSha256 = 'fd6d485f1ed515b1ca30c99f934dbb4a9c18de2949d5f5c2a03b069a8420ce38'
+# Upstream retains month-end archives for two years and other daily archives for only 14 days.
+$ffmpegTag = 'autobuild-2026-11-30-12-45'
+$ffmpegName = 'ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-shared-8.1'
+$ffmpegSha256 = 'ee25bbe9f737686b2184ff119cada3f3db3371e73d9a5839c63feaee84537d4e'
 $ffmpegUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$ffmpegTag/$ffmpegName.zip"
 $ffmpegArchive = Join-Path $build "$ffmpegName.zip"
 Get-VerifiedDownload $ffmpegUrl $ffmpegArchive $ffmpegSha256
@@ -401,8 +402,8 @@ https://doc.qt.io/qt-6/licenses-used-in-qt.html
 FFmpeg is a separate executable and its DLLs can be found in Helpers.
 Binary archive: $ffmpegUrl
 SHA-256: $ffmpegSha256
-FFmpeg source revision: https://github.com/FFmpeg/FFmpeg/tree/660b5aa7db
-Build scripts and pinned dependency sources: https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/7f2a6b1050d302144de8366afa37a75e46f326aa
+FFmpeg source revision: https://github.com/FFmpeg/FFmpeg/tree/945159fc5ba05803b630b64bfe62ace6d50b85ad
+Build scripts and pinned dependency sources: https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/c749f2e6531ef8ff4b83c5babe7af739d5243aa6
 "@ | Set-Content "$stage\ThirdParty\FFmpeg\source.txt" -Encoding utf8
     Invoke-Checked $qtDeploy @('--release', '--no-translations', '--qmldir', "$repo\ui", "$stage\AntCut.exe")
 

@@ -440,7 +440,8 @@ class Studio : public QObject {
     bool persisted = true;
     QHash<QString, QPointer<AssistantProcess>> workers;
     QHash<QString, QPointer<QProcess>> cliWorkers;
-    QSet<QString> activeJobs, dispatching, imports;
+    QSet<QString> activeJobs, imports;
+    QHash<QString, QString> dispatching;
     QHash<QString, quint64> epochs;
     QHash<QString, QPointer<MediaEngine>> renderers;
     QHash<QString, std::shared_ptr<std::atomic_bool>> motionRenders;

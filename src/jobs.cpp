@@ -248,10 +248,11 @@ void Studio::dispatchNext(const QString &s) {
     if (!waiting.isEmpty()) dispatchMessage(s, waiting.first().toObject());
 }
 void Studio::dispatchMessage(const QString &s, QJsonObject m) {
-    dispatching.insert(s);
+    dispatching.insert(s, m["id"].toString());
     setMessageStatus(s, m["id"].toString(), "running");
     emit conversationChanged();
     emit jobsChanged();
+    if (dispatching.value(s) != m["id"].toString()) return;
     const auto p = m["text"].toString();
     auto att = m["attachments"].toArray();
     if (s == "home" && m["credentialSetup"].toBool()) {
@@ -266,7 +267,7 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
                 setMessageStatus(s, mid, error.isEmpty() ? "done" : "error");
                 if (!error.isEmpty()) say(s, error);
             }
-            dispatching.remove(s);
+            if (dispatching.value(s) == mid) dispatching.remove(s);
             emit conversationChanged();
             emit jobsChanged();
             QTimer::singleShot(0, this, [this, s] { safe([&] { dispatchNext(s); }); });
@@ -358,7 +359,7 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
     connect(w, &QFutureWatcherBase::finished, this, [this, s, m, w] {
         auto [files, ambiguous] = w->result();
         w->deleteLater();
-        dispatching.remove(s);
+        if (dispatching.value(s) == m["id"].toString()) dispatching.remove(s);
         if (db.get("chat/" + s, m["id"].toString())["status"] == "stopped") {
             emit jobsChanged();
             safe([&] { dispatchNext(s); });
@@ -478,7 +479,7 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
     }
     const QJsonObject usageRoute{{"id", mid}, {"projectId", s}, {"connectionId", connection["id"]},
                                  {"connectionName", connection["name"]}, {"model", connection["model"]}};
-    dispatching.insert(s);
+    dispatching.insert(s, mid);
     emit jobsChanged();
     launchWorker("reference/" + mid,
                  {{"op", "learn"},
@@ -490,7 +491,7 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
                   {"connection", connection}},
                  [this, s, m, files, batch, mid, index, styleId, previousVersion, usageRoute](QJsonObject result,
                                                                                   QString error) mutable {
-                     dispatching.remove(s);
+                     if (dispatching.value(s) == mid) dispatching.remove(s);
                      const auto latest = db.get("chat/" + s, mid);
                      if (latest["status"] == "stopped") {
                          emit jobsChanged();

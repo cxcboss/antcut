@@ -674,6 +674,7 @@ int main(int argc, char **argv) {
         const auto failed = restored.jobs().first().toMap();
         require(failed["status"] == "failed" && failed["error"] == "方案校验未通过 · 连续剪辑超出原片时长，请核对源时间" &&
                 restored.project()["clips"].toList().isEmpty(), "连续越界的方案应报错且不写入草稿");
+        require(!restored.send("API key: synthetic-rejected-chat-fixture"), "项目聊天不应接收连接密钥");
         const auto files = logDir.entryList({"AntCut-*.log"}, QDir::Files);
         require(files.size() == 1, "编辑回归应写入一个诊断日志");
         QFile logs(logDir.filePath(files.first()));
@@ -681,6 +682,9 @@ int main(int argc, char **argv) {
         const auto contents = logs.readAll();
         require(!contents.contains("private-model-output-fixture") && !contents.contains("private-user-prompt-fixture") &&
                 !contents.contains(QFile::encodeName(source)), "编辑日志泄露了素材路径、提示词或模型回复");
+        require(!contents.contains("synthetic-rejected-chat-fixture") && contents.contains("chat.accepted") &&
+                contents.contains("chat.rejected") && contents.contains("chat_credentials_require_home"),
+                "聊天诊断应记录成功和失败的原因并保护发送内容");
         int rangeEvents = 0, planEvents = 0;
         bool jobFailed = false, sourceAdjusted = false;
         for (const auto &line : contents.split('\n')) {

@@ -156,7 +156,7 @@ int Store::count(const QString &space) const {
     return q.next() ? q.number(0) : 0;
 }
 QJsonArray Store::activeJobHeads() const {
-    Query q(db, "SELECT body FROM items WHERE space='jobHeads' AND "
+    Query q(db, "SELECT body FROM items INDEXED BY job_heads_status WHERE space='jobHeads' AND "
                 "json_extract(CAST(body AS TEXT),'$.status') IN ('pending','queued','running','paused') ORDER BY rowid");
     QJsonArray rows;
     while (q.next()) rows.append(q.data(0).object());
@@ -188,15 +188,16 @@ QJsonArray Store::activeMessages(const QString &scope, bool includeRunning, int 
 }
 QJsonArray Store::messagesById(const QString &scope, const QStringList &ids) const {
     if (ids.isEmpty()) return {};
-    Query query(db, "SELECT body FROM items WHERE space=? AND id IN (SELECT value FROM json_each(?)) ORDER BY rowid");
-    query.bind(1, "chat/" + scope);
-    query.bind(2, jsonStrings(ids));
+    Query query(db, "SELECT body FROM (SELECT DISTINCT value FROM json_each(?)) AS ids CROSS JOIN items "
+                    "ON items.space=? AND items.id=ids.value ORDER BY items.rowid");
+    query.bind(1, jsonStrings(ids));
+    query.bind(2, "chat/" + scope);
     return rows(query);
 }
 QJsonArray Store::jobsForMessages(const QStringList &ids) const {
     if (ids.isEmpty()) return {};
-    Query query(db, "SELECT body FROM items WHERE space='jobHeads' AND json_extract(CAST(body AS TEXT),'$.messageId') "
-                    "IN (SELECT value FROM json_each(?)) ORDER BY rowid");
+    Query query(db, "SELECT body FROM (SELECT DISTINCT value FROM json_each(?)) AS ids CROSS JOIN items "
+                    "ON items.space='jobHeads' AND json_extract(CAST(body AS TEXT),'$.messageId')=ids.value ORDER BY items.rowid");
     query.bind(1, jsonStrings(ids));
     return rows(query);
 }

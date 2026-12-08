@@ -270,7 +270,7 @@ func referenceCaptionLook(_ asset: AVURLAsset, pictures: [ReferencePicture], can
   let source = video.naturalSize.applying(video.preferredTransform)
   let sourceHeight = abs(source.height), shortEdge = min(abs(source.width), sourceHeight)
   guard shortEdge > 0 else { return ([:], []) }
-  var found = [CaptionObservation](), samples = [Int: CGImage]()
+  var found = [CaptionObservation]()
   for row in candidates.prefix(48) {
     guard let index = row["frame"] as? Int, pictures.indices.contains(index),
       ["dialogue", "narration"].contains(str(row, "role")), str(row, "direction") != "vertical",
@@ -281,10 +281,6 @@ func referenceCaptionLook(_ asset: AVURLAsset, pictures: [ReferencePicture], can
     let line = String(str(row, "text").trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
     guard captionTextKey(line).count >= 2, bounds.height >= 0.009, bounds.height <= 0.18,
       bounds.width >= 0.055, bounds.width * abs(source.width) >= 1.7 * bounds.height * sourceHeight else { continue }
-    if samples[index] == nil, let src = CGImageSourceCreateWithData(pictures[index].bytes as CFData, nil) {
-      samples[index] = CGImageSourceCreateImageAtIndex(src, 0, nil)
-    }
-    guard samples[index] != nil else { continue }
     found.append(CaptionObservation(line: line, bounds: bounds, sample: index, confidence: 1))
   }
   let group = dialogueGroup(found)
@@ -302,9 +298,28 @@ func referenceCaptionLook(_ asset: AVURLAsset, pictures: [ReferencePicture], can
   let inkHeight = median(group.map { $0.bounds.height }) * sourceHeight
   var look: Obj = ["verticalAlign": y > 0.64 ? "bottom" : y < 0.36 ? "top" : "center",
                    "captionX": x, "captionY": y, "backplate": false]
+  // The JPEGs sent to the model can blur thin strokes into the fill. Measure
+  // at the same presentation time using source pixels when the frame is available.
+  let reader = AVAssetImageGenerator(asset: asset)
+  reader.appliesPreferredTrackTransform = true
+  reader.maximumSize = CGSize(width: 1280, height: 1280)
+  reader.requestedTimeToleranceBefore = .zero
+  reader.requestedTimeToleranceAfter = .zero
   let measured = group.compactMap { sample -> (CaptionInk, Double)? in
-    guard let frame = samples[sample.sample], let ink = captionInk(frame, sample.bounds) else { return nil }
-    return (ink, sourceHeight / Double(frame.height))
+    autoreleasepool {
+      let picture = pictures[sample.sample]
+      // atMs is rounded down when the observation is created.
+      let time = CMTime(value: Int64(picture.atMs) * 2 + 1, timescale: 2000)
+      var actual = CMTime.zero
+      var frame = try? reader.copyCGImage(at: time, actualTime: &actual)
+      if frame == nil || abs(actual.seconds * 1000 - Double(picture.atMs)) > 1 {
+        frame = CGImageSourceCreateWithData(picture.bytes as CFData, nil).flatMap {
+          CGImageSourceCreateImageAtIndex($0, 0, nil)
+        }
+      }
+      guard let frame, let ink = captionInk(frame, sample.bounds) else { return nil }
+      return (ink, sourceHeight / Double(frame.height))
+    }
   }
   func stableColor(_ values: [CaptionColor]) -> CaptionColor? {
     guard !values.isEmpty else { return nil }

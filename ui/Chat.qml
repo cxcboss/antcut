@@ -822,10 +822,16 @@ Panel {
                     spacing: 4
                     Item { Layout.fillWidth: true }
                     ActionButton {
+                        objectName: root.activeScope ? "chatInterrupt" : ""
                         visible: studio.busy
                         text: root.projectChat ? "中断" : "停止"
                         implicitHeight: 24
-                        onClicked: root.projectChat ? root.stopRequested() : studio.stopTask()
+                        onClicked: {
+                            const editing = root.projectChat && studio.activeJobsView.some(job =>
+                                job.projectId === root.scopeKey && job.status === "running")
+                            if (editing) root.stopRequested()
+                            else studio.stopTask()
+                        }
                     }
                     ActionButton {
                         visible: !studio.busy && !!root.pausedJob.id

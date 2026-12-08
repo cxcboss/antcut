@@ -1599,15 +1599,15 @@ void Studio::stopTask() {
     safe([&] {
         QString s = scope();
         db.put("paused", s, {{"value", true}});
-        for (auto j : db.list("jobHeads")) {
+        for (auto j : db.activeJobHeads()) {
             auto r = j.toObject();
             if ((r["scope"] == s || r["projectId"] == s) && liveJob(r))
                 stopJob(r["id"].toString(), false);
         }
-        if (dispatching.contains(s)) {
-            for (auto m : db.activeMessages(s))
-                if (m.toObject()["status"] == "running")
-                    setMessageStatus(s, m.toObject()["id"].toString(), "stopped");
+        const auto preparing = dispatching.take(s);
+        if (!preparing.isEmpty()) {
+            setMessageStatus(s, preparing, "stopped");
+            if (auto worker = workers.value("reference/" + preparing)) worker->kill();
         }
         emit jobsChanged();
         emit conversationChanged();
@@ -1619,7 +1619,7 @@ void Studio::resumeQueue() {
     safe([&] {
         QString s = scope();
         db.erase("paused", s);
-        for (auto v : db.list("jobHeads")) {
+        for (auto v : db.activeJobHeads()) {
             auto j = v.toObject();
             if ((j["scope"] == s || j["projectId"] == s) && j["status"] == "paused") {
                 j = db.get("jobs", j["id"].toString());
@@ -1684,7 +1684,7 @@ void Studio::steer(const QString &mid) {
                           {"playheadMs", m["playheadMs"]},
                           {"attachments", m["attachments"]}};
         int n = 0;
-        for (auto v : db.list("jobHeads")) {
+        for (auto v : db.activeJobHeads()) {
             auto j = v.toObject();
             if (!liveJob(j) || (j["scope"] != s && j["projectId"] != s))
                 continue;
@@ -1700,10 +1700,8 @@ void Studio::steer(const QString &mid) {
             ++n;
         }
         if (n == 0 && dispatching.contains(s)) {
-            for (auto entry : db.activeMessages(s)) {
-                auto owner = entry.toObject();
-                if (owner["role"] != "user" || owner["status"] != "running")
-                    continue;
+            auto owner = db.get("chat/" + s, dispatching.value(s));
+            if (owner["status"] == "running") {
                 auto guides = owner["earlyGuides"].toArray();
                 guides.append(guide);
                 owner["earlyGuides"] = guides;
