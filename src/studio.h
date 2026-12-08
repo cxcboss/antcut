@@ -568,7 +568,8 @@ class Studio : public QObject {
     void executeMotion(const QJsonObject &job, const QJsonObject &command, const QString &step,
                        const std::function<void()> &done);
     void finishJob(QJsonObject job);
-    void stopJob(const QString &id, bool pauseScope);
+    void stopJob(const QString &id, bool pauseScope, bool cancel = false);
+    void setGuideStatus(const QJsonObject &job, const QString &status);
     void runLocalVision(const QString &key, const QString &action, std::function<void(QString)> done);
     void launchWorker(const QString &key, QJsonObject request,
                       std::function<void(QJsonObject, QString)> onDone,

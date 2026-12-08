@@ -666,6 +666,9 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
         }
     }
     db.transaction([&] {
+        auto owner = db.get("chat/" + s, mid);
+        const auto earlyGuides = owner.take("earlyGuides");
+        if (earlyGuides.isArray()) recordMessage(s, owner);
         auto add = [&](QString pid, QStringList reads, QString name, bool automatic) {
             if (pid.isEmpty() && (!reads.isEmpty() || !looseName.isEmpty())) {
                 name = uniqueGeneratedTitle(reads.isEmpty() ? looseName : name, {});
@@ -696,7 +699,7 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
                 {"batch", !bid.isEmpty()},
                 {"sourcePaths", QJsonArray::fromStringList(reads)},
                 {"sourcePath", reads.value(0)},
-                {"guides", db.get("chat/" + s, mid)["earlyGuides"]},
+                {"guides", earlyGuides},
                 {"attachments", att},
                 {"prompt", prompt},
                 {"sourceStudy", !m["analysisOnly"].toBool() && !m["nameFromContent"].toBool() && requestsFilmStudy(prompt, doc)},

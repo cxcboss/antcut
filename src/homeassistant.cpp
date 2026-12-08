@@ -627,7 +627,7 @@ void Studio::continueHomeAnalysis(QJsonObject job) {
     for (const auto &entry : db.list("jobHeads")) {
         const auto child = entry.toObject();
         if (child["homeManagerId"] != id || !child["analysisOnly"].toBool()) continue;
-        if (!terminal(child) && child["status"] != "paused") return;
+        if (!terminal(child)) return;
         outcomes.append(QJsonObject{{"projectId", child["projectId"]}, {"assetId", child["analysisRequest"].toObject()["assetId"]},
                                     {"status", child["status"]}, {"reply", ManagerContext::safeText(child["reply"].toString(), 180)},
                                     {"error", ManagerContext::safeText(child["error"].toString(), 180)}});

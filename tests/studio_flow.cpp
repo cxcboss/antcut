@@ -335,7 +335,11 @@ int main(int argc, char **argv) {
       waitFor(studio, "可停止的活动任务", [&] {
         return jobFor(studio, stopped).value("status") == "running";
       });
+      const QString pendingGuide = "只调整最后一段";
+      studio.send(pendingGuide);
+      studio.steer(message(studio, pendingGuide).value("id").toString());
       studio.stopTask();
+      check(message(studio, pendingGuide).value("status") == "stopped", "暂停后追加要求仍显示正在引导");
       check(!studio.busy() &&
                 jobFor(studio, stopped).value("status") == "paused",
             "停止没有解除项目编辑锁");

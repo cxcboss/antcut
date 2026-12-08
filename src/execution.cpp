@@ -1132,7 +1132,8 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
             if (rebuild) {
                 static const QSet<QString> external{"undo", "redo", "undoRound", "moveExport", "selectStyle", "selectConnection",
                     "addSource", "removeSource", "setAutoMemory", "setOutputDirectory", "saveStyle", "deleteMemory", "remember",
-                    "setAppearance", "trashProject", "restoreProject", "purgeProject", "createProject", "copyProject", "moveProject"};
+                    "setAppearance", "trashProject", "restoreProject", "purgeProject", "newProject", "createProject", "copyProject", "moveProject",
+                    "addFolder", "openProject", "favorite", "setStyleDimensions", "makeProxy", "relinkAsset", "rename"};
                 for (const auto &entry : commands)
                     require(!external.contains(entry.toObject()["type"].toString()), "重剪任务只能编辑当前草稿");
             }
@@ -2129,6 +2130,7 @@ void Studio::finishJob(QJsonObject j) {
     releaseSourceAnalysis(id);
     safe([&] { suggestProjectTitle(j, true); });
     j["status"] = "completed";
+    setGuideStatus(j, "queued");
     const auto review = j["editReview"].toObject();
     j["phase"] = j["analysisOnly"].toBool() ? "画面分析已保存"
                  : review["requested"].toBool() ? "复检完成"
@@ -2286,6 +2288,7 @@ void Studio::failJob(const QString &id, const QString &reason, const std::source
     releaseSourceAnalysis(id);
     if (!j["timelineRebuildTarget"].isString()) safe([&] { suggestProjectTitle(j, false); });
     j["status"] = "failed";
+    setGuideStatus(j, "error");
     j["error"] = reason;
     j["phase"] = "需要重试";
     j["interruptedRevision"] = db.get("documents", j["projectId"].toString())["revision"];
@@ -2319,7 +2322,7 @@ void Studio::failJob(const QString &id, const QString &reason, const std::source
         });
     });
 }
-void Studio::stopJob(const QString &id, bool pauseScope) {
+void Studio::stopJob(const QString &id, bool pauseScope, bool cancel) {
     auto j = db.get("jobs", id);
     if (j.isEmpty() || doneJob(j))
         return;
@@ -2340,8 +2343,9 @@ void Studio::stopJob(const QString &id, bool pauseScope) {
     auto r = renderers.take(id);
     if (r)
         r->cancelExport();
-    j["status"] = "paused";
-    j["phase"] = "已暂停";
+    j["status"] = cancel ? "cancelled" : "paused";
+    j["phase"] = cancel ? "已取消" : "已暂停";
+    setGuideStatus(j, "stopped");
     j["interruptedRevision"] = db.get("documents", j["projectId"].toString())["revision"];
     updateJob(j);
     QString s = j["scope"].toString();
@@ -2349,7 +2353,7 @@ void Studio::stopJob(const QString &id, bool pauseScope) {
         db.put("paused", s, {{"value", true}});
     setMessageStatus(s, j["messageId"].toString(), "stopped");
     emit conversationChanged();
-    if (j["analysisOnly"].toBool()) {
+    if (cancel && j["analysisOnly"].toBool()) {
         const auto parent = j["homeManagerId"].toString();
         if (db.get("jobs", parent)["stage"] == "awaitAnalysis") queueAdvance(parent);
     }
@@ -2357,8 +2361,8 @@ void Studio::stopJob(const QString &id, bool pauseScope) {
         for (const auto &entry : db.list("jobHeads")) {
             const auto child = entry.toObject();
             if (child["homeManagerId"] == id && child["analysisOnly"].toBool() &&
-                !doneJob(child) && child["status"] != "paused")
-                stopJob(child["id"].toString(), false);
+                !doneJob(child) && (cancel || child["status"] != "paused"))
+                stopJob(child["id"].toString(), false, cancel);
         }
     }
 }
@@ -2401,7 +2405,7 @@ void Studio::resumeQueue() {
 }
 void Studio::cancelJob(const QString &id) {
     safe([&] {
-        stopJob(id, false);
+        stopJob(id, false, true);
         pump();
     });
 }
@@ -2418,6 +2422,10 @@ void Studio::retryJob(const QString &id) {
         j["status"] = "queued";
         j["phase"] = "等待继续";
         j.remove("error");
+        for (const auto field : {"repairCount", "stepRepairCount", "completionRepairs", "lastRepairedIndex",
+                                 "transientPlanRetries", "planValidationAttempts", "expertRevisionCount",
+                                 "lastReviewInstruction", "reviewVisualRetried"}) j.remove(field);
+        setGuideStatus(j, "steering");
         const auto doc = db.get("documents", j["projectId"].toString());
         if (!doc.isEmpty() && j["interruptedRevision"].isDouble() && doc["revision"] != j["interruptedRevision"] &&
             j["index"].toInt() < j["commands"].toArray().size() && !j["manualTechnical"].toBool() &&
@@ -2442,6 +2450,18 @@ void Studio::retryJob(const QString &id) {
         pump();
     });
 }
+void Studio::setGuideStatus(const QJsonObject &job, const QString &status) {
+    for (const auto field : {"guides", "handling"}) {
+        for (const auto &item : job[field].toArray()) {
+            const auto guide = item.toObject();
+            const auto scope = guide["scope"].toString(job["scope"].toString()), id = guide["id"].toString();
+            const auto previous = db.get("chat/" + scope, id)["status"].toString();
+            if (previous == "steering" || (status == "steering" && (previous == "error" || previous == "stopped")))
+                setMessageStatus(scope, id, status);
+        }
+    }
+}
+
 void Studio::steer(const QString &mid) {
     safe([&] {
         auto s = scope();
@@ -2461,7 +2481,7 @@ void Studio::steer(const QString &mid) {
                 continue;
             if (!m["batchId"].toString().isEmpty() && m["batchId"] != j["batchId"])
                 continue;
-            if (j["stage"] == "export")
+            if (j["stage"] == "export" || j["manager"].toBool() || j["analysisOnly"].toBool())
                 continue;
             j = db.get("jobs", j["id"].toString());
             auto guides = j["guides"].toArray();
@@ -2470,7 +2490,7 @@ void Studio::steer(const QString &mid) {
             updateJob(j);
             ++n;
         }
-        if (n == 0 && dispatching.contains(s)) {
+        if (n == 0 && s != "home" && dispatching.contains(s)) {
             auto owner = db.get("chat/" + s, dispatching.value(s));
             if (owner["status"] == "running") {
                 auto guides = owner["earlyGuides"].toArray();
@@ -2497,12 +2517,17 @@ void Studio::sendToBatch(const QString &bid, const QString &text) {
         auto prompt = text.trimmed();
         require(!prompt.isEmpty(), "请输入要求");
         QJsonArray items;
+        QSet<QString> attached;
         bool running = false;
         for (auto v : db.list("jobHeads")) {
             auto j = v.toObject();
             if (j["batchId"] != bid)
                 continue;
-            items << QJsonObject{{"kind", "project"}, {"projectId", j["projectId"]}, {"name", j["name"]}};
+            const auto pid = j["timelineRebuildTarget"].toString(j["projectId"].toString());
+            if (!pid.isEmpty() && !attached.contains(pid)) {
+                attached.insert(pid);
+                items << QJsonObject{{"kind", "project"}, {"projectId", pid}, {"name", j["name"]}};
+            }
             if (liveJob(j))
                 running = true;
         }
@@ -2513,7 +2538,7 @@ void Studio::sendToBatch(const QString &bid, const QString &text) {
                                {"status", running ? "queued" : "pending"},
                                {"attachments", items},
                                {"styleId", activeStyleId()},
-                               {"connectionId", activeConnectionId()}});
+                               {"connectionId", managerConnectionId()}});
         emit conversationChanged();
         dispatchNext("home");
     });

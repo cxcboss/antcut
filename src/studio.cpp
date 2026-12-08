@@ -1147,6 +1147,14 @@ void Studio::recordMessage(const QString &s, QJsonObject msg) {
 void Studio::setMessageStatus(const QString &s, const QString &id, const QString &state) {
     auto m = db.get("chat/" + s, id);
     if (!m.isEmpty()) {
+        if ((state == "done" || state == "error" || state == "stopped") && m.contains("earlyGuides")) {
+            const auto guides = m.take("earlyGuides").toArray();
+            for (const auto &item : guides) {
+                const auto guideId = item.toObject()["id"].toString();
+                if (guideId != id && db.get("chat/" + s, guideId)["status"] == "steering")
+                    setMessageStatus(s, guideId, state == "stopped" ? "stopped" : "queued");
+            }
+        }
         m["status"] = state;
         recordMessage(s, m);
     }
