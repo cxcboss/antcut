@@ -1,4 +1,5 @@
 #include "exportselection.h"
+#include "edits.h"
 #include "common.h"
 #include <QStandardPaths>
 
@@ -17,10 +18,10 @@ QString capture(const QString &instruction, const QString &pattern) {
 
 QJsonObject ExportSelection::range(const QJsonObject &document, const QJsonObject &requested) {
     const auto clips = document["clips"].toArray();
-    const auto duration = endOf(clips);
+    const auto duration = Edit::filmEnd(document);
     const auto start = requested["inMs"].toInteger(requested["startMs"].toInteger());
-    const auto end = requested["outMs"].toInteger(requested["endMs"].toInteger(duration));
-    require(start >= 0 && end <= duration && start < end, "导出区间超出时间线或没有长度");
+    const auto end = qMin(duration, requested["outMs"].toInteger(requested["endMs"].toInteger(duration)));
+    require(start >= 0 && start < end, "导出范围没有成片内容");
     require(std::any_of(clips.begin(), clips.end(), [start, end](const QJsonValue &entry) {
         const auto clip = entry.toObject();
         const auto at = clip["startMs"].toInteger();
@@ -37,9 +38,20 @@ QString ExportSelection::name(const QJsonObject &document, const QJsonObject &ra
     if (!range.isEmpty())
         part = timeLabel(range["inMs"].toInteger()) + "-" + timeLabel(range["outMs"].toInteger());
     if (chosen.isEmpty()) chosen = pattern;
-    if (chosen.isEmpty()) chosen = part.isEmpty() ? project : project + " - " + part;
+    if (chosen.isEmpty()) chosen = part.isEmpty() ? "{项目名}" : "{项目名} - {片段}";
     const auto number = QStringLiteral("%1").arg(sequence, 2, 10, QChar('0'));
-    chosen.replace("{项目名}", project).replace("{序号}", number).replace("{片段}", part.isEmpty() ? number : part);
+    static const QRegularExpression tokens(QStringLiteral(R"(\{(项目名|序号|片段)\})"));
+    const auto patternText = chosen;
+    chosen.clear();
+    qsizetype offset = 0;
+    auto matches = tokens.globalMatch(patternText);
+    while (matches.hasNext()) {
+        const auto m = matches.next();
+        chosen += patternText.mid(offset, m.capturedStart() - offset);
+        chosen += m.captured(1) == "项目名" ? project : m.captured(1) == "片段" && !part.isEmpty() ? part : number;
+        offset = m.capturedEnd();
+    }
+    chosen += patternText.mid(offset);
     if (chosen.endsWith(".mp4", Qt::CaseInsensitive)) chosen.chop(4);
     return cleanFilename(chosen);
 }
@@ -52,16 +64,16 @@ QJsonObject ExportSelection::options(const QJsonObject &proposal, const QString 
 
     auto expectedPath = capture(instruction, QStringLiteral(
         R"((?:导出到|导出至|输出到|输出在|保存到|导出目录|成品位置|放到|移到|移至|移动到)\s*[:：]?\s*[「『“"]([^」』”"\n]+)[」』”"])"));
-    auto requestedPath = localPath(proposal["directory"].toVariant()).trimmed();
-    if (requestedPath.isEmpty()) requestedPath = expectedPath;
-    if (requestedPath.isEmpty()) {
-        requestedPath = capture(instruction, QStringLiteral(
-            R"((?:导出到|导出至|输出到|输出在|保存到|导出目录|成品位置|放到|移到|移至|移动到)\s*[:：]?\s*((?:/|[a-zA-Z]:[\\/])[^\s，。；]+))"));
+    if (expectedPath.isEmpty()) {
+        expectedPath = capture(instruction, QStringLiteral(
+            R"((?:导出到|导出至|输出到|输出在|保存到|导出目录|成品位置|放到|移到|移至|移动到)\s*[:：]?\s*((?:file://|~/|/|[a-zA-Z]:[\\/])[^\s，。；]+))"));
     }
-    requestedPath = QDir::fromNativeSeparators(requestedPath);
-    if (!requestedPath.isEmpty() && QDir::isAbsolutePath(requestedPath) &&
-        QDir::fromNativeSeparators(instruction).contains(requestedPath)) {
-        result["directory"] = QDir::cleanPath(requestedPath);
+    const auto proposed = proposal["directory"].toString().trimmed();
+    const auto explicitDirectory = QDir::isAbsolutePath(expectedPath) || expectedPath.startsWith("~/") ||
+                                   QUrl(expectedPath).isLocalFile();
+    const auto destination = localPath(expectedPath);
+    if (explicitDirectory && (proposed.isEmpty() || QDir(localPath(proposed)) == QDir(destination))) {
+        result["directory"] = destination;
     } else {
         const auto location = capture(instruction, QStringLiteral(
             R"((?:导出到|导出至|输出到|输出在|保存到|导出目录|成品位置|放到|移到|移至|移动到)\s*[:：「『“"]*\s*(桌面|下载|文稿|文档))"));

@@ -56,6 +56,44 @@ Item {
             studio.openProject(projectId)
             selected([])
         }
+        function test_deleteSeveralTimelineClipsAndUndo() {
+            const [a,b,c] = captions
+            mouseClick(block(a))
+            mouseClick(block(c), 7, 10, Qt.LeftButton, Qt.ControlModifier)
+            selected([a,c])
+            keyClick(Qt.Key_Delete)
+            tryVerify(() => studio.project.clips.length === 2)
+            verify(studio.project.clips.some(clip => clip.id === b))
+            verify(studio.project.clips.some(clip => clip.id === videoId))
+            selected([])
+            keyClick(Qt.Key_Z, Qt.ControlModifier)
+            tryVerify(() => studio.project.clips.length === 4)
+            verify(studio.project.clips.some(clip => clip.id === a))
+            verify(studio.project.clips.some(clip => clip.id === c))
+        }
+        function test_deleteSeveralBinItemsAndKeepTimelineUse() {
+            studio.panel = "素材"
+            studio.importBinUrls(inspectorFixture.binImages(2))
+            tryCompare(studio, "assetCount", 3)
+            const assets = Array.from(studio.assets)
+            const used = studio.project.clips.find(clip => clip.id === videoId).assetId
+            const images = assets.filter(asset => asset.id !== used)
+            tryVerify(() => !!findChild(app.contentItem, "assetTile-" + used)
+                && !!findChild(app.contentItem, "assetTile-" + images[0].id))
+            const first = item("assetTile-" + used), second = item("assetTile-" + images[0].id)
+            mouseClick(first, 20, 20)
+            tryVerify(() => first.chosen, 1000, "已放在时间线的素材应当可在素材库中选中")
+            mouseClick(second, 20, 20, Qt.LeftButton, Qt.ControlModifier)
+            tryVerify(() => first.chosen && second.chosen, 1000, "组合点击应当保留两个选中的素材")
+            keyClick(Qt.Key_Backspace)
+            tryCompare(studio, "assetCount", 1)
+            compare(Array.from(item("assetBin").filteredIds).join(","), images[1].id)
+            verify(studio.assetById(used).path.length > 0)
+            verify(studio.project.clips.some(clip => clip.id === videoId && clip.assetId === used))
+            keyClick(Qt.Key_Z, Qt.ControlModifier)
+            tryCompare(studio, "assetCount", 3)
+            compare(studio.project.clips.length, 4)
+        }
         function test_marqueeAndExportRange() {
             const [a,b,c] = captions
             const viewport = item("timelineTrackScroll")

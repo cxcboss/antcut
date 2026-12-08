@@ -713,6 +713,22 @@ int main(int argc, char **argv) {
             waitFor([&] { return stickerFileFrames > previous; });
             return stickerFileReader.previewFrame().copy();
         });
+        auto film = doc;
+        auto withTail = clips;
+        withTail.append(QJsonObject{{"id", "lateMusic"}, {"assetId", "music"}, {"track", "audio"},
+                                   {"startMs", 1700}, {"inMs", 0}, {"durationMs", 900}});
+        withTail.append(QJsonObject{{"id", "lateCaption"}, {"track", "subtitle"}, {"text", "不应导出"},
+                                   {"startMs", 2050}, {"durationMs", 1200}});
+        film["clips"] = withTail;
+        film["exportRange"] = QJsonObject{{"inMs", 0}, {"outMs", 4000}};
+        const auto boundedFile = dir.filePath("bounded-tail.mp4");
+        const auto expectedCompletion = completions + 1;
+        engine.exportProject(film, boundedFile);
+        waitFor([&] { return completions == expectedCompletion; });
+        check(message.isEmpty() && result == boundedFile, message);
+        const auto bounded = MediaEngine::probe(boundedFile);
+        check(bounded["hasAudio"].toBool() && qAbs(bounded["durationMs"].toInteger() - 2000) < 40,
+              "a trailing element extended the export beyond the final picture");
         qInfo() << "Native media smoke passed";
         return 0;
     } catch (const std::exception &failure) {

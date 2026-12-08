@@ -1,4 +1,5 @@
 #include "managercontext.h"
+#include "analysisinput.h"
 #include "common.h"
 #include "edits.h"
 #include <QJsonDocument>
@@ -260,7 +261,7 @@ struct Page {
 
 QJsonObject videoSummary(const QJsonObject &analysis, const QJsonObject &reference, const QJsonObject &request) {
     const auto title = analysis["title"].toString();
-    const auto fileName = analysis["fileName"].toString();
+    const auto fileName = reference["fileName"].toString(analysis["fileName"].toString());
     const auto needle = request["query"].toString().trimmed();
     const auto segments = analysis["segments"].toArray();
     int segmentOffset = qMax(0, request["segmentOffset"].toInt());
@@ -289,13 +290,31 @@ QJsonObject videoSummary(const QJsonObject &analysis, const QJsonObject &referen
             if (ocr.size() == 4) break;
         }
         excerpts.append(QJsonObject{{"startMs", part["startMs"]}, {"endMs", part["endMs"]},
-            {"sampleMs", part["sampleMs"]}, {"description", safeText(part["description"].toString(), 220)}, {"ocr", ocr}});
+            {"sampleMs", part["sampleMs"]}, {"description", safeText(part["description"].toString(), 220)}, {"ocr", ocr},
+            {"tone", part["tone"]}, {"averageColor", part["averageColor"]}});
     }
     QJsonObject result{{"fileName", safeText(QFileInfo(fileName).fileName(), 180)},
         {"title", safeText(title, 160)}, {"durationMs", analysis["durationMs"]}, {"source", safeText(analysis["source"].toString(), 100)},
         {"assetId", reference["assetId"]}, {"jobId", reference["jobId"]}, {"sourceRanges", reference["sourceRanges"]},
         {"segments", excerpts}, {"segmentCount", segments.size()}, {"segmentOffset", segmentOffset}};
     if (end < segments.size()) result["nextSegmentOffset"] = end;
+    const auto audio = analysis["audio"].toObject();
+    if (!audio.isEmpty() && !excerpts.isEmpty()) {
+        const auto from = excerpts.first().toObject()["startMs"].toInteger();
+        const auto to = excerpts.last().toObject()["endMs"].toInteger();
+        QJsonObject sound{{"status", audio["status"]}, {"speakerStatus", audio["speakerStatus"]}, {"speakerCount", audio["speakerCount"]}};
+        for (const auto *key : {"speech", "levels", "speakers"}) {
+            QJsonArray rows;
+            for (const auto &entry : audio[key].toArray()) {
+                auto row = entry.toObject();
+                if (row["endMs"].toInteger() <= from || row["startMs"].toInteger() >= to) continue;
+                if (row["text"].isString()) row["text"] = safeText(row["text"].toString(), 350);
+                rows.append(row);
+            }
+            sound[key] = rows;
+        }
+        result["audio"] = sound;
+    }
     return result;
 }
 
@@ -321,11 +340,34 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
         const auto record = videoSummary(analysis, reference, request);
         return record.isEmpty() || page.append(record);
     };
+    QHash<QString, QJsonObject> sources;
+    QSet<QString> shared;
+    for (const auto &v : document["assets"].toArray()) {
+        const auto row = v.toObject();
+        const auto id = row["id"].toString();
+        if (row["kind"] != "video" || (!asset.isEmpty() && asset != id)) continue;
+        sources.insert(id, row);
+        const auto digest = row["contentId"].toString();
+        if (!jobId.isEmpty() || digest.isEmpty() || row["contentSignature"] != analysisFileSignature(row["path"].toString())) continue;
+        store.visitNewest("sourceAnalysis/" + digest, [&](const QString &, const QJsonObject &link) {
+            shared.insert(id);
+            return add({{"ref", link["ref"]}, {"assetId", id}, {"sourceRanges", link["ranges"]},
+                        {"fileName", row["name"]}});
+        });
+        if (page.more) return;
+    }
     auto addJob = [&](const QJsonObject &job) {
         if (!pid.isEmpty() && job["projectId"] != pid) return true;
         for (const auto &entry : job["analysis"].toArray()) {
             auto reference = entry.toObject();
             if (!asset.isEmpty() && reference["assetId"] != asset) continue;
+            if (jobId.isEmpty() && !document.isEmpty()) {
+                const auto id = reference["assetId"].toString();
+                const auto source = sources.value(id);
+                const auto path = source["path"].toString();
+                if (shared.contains(id) || source.isEmpty() || path != reference["path"] ||
+                    reference["signature"] != analysisFileSignature(path)) continue;
+            }
             reference["jobId"] = job["id"];
             if (!add(reference)) return false;
         }
@@ -349,6 +391,7 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
         if (row["kind"] != "video" || (!asset.isEmpty() && asset != id)) continue;
         const QFileInfo source(row["path"].toString());
         if (source.filePath().isEmpty()) continue;
+        if (shared.contains(id)) continue;
         paths.append({source.absoluteFilePath() + "|", id});
         const auto canonical = source.canonicalFilePath();
         if (!canonical.isEmpty() && canonical != source.absoluteFilePath()) paths.append({canonical + "|", id});
@@ -356,7 +399,7 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
     if (paths.isEmpty()) return;
     store.visitNewest("analysisIndex", [&](const QString &key, const QJsonObject &index) {
         for (const auto &[path, id] : paths) {
-            if (key.startsWith(path))
+            if (key.startsWith(path) && index["signature"] == analysisFileSignature(sources.value(id)["path"].toString()))
                 return add({{"ref", index["ref"]}, {"assetId", id}});
         }
         return true;
@@ -541,7 +584,8 @@ ManagerContext::Dialogue ManagerContext::dialogue(const Store &store, const QJso
     return result;
 }
 
-QJsonArray ManagerContext::projectConversation(const Store &store, const QString &projectId, const QJsonObject &job) {
+QJsonArray ManagerContext::projectConversation(const Store &store, const QString &editingId, const QJsonObject &job) {
+    const auto projectId = job["timelineRebuildTarget"].toString(editingId);
     if (projectId.isEmpty()) return {};
     const bool direct = job["scope"] == projectId;
     const auto mid = direct ? job["messageId"].toString() : QString();

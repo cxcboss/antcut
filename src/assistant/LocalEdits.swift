@@ -109,7 +109,7 @@ func localEdit(_ p: String, _ r: Obj, _ clips: [Obj]) -> Obj? {
     return [
       "type": "trim", "clipId": id, "durationMs": length,
       "inMs": num(c, "inMs")
-        + (p.contains("结尾") || p.contains("最后") ? num(c, "durationMs") - length : 0),
+        + (p.contains("结尾") || p.contains("最后") ? Int((Double(num(c, "durationMs") - length) * ((c["speed"] as? NSNumber)?.doubleValue ?? 1)).rounded()) : 0),
     ]
   }
   return nil

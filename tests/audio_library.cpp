@@ -107,6 +107,15 @@ int main(int argc, char **argv) {
     const auto corrections = AudioMix::layout(audioDoc, measures);
     if (corrections.size() != 3 || corrections[0].toObject()["mixDb"].toDouble() >= 0 ||
         corrections[2].toObject()["mixDb"].toDouble() <= 0) return 13;
+    auto louderDoc = audioDoc;
+    auto louderClips = louderDoc["clips"].toArray();
+    auto louderVoice = louderClips[2].toObject();
+    louderVoice["volume"] = 1.25;
+    louderClips[2] = louderVoice;
+    louderDoc["clips"] = louderClips;
+    const auto boosted = AudioMix::layout(louderDoc, measures);
+    louderVoice["mixDb"] = boosted[2].toObject()["mixDb"];
+    if (AudioMix::gain(louderVoice) <= AudioMix::gain(corrections[2].toObject()) * 1.20) return 32;
     const auto adjusted = corrections[1].toObject();
     if (AudioMix::duck(adjusted, 1300) != 1 || AudioMix::duck(adjusted, 1700) > .41 ||
         AudioMix::duck(adjusted, 3000) != 1) return 14;

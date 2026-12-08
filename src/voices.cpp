@@ -1,11 +1,18 @@
 #include "studio.h"
 #include "common.h"
+#include "core/analysisinput.h"
+#include "core/diagnostics.h"
 #include "core/edits.h"
+#include "media/audiotiming.h"
 #include "media/mediaengine.h"
 #include <QScopeGuard>
 #include "platform/voiceplayer.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QFile>
+#include <QFutureWatcher>
+#include <QtConcurrent>
+#include <algorithm>
 
 namespace {
 constexpr auto learnedVoiceSpace = "learnedVoices";
@@ -45,7 +52,184 @@ QVariantMap learnedVoiceOption(const QJsonObject &voice) {
     return {{"id", voice["id"].toString()}, {"name", voice["name"].toString()},
             {"detail", detail}, {"backend", "learned"}};
 }
+
+struct VoiceSource {
+    QJsonObject asset;
+    QJsonArray ranges;
+    QString signature;
+    bool onTimeline;
+};
+
+bool containsSourceInterval(const QJsonArray &ranges, qint64 from, qint64 to) {
+    return std::any_of(ranges.begin(), ranges.end(), [&](const QJsonValue &item) {
+        const auto range = item.toObject();
+        return range["startMs"].toInteger() <= from && to <= range["endMs"].toInteger();
+    });
+}
+
+void chooseReference(QJsonObject &best, const VoiceSource &source, const QJsonObject &audio) {
+    for (const auto &entry : AudioTiming::voiceReferences(audio)) {
+        auto cue = entry.toObject();
+        const auto from = cue["startMs"].toInteger(), to = cue["endMs"].toInteger();
+        if (!containsSourceInterval(source.ranges, from, to)) continue;
+        const auto score = to - from + (cue["audioOnly"].toBool() ? 0 : 20000) + (source.onTimeline ? 50000 : 0);
+        if (score <= best["score"].toInteger()) continue;
+        cue["score"] = score;
+        cue["assetId"] = source.asset["id"];
+        cue["assetName"] = source.asset["name"].toString().left(100);
+        cue["path"] = source.asset["path"];
+        cue["signature"] = source.signature;
+        best = cue;
+    }
+}
 } // namespace
+
+void Studio::analyzeOriginalVoice(QJsonObject job, const QJsonObject &document, const QString &intent) {
+    const auto id = job["id"].toString(), pid = job["projectId"].toString();
+    const auto placed = placedAssets(document);
+    const auto timeline = Edit::videoSourceRanges(document);
+    const auto assets = document["assets"].toArray();
+    QSet<QString> named;
+    for (const auto &value : assets) {
+        const auto asset = value.toObject();
+        const auto name = QFileInfo(asset["name"].toString()).completeBaseName();
+        if (asset["kind"] == "video" && name.size() >= 4 && intent.contains(name, Qt::CaseInsensitive))
+            named.insert(asset["id"].toString());
+    }
+    if (named.isEmpty() && containsAny(intent, {"选中的", "选中这段", "当前片段", "这段原片"})) {
+        const auto clips = document["clips"].toArray();
+        const int index = indexOfId(clips, job["selectedClipId"].toString());
+        if (index >= 0 && clips.at(index).toObject()["track"] == "video")
+            named.insert(clips.at(index).toObject()["assetId"].toString());
+    }
+    const bool useLibrary = !containsAny(intent, {"只看时间线", "只用时间线", "不要用素材库"});
+    QHash<QString, VoiceSource> sources;
+    for (const auto &value : assets) {
+        const auto asset = value.toObject();
+        const auto assetId = asset["id"].toString();
+        if (asset["kind"] != "video" || !asset["hasAudio"].toBool(true) ||
+            (!named.isEmpty() && !named.contains(assetId))) continue;
+        auto ranges = timeline[assetId].toArray();
+        const bool onTimeline = !ranges.isEmpty();
+        if (ranges.isEmpty() && useLibrary && !placed.contains(assetId) && Edit::isImportedAsset(asset))
+            ranges.append(QJsonObject{{"startMs", 0}, {"endMs", asset["durationMs"]}});
+        if (ranges.isEmpty()) continue;
+        const auto signature = analysisFileSignature(asset["path"].toString());
+        if (!signature.isEmpty()) sources.insert(assetId, VoiceSource{asset, ranges, signature, onTimeline});
+    }
+
+    QJsonObject best;
+    QSet<QString> checked;
+    const auto read = [&](const QJsonObject &previous) {
+        for (const auto &entry : previous["analysis"].toArray()) {
+            const auto record = entry.toObject();
+            const auto assetId = record["assetId"].toString();
+            const auto source = sources.constFind(assetId);
+            if (source == sources.cend() || record["signature"] != source->signature || record["path"] != source->asset["path"]) continue;
+            const auto audio = db.get("analysisData", record["ref"].toString())["audio"].toObject();
+            if (audio.isEmpty() || audio["status"] == "unavailable") continue;
+            chooseReference(best, *source, audio);
+            const auto examined = record["sourceRanges"].toArray();
+            if (std::all_of(source->ranges.begin(), source->ranges.end(), [&](const QJsonValue &item) {
+                const auto range = item.toObject();
+                return containsSourceInterval(examined, range["startMs"].toInteger(), range["endMs"].toInteger());
+            })) checked.insert(assetId);
+        }
+    };
+    read(job);
+    int previousJobs = 0;
+    db.visitNewest("jobHeads", [&](const QString &otherId, const QJsonObject &head) {
+        if (otherId != id && head["projectId"] == pid) {
+            read(db.get("jobs", otherId));
+            ++previousJobs;
+        }
+        return previousJobs < 16 && checked.size() != sources.size();
+    });
+    const auto epoch = epochs.value(id);
+    const auto finish = [this, id, epoch, intent](QJsonObject reference) {
+        if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
+        reference.remove("score");
+        auto currentJob = db.get("jobs", id);
+        currentJob["originalVoiceIntent"] = intent;
+        currentJob["originalVoice"] = reference;
+        Diagnostics::record("source_study.voice_checked", {{"jobId", Diagnostics::id(id)},
+            {"assetId", Diagnostics::id(reference["assetId"])},
+            {"result", reference.isEmpty() ? "no_reference" : reference["audioOnly"].toBool() ? "audio_only" : "with_transcript"},
+            {"durationMs", reference["endMs"].toInteger() - reference["startMs"].toInteger()}},
+            reference.isEmpty() ? Diagnostics::Level::Warning : Diagnostics::Level::Info);
+        updateJob(currentJob);
+        queueAdvance(id);
+    };
+    const bool needsActive = best["score"].toInteger() < 50000;
+    QList<VoiceSource> pending;
+    for (const auto &value : assets) {
+        const auto assetId = value.toObject()["id"].toString();
+        const auto source = sources.constFind(assetId);
+        if (source != sources.cend() && !checked.contains(assetId) && (best.isEmpty() || (needsActive && source->onTimeline)))
+            pending.append(*source);
+    }
+    if (pending.isEmpty()) { finish(best); return; }
+    job["phase"] = "正在查找原片的单人参考音色";
+    updateJob(job);
+    auto *watch = new QFutureWatcher<QJsonObject>(this);
+    connect(watch, &QFutureWatcherBase::finished, this, [watch, finish] {
+        auto result = watch->result();
+        watch->deleteLater();
+        finish(result);
+    });
+    watch->setFuture(QtConcurrent::run([pending, best]() mutable {
+        for (const auto &source : pending)
+            chooseReference(best, source, AudioTiming::sourceEvidence(source.asset["path"].toString(), source.ranges));
+        return best;
+    }));
+}
+
+void Studio::extractOriginalVoice(const QJsonObject &job, const QJsonObject &reference, std::function<void(QJsonObject)> ready) {
+    require(!reference.isEmpty(), "未取得已核对的原素材参考人声");
+    const auto id = job["id"].toString();
+    const auto folder = directory + "/generated/" + id;
+    require(QDir().mkpath(folder), "无法创建原片音色目录");
+    const auto tag = QCryptographicHash::hash(QJsonDocument(reference).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex().left(24);
+    const auto file = folder + "/source-voice-" + QString::fromLatin1(tag) + ".wav";
+    const auto epoch = epochs.value(id);
+    const auto complete = [this, id, epoch, reference, file, ready](bool ok) {
+        if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
+        Diagnostics::record("source_study.voice_reference", {{"jobId", Diagnostics::id(id)}, {"assetId", Diagnostics::id(reference["assetId"])},
+            {"ok", ok}, {"audioOnly", reference["audioOnly"].toBool()}}, ok ? Diagnostics::Level::Info : Diagnostics::Level::Warning);
+        if (!ok) { failJob(id, QStringLiteral("无法从原片提取可用的参考人声")); return; }
+        try {
+            ready(QJsonObject{{"referenceAudio", file}, {"referenceText", reference["text"]}, {"assetId", reference["assetId"]},
+                {"assetName", reference["assetName"]}, {"startMs", reference["startMs"]}, {"endMs", reference["endMs"]},
+                {"audioOnly", reference["audioOnly"].toBool()}});
+        } catch (const std::exception &error) {
+            failJob(id, QString::fromUtf8(error.what()));
+        }
+    };
+    if (QFileInfo(file).size() > 44) { complete(true); return; }
+    auto *watch = new QFutureWatcher<bool>(this);
+    connect(watch, &QFutureWatcherBase::finished, this, [watch, complete] {
+        const bool ok = watch->result();
+        watch->deleteLater();
+        complete(ok);
+    });
+    watch->setFuture(QtConcurrent::run([reference, file] {
+        try {
+            const auto start = reference["startMs"].toInteger();
+            AudioTiming::writeVoiceReference(reference["path"].toString(), start, reference["endMs"].toInteger() - start, file);
+            return true;
+        } catch (const std::exception &) { return false; }
+    }));
+}
+
+void Studio::useOriginalVoice(QJsonObject &style, const QJsonObject &reference) {
+    auto features = style["features"].toObject();
+    for (const auto key : referenceVoiceFeatures) features.remove(key);
+    features["referenceAudio"] = reference["referenceAudio"];
+    features["referenceText"] = reference["referenceText"];
+    style["features"] = features;
+    style["voicePreset"] = "reference";
+    style.remove("ttsConnectionId");
+}
 
 QVariantList Studio::voiceOptions() const {
     auto options = voices;
@@ -317,7 +501,9 @@ void Studio::reportTimelineEdit(const QString &projectId, const QString &operati
                              (field == "durationMs" || field == "startMs" || field == "inMs");
         if (!deleted && !moved && !written && !newBlock && !trimmed) continue;
         if (!deleted && field.isEmpty() && !change.contains("after")) continue;
-        const auto clip = deleted ? change["before"].toObject() : clips.at(indexOfId(clips, id)).toObject();
+        const auto index = indexOfId(clips, id);
+        if (!deleted && index < 0) continue;
+        const auto clip = deleted ? change["before"].toObject() : clips.at(index).toObject();
         if (clip.isEmpty() || (written && operation == "readClip" && clip["track"] != "voice")) continue;
         results << QVariantMap{{"id", id}, {"track", clip["track"].toString()},
                                {"startMs", clip["startMs"].toInteger()}, {"durationMs", clip["durationMs"].toInteger()},
@@ -338,7 +524,8 @@ void Studio::readClip(const QString &clipId, const QString &choice, bool auditio
 }
 
 void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString choice, bool audition,
-                            const QString &round, const QString &step, std::function<void()> done, qint64 pictureSlot) {
+                            const QString &round, const QString &step, std::function<void()> done, qint64 pictureSlot,
+                            QJsonObject originalVoice) {
     const auto doc = db.get("documents", pid);
     const auto pair = Edit::speechClips(doc, clipId);
     const auto caption = pair["caption"].toObject(), voice = pair["voice"].toObject();
@@ -346,8 +533,14 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
     require(!line.isEmpty(), "片段缺少朗读文案");
     require(line.toUcs4().size() <= 16000, "单次朗读最多支持 16000 字，请先拆分字幕");
     auto style = styleConfig(doc["voiceStyleId"].toString());
+    if (originalVoice.isEmpty() && (choice.isEmpty() || choice == "reference"))
+        originalVoice = voice["speechReference"].toObject();
     if (choice.isEmpty()) choice = voice["speechChoice"].toString("style:" + style["id"].toString());
-    if (choice.startsWith("style:")) {
+    if (!originalVoice.isEmpty()) {
+        choice = "reference";
+        require(QFileInfo(originalVoice["referenceAudio"].toString()).isFile(), "原片音色参考文件已丢失，请重新从素材提取");
+        useOriginalVoice(style, originalVoice);
+    } else if (choice.startsWith("style:")) {
         const auto id = choice.mid(6);
         require(!db.get("styles", id).isEmpty(), "所选配音风格已移除");
         style = styleConfig(id);
@@ -356,8 +549,8 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
         style["voicePreset"] = choice;
         style.remove("ttsConnectionId");
     }
-    applyLearnedVoice(style);
-    auto service = speechConnection(style);
+    if (originalVoice.isEmpty()) applyLearnedVoice(style);
+    auto service = originalVoice.isEmpty() ? speechConnection(style) : QJsonObject{{"id", "local"}, {"kind", "local"}};
     if (service["kind"] == "fish")
         style["voicePreset"] = "reference";
     if (style["voicePreset"] == "reference")
@@ -388,8 +581,9 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
     const auto epoch = epochs.value(round);
     launchWorker(round.isEmpty() ? "speech/" + taskId : round,
                  {{"op", "speak"}, {"text", line}, {"style", style}, {"connection", service},
-                  {"output", tmp}, {"cacheDir", directory + "/analysis"}, {"durationMs", pictureSlot}},
-                 [this, pid, ids, clipId, choice, pair, line, staging, tmp, file, charge, round, epoch, step, done, pictureSlot]
+                  {"output", tmp}, {"cacheDir", directory + "/analysis"}, {"durationMs", pictureSlot},
+                  {"fitVoiceSlot", !originalVoice.isEmpty() && pictureSlot > 0}},
+                 [this, pid, ids, clipId, choice, pair, line, staging, tmp, file, charge, round, epoch, step, done, pictureSlot, originalVoice]
                  (const QJsonObject &result, const QString &error) {
         const auto release = qScopeGuard([&] {
             for (const auto &id : ids) readingClips.remove(id);
@@ -404,7 +598,8 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
         require(usableSpeech(line, asset["durationMs"].toInteger()),
                 "生成的配音太短，请更换音色或检查参考录音后重试");
         require(pictureSlot <= 0 || asset["durationMs"].toInteger() <= pictureSlot,
-                "新配音会超出对应的画面或撞到下一句。原配音已保留，请缩短该句后重试");
+                QStringLiteral("新配音时长 %1 毫秒，当前可用 %2 毫秒。原配音已保留，请缩短该句后重试")
+                    .arg(asset["durationMs"].toInteger()).arg(pictureSlot));
         asset["id"] = newId();
         asset["path"] = file;
         asset["kind"] = "audio";
@@ -412,13 +607,18 @@ void Studio::synthesizeClip(const QString &pid, const QString &clipId, QString c
         require(QFile::rename(tmp, file), "无法保存生成的配音文件");
         auto discard = qScopeGuard([&] { QFile::remove(file); });
         asset["waveform"] = MediaEngine::timelineArtwork(file, directory + "/timeline")["waveform"];
-        edit(pid, "readClip", {{"clipId", clipId}, {"asset", asset}, {"text", line}, {"choice", choice},
-                               {"expectedPair", pair}, {"source", result["source"]}},
-             round.isEmpty() ? "用户" : "AI", round, step);
+        const auto source = originalVoice.isEmpty() ? result["source"].toString()
+            : result["source"].toString() + QStringLiteral(" · 原片 %1").arg(originalVoice["assetName"].toString());
+        auto fields = QJsonObject{{"clipId", clipId}, {"asset", asset}, {"text", line}, {"choice", choice},
+                                  {"expectedPair", pair}, {"source", source}};
+        if (!originalVoice.isEmpty()) fields["speechReference"] = originalVoice;
+        const bool written = edit(pid, "readClip", fields, round.isEmpty() ? "用户" : "AI", round, step);
         discard.dismiss();
-        if (!round.isEmpty() && result["source"].isString()) {
+        if (!round.isEmpty() && !source.isEmpty()) {
             auto job = db.get("jobs", round);
-            job["voiceSource"] = result["source"];
+            job["voiceSource"] = source;
+            if (written && !originalVoice.isEmpty())
+                job["originalVoiceReplacements"] = job["originalVoiceReplacements"].toInt() + 1;
             updateJob(job);
         }
         if (done) done();

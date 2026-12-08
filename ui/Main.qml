@@ -79,7 +79,7 @@ ApplicationWindow {
     Shortcut {
         sequences: [StandardKey.Preferences]
         context: Qt.ApplicationShortcut
-        enabled: !app.editingToolOpen && !nameDialog.visible && !managementDialog.visible && !files.visible && !sample.visible &&
+        enabled: !editorKeys.blocked && !workspaceLoader.item?.modalOpen && !nameDialog.visible && !managementDialog.visible && !files.visible && !sample.visible &&
                  !output.visible && !folderSource.visible && !folderOutput.visible && !replacementFile.visible
         onActivated: app.showSettings()
     }

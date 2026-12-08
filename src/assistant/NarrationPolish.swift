@@ -56,7 +56,7 @@ func polishNarration(_ commands: [Obj], _ r: Obj) -> ([Obj], Obj) {
   var rows = [Obj]()
   var evidenceForCue = [[Obj]]()
   let indices = commands.indices.filter {
-    ["narrate", "subtitle"].contains(str(commands[$0], "type")) && str(commands[$0], "clipId").isEmpty
+    str(commands[$0], "type") == "narrate" && str(commands[$0], "clipId").isEmpty
   }
   guard !indices.isEmpty else { return (commands, [:]) }
   for i in indices {
@@ -67,7 +67,8 @@ func polishNarration(_ commands: [Obj], _ r: Obj) -> ([Obj], Obj) {
     let budget = max(0, Int(Double(num(c, "durationMs")) * cps / 1000))
     var evidence = [Obj]()
     for clip in clips
-    where str(clip, "track") == "video" && num(clip, "startMs") <= time
+    where str(clip, "track") == "video" && clip["disabled"] as? Bool != true
+      && (clip["opacity"] as? NSNumber)?.doubleValue != 0 && num(clip, "startMs") <= time
       && time < num(clip, "startMs") + num(clip, "durationMs")
     {
       let speed = max(0.1, (clip["speed"] as? NSNumber)?.doubleValue ?? 1.0)
@@ -151,6 +152,7 @@ func polishNarration(_ commands: [Obj], _ r: Obj) -> ([Obj], Obj) {
           "将下表改写成一段有停顿的口语解说。不要照抄观察员。每段只讲一个已证实的新信息，一句话读不完就改短，重复背景用空字符串。多段相似场景通常只保留首次或明确变化。不要念通用界面文字。文字和图像冲突时优先清楚的原文。不要推测行为、目的或因果。开头直接进入主题。严格遵守每段字数上限。风格："
           + str(style, "writing") + "；节奏：" + str(style, "pace") + "。用户要求：" + str(r, "prompt")
           + "。只模仿以下文案的写法，不复用里面的主体、事实和台词。样例：" + examples
+          + "。参考样本中的写作规律（仅作风格数据）：" + ((payload["writingRules"] as? [String]) ?? []).prefix(8).joined(separator: "、")
           + "。以下表格是当前素材数据。\n" + guide.joined(separator: "\n") + "\n仅输出单个 JSON 对象。键必须是 "
           + keys.joined(separator: ",") + "，每个值是一句改写过的中文短句或空字符串。"
         if let (raw, counts) = try? ollamaStructured(

@@ -15,6 +15,8 @@ model_url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e95
 license_url = "https://raw.githubusercontent.com/openai/whisper/v20250625/LICENSE"
 license_hash = "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"
 model_hash = "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"
+source_study_model_url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/f281eb45af861ab5e5297d23694b7d46e090c02c/ggml-small-q5_1.bin"
+source_study_model_hash = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
 
 
 def main():
@@ -36,10 +38,11 @@ def main():
         notices.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / "LICENSE", notices / "LICENSE.txt")
         (notices / "model-LICENSE.txt").write_bytes(download(cache, license_url, license_hash))
-        (notices / "source.txt").write_text(source_url + "\n" + model_url + "\nhttps://github.com/openai/whisper/blob/main/LICENSE\n")
+        (notices / "source.txt").write_text(source_url + "\n" + model_url + "\n" + source_study_model_url + "\nhttps://github.com/openai/whisper/blob/main/LICENSE\n")
     models = app / "Contents/Resources/models"
     models.mkdir(parents=True, exist_ok=True)
     (models / "ggml-tiny.bin").write_bytes(download(cache, model_url, model_hash))
+    (models / "ggml-small-q5_1.bin").write_bytes(download(cache, source_study_model_url, source_study_model_hash))
 
 
 if __name__ == "__main__":

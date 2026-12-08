@@ -122,13 +122,15 @@ func digest(_ file: URL) throws -> String {
   while let d = try handle.read(upToCount: 1024 * 1024), !d.isEmpty { h.update(data: d) }
   return h.finalize().map { String(format: "%02x", $0) }.joined()
 }
+private let frameColorContext = CIContext(options: [.useSoftwareRenderer: false])
 func frameEvidence(_ image: CGImage) throws -> Obj {
   let labels = VNClassifyImageRequest()
   let ocr = VNRecognizeTextRequest()
   ocr.recognitionLevel = .accurate
   ocr.recognitionLanguages = ["zh-Hans", "en-US"]
-  try? VNImageRequestHandler(cgImage: image).perform([labels])
-  try? VNImageRequestHandler(cgImage: image).perform([ocr])
+  let handler = VNImageRequestHandler(cgImage: image)
+  try? handler.perform([labels])
+  try? handler.perform([ocr])
   let words = (ocr.results ?? []).compactMap { $0.topCandidates(1).first }.filter {
     $0.confidence > 0.55
   }.prefix(5).map { String($0.string.prefix(72)) }
@@ -141,13 +143,12 @@ func frameEvidence(_ image: CGImage) throws -> Obj {
     "beach": "海滩", "sunset": "日落", "forest": "森林",
   ]
   let items = tags.compactMap { chinese[$0.identifier.lowercased()] }
-  let context = CIContext(options: [.useSoftwareRenderer: false])
   let ci = CIImage(cgImage: image)
   let filter = CIFilter(
     name: "CIAreaAverage",
     parameters: [kCIInputImageKey: ci, kCIInputExtentKey: CIVector(cgRect: ci.extent)])!
   var pixel = [UInt8](repeating: 0, count: 4)
-  context.render(
+  frameColorContext.render(
     filter.outputImage!, toBitmap: &pixel, rowBytes: 4,
     bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8,
     colorSpace: CGColorSpace(name: CGColorSpace.sRGB))

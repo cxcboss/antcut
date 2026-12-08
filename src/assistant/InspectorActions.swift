@@ -24,7 +24,8 @@ func inspectorRange(_ command: String, _ field: String) -> ClosedRange<Double>? 
   case "scaleX", "scaleY": return 0.01...10
   case "positionX", "positionY": return -32768...32768
   case "rotation": return -360...360
-  case "opacity", "volume": return 0...1
+  case "opacity": return 0...1
+  case "volume": return 0...4
   case "speed": return 0.1...10
   case "volumeDb": return -60...12
   default: return nil

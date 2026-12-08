@@ -42,7 +42,7 @@ void Studio::runFinishAnalysis(bool portrait, const QString &projectId,
                             failed ? Diagnostics::Level::Warning : Diagnostics::Level::Info);
         emit finishToolsChanged();
     });
-    watcher->setFuture(QtConcurrent::run([operation = std::move(operation), token, shutdown = stopProxy] {
+    watcher->setFuture(QtConcurrent::run([operation = std::move(operation), token, shutdown = appShutdown] {
         try {
             return operation([token, shutdown] { return token->load() || shutdown->load(); });
         } catch (const std::exception &) {

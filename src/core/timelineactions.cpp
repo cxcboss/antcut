@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <QSet>
 
 namespace {
@@ -114,6 +115,30 @@ QJsonObject Edit::transcriptionSource(const QJsonObject &doc, const QString &cli
 }
 
 QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const QJsonObject &args) {
+    if (type == "removeClips") {
+        const auto ids = args["clipIds"].toArray();
+        require(!ids.isEmpty(), "请先选择时间线片段");
+        const auto clips = doc["clips"].toArray();
+        QSet<QString> seen;
+        QList<QJsonObject> selected;
+        for (const auto &value : ids) {
+            const auto id = value.toString();
+            const auto index = indexOfId(clips, id);
+            require(!id.isEmpty() && index >= 0 && !seen.contains(id), "选区包含无效或重复的片段");
+            selected.append(clips.at(index).toObject());
+            seen.insert(id);
+        }
+        std::stable_sort(selected.begin(), selected.end(), [](const auto &a, const auto &b) {
+            return a["startMs"].toInteger() > b["startMs"].toInteger();
+        });
+        auto updated = doc;
+        for (const auto &clip : std::as_const(selected)) {
+            const QJsonObject remove{{"clipId", clip["id"]}, {"ripple", args["ripple"]}};
+            if (Edit::applyTimelineAction(updated, "remove", remove).isEmpty()) Edit::apply(updated, "remove", remove);
+        }
+        doc = updated;
+        return QStringLiteral("删除 %1 个片段").arg(selected.size());
+    }
     if (type == "batchClipProperties") {
         const auto command = args["command"].toString();
         static const QSet<QString> properties{"setTransform", "setAdjustments", "setLook", "framePicture",

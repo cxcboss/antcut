@@ -85,11 +85,15 @@ function Add-SpeechRuntime([string]$Stage) {
     Get-VerifiedDownload $modelUrl $model 'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21'
     $modelDir = (New-Item -ItemType Directory "$Stage/models").FullName
     Copy-Item $model $modelDir
+    $studySpeechUrl = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/f281eb45af861ab5e5297d23694b7d46e090c02c/ggml-small-q5_1.bin'
+    $studySpeechModel = Join-Path $build 'ggml-small-q5_1.bin'
+    Get-VerifiedDownload $studySpeechUrl $studySpeechModel 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb'
+    Copy-Item $studySpeechModel $modelDir
     $licenseDir = (New-Item -ItemType Directory "$Stage/ThirdParty/Whisper").FullName
     Write-Host 'Adding Whisper notices'
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.3/LICENSE' -OutFile "$licenseDir/LICENSE.txt" -TimeoutSec 30
     Get-VerifiedDownload 'https://raw.githubusercontent.com/openai/whisper/v20250625/LICENSE' "$licenseDir/model-LICENSE.txt" 'b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d'
-    @($whisperUrl, $modelUrl, 'https://github.com/openai/whisper/blob/main/LICENSE') |
+    @($whisperUrl, $modelUrl, $studySpeechUrl, 'https://github.com/openai/whisper/blob/main/LICENSE') |
         Set-Content "$licenseDir/source.txt" -Encoding utf8
 
     $stemName = 'sherpa-onnx-v2.0.3-win-x64-shared-MD-Release-no-tts'
@@ -104,6 +108,7 @@ function Add-SpeechRuntime([string]$Stage) {
     Write-Host 'Copying the Sherpa executable and its runtime DLLs'
     $stemBin = (New-Item -ItemType Directory "$Stage/Helpers/StemSeparation").FullName
     Copy-Item "$stemRoot/bin/sherpa-onnx-offline-source-separation.exe" $stemBin
+    Copy-Item "$stemRoot/bin/sherpa-onnx-offline-speaker-diarization.exe" $stemBin
     Copy-Item "$stemRoot/bin/*.dll", "$stemRoot/lib/sherpa-onnx*.dll" -Destination $stemBin
     $stemModelUrl = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/UVR-MDX-NET-Voc_FT.onnx'
     $stemModel = Join-Path $build 'UVR-MDX-NET-Voc_FT.onnx'
@@ -114,6 +119,20 @@ function Add-SpeechRuntime([string]$Stage) {
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v2.0.3/LICENSE' -OutFile "$stemLicense/LICENSE.txt" -TimeoutSec 30
     @($stemUrl, $stemModelUrl, 'https://github.com/microsoft/onnxruntime/blob/main/LICENSE') |
         Set-Content "$stemLicense/source.txt" -Encoding utf8
+
+    $speakerPackage = 'sherpa-onnx-pyannote-segmentation-3-0'
+    $speakerUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/$speakerPackage.tar.bz2"
+    $embeddingUrl = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx'
+    $speakerArchive = Join-Path $build "$speakerPackage.tar.bz2"
+    $embedding = Join-Path $build '3dspeaker.onnx'
+    Get-VerifiedDownload $speakerUrl $speakerArchive '24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488'
+    Get-VerifiedDownload $embeddingUrl $embedding 'f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498'
+    Invoke-Checked python @('-m', 'tarfile', '-e', $speakerArchive, $build)
+    Copy-Item "$build/$speakerPackage/model.int8.onnx" "$modelDir/pyannote-speakers.onnx"
+    Copy-Item $embedding $modelDir
+    Copy-Item "$build/$speakerPackage/LICENSE" "$stemLicense/pyannote-LICENSE.txt"
+    Get-VerifiedDownload 'https://raw.githubusercontent.com/modelscope/3D-Speaker/b6ea24f428a178c02b7ef9d6900569050448c8a1/LICENSE' "$stemLicense/3dspeaker-LICENSE.txt" 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4'
+    @($speakerUrl, $embeddingUrl) | Add-Content "$stemLicense/source.txt" -Encoding utf8
 }
 
 function Test-Package([string]$Archive, [string]$Work) {

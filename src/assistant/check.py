@@ -59,11 +59,14 @@ def check(folder, sample):
     assert commands and all(c["type"] == "narrate" and c["caption"] for c in commands)
     assert 1500 <= commands[0]["startMs"] < 6000
     wav = folder / "spoken.wav"
-    speech = run("speak", text=commands[0]["text"], output=str(wav), durationMs=1600)
+    # Pin the speaking rate so the line fits the slot on the supported system voice.
+    # The same recording and its matching transcript are used for voice learning below.
+    speech = run("speak", text=commands[0]["text"], output=str(wav), durationMs=1600, rateWPM=235)
     with wave.open(str(wav)) as stream:
-        assert stream.getframerate() == 48000 and 0 < speech["durationMs"] <= 1600
+        assert stream.getframerate() == 48000 and 0 < speech["durationMs"] <= 1600, speech
+        assert abs(1000 * stream.getnframes() / stream.getframerate() - speech["durationMs"]) <= 1
         assert max(stream.readframes(stream.getnframes())) > 0
-    repeat=run("speak",text=commands[0]["text"],output=str(folder/"reused.wav"),durationMs=1600)
+    repeat=run("speak",text=commands[0]["text"],output=str(folder/"reused.wav"),durationMs=1600,rateWPM=235)
     assert repeat["cached"] and (folder/"reused.wav").read_bytes()==wav.read_bytes()
     note = folder / "sample.txt"
     note.write_text("慢慢走。再看看。", encoding="utf-8")
@@ -260,6 +263,7 @@ else:
         connection={"kind":"api","endpoint":f"http://127.0.0.1:{server.server_port}/v1",
                     "apiKey":"test-key","model":"vision-fixture","vision":True}
         visual=run("analyze",path=str(video),cacheDir=str(folder),connection=connection)
+        assert not visual.get("error"), visual
         assert visual["analysis"]["segments"][0]["description"] == "回环视觉测试"
         assert run("analyze",path=str(video),cacheDir=str(folder),connection=connection)["cached"]
         local_connection={"kind":"local","vision":True,"visionEndpoint":connection["endpoint"],"visionModel":"qwen3-vl:2b"}

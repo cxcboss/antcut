@@ -8,7 +8,7 @@
 #include <QSet>
 
 inline QJsonObject analysisSampling(const QJsonArray &ranges, int sourceEdge, int threads, quint64 memoryBytes,
-                                    bool libraryScan = false, bool titleScan = false) {
+                                    bool libraryScan = false, bool titleScan = false, bool everySecond = false) {
     const bool constrained = threads <= 4 || (memoryBytes > 0 && memoryBytes <= (quint64(8) << 30));
     qint64 duration = 0;
     for (const auto &value : ranges) {
@@ -19,6 +19,17 @@ inline QJsonObject analysisSampling(const QJsonArray &ranges, int sourceEdge, in
     const int maxEdge = shortClip ? (constrained ? 640 : 768) : longClip ? (constrained ? 320 : 384)
                                                                           : (constrained ? 384 : 512);
     const int edge = sourceEdge > 0 ? qMin(sourceEdge, maxEdge) : maxEdge;
+    if (everySecond) {
+        QJsonArray samples;
+        for (const auto &value : ranges) {
+            const auto range = value.toObject();
+            const auto end = range["endMs"].toInteger();
+            for (auto at = range["startMs"].toInteger(); at < end; at += 1000)
+                samples.append(QJsonObject{{"startMs", at}, {"endMs", qMin(end, at + 1000)}, {"sampleMs", at}});
+        }
+        return {{"samples", samples}, {"maxEdge", qMin(edge, 640)}, {"quality", 66},
+                {"workers", 1}, {"decoderThreads", constrained ? 1 : 2}};
+    }
     const int spacing = constrained ? 6000 : shortClip ? 2500 : 4000;
     const int budget = libraryScan ? (constrained ? 3 : 5) : (constrained ? 12 : 20);
     QList<int> counts(ranges.size(), 1);
@@ -76,6 +87,7 @@ inline bool requestsProjectMetadata(const QJsonObject &job) {
 }
 
 bool usesSourceLibrary(const QJsonObject &job, bool hasTimelinePicture);
+bool officialVisionModel(const QJsonObject &connection);
 
 inline QSet<QString> placedAssets(const QJsonObject &document) {
     QSet<QString> ids;
@@ -89,6 +101,10 @@ inline QJsonObject requiredVideoRanges(const QJsonObject &job, const QJsonObject
     // only when the request also involves the media bin.
     const bool explicitAnalysis = job["analysisOnly"].toBool();
     if (!explicitAnalysis && requestsProjectMetadata(job)) return {};
+    if (job["sourceStudy"].toBool() && job["reviewRevision"].isObject() && !job["manualContinuation"].toBool()) {
+        const auto studied = job["analysisRanges"].toObject();
+        if (!studied.isEmpty()) return studied;
+    }
     QJsonObject ranges;
     QSet<QString> placed;
     if (!explicitAnalysis) {
@@ -101,7 +117,7 @@ inline QJsonObject requiredVideoRanges(const QJsonObject &job, const QJsonObject
     for (const auto &entry : document["assets"].toArray()) {
         const auto asset = entry.toObject();
         const auto id = asset["id"].toString();
-        const bool image = !explicitAnalysis && asset["kind"] == "image";
+        const bool image = asset["kind"] == "image" && (!explicitAnalysis || !selected.isEmpty());
         const auto duration = image ? 3000 : asset["durationMs"].toInteger();
         if ((!image && asset["kind"] != "video") || id.isEmpty() || duration <= 0 ||
             (!selected.isEmpty() && id != selected) || placed.contains(id) || failed.contains(id))

@@ -1,5 +1,6 @@
 #include "common.h"
 #include "core/edits.h"
+#include "media/audiotiming.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 
@@ -34,6 +35,12 @@ void writeTestAudio(const QString &path, bool silent = false) {
 
 // Whisper runs in a child process. Keep actual FFmpeg extraction and Studio/Store edits on the test path.
 int recognitionFixture(const QStringList &args, const QString &mode) {
+    const bool shortSource = mode == "short-source" || mode == "short-mixed";
+    if (shortSource && args.value(1).startsWith("--segmentation.")) {
+        std::puts("0.030 -- 1.220 speaker_0");
+        if (mode == "short-mixed") std::puts("0.100 -- 1.170 speaker_1");
+        return 0;
+    }
     const auto inputIndex = args.indexOf("-f");
     const auto outputIndex = args.indexOf("-of");
     if (inputIndex < 0 || outputIndex < 0 || !args.contains("-oj")) return 2;
@@ -41,7 +48,7 @@ int recognitionFixture(const QStringList &args, const QString &mode) {
     if (!wave.open(QIODevice::ReadOnly)) return 3;
     const auto content = wave.readAll();
     const auto offset = content.indexOf("data");
-    if (offset < 0 || content.size() != offset + 8 + 64000 ||
+    if (offset < 0 || content.size() != offset + 8 + (shortSource ? 39040 : 64000) ||
         content.mid(offset + 8, 4).toHex() != "701790e8" ||
         content.right(4).toHex() != "701790e8") return 4;
     if (mode == "failure") return 5;
@@ -60,6 +67,12 @@ int recognitionFixture(const QStringList &args, const QString &mode) {
         output.write(R"({"transcription":[{"offsets":{"from":"0","to":500},"text":"错误"}]})");
     } else if (mode == "review") {
         output.write(R"({"transcription":[{"offsets":{"from":50,"to":300},"text":"我要出发。"},{"offsets":{"from":330,"to":570},"text":"我要出发"},{"offsets":{"from":1450,"to":1630},"text":"嗯。"},{"offsets":{"from":1720,"to":1980},"text":"最后再说。"}]})");
+    } else if (shortSource) {
+        output.write(R"({"transcription":[{"offsets":{"from":0,"to":1200},"text":"等一会吧"}]})");
+    } else if (mode == "source") {
+        output.write(R"({"transcription":[{"offsets":{"from":0,"to":500},"text":" 开头 ","tokens":[{"text":")");
+        output.write("\xe4", 1);
+        output.write(R"(","p":0.9}]},{"offsets":{"from":500,"to":800},"text":"[音乐]"},{"offsets":{"from":1000,"to":2400},"text":" 结尾 "}]})");
     } else {
         output.write(R"({"transcription":[{"offsets":{"from":0,"to":500},"text":" 开头 "},{"offsets":{"from":500,"to":800},"text":"[音乐]"},{"offsets":{"from":1000,"to":2400},"text":" 结尾 "}]})");
     }
@@ -168,6 +181,35 @@ int main(int argc, char **argv) {
         fakeModel.close();
         qputenv("ANT_WHISPER_CLI", QCoreApplication::applicationFilePath().toUtf8());
         qputenv("ANT_WHISPER_MODEL", fakeModelPath.toUtf8());
+        qputenv("ANT_TRANSCRIPTION_TEST_MODE", "source");
+        const QJsonArray window{QJsonObject{{"startMs", 750}, {"endMs", 2750}}};
+        const auto sourceStudy = AudioTiming::sourceEvidence(path, window);
+        const auto originalWords = sourceStudy["speech"].toArray();
+        const auto audioLevels = sourceStudy["levels"].toArray();
+        require(sourceStudy["status"] == "transcribed" && originalWords.size() == 2 && audioLevels.size() == 2 &&
+                originalWords.first().toObject()["text"] == "开头" && originalWords.first().toObject()["startMs"] == 750 &&
+                originalWords.last().toObject()["endMs"] == 2750 && audioLevels.last().toObject()["endMs"] == 2750,
+                "素材音频应保留原话、源时间和各秒电平，忽略非口播注释");
+        const auto quiet = AudioTiming::sourceEvidence(silentPath, window);
+        require(quiet["status"] == "silence" && quiet["speech"].toArray().isEmpty() && quiet["speakerCount"] == 0,
+                "静音素材不应产生虚假的台词或说话人");
+        qputenv("ANT_SPEAKER_DIARIZER", QCoreApplication::applicationFilePath().toUtf8());
+        qputenv("ANT_SPEAKER_SEGMENTATION", fakeModelPath.toUtf8());
+        qputenv("ANT_SPEAKER_EMBEDDING", fakeModelPath.toUtf8());
+        const QJsonArray shortWindow{QJsonObject{{"startMs", 750}, {"endMs", 1970}}};
+        qputenv("ANT_TRANSCRIPTION_TEST_MODE", "short-source");
+        const auto shortVoice = AudioTiming::sourceEvidence(path, shortWindow)["voiceReferences"].toArray();
+        require(shortVoice.size() == 1 && shortVoice.first().toObject()["startMs"] == 780 &&
+                shortVoice.first().toObject()["endMs"] == 1950 && shortVoice.first().toObject()["audioOnly"] == true &&
+                !shortVoice.first().toObject().contains("text"),
+                "1 秒以上、有单人证据的短口播应能仅提取音色");
+        qputenv("ANT_TRANSCRIPTION_TEST_MODE", "short-mixed");
+        require(AudioTiming::sourceEvidence(path, shortWindow)["voiceReferences"].toArray().isEmpty(),
+                "重叠的不同说话人不能作为短口播音色");
+        qunsetenv("ANT_SPEAKER_DIARIZER");
+        qunsetenv("ANT_SPEAKER_SEGMENTATION");
+        qunsetenv("ANT_SPEAKER_EMBEDDING");
+        qunsetenv("ANT_TRANSCRIPTION_TEST_MODE");
         const auto storePath = temp.filePath("studio");
         const QString source = "source", other = "other", noTrack = "noTrack", silent = "silent";
         auto doc = Edit::newDocument("字幕识别测试");

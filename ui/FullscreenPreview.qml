@@ -110,6 +110,7 @@ FocusScope {
             }
             AntSlider {
                 id: progress
+                darkOverlay: true
                 objectName: "fullscreenProgress"
                 Layout.fillWidth: true
                 implicitHeight: 30

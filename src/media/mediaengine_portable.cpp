@@ -2,6 +2,7 @@
 #include "proxycache.h"
 #include "audiomix.h"
 #include "core/transitions.h"
+#include "core/edits.h"
 #include "audioeffects.h"
 #include "portablecolor.h"
 #include "stickers.h"
@@ -1464,11 +1465,14 @@ void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
         emit exportFinished({}, "请选择有效的空闲输出文件名");
         return;
     }
-    const Timeline timeline(doc);
-    if (timeline.duration <= 0) { emit exportFinished({}, "请先添加时间线片段"); return; }
-    const auto range = doc["exportRange"].toObject();
-    const auto first = qBound<qint64>(0, range["inMs"].toInteger(), timeline.duration);
-    const auto last = qBound<qint64>(0, range["outMs"].toInteger(timeline.duration), timeline.duration);
+    auto bounded = doc;
+    Edit::trimFilmTail(bounded);
+    const Timeline timeline(bounded);
+    const auto duration = Edit::filmEnd(bounded);
+    if (duration <= 0) { emit exportFinished({}, "请先添加时间线片段"); return; }
+    const auto range = bounded["exportRange"].toObject();
+    const auto first = qBound<qint64>(0, range["inMs"].toInteger(), duration);
+    const auto last = qBound<qint64>(0, range["outMs"].toInteger(duration), duration);
     d->cancel = std::make_shared<std::atomic_bool>(false);
     d->progress = 0;
     d->exporting = true;
@@ -1483,7 +1487,7 @@ void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
         emit exportChanged();
         emit exportFinished(error.isEmpty() ? destination : QString{}, error);
     }, Qt::SingleShotConnection);
-    d->encoder.setFuture(QtConcurrent::run([this, timeline, doc, stage, destination, cancel = d->cancel, first, last] {
+    d->encoder.setFuture(QtConcurrent::run([this, timeline, doc = std::move(bounded), stage, destination, cancel = d->cancel, first, last] {
         QString error;
         try {
             error = encode(timeline, doc, stage, cancel, [this, cancel, first, last](qint64 at) {

@@ -1,5 +1,6 @@
 #include "edits.h"
 #include "core/transitions.h"
+#include "core/exportselection.h"
 #include "core/projectnaming.h"
 #include <QDebug>
 #include <QTemporaryFile>
@@ -19,6 +20,10 @@ int main() {
     auto fresh = Edit::newDocument("草稿"), d = fresh;
     auto v = asset("v", "video", 1000), w = asset("w", "video", 2000), a = asset("a", "audio", 3000);
     {
+        CHECK(!ExportSelection::options({{"directory", "/tmp"}}, "导出到「/tmp/clips/finished」").contains("directory"));
+        CHECK(!ExportSelection::options({{"directory", "/"}}, "导出到「/tmp/clips/finished」").contains("directory"));
+        CHECK(ExportSelection::options({}, "导出到 ~/Desktop")["directory"] == QDir::home().filePath("Desktop"));
+        CHECK(ExportSelection::name({{"name", "测试{序号}"}}, {}, {}, "{项目名}-{序号}", 3) == "测试{序号}-03");
         CHECK(ProjectNaming::videoTitle("项目名：《🏂 滑雪·初体验（完整版）》.mp4") == "滑雪初体验");
         CHECK(ProjectNaming::videoTitle("画面中可以看到雪山和人物") == "");
         CHECK(ProjectNaming::videoTitle("蓝色背景与方块") == "");
@@ -94,6 +99,36 @@ int main() {
         CHECK(incoming.zoom > 1.2 && incoming.x > 0 && incoming.y > 0);
         CHECK(Edit::videoTimelineRanges(montage).last().second == 7000);
         CHECK(Edit::replay(montage, Edit::diff(before, montage), true) == 0 && montage == before);
+    }
+    {
+        auto tail = fresh;
+        tail["clips"] = QJsonArray{
+            QJsonObject{{"id", "picture"}, {"track", "video"}, {"startMs", 0}, {"durationMs", 2000}},
+            QJsonObject{{"id", "music"}, {"track", "audio"}, {"startMs", 250}, {"durationMs", 6000},
+                {"speed", 1.5}, {"sourceDurationMs", 9000}, {"inMs", 100}, {"audioFadeOutMs", 300}},
+            QJsonObject{{"id", "voice"}, {"track", "voice"}, {"startMs", 1700}, {"durationMs", 600}},
+            QJsonObject{{"id", "captions"}, {"track", "subtitle"}, {"startMs", 1800}, {"durationMs", 300}},
+            QJsonObject{{"id", "sticker"}, {"track", "sticker"}, {"startMs", 2000}, {"durationMs", 1200}},
+            QJsonObject{{"id", "overlay"}, {"track", "video"}, {"videoLane", "upper"},
+                {"startMs", 1500}, {"durationMs", 1200}},
+            QJsonObject{{"id", "disabled"}, {"track", "video"}, {"disabled", true},
+                {"startMs", 3500}, {"durationMs", 5500}}
+        };
+        const auto before = tail;
+        CHECK(Edit::filmEnd(tail) == 2000 && Edit::videoCueDuration(tail, 1700, 600) == 300);
+        CHECK(ExportSelection::range(tail, {{"inMs", 1000}, {"outMs", 9000}})["outMs"] == 2000);
+        CHECK(Edit::trimFilmTail(tail) == 6 && Edit::trimFilmTail(tail) == 0);
+        const auto kept = tail["clips"].toArray();
+        CHECK(kept.size() == 5 && kept.at(1).toObject()["durationMs"] == 1750 &&
+              kept.at(1).toObject()["sourceDurationMs"] == 2625 && kept.at(1).toObject()["inMs"] == 100 &&
+              kept.at(1).toObject()["audioFadeOutMs"] == 300);
+        for (const auto &value : kept) {
+            const auto clip = value.toObject();
+            CHECK(clip["startMs"].toInteger() + clip["durationMs"].toInteger() <= 2000);
+        }
+        CHECK(Edit::replay(tail, Edit::diff(before, tail), true) == 0 && tail == before);
+        tail["clips"] = QJsonArray{before["clips"].toArray().at(1)};
+        CHECK(Edit::filmEnd(tail) == 6250 && Edit::trimFilmTail(tail) == 0);
     }
     auto mixed = fresh;
     auto high = asset("high", "video", 2000);
@@ -246,6 +281,41 @@ int main() {
     Edit::apply(voices, "remove", {{"clipId", sc["id"]}});
     Edit::apply(voices, "voiceClip", voiceArgs);
     CHECK(voices["clips"].toArray().size() == 1);
+
+    const auto beforeParagraph = voices;
+    const QJsonArray cues{QJsonObject{{"text", "开头一句"}, {"startMs", 0}, {"endMs", 760}},
+                          QJsonObject{{"text", "接着说完"}, {"startMs", 760}, {"endMs", 1700}}};
+    QJsonObject paragraph{{"text", "开头一句，接着说完。"}, {"asset", asset("paragraph", "audio", 1700)},
+        {"startMs", 120}, {"durationMs", 1700}, {"replaceVoiceClipIds", QJsonArray{newVoice["id"]}},
+        {"alignedCaptions", cues}};
+    Edit::apply(voices, "voiceClip", paragraph);
+    const auto paragraphClips = voices["clips"].toArray();
+    CHECK(paragraphClips.size() == 3);
+    const auto combined = paragraphClips.at(0).toObject();
+    CHECK(combined["track"] == "voice" && combined["durationMs"] == 1700 && combined["id"] != newVoice["id"]);
+    CHECK(combined["volume"] == .4);
+    CHECK(paragraphClips.at(1).toObject()["paragraphVoiceId"] == combined["id"]);
+    CHECK(paragraphClips.at(2).toObject()["paragraphVoiceId"] == combined["id"]);
+    CHECK(paragraphClips.at(2).toObject()["startMs"] == 880 && paragraphClips.at(2).toObject()["text"] == "接着说完");
+    auto restoredVoices = voices;
+    Edit::replay(restoredVoices, Edit::diff(beforeParagraph, voices), true);
+    CHECK(Edit::diff(beforeParagraph, restoredVoices).isEmpty());
+
+    auto audioDoc = Edit::newDocument("配乐复用");
+    QJsonObject music{{"kind", "music"}, {"asset", a}, {"startMs", 0}, {"durationMs", 1200}};
+    Edit::apply(audioDoc, "placeLibraryAudio", music);
+    const auto originalMusic = audioDoc["clips"].toArray().first().toObject();
+    Edit::apply(audioDoc, "placeLibraryAudio", music);
+    CHECK(audioDoc["clips"].toArray().size() == 2);
+    music["reuseMusic"] = true;
+    music["volumeDb"] = -20;
+    Edit::apply(audioDoc, "placeLibraryAudio", music);
+    CHECK(audioDoc["clips"].toArray().size() == 1);
+    CHECK(audioDoc["clips"].toArray().first().toObject()["id"] == originalMusic["id"]);
+    CHECK(qAbs(audioDoc["clips"].toArray().first().toObject()["volume"].toDouble() - .1) < .0001);
+    music["startMs"] = 1200;
+    Edit::apply(audioDoc, "placeLibraryAudio", music);
+    CHECK(audioDoc["clips"].toArray().size() == 2);
 
     QTemporaryDir legacyDir;
     CHECK(legacyDir.isValid());

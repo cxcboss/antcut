@@ -1094,7 +1094,8 @@ void Studio::logUsage(const QJsonObject &reply, const QJsonObject &job, const QS
     QString charged = job["connectionId"].toString("local");
     const bool speech = operation == "speech" || operation == "audition";
     if (speech) {
-        charged = reply["source"].toString().startsWith("Fish Audio")
+        const auto source = reply["source"].toString();
+        charged = (source.startsWith("Fish Audio") || source.startsWith("Azure Speech"))
                       ? job["style"].toObject()["ttsConnectionId"].toString("local")
                       : "local";
     }

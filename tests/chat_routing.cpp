@@ -13,6 +13,7 @@
 #include <QThread>
 #include <QTimer>
 #include <csignal>
+#include <source_location>
 
 // Hold a real HTTP response across a model switch. Each endpoint has its own
 // loopback port so a changed label alone cannot satisfy this test.
@@ -24,7 +25,7 @@ class Endpoint {
     QJsonObject lastPlan;
     int imageCount = 0;
     int expertReviews = 0;
-    bool requireExpertRevision = false;
+    QString expertRevision;
     QSize sampledSize;
     QTcpSocket *pending = nullptr;
     bool advertisesVision = false;
@@ -82,9 +83,11 @@ class Endpoint {
                 pending = socket;
                 if (lastPlan["timeline"].isObject() && lastPlan["technicalReview"].isObject()) {
                     ++expertReviews;
-                    if (requireExpertRevision) {
-                        requireExpertRevision = false;
-                        answer(9, 0, R"({"approved":false,"summary":"第二个字幕偏小","fix":"保留时长与画面，把第二段已有字幕字号调整到 46"})");
+                    if (!expertRevision.isEmpty()) {
+                        const auto fix = expertRevision;
+                        expertRevision.clear();
+                        answer(9, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"approved", false},
+                            {"summary", "需要返修"}, {"fix", fix}}).toJson(QJsonDocument::Compact)));
                     } else {
                         answer(9, 0, R"({"approved":true,"summary":"连续性和字幕均符合要求","fix":""})");
                     }
@@ -113,12 +116,13 @@ class Endpoint {
         pending = nullptr;
     }
 };
-void awaitCondition(Studio &studio, const std::function<bool()> &ready) {
+void awaitCondition(Studio &studio, const std::function<bool()> &ready,
+                    const std::source_location &caller = std::source_location::current()) {
     QElapsedTimer timer;
     timer.start();
     while (!ready()) {
         require(studio.error().isEmpty(), studio.error());
-        require(timer.elapsed() < 18000, "等待超时 · " + studio.status());
+        require(timer.elapsed() < 18000, QStringLiteral("等待超时 · 第 %1 行 · %2").arg(caller.line()).arg(studio.status()));
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         QThread::msleep(3);
     }
@@ -419,8 +423,10 @@ int main(int argc, char **argv) {
                            activity["detail"].toString().contains(observed.first().toString());
                 }), "画面分析完成后，等待计划时没有显示实际观察");
         const auto seen = visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject()["segments"].toArray();
-        require(!seen.isEmpty() && seen.first().toObject()["description"] == observed.first() &&
-                seen.first().toObject()["visualProvider"] == "image-model-z", "规划未收到所选模型返回的分析");
+        require(std::any_of(seen.begin(), seen.end(), [&](const QJsonValue &frame) {
+                    return frame.toObject()["description"] == observed.first() &&
+                           frame.toObject()["visualProvider"] == "image-model-z";
+                }), "规划未收到所选模型补识别的画面");
         const auto explicitName = restored.project()["name"].toString();
         visual.answer(8, 0, R"({"reply":"已分析画面","commands":[],"suggestedProjectName":"项目名：《彩纸·折船手工教程（完整版）》.mp4"})");
         awaitCondition(restored, [&] { return !restored.busy(); });
@@ -442,6 +448,46 @@ int main(int argc, char **argv) {
         awaitCondition(restored, [&] { return !restored.busy() || !restored.error().isEmpty(); });
         require(restored.project()["markers"] == markers && !restored.jobs().isEmpty() &&
                 restored.jobs().first().toMap()["status"] == "failed", "项目信息请求执行了未分析的视频编辑");
+
+        restored.clearError();
+        const auto originalProject = restored.project()["id"].toString();
+        restored.newProject("同文件跨项目复用");
+        restored.setActiveConnectionId("vision-auto");
+        require(restored.chooseChatModel("vision-auto", "image-model-z"), restored.error());
+        const auto copyPath = directory.filePath("已经改名的副本.mp4");
+        require(QFile::copy(directory.filePath("trim-test.mp4"), copyPath), "无法准备跨项目副本");
+        restored.importUrls({QUrl::fromLocalFile(copyPath)});
+        awaitCondition(restored, [&] { return restored.assets().size() == 1; });
+        require(restored.assets().first().toMap()["contentId"].toString().size() == 64, "导入素材缺少内容标识");
+        restored.send("按照选择的风格剪辑视频");
+        awaitCondition(restored, [&] { return visual.pending; });
+        require(!visual.imageCount && visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject()
+                    ["segments"].toArray() == seen,
+                "改名副本应直接使用前一个项目的画面识别");
+        visual.answer(5, 0);
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        restored.reidentifyAsset(restored.assets().first().toMap()["id"].toString());
+        awaitCondition(restored, [&] { return visual.pending; });
+        require(visual.imageCount > 0, "手动重新识别没有向模型提交画面");
+        QJsonArray updated;
+        for (int n = 0; n < visual.imageCount; ++n) updated.append("重新识别的镜头");
+        visual.answer(5, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"descriptions", updated}}).toJson()));
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        restored.reidentifyAsset(restored.assets().first().toMap()["id"].toString());
+        awaitCondition(restored, [&] { return visual.pending; });
+        // An unsuccessful refresh must leave the previous successful result available to the original project.
+        visual.answer(5, 0, R"({"descriptions":[]})");
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        require(restored.jobs().first().toMap()["status"] == "failed", "无有效观察的重新识别应报告失败");
+        restored.clearError();
+        restored.openProject(originalProject);
+        restored.send("按照选择的风格剪辑视频");
+        awaitCondition(restored, [&] { return visual.pending; });
+        require(!visual.imageCount && visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject()
+                    ["segments"].toArray().first().toObject()["description"] == updated.first(),
+                "重新识别的结果没有成为后续项目的共用记录");
+        visual.answer(5, 0);
+        awaitCondition(restored, [&] { return !restored.busy(); });
 
         const auto waitForConnectionTest = [&](int timeoutMs) {
             QElapsedTimer deadline;
@@ -568,7 +614,7 @@ int main(int argc, char **argv) {
         const auto trim = [](const QString &clipId, int duration) {
             return QJsonObject{{"type", "trim"}, {"clipId", clipId}, {"inMs", 0}, {"durationMs", duration}};
         };
-        visual.requireExpertRevision = true;
+        visual.expertRevision = "保留时长与画面，把第二段已有字幕字号调整到 46";
         visual.answer(8, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"reply", "已剪成约2秒"},
             {"commands", QJsonArray{trim(firstClip, 1400), trim(secondClip, 600), QJsonObject{{"type", "subtitle"},
                 {"startMs", 1450}, {"durationMs", 500}, {"text", "第二段黑屏复检"}}}}}).toJson()));
@@ -703,6 +749,240 @@ int main(int argc, char **argv) {
         }
         require(sourceAdjusted && rangeEvents == 2 && planEvents == 2 && jobFailed,
                 "越界日志应同时覆盖自由选片的自动修正和指定区间的严格拒绝");
+
+        restored.clearError();
+        restored.newProject("探店整批剪辑验收");
+        restored.setActiveConnectionId("vision-auto");
+        const auto studySource = directory.filePath("独立素材分析.mp4");
+        require(QFile::copy(source, studySource), "无法为整片剪辑准备独立原片");
+        // The first-run test below needs genuinely new content. A renamed copy now shares observations.
+        {
+            QFile fixture(studySource);
+            require(fixture.open(QIODevice::Append) && fixture.write(QByteArray::fromHex("0000000866726565")) == 8,
+                    "无法准备独立的 MP4 容器");
+        }
+        restored.importBinUrls({QUrl::fromLocalFile(studySource)});
+        awaitCondition(restored, [&] { return restored.assets().size() == 1; });
+        const QString filmRequest = "这是一些探店素材，帮我剪辑出一个探店vlog。有原口播就保留，需要追加文案才克隆原来的声音。";
+        restored.send(filmRequest);
+        for (const auto count : {4, 2}) {
+            awaitCondition(restored, [&] { return visual.pending; });
+            const auto times = visual.lastPlan["frames"].toArray();
+            require(visual.imageCount == count && times.size() == count && visual.lastPlan["speech"].isArray(),
+                    QStringLiteral("整片剪辑应每秒抽一张并把同一原片的转录上下文和图片一起提交 · 预期 %1 · 图片 %2 · 时间码 %3 · 字段 %4")
+                        .arg(count).arg(visual.imageCount).arg(times.size()).arg(visual.lastPlan.keys().join(u',')));
+            require(times.first().toObject()["startMs"].toInt(-1) == (count == 4 ? 0 : 4000),
+                    "素材抽帧和转录应使用原片时钟");
+            if (count == 4) {
+                visual.answer(10, 0, "模型暂未输出有效格式");
+                awaitCondition(restored, [&] { return visual.pending; });
+                require(visual.imageCount == 4 && visual.lastPlan["frames"].toArray() == times,
+                        "视觉输出不合格时应重试同一批图片和时间码");
+            }
+            QJsonArray descriptions;
+            for (int i = 0; i < count; ++i) descriptions.append("测试镜头");
+            visual.answer(10, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"descriptions", descriptions}}).toJson()));
+        }
+        awaitCondition(restored, [&] { return visual.pending; });
+        const auto detailed = visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject();
+        require(detailed["segments"].toArray().size() == 6 && detailed["audio"].toObject()["status"] == "no_audio_track",
+                "剪辑计划应收到完整的逐秒分析及明确的音轨状态");
+        visual.answer(10, 0, R"({"reply":"我先看看素材","commands":[]})");
+        awaitCondition(restored, [&] { return visual.pending; });
+        require(!visual.lastPlan["planFeedback"].toString().isEmpty(), "整片任务收到空计划时应自动重试");
+        visual.answer(10, 0, R"({"reply":"我先看看素材","commands":[]})");
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        require(restored.jobs().first().toMap()["status"] == "failed" && restored.project()["clips"].toList().isEmpty(),
+                "重复的空计划不得被标记为剪辑成功");
+        restored.clearError();
+        restored.send("你倒是剪啊");
+        awaitCondition(restored, [&] { return visual.pending; });
+        require(visual.lastPlan["prompt"] == filmRequest && visual.lastPlan["analysis"].toArray().size() == 1 && !visual.imageCount,
+                "续剪应继承原任务并复用原素材分析");
+        require(visual.lastPlan["editorSkill"].toObject()["id"] == "venue", "探店 Vlog 应使用探店选材和审片规则");
+        visual.answer(13, 0, R"({"reply":"已安排开头和结尾","commands":[
+            {"type":"addClip","assetId":"A1","track":"video","startMs":0,"inMs":300,"durationMs":2600},
+            {"type":"addClip","assetId":"A1","track":"video","startMs":2600,"inMs":300,"durationMs":2600}]})");
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        require(visual.pending && restored.project()["clips"].toList().isEmpty() &&
+                    visual.lastPlan["planFeedback"].toString().startsWith("主轨重复使用了同一原片区间"),
+                "整片规划重复用源时间时应重新规划，并保持草稿不变");
+        visual.expertRevision = "让尾镜头停留更久，充分展示结果";
+        visual.answer(13, 0, R"({"reply":"已选出有内容的镜头","commands":[
+            {"type":"assembleVideo","segments":[{"assetId":"A1","inMs":300,"durationMs":2600}]},
+            {"type":"narrate","startMs":0,"durationMs":1800,"text":"没有原声参考的补句","sourceVoice":{"assetId":"A1","startMs":0,"endMs":1800}},
+            {"type":"subtitle","startMs":0,"durationMs":1800,"text":"没有原声参考的补句"}]})");
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        require(visual.pending && visual.lastPlan["reviewRevision"].isObject(),
+                "可选补写缺少音色参考时应继续剪辑和复检");
+        const auto studyDuration = detailed["durationMs"].toInteger();
+        require(studyDuration > 2900, "返修验收需要更长的原片区间");
+        visual.answer(13, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"reply", "已延长尾镜头"},
+            {"commands", QJsonArray{QJsonObject{{"type", "trim"}, {"clipId", "C1"},
+                {"inMs", 300}, {"durationMs", studyDuration + 200}}}}}).toJson(QJsonDocument::Compact)));
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        require(!visual.pending && restored.project()["clips"].toList().first().toMap()["durationMs"] == studyDuration - 300,
+                "返修延长镜头应保留原入点，并收在已分析的源片结束位置");
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        require(restored.project()["clips"].toList().size() == 1 && restored.jobs().first().toMap()["status"] == "completed",
+                "续剪应写入真实镜头，跳过条件不足的补写及其字幕，并完成复检");
+        require(restored.messages().last().toMap()["text"].toString().contains("素材中的单人原声参考"),
+                "跳过条件不足的补写时应说明原声保留情况");
+        restored.perform("subtitle", {{"text", "已配旁白的文案"}, {"startMs", 0}, {"durationMs", 1200}});
+        const auto silentDraft = restored.project()["clips"].toList();
+        const auto cloneFollowup = QStringLiteral("看看原素材，有很多都是有声音的，可以去克隆声音啊");
+        restored.send(cloneFollowup);
+        awaitCondition(restored, [&] { return visual.pending; });
+        while (visual.imageCount > 0 && !visual.lastPlan["prompt"].isString()) {
+            QJsonArray descriptions;
+            for (int i = 0; i < visual.imageCount; ++i) descriptions.append("测试镜头");
+            visual.answer(8, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"descriptions", descriptions}}).toJson()));
+            awaitCondition(restored, [&] { return visual.pending; });
+        }
+        require(visual.lastPlan["sourceVoiceRequested"] == true &&
+                visual.lastPlan["sourceVoiceReference"].toObject().isEmpty(),
+                "单独要求换原片音色时，应检查原声并把核对结果交给规划器");
+        const auto wrongVoice = QStringLiteral(R"({"reply":"已用原片声音重新生成","commands":[
+            {"type":"readClip","clipId":"C2","voicePreset":"system"}]})");
+        visual.answer(8, 0, wrongVoice);
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        if (visual.pending) visual.answer(8, 0, wrongVoice);
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        require(restored.jobs().first().toMap()["status"] == "failed" && restored.project()["clips"].toList() == silentDraft,
+                "没有原声参考时不得用系统音色执行或报告已克隆");
+
+        restored.clearError();
+        restored.perform("subtitle", {{"text", "准备删掉的字幕"}, {"startMs", 1400}, {"durationMs", 500}});
+        restored.perform("subtitle", {{"text", "只隐藏的字幕"}, {"startMs", 2100}, {"durationMs", 500}});
+        const auto beforeBatch = restored.timelineClips();
+        const QStringList selected{beforeBatch.at(1).toMap()["id"].toString(),
+                                   beforeBatch.at(2).toMap()["id"].toString()};
+        restored.setClipSelection(selected, selected.last());
+        restored.send("把选中的两条字幕删掉，再隐藏字幕轨，把导出范围设为 0.2 到 2 秒");
+        awaitCondition(restored, [&] { return visual.pending; });
+        require(visual.lastPlan["selectedClipIds"].toArray() == QJsonArray::fromStringList(selected),
+                "规划器必须收到用户发消息时选中的所有片段");
+        visual.answer(8, 0, R"({"reply":"已安排操作","commands":[{"type":"invalidEditorOperation"}]})");
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        require(visual.pending && restored.timelineClips() == beforeBatch &&
+                visual.lastPlan["validationFeedback"].toString().contains("未知编辑操作 invalidEditorOperation"),
+                "规划出不存在的工具时应把具体错误传回模型，修改前不得写入草稿");
+        visual.answer(12, 0, R"({"reply":"已调整字幕和导出选区","commands":[
+            {"type":"removeClips","clipIds":["C2","C3"],"ripple":false},
+            {"type":"setTrackEnabled","track":"subtitle","enabled":false},
+            {"type":"setWorkRange","inMs":200,"outMs":2000}]})");
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        const auto afterBatch = restored.timelineClips();
+        const auto exportRange = restored.project()["workRange"].toMap();
+        const auto batchJob = restored.jobs().first().toMap();
+        require(afterBatch.size() == 2 && afterBatch.first() == beforeBatch.first() &&
+                afterBatch.last().toMap()["id"] == beforeBatch.last().toMap()["id"] &&
+                afterBatch.last().toMap()["disabled"].toBool() &&
+                exportRange["inMs"] == 200 && exportRange["outMs"] == 2000 &&
+                batchJob["status"] == "completed" && batchJob["outputPath"].toString().isEmpty(),
+                "应只删选中字幕、隐藏其余字幕并标出选区，原片画面不变且不触发导出");
+
+        require(restored.saveConnection({{"id","mimo-loop"},{"name","小米执行验收"},
+            {"endpoint",visual.url()},{"kind","api"},{"model","mimo-v2.6-flash"}}), restored.error());
+        restored.setActiveConnectionId("mimo-loop");
+        restored.send("请先在 0.5 秒加一条「执行核对」字幕，再加一个提示音，最后设置 0.2 到 1.8 秒的导出选区。");
+        awaitCondition(restored, [&] { return visual.pending; });
+        visual.answer(9, 0, R"({"reply":"编辑方案","commands":[
+            {"type":"addSticker","stickerId":"banner","stickerText":"执行核对","startMs":500,"durationMs":650},
+            {"type":"generateSound","soundId":"chime","startMs":80000},
+            {"type":"setWorkRange","inMs":200,"outMs":1800}]})");
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        require(visual.pending && visual.lastPlan["executionFeedback"].toObject()["command"].toObject()["type"] == "generateSound" &&
+                visual.lastPlan["verifiedSteps"].toArray().size() == 1 &&
+                visual.lastPlan["remainingCommands"].toArray().size() == 2,
+                "其中一步执行失败时要返回具体原因、已提交步骤和剩余操作");
+        visual.answer(9, 0, R"({"reply":"已恢复","commands":[
+            {"type":"subtitle","text":"执行核对","startMs":500,"durationMs":650},
+            {"type":"generateSound","soundId":"chime","startMs":1100}]})");
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        const auto checkedSteps = visual.lastPlan["verifiedSteps"].toArray();
+        int subtitlesChecked = 0, effectsChecked = 0;
+        for (const auto &entry : checkedSteps) {
+            const auto command = entry.toObject()["command"].toObject();
+            subtitlesChecked += command["type"] == "subtitle";
+            effectsChecked += command["type"] == "generateSound";
+        }
+        require(visual.pending && visual.lastPlan["executionMode"] == "verify" &&
+                subtitlesChecked == 1 && effectsChecked == 1,
+                QString("修复后应核对已保存结果且不重复字幕（%1/%2，模式 %3，%4）")
+                    .arg(subtitlesChecked).arg(effectsChecked).arg(visual.lastPlan["executionMode"].toString(),
+                         restored.jobs().first().toMap()["error"].toString()));
+        visual.answer(9, 0, R"({"reply":"导出选区还需设置","commands":[{"type":"setWorkRange","inMs":200,"outMs":1800}],
+            "completionCheck":{"status":"needsChanges","summary":"当前出点仍为 2 秒"}})");
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        require(visual.pending && visual.lastPlan["executionMode"] == "verify" &&
+                visual.lastPlan["project"].toObject()["workRange"].toObject()["outMs"] == 1800,
+                "最终核对未通过时需要修复并重读已保存的时间线");
+        visual.answer(9, 0, R"({"reply":"字幕、音效和导出选区已核对","commands":[],
+            "completionCheck":{"status":"passed","summary":"字幕和提示音已落轨，导出选区为 0.2 到 1.8 秒"}})");
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        require(restored.jobs().first().toMap()["status"] == "completed" &&
+                restored.jobs().first().toMap()["outputPath"].toString().isEmpty(), "完成检查通过才可结束，设置选区不会导出文件");
+        restored.clearError();
+        restored.newProject("清空后重剪验收");
+        restored.setActiveConnectionId("mimo-loop");
+        restored.importUrls({QUrl::fromLocalFile(source)});
+        awaitCondition(restored, [&] { return restored.timelineClips().size() == 1; });
+        restored.perform("subtitle", {{"text", "旧版字幕"}, {"startMs", 500}, {"durationMs", 800}});
+        restored.perform("addMarker", {{"atMs", 800}, {"name", "旧标记"}});
+        const auto originalTimeline = restored.timelineClips();
+        const auto originalMarkers = restored.project()["markers"];
+        const auto projectId = restored.project()["id"];
+        restored.send("清空现有时间线，用全部原片重新剪一个探店 Vlog，不导出。");
+        awaitCondition(restored, [&] { return visual.pending; });
+        while (!visual.lastPlan["timelineRebuild"].toBool() && visual.imageCount > 0) {
+            QJsonArray descriptions;
+            for (int i = 0; i < visual.imageCount; ++i) descriptions.append("近景展示折好的彩纸船");
+            visual.answer(8, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"descriptions", descriptions}}).toJson()));
+            awaitCondition(restored, [&] { return visual.pending; });
+        }
+        require(visual.lastPlan["timelineRebuild"].toBool() && visual.lastPlan["sourceStudy"].toBool() &&
+                visual.lastPlan["project"].toObject()["clips"].toArray().isEmpty() &&
+                visual.lastPlan["project"].toObject()["assets"].toArray().size() == 1 &&
+                restored.timelineClips() == originalTimeline && restored.project()["id"] == projectId,
+                "重剪应从所有原片在空白时间线编排，真实项目在核对前应保留");
+        visual.answer(8, 0, R"({"reply":"已选镜头，添加提示音和字幕","commands":[
+            {"type":"assembleVideo","segments":[{"assetId":"A1","inMs":900,"durationMs":2000}]},
+            {"type":"generateSound","soundId":"chime","startMs":1700,"durationMs":1600},
+            {"type":"subtitle","text":"新的字幕","startMs":400,"durationMs":1200}]})");
+        awaitCondition(restored, [&] { return visual.pending || !restored.busy(); });
+        require(visual.pending && visual.lastPlan["executionMode"] == "verify" && restored.timelineClips() == originalTimeline,
+                QString("完成核对前原时间线应仍在 · %1").arg(restored.jobs().first().toMap()["error"].toString()));
+        const auto stagedClips = visual.lastPlan["project"].toObject()["clips"].toArray();
+        require(stagedClips.size() == 3, "审核请求应包含新镜头、字幕和提示音");
+        for (const auto &entry : stagedClips) {
+            const auto clip = entry.toObject();
+            require(clip["startMs"].toInteger() + clip["durationMs"].toInteger() <= 2000, "审片须清理越过画面的尾音");
+        }
+        visual.answer(8, 0, R"({"reply":"已核对新时间线","commands":[],"completionCheck":{"status":"passed","summary":"画面和声音在 2 秒结束"}})");
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        require(restored.jobs().first().toMap()["status"] == "completed" &&
+                restored.jobs().first().toMap()["projectId"] == projectId &&
+                restored.project()["markers"].toList().isEmpty() && restored.timelineClips() != originalTimeline,
+                QString("原项目应一次性发布新时间线 · %1").arg(restored.jobs().first().toMap()["error"].toString()));
+        restored.undo();
+        require(restored.timelineClips() == originalTimeline && restored.project()["markers"] == originalMarkers,
+                "一次撤销应恢复旧时间线和标记");
+
+        restored.perform("subtitle", {{"text", "旧草稿的越界字幕"}, {"startMs", 9500}, {"durationMs", 1200}});
+        require(restored.timelineClips().size() == originalTimeline.size() + 1, "无法在旧草稿布置越界字幕");
+        require(restored.send("复检时间线"), restored.error());
+        awaitCondition(restored, [&] {
+            return restored.jobs().first().toMap()["prompt"] == "复检时间线" && !restored.busy();
+        });
+        const auto tailJob = restored.jobs().first().toMap();
+        require(restored.timelineClips() == originalTimeline && tailJob["status"] == "completed",
+                QString("审片入口应清理旧草稿的越界内容 · %1/%2 · %3 · %4 · %5")
+                    .arg(restored.timelineClips().size()).arg(originalTimeline.size())
+                    .arg(tailJob["status"].toString(), tailJob["phase"].toString(), tailJob["error"].toString()));
+        QFile finalLogs(logDir.filePath(logDir.entryList({QStringLiteral("*.log")}, QDir::Files).first()));
+        require(finalLogs.open(QIODevice::ReadOnly) && finalLogs.readAll().contains("editor_review.tail_checked"),
+                "审片自动清理片尾时应留下诊断事件");
         return 0;
     } catch (const std::exception &e) {
         qCritical() << e.what();

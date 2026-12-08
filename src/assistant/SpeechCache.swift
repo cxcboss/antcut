@@ -20,6 +20,8 @@ func cachedSpeech(_ r: Obj) throws -> Obj {
     "format": url(output).pathExtension, "version": 5, "voicePreset": voice.id,
     "source": voice.source, "effectiveRate": styleRate(style),
   ]
+  if r["fitVoiceSlot"] as? Bool == true { relevant["fitVoiceSlot"] = true }
+  if r["paragraphSpeech"] as? Bool == true { relevant["paragraphSpeech"] = true }
   let reportedModel: String
   switch voice {
   case .system(let name):

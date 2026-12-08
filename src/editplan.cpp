@@ -7,6 +7,7 @@
 #include "media/motiongraphics.h"
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace EditPlan {
 namespace {
@@ -53,6 +54,45 @@ bool specifiesSourceTimes(const QString &intent) {
         R"((?:\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?|(?:从|剪取|截取|保留|剪掉|裁掉)\s*(?:(?:原片|源片|素材)(?:的)?)?\s*(?:第\s*)?(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百]+)\s*(?:毫秒|秒|分钟)))"));
     return containsAny(intent, {"按我给的时间", "原片区间", "原片的第", "源片时间", "源时间", "素材时间码"}) ||
            range.match(intent).hasMatch();
+}
+
+bool requestsReplay(const QString &intent) {
+    for (const auto &clause : intent.split(QRegularExpression(QStringLiteral("[，,；;。！？\\n]")), Qt::SkipEmptyParts)) {
+        if (containsAny(clause, {"不要重复", "不允许重复", "别重复", "不用回放", "不要回放", "不要循环"})) continue;
+        if (containsAny(clause, {"允许重复", "重复播放", "循环播放", "回放", "再播一遍", "重复使用", "重复两遍", "重复两次"}))
+            return true;
+    }
+    return false;
+}
+
+void verifyDistinctSourceRanges(const QJsonObject &document) {
+    QHash<QString, QString> videos;
+    for (const auto &entry : document["assets"].toArray()) {
+        const auto asset = entry.toObject();
+        if (asset["kind"] == "video" && !asset["motion"].isObject())
+            videos.insert(asset["id"].toString(), asset["name"].toString().left(120));
+    }
+    QHash<QString, QList<QPair<qint64, qint64>>> used;
+    for (const auto &entry : document["clips"].toArray()) {
+        const auto clip = entry.toObject();
+        const auto assetId = clip["assetId"].toString();
+        if (!videos.contains(assetId) || clip["track"] != "video" || !clip["videoLane"].toString().isEmpty() ||
+            clip["disabled"].toBool() || clip["opacity"].toDouble(1) <= 0) continue;
+        const auto first = clip["inMs"].toInteger();
+        const auto length = clip["sourceDurationMs"].toInteger(qRound64(clip["durationMs"].toInteger() * clip["speed"].toDouble(1)));
+        if (length <= 0) continue;
+        const auto last = first + length;
+        auto &ranges = used[assetId];
+        for (const auto &[previousFirst, previousLast] : std::as_const(ranges)) {
+            const auto overlap = qMin(last, previousLast) - qMax(first, previousFirst);
+            const auto shorter = qMin(length, previousLast - previousFirst);
+            if (overlap < 1000 && overlap * 4 < shorter * 3) continue;
+            require(false,
+                QStringLiteral("主轨重复使用了同一原片区间 · %1 的 %2–%3 毫秒与 %4–%5 毫秒。只保留一处，或改用有新内容的区间。")
+                    .arg(videos.value(assetId)).arg(previousFirst).arg(previousLast).arg(first).arg(last));
+        }
+        ranges.append({first, last});
+    }
 }
 
 QJsonArray fitSourceRanges(const QJsonObject &doc, const QJsonArray &segments) {
@@ -123,6 +163,42 @@ QJsonArray fitSourceRanges(const QJsonObject &doc, const QJsonArray &segments) {
     return result;
 }
 
+QJsonObject fitReviewedTrim(const QJsonObject &doc, const QJsonObject &clip, QJsonObject command,
+                            const QJsonObject &studiedRanges) {
+    const auto assetId = clip["assetId"].toString();
+    const auto ranges = studiedRanges.value(assetId).toArray();
+    if (ranges.isEmpty() || clip["track"] != "video" || clip["speed"].toDouble(1) != 1.) return command;
+    const auto assets = doc["assets"].toArray();
+    const auto assetIndex = indexOfId(assets, assetId);
+    if (assetIndex < 0) return command;
+    const auto asset = assets.at(assetIndex).toObject();
+    const auto assetDuration = asset["durationMs"].toInteger();
+    if (asset["kind"] != "video" || assetDuration <= 0) return command;
+    const auto sourceIn = command["inMs"].toInteger(clip["inMs"].toInteger());
+    const auto length = command["durationMs"].toInteger(clip["durationMs"].toInteger());
+    if (sourceIn < 0 || length <= 0 || length > std::numeric_limits<qint32>::max()) return command;
+    QStringList allowed;
+    for (const auto &entry : ranges) {
+        const auto window = entry.toObject();
+        const auto first = window["startMs"].toInteger();
+        const auto last = qMin(assetDuration, window["endMs"].toInteger());
+        const auto remaining = last - sourceIn;
+        if (sourceIn >= first && remaining >= qMin<qint64>(120, length)) {
+            if (length <= remaining) return command;
+            command["durationMs"] = remaining;
+            Diagnostics::record("plan.source_range_adjusted", {{"projectId", Diagnostics::id(doc["id"])},
+                {"assetId", Diagnostics::id(asset["id"])}, {"assetDurationMs", assetDuration},
+                {"requestedInMs", sourceIn}, {"requestedDurationMs", length},
+                {"inMs", sourceIn}, {"durationMs", remaining}, {"reason", "review_trim_past_source_end"}});
+            return command;
+        }
+        if (last > first && allowed.size() < 6) allowed.append(QStringLiteral("%1–%2").arg(first).arg(last));
+    }
+    require(false, QStringLiteral("返修修剪入点超出可用区间 · %1 的原片入点是 %2 毫秒，已分析区间为 %3 毫秒。以原片时间选入点。")
+        .arg(asset["name"].toString().left(120)).arg(sourceIn).arg(allowed.join(QStringLiteral("、"))));
+    return command;
+}
+
 QJsonObject fitLastShot(const QJsonObject &original, const QJsonObject &projected, qint64 measured,
                         qint64 minimum, qint64 maximum) {
     if (!original["markers"].toArray().isEmpty() || !original["workRange"].toObject().isEmpty() ||
@@ -181,7 +257,7 @@ bool montage(const QString &intent) {
     if (containsAny(intent, {"精彩片段", "精彩的片段", "精剪", "剪成片", "剪成短片", "剪辑成片",
                              "剪出一个适合", "重新剪", "重剪"})) return true;
     static const QRegularExpression format(QStringLiteral(
-        R"((?:剪成|剪得像|剪得有|剪出|剪一[条段部个]|做成|做一[条段部个]|建一个)[^。！？；\n]{0,36}(?:vlog|探店|日记|短片|成片|混剪|集锦|预告|开箱|教程|口播视频))"),
+        R"((?:剪(?:辑)?成|剪得像|剪得有|剪(?:辑)?出|剪(?:辑)?一[条段部个]|做成|做一[条段部个]|建一个)[^。！？；\n]{0,36}(?:vlog|探店|日记|短片|成片|混剪|集锦|预告|开箱|教程|口播视频))"),
         QRegularExpression::CaseInsensitiveOption);
     return format.match(intent).hasMatch();
 }
@@ -330,6 +406,21 @@ QJsonArray resolveReferences(const QJsonObject &project, const QJsonArray &comma
         for (const auto *key : {"clipId", "leftClipId", "rightClipId"})
             resolve(command, key, clipIds);
         resolve(command, "assetId", assetIds);
+        for (const auto field : {"clipIds", "replaceVoiceClipIds"}) {
+            if (command[field].isArray()) {
+                QJsonArray resolved;
+                for (const auto &value : command[field].toArray()) {
+                    const auto id = value.toString();
+                    resolved.append(clipIds.value(id.toUpper(), id));
+                }
+                command[field] = resolved;
+            }
+        }
+        if (command["sourceVoice"].isObject()) {
+            auto reference = command["sourceVoice"].toObject();
+            resolve(reference, "assetId", assetIds);
+            command["sourceVoice"] = reference;
+        }
         if (command.value("segments").isArray()) {
             QJsonArray segments;
             for (const auto &value : command.value("segments").toArray()) {
@@ -431,6 +522,14 @@ bool pictureCommand(const QJsonObject &command, const QJsonArray &clips) {
     if (type == "createMotionGraphic" && command["clipId"].toString().isEmpty())
         return command["motion"].toObject()["mode"] == "insert";
     if (type == "addClip") return command["track"].toString("video") == "video";
+    if (type == "setTrackEnabled") return command["track"] == "video";
+    if (type == "removeClips") {
+        const auto ids = command["clipIds"].toArray();
+        return std::any_of(clips.begin(), clips.end(), [&](const auto &entry) {
+            const auto clip = entry.toObject();
+            return clip["track"] == "video" && ids.contains(clip["id"]);
+        });
+    }
     static const QSet<QString> edits{"trim", "trimLeft", "trimRight", "split", "move", "remove",
                                      "setSpeed", "setClipEnabled", "setTransform"};
     const auto index = indexOfId(clips, command["clipId"].toString());
@@ -439,7 +538,7 @@ bool pictureCommand(const QJsonObject &command, const QJsonArray &clips) {
 
 QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &intent,
                    bool modelPlan, qint64 playhead, bool requireAssembly, bool allowEndAdjustment,
-                   const QString &originalIntent) {
+                   const QString &originalIntent, const QJsonObject &studiedRanges) {
     if (!doc["id"].isString()) return commands;
     const auto start = doc["clips"].toArray();
     const bool hasPicture = !Edit::videoTimelineRanges(doc).isEmpty();
@@ -458,6 +557,8 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         }
     const bool noDownloadedEffects = containsAny(intent, {"不要下载音效", "不要额外下载音效", "只用合成音效", "不下载音效"});
     const bool exactSourceTimes = specifiesSourceTimes(intent) || specifiesSourceTimes(originalIntent);
+    const bool fitReviewTrim = modelPlan && !studiedRanges.isEmpty() && !originalIntent.isEmpty() &&
+        !specifiesSourceTimes(originalIntent);
     const auto original = doc;
     QJsonArray resolved, deferred;
     QJsonObject beatAlignment;
@@ -477,13 +578,37 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
     const auto simulate = [&](QJsonObject command) {
         const auto type = command.value("type").toString();
         const auto clipId = command.value("clipId").toString();
-        if (!clipId.isEmpty()) require(indexOfId(doc["clips"].toArray(), clipId) >= 0,
-                                       "方案引用了已移除或不存在的片段");
+        if (!clipId.isEmpty()) {
+            const auto clips = doc["clips"].toArray();
+            const auto clipIndex = indexOfId(clips, clipId);
+            require(clipIndex >= 0, QStringLiteral("方案引用了已移除或不存在的片段（%1）。请在删除前完成属性修改，或在添加替换镜头时直接设置其属性。").arg(type));
+            if (fitReviewTrim && type == "trim")
+                command = fitReviewedTrim(doc, clips.at(clipIndex).toObject(), command, studiedRanges);
+        }
         static const QSet<QString> checked{
             "addClip", "assembleVideo", "closeVideoGaps", "trim", "trimLeft", "trimRight", "split", "splitAll",
-            "move", "remove", "setClipEnabled", "setSpeed", "setTransform", "volume", "setLook", "setFade",
+            "move", "remove", "removeClips", "setClipEnabled", "setTrackEnabled", "setWorkRange", "setSpeed", "setTransform", "volume", "setLook", "setFade",
             "setAudioFade", "setAdjustments", "setAudioEffects", "addSticker", "setSticker", "createGraphic", "framePicture", "setTransition"
         };
+        if (type == "removeClips") {
+            const auto ids = command["clipIds"].toArray();
+            require(!ids.isEmpty() && ids.size() <= 1000 && (!command.contains("ripple") || command["ripple"].isBool()),
+                    "批量删除需要一组现有片段编号，ripple 只能填布尔值");
+            for (const auto &value : ids)
+                require(!protectedMusicClips.contains(value.toString()), "批量删除包含用户要求保留的配乐");
+        } else if (type == "setTrackEnabled") {
+            const auto track = command["track"].toString(), lane = command["videoLane"].toString();
+            const auto clips = doc["clips"].toArray();
+            require(std::any_of(clips.begin(), clips.end(), [&](const auto &entry) {
+                const auto clip = entry.toObject();
+                return clip["track"] == track && clip["videoLane"].toString() == lane;
+            }), "要隐藏或恢复的轨道在当前项目中没有片段");
+            require(track != "audio" || command["enabled"].toBool() || protectedMusicClips.isEmpty(),
+                    "隐藏音轨会同时隐藏用户要求保留的配乐");
+        } else if (type == "setWorkRange") {
+            require(command["clear"].toBool() || command["inMs"].isDouble() || command["outMs"].isDouble(),
+                    "导出选区需要入点 inMs、出点 outMs 或 clear:true");
+        }
         if (type == "assembleVideo" && !exactSourceTimes)
             command["segments"] = fitSourceRanges(doc, command.value("segments").toArray());
         if (type == "createMotionGraphic") {
@@ -559,6 +684,8 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         if (index == lastPicture) validatePicture();
     }
     for (const auto &value : deferred) simulate(value.toObject());
+    if (!studiedRanges.isEmpty() && lastPicture >= 0 && !requestsReplay(originalIntent.isEmpty() ? intent : originalIntent))
+        verifyDistinctSourceRanges(doc);
     if (transition && !hasCommand(resolved, "setTransition")) {
         const auto cuts = Transition::cuts(doc);
         if (!cuts.isEmpty()) {

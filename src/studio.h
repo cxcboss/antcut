@@ -93,6 +93,7 @@ class Studio : public QObject {
     Q_PROPERTY(QVariantMap editorModelChoices READ editorModelChoices NOTIFY settingsChanged)
     Q_PROPERTY(QVariantMap managerModelChoices READ managerModelChoices NOTIFY settingsChanged)
     Q_PROPERTY(QString dataPath READ dataPath CONSTANT)
+    Q_PROPERTY(QUrl appearanceSettingsUrl READ appearanceSettingsUrl CONSTANT)
   public:
     Studio(const QString &directory, MediaEngine *media, QObject *parent = nullptr);
     ~Studio() override;
@@ -159,6 +160,7 @@ class Studio : public QObject {
     QString error() const {
         return errorText;
     }
+    QUrl appearanceSettingsUrl() const { return QUrl::fromLocalFile(directory + "/appearance.ini"); }
     QString dataPath() const {
         return directory;
     }
@@ -232,6 +234,7 @@ class Studio : public QObject {
     Q_INVOKABLE void setAttachmentRole(const QString &id, const QString &role);
     Q_INVOKABLE void removeAttachment(const QString &id);
     Q_INVOKABLE bool send(const QString &text);
+    Q_INVOKABLE void reidentifyAsset(const QString &assetId);
     Q_INVOKABLE void technicalEdit(const QString &type);
     Q_INVOKABLE void steer(const QString &messageId);
     Q_INVOKABLE void stopTask();
@@ -458,6 +461,7 @@ class Studio : public QObject {
     QSet<QString> timelineProxyAssets, timelineProxyTargets, previewedProxySources;
     QString preferredProxy, activeProxy, activeProxyProject, proxyProject;
     QThreadPool proxyPool;
+    const std::shared_ptr<std::atomic_bool> appShutdown = std::make_shared<std::atomic_bool>(false);
     std::shared_ptr<std::atomic_bool> stopProxy = std::make_shared<std::atomic_bool>(false);
     bool proxyActive = false, proxyTimelinePending = false;
     bool cachedProxy(const QString &source, const QString &target, int hasAudio, bool &adopted);
@@ -505,9 +509,13 @@ class Studio : public QObject {
     void applyLearnedVoice(QJsonObject &style) const;
     void reportTimelineEdit(const QString &projectId, const QString &operation, const QString &clipId,
                             bool assistant, const QJsonArray &patch);
+    void analyzeOriginalVoice(QJsonObject job, const QJsonObject &document, const QString &intent);
+    void extractOriginalVoice(const QJsonObject &job, const QJsonObject &reference,
+                              std::function<void(QJsonObject)> ready);
+    static void useOriginalVoice(QJsonObject &style, const QJsonObject &reference);
     void synthesizeClip(const QString &pid, const QString &clipId, QString choice, bool audition,
                         const QString &round = {}, const QString &step = {}, std::function<void()> done = {},
-                        qint64 pictureSlot = 0);
+                        qint64 pictureSlot = 0, QJsonObject originalVoice = {});
     void startVoicePreview(const QString &key, const QString &line, const QJsonObject &style,
                           const QJsonObject &service);
     void learnReference(const QString &id, const QList<QUrl> &urls, const QVariantList &dimensions, bool useForCloning,
@@ -552,6 +560,8 @@ class Studio : public QObject {
                     const QString &dispatchStep = {});
     void pump();
     void advance(const QString &id);
+    void beginTimelineRebuild(QJsonObject &job);
+    void publishTimelineRebuild(QJsonObject &job);
     void queueAdvance(const QString &id, int ms = 0);
     void updateJob(QJsonObject job);
     void failJob(const QString &id, const QString &reason, const std::source_location &where = std::source_location::current());
@@ -566,6 +576,9 @@ class Studio : public QObject {
     void planJob(QJsonObject job);
     bool manageCommand(const QJsonObject &job, const QJsonObject &cmd, const QString &step);
     void executeCommand(QJsonObject job, QJsonObject cmd);
+    QString verifyEditStep(QJsonObject &job, const QJsonObject &command, const QString &step);
+    bool repairEditStep(QJsonObject job, const QString &reason);
+    void acceptCompletionCheck(QJsonObject job, const QJsonObject &reply);
     void exportJob(QJsonObject job);
     void restoreManualExport();
     void prepareExportJob(QJsonObject job);
@@ -578,5 +591,8 @@ class Studio : public QObject {
     QString helperPath() const;
     void acceptCommands(QJsonObject job, const QJsonObject &reply, bool guiding);
     bool keepReviewedDraft(QJsonObject job, const QString &reason);
-    void beginAnalysis(QJsonObject job);
+    void beginAnalysis(QJsonObject job, const QJsonObject &identified = {});
+    void releaseSourceAnalysis(const QString &jobId);
+    QHash<QString, QString> analysisOwners;
+    QMultiHash<QString, QString> analysisWaiters;
 };

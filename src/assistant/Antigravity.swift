@@ -82,12 +82,14 @@ func acpText(_ prompt: String?, _ conn: Obj, images: [Data] = [], audio: [Data] 
               "error": ["code": -32601, "message": "Client tool unavailable"],
             ])
           }
+          throw Failure("Google 运行时请求了客户端工具，本次请求已中止")
         } else if method == "session/update", let body = event["params"] as? Obj,
           let update = body["update"] as? Obj,
-          str(update, "sessionUpdate") == "agent_message_chunk",
-          let content = update["content"] as? Obj
+          let kind = update["sessionUpdate"] as? String
         {
-          message += str(content, "text")
+          if kind == "tool_call" || kind == "tool_call_update" { throw Failure("Google 运行时调用了工具，本次请求已中止") }
+          if kind == "agent_message_chunk", let content = update["content"] as? Obj { message += str(content, "text") }
+          guard message.utf8.count < 8_000_000 else { throw Failure("Google 运行时回复过长") }
         }
         continue
       }
@@ -97,7 +99,8 @@ func acpText(_ prompt: String?, _ conn: Obj, images: [Data] = [], audio: [Data] 
           "Google 运行时：" + str(error, "message")
             + "。如需登录，执行 agy acp --app-data-dir ant-editor-acp --login")
       }
-      return event["result"] as? Obj ?? [:]
+      guard let result = event["result"] as? Obj else { throw Failure("Google 运行时返回了无效响应") }
+      return result
     }
   }
   let handshake = try request(
@@ -106,6 +109,7 @@ func acpText(_ prompt: String?, _ conn: Obj, images: [Data] = [], audio: [Data] 
       "protocolVersion": 1, "clientCapabilities": [:],
       "clientInfo": ["name": "AntEditor", "version": "1"],
     ])
+  guard num(handshake, "protocolVersion") == 1 else { throw Failure("Google 运行时未协商 ACP 协议版本 1") }
   let caps = handshake["agentCapabilities"] as? Obj ?? [:]
   let promptCaps = caps["promptCapabilities"] as? Obj ?? [:]
   if !audio.isEmpty && promptCaps["audio"] as? Bool != true { throw Failure("所选 Google 模型未报告音频输入能力，请提供同名字幕或文稿，或选择支持音频的云端模型") }
@@ -128,6 +132,7 @@ func acpText(_ prompt: String?, _ conn: Obj, images: [Data] = [], audio: [Data] 
           ["type": "image", "mimeType": "image/jpeg", "data": $0.base64EncodedString()]
         } + audio.map { ["type": "audio", "mimeType": "audio/wav", "data": $0.base64EncodedString()] },
     ])
+  guard str(result, "stopReason") == "end_turn", !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure("Google 运行时未返回完整答复") }
   if let u = result["usage"] as? Obj {
     usage["input"] = u["inputTokens"]
     usage["output"] = u["outputTokens"]

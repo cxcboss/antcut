@@ -9,9 +9,10 @@ Panel {
     required property var host
     signal stickerDropped(string templateId, real at, var placement)
     signal editTransition()
+    signal selectionUsed()
     property bool interactionLocked: false
-    HoverHandler {
-        onHoveredChanged: if (hovered && !root.interactionLocked) root.forceActiveFocus(Qt.MouseFocusReason)
+    TapHandler {
+        onTapped: if (!root.interactionLocked) root.forceActiveFocus(Qt.MouseFocusReason)
     }
     property string selection: studio.selectedClipId || ""
     onSelectionChanged: if (studio.selectedClipId !== selection)
@@ -53,6 +54,7 @@ Panel {
     property string selectionAnchor: ""
     readonly property string selectModifier: Qt.platform.os === "osx" ? "⌘" : "Ctrl"
     function selectOne(id) {
+        selectionUsed()
         focusedCut = null
         studio.setClipSelection(id ? [id] : [], id)
         selectionAnchor = id
@@ -364,7 +366,7 @@ Panel {
         implicitWidth: 205
         AntMenuItem { text: "分割"; enabled: root.canSplit(); onTriggered: root.split() }
         AntMenuItem { text: "复制"; onTriggered: studio.copyTimeline(false, false, false) }
-        AntMenuItem { text: "删除"; enabled: root.selectedIds.length === 1; onTriggered: root.remove() }
+        AntMenuItem { text: "删除"; enabled: root.selectedIds.length > 0; onTriggered: root.remove() }
         AntMenuItem {
             text: "作为单个视频导出"
             onTriggered: studio.perform("addExportSegment", {inMs: root.selected.startMs, outMs: root.selected.startMs + root.selected.durationMs})
@@ -491,6 +493,8 @@ Panel {
             studio.perform("remove", {
                 clipId: selection, ripple: magnetic
             })
+        else if (selectedIds.length > 1)
+            studio.perform("removeClips", {clipIds: selectedIds, ripple: magnetic})
     }
     function changeZoom(value, gestureX) {
         const playheadX = media.positionMs * scale
@@ -593,7 +597,7 @@ Panel {
                 glyph: "editTrash"
                 plain: true
                 hint: root.selectedCut ? "移除转场" : "移除片段"
-                enabled: !!root.selectedCut || root.selectedIds.length === 1
+                enabled: !!root.selectedCut || root.selectedIds.length > 0
                 onClicked: root.remove()
             }
             Item {

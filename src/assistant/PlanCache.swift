@@ -135,9 +135,10 @@ func codexEditorPlan(_ r: Obj, _ connection: Obj, system: String, payload: Obj) 
     do {
       result = try validated(text)
     } catch {
-      let correction = "上一个结果未通过校验。只输出一个完整 JSON 对象，reply 必须是字符串，commands 必须是数组，每项是含 type 的剪辑操作对象。使用原项目中的 ID，时间用毫秒，每条旁白单独一句短句。"
+      let retryInput = try planRepairInput(input, error)
+      let correction = "validationFeedback 记录上次方案的校验错误。修正该错误并保留用户其他要求，使用原项目中的 ID，只输出完整 JSON。"
       do {
-        let (revised, used) = try codexText(instructions + "\n" + correction, connection, user: user)
+        let (revised, used) = try codexText(instructions + "\n" + correction, connection, user: retryInput)
         for key in ["input", "output", "cached"] where used[key] != nil {
           counts[key] = num(counts, key) + num(used, key)
         }

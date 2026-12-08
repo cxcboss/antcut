@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 
 Slider {
     id: slider
+    property bool darkOverlay: false
     property bool indeterminate: false
     implicitHeight: 26
     implicitWidth: 90
@@ -16,13 +17,13 @@ Slider {
         width: slider.availableWidth
         height: 3
         radius: 2
-        color: Theme.line
+        color: slider.darkOverlay ? "#83878c" : Theme.line
         Rectangle {
             visible: !slider.indeterminate || slider.pressed
             width: slider.visualPosition * parent.width
             height: parent.height
             radius: parent.radius
-            color: slider.pressed ? Theme.primary : Theme.secondary
+            color: slider.darkOverlay ? "#ffffff" : slider.pressed ? Theme.primary : Theme.secondary
         }
     }
     handle: Rectangle {
@@ -32,7 +33,7 @@ Slider {
         width: 10
         height: 14
         radius: 4
-        color: slider.pressed ? Theme.primary : slider.hovered ? Theme.hover : Theme.surface
+        color: slider.darkOverlay ? "#ffffff" : slider.pressed ? Theme.primary : slider.hovered ? Theme.hover : Theme.surface
         border.color: slider.visualFocus ? Theme.focus : Theme.strongLine
     }
 }

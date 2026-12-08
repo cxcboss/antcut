@@ -152,6 +152,10 @@ QString errorCode(const QString &message) {
     constexpr QStringView planPrefix(u"方案校验未通过 · ");
     if (reason.startsWith(planPrefix)) reason = reason.sliced(planPrefix.size());
     if (reason.startsWith(u"连续剪辑超出原片时长")) return "source_out_of_bounds";
+    if (reason.startsWith(u"主轨重复使用了同一原片区间")) return "repeated_source_range";
+    if (reason.startsWith(u"选区包含无效或重复")) return "invalid_edit_selection";
+    if (reason.startsWith(u"未取得已核对的原片单人参考音色")) return "source_voice_unavailable";
+    if (reason.startsWith(u"修剪范围超出素材时长") || reason.startsWith(u"返修修剪入点超出可用区间")) return "trim_out_of_bounds";
     if (reason.startsWith(u"连续剪辑超出启用的原片区间")) return "enabled_source_out_of_bounds";
     if (reason.startsWith(u"镜头太短，无法添加此转场")) return "transition_clips_too_short";
     if (reason.startsWith(u"转场需要两个相邻、启用的主轨画面") || reason.startsWith(u"切点已改变"))
@@ -164,7 +168,7 @@ QString errorCode(const QString &message) {
     if (reason.startsWith(u"无法打开日志目录")) return "log_directory_open_failed";
     if (reason.startsWith(u"AI 助手没有返回可读结果")) return "worker_reply_invalid";
     if (reason.contains(u"需要有效的非负整数")) return "invalid_numeric_argument";
-    static const QRegularExpression http(R"(^模型服务(?:返回|请求失败 ·) HTTP ([45]\d\d)$)");
+    static const QRegularExpression http(R"(^模型服务(?:返回|请求失败 ·) HTTP ([45]\d\d)(?:$| · [a-z_]+$))");
     const auto status = http.matchView(reason);
     if (status.hasMatch()) return "http_" + status.captured(1);
     if (reason.contains(u"重新关联") || reason.contains(u"原片缺失")) return "source_unavailable";

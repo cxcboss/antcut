@@ -68,7 +68,7 @@ void Studio::executeAudioTiming(const QJsonObject &job, const QJsonObject &comma
         return;
     }
     const auto index = indexOfId(clips, clipId);
-    const auto clip = clips.at(index).toObject();
+
     QJsonObject source;
     try { source = Edit::transcriptionSource(doc, clipId); }
     catch (const std::exception &error) {
@@ -77,6 +77,7 @@ void Studio::executeAudioTiming(const QJsonObject &job, const QJsonObject &comma
         done();
         return;
     }
+    const auto clip = clips.at(index).toObject();
     const auto epoch = epochs.value(id);
     auto watcher = new QFutureWatcher<QJsonObject>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [=, this] {

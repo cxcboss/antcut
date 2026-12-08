@@ -77,8 +77,11 @@ inline QJsonObject without(QJsonObject o, std::initializer_list<const char *> na
     return o;
 }
 inline QJsonObject jobSummary(const QJsonObject &job) {
-    return without(job, {"analysis", "commands", "exportDocument", "attachments", "acceptedGuides", "handling",
-                         "guides", "style", "sourcePaths", "recordRequests", "focusProjects", "managerRequests"});
+    auto summary = without(job, {"analysis", "commands", "exportDocument", "attachments", "acceptedGuides", "handling",
+                         "guides", "style", "sourcePaths", "recordRequests", "focusProjects", "managerRequests",
+                         "verifiedSteps", "paragraphTargets"});
+    if (job["timelineRebuildTarget"].isString()) summary["projectId"] = job["timelineRebuildTarget"];
+    return summary;
 }
 
 inline bool suppressExport(const QString &s) {

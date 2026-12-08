@@ -11,6 +11,7 @@ let editorTools: [String: [String]] = [
   "addSticker": ["stickerId", "startMs", "durationMs"], "setSticker": ["clipId"],
   "readClip": ["clipId"], "narrate": ["startMs", "durationMs", "text"], "split": ["clipId", "atMs"],
   "trim": ["clipId", "inMs", "durationMs"], "move": ["clipId", "startMs"], "remove": ["clipId"],
+  "removeClips": ["clipIds"], "setTrackEnabled": ["track", "enabled"], "setWorkRange": [],
   "setTransform": ["clipId"], "setSpeed": ["clipId", "speed"], "setAdjustments": ["clipId"],
   "setAudioEffects": ["clipId"], "setAudioFade": ["clipId"], "splitAll": ["atMs"], "trimLeft": ["clipId", "atMs"],
   "trimRight": ["clipId", "atMs"], "addMarker": ["atMs"],
@@ -132,15 +133,19 @@ func oversizedSceneNarration(_ reply: Obj, _ r: Obj) -> Bool {
   let commands = reply["commands"] as? [Obj] ?? []
   return commands.contains {
     ["narrate", "subtitle"].contains(str($0, "type")) && str($0, "clipId").isEmpty &&
-      (num($0, "durationMs") > 12000 || str($0, "text").filter { !$0.isWhitespace }.count > 55)
+      $0["captionLines"] == nil && (num($0, "durationMs") > 12000 || str($0, "text").filter { !$0.isWhitespace }.count > 55)
   }
 }
 func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
-  if let lookups = reply["managerLookups"] as? [Obj], !lookups.isEmpty {
+  if str(r, "executionMode") != "verify", let lookups = reply["managerLookups"] as? [Obj], !lookups.isEmpty {
     guard lookups.count <= 2 else { throw Failure("每次最多向项目助手查询两项记录") }
     return ["reply": str(reply, "reply"), "commands": [Obj](), "managerLookups": lookups]
   }
-  guard let message = reply["reply"] as? String, let raw = reply["commands"] as? [Obj],
+  let verifying = str(r, "executionMode") == "verify"
+  let completion = reply["completionCheck"] as? Obj ?? [:]
+  let message = reply["reply"] as? String ?? (verifying ? str(completion, "summary") : "")
+  let proposedCommands = reply["commands"] as? [Obj] ?? (verifying && reply["commands"] == nil ? [Obj]() : nil)
+  guard let raw = proposedCommands, (verifying || reply["reply"] is String),
     raw.count <= 1000
   else { throw Failure("模型没有返回有效剪辑指令") }
   let project = r["project"] as? Obj ?? [:]
@@ -178,6 +183,36 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     guard let keys = editorTools[type] else { throw Failure("收到未知编辑操作 " + type) }
     var cleaned: Obj = ["type": type]
     for k in keys + (optionalEditorFields[type] ?? []).filter({ c[$0] != nil }) {
+      if k == "captionLines" {
+        let explicit: [String]
+        if let values = c[k] as? [Any] {
+          explicit = values.map { ($0 as? String) ?? str($0 as? Obj ?? [:], "text") }
+        } else if let text = c[k] as? String {
+          explicit = text.components(separatedBy: .newlines)
+        } else { throw Failure("captionLines 需要提供逐句字幕文字数组，例如 [\"第一句\",\"第二句\"]") }
+        let lines = explicit.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard (2...12).contains(lines.count) else {
+          throw Failure("captionLines 实际收到 \(lines.count) 条字幕；同一段连贯旁白须提供 2 至 12 个非空字符串")
+        }
+        guard lines.allSatisfy({ $0.count <= 48 }) else { throw Failure("captionLines 中有字幕超过 48 字，请增加一个字幕分行") }
+        guard num(c, "durationMs") <= 30000 else { throw Failure("durationMs 超过 30000，请把旁白分成较短的内容段") }
+        cleaned[k] = lines
+        continue
+      }
+      if k == "clipIds" || k == "replaceVoiceClipIds" {
+        guard let references = c[k] as? [String], !references.isEmpty, references.count <= 1000
+        else { throw Failure("批量删除需要一组片段编号 clipIds") }
+        let ids = references.map { shortReference($0, in: clipRows) }
+        guard Set(ids).count == ids.count, ids.allSatisfy({ clips.contains($0) })
+        else { throw Failure("批量删除包含重复或不存在的片段") }
+        if k == "replaceVoiceClipIds" {
+          guard c["captionLines"] != nil, ids.allSatisfy({ id in
+            clipRows.contains { str($0, "id") == id && str($0, "track") == "voice" }
+          }) else { throw Failure("整段重配需要现有旁白片段及分行字幕") }
+        }
+        cleaned[k] = ids
+        continue
+      }
       if k == "motion" && type == "createMotionGraphic" {
         guard let spec = c[k] as? Obj else { throw Failure("需要动效设计参数") }
         cleaned[k] = spec.filter { ["kind","mode","title","subtitle","theme","placement","animation","pattern","fontScale","items","unit","value"].contains($0.key) }
@@ -219,8 +254,22 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
             let duration = part["durationMs"] as? Int, duration > 0,
             duration <= Int(Int32.max), start <= Int(Int32.max) - duration
           else { throw Failure("连续编排有不存在的素材或非法源时间") }
-          return ["assetId": id, "inMs": start, "durationMs": duration]
+          var selected: Obj = ["assetId": id, "inMs": start, "durationMs": duration]
+          if let volume = part["volume"] as? Double {
+            guard (0...4).contains(volume) else { throw Failure("连续编排原声音量应在 0 到 4 之间") }
+            selected["volume"] = volume
+          }
+          return selected
         }
+        continue
+      }
+      if k == "sourceVoice" {
+        guard let reference = c[k] as? Obj, let from = reference["startMs"] as? Int,
+          let to = reference["endMs"] as? Int, from >= 0, to > from, (1000...16000).contains(to - from)
+        else { throw Failure("素材音色需要引用一段有时间码的参考录音") }
+        let id = shortReference(str(reference, "assetId"), in: assetRows)
+        guard assets.contains(id) else { throw Failure("找不到参考人声所在的素材") }
+        cleaned[k] = ["assetId": id, "startMs": from, "endMs": to]
         continue
       }
       if k == "voicePreset" {
@@ -258,13 +307,14 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
         cleaned[k] = value
         continue
       }
-      if k == "caption" || k == "removeFillers" || k == "prioritizeDialogue" || k == "enabled" || k == "flipX" || k == "bold" || k == "backplate" || k == "italic" || k == "underline" || k == "outlineEnabled" {
+      if ["caption", "removeFillers", "prioritizeDialogue", "enabled", "flipX", "bold", "backplate",
+          "italic", "underline", "outlineEnabled", "clear", "ripple"].contains(k) {
         guard let v = c[k] as? Bool else { throw Failure("指令开关格式无效") }
         cleaned[k] = v
         continue
       }
       if [
-        "volume", "startMs", "endMs", "durationMs", "inMs", "atMs", "width", "height", "fps", "rateWPM",
+        "volume", "startMs", "endMs", "durationMs", "inMs", "outMs", "atMs", "width", "height", "fps", "rateWPM",
         "fadeInMs", "fadeOutMs", "audioFadeInMs", "audioFadeOutMs",
       ]
       .contains(k) {
@@ -282,6 +332,13 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     }
     if ["setLook", "setFade", "setAdjustments", "setAudioFade", "setAudioEffects", "setTransform", "volume"].contains(type), cleaned.count < 3 {
       throw Failure("缺少具体片段参数")
+    }
+    if type == "setTrackEnabled", !["video", "audio", "voice", "subtitle", "sticker"].contains(str(cleaned, "track")) {
+      throw Failure("请选择视频、音频、旁白、字幕或贴纸轨道")
+    }
+    if type == "setWorkRange", cleaned["clear"] as? Bool != true,
+       cleaned["inMs"] == nil, cleaned["outMs"] == nil {
+      throw Failure("设置导出选区需要 inMs、outMs 或 clear:true")
     }
     if type == "generateSound" {
       let available = (r["library"] as? Obj)?["generatedSounds"] as? [Obj] ?? []
@@ -375,6 +432,12 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     commands.append(cleaned)
   }
   var result: Obj = ["reply": message, "commands": commands]
+  if verifying {
+    guard ["passed", "needsChanges", "blocked", "informational"].contains(str(completion, "status")),
+          !str(completion, "summary").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { throw Failure("验收回复须包含 completionCheck.status 及已核对结果") }
+    result["completionCheck"] = ["status": str(completion, "status"), "summary": String(str(completion, "summary").prefix(420))]
+  }
   if let summary = reply["planSummary"] as? String, !summary.isEmpty {
     result["planSummary"] = String(summary.prefix(360))
   }

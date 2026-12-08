@@ -1,5 +1,6 @@
 #include "common.h"
 #include "core/diagnostics.h"
+#include "core/edits.h"
 #include "core/exportselection.h"
 #include "core/files.h"
 #include "media/finishanalysis.h"
@@ -14,6 +15,10 @@ QJsonObject exportRecord(const QJsonObject &snapshot, const QString &path, const
             {"expectedStillRanges", FinishAnalysis::stillRanges(snapshot)}};
 }
 QJsonObject exportSnapshot(QJsonObject doc, const QJsonObject &part) {
+    const auto adjusted = Edit::trimFilmTail(doc);
+    if (adjusted > 0)
+        Diagnostics::record("export.tail_clamped", {{"projectId", Diagnostics::id(doc["id"])},
+            {"pictureEndMs", Edit::filmEnd(doc)}, {"clipCount", adjusted}});
     doc.remove("exportRange");
     if (part["range"].isObject()) doc["exportRange"] = part["range"];
     return doc;
@@ -38,7 +43,7 @@ QString Studio::exportFolder(const QJsonObject &document, const QString &specifi
 QString Studio::suggestedExportFile() const {
     const auto range = current["workRange"].toObject();
     auto resolved = range;
-    if (!range.isEmpty() && !range.contains("outMs")) resolved["outMs"] = endOf(current["clips"].toArray());
+    if (!range.isEmpty() && !range.contains("outMs")) resolved["outMs"] = Edit::filmEnd(current);
     const auto folder = exportFolder(current);
     const auto chosen = QFileInfo(folder).isDir() ? folder : outputDirectory().isEmpty() ? directory : folder;
     return freeExportPath(chosen, ExportSelection::name(current, resolved, {}, prefs["exportNamePattern"].toString()));
@@ -179,7 +184,7 @@ void Studio::prepareExportJob(QJsonObject job) {
         const int pieces = count == "两" ? 2 : numerals.contains(count) && count.size() == 1 ? numerals.indexOf(count) + 1 : count.toInt();
         if (pieces >= 2) {
             requested = {};
-            const auto length = endOf(doc["clips"].toArray());
+            const auto length = Edit::filmEnd(doc);
             require(length >= pieces, "时间线过短，无法按指定数量分段");
             for (int index = 0; index < pieces; ++index)
                 requested.append(QJsonObject{{"inMs", length * index / pieces}, {"outMs", length * (index + 1) / pieces}});
@@ -250,9 +255,10 @@ void Studio::exportTo(const QUrl &url) {
         require(!QFileInfo::exists(path) && !QFileInfo(path).isSymLink(), "该文件名已存在，请选择新名称");
         require(!current["clips"].toArray().isEmpty(), "时间线为空");
         require(!media->exporting() && renderers.isEmpty(), "已有导出进行中");
-        auto snapshot = db.get("documents", scope());
-        const auto range = snapshot["workRange"].toObject();
-        if (!range.isEmpty()) snapshot["exportRange"] = ExportSelection::range(snapshot, range);
+        const auto document = db.get("documents", scope());
+        const auto range = document["workRange"].toObject();
+        auto snapshot = exportSnapshot(document, range.isEmpty() ? QJsonObject{} :
+                                       QJsonObject{{"range", ExportSelection::range(document, range)}});
         const auto id = newId();
         db.transaction([&] {
             db.put("exports", id, exportRecord(snapshot, path, id));

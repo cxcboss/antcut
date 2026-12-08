@@ -183,13 +183,24 @@ QJsonObject ShotAnalysis::search(const QString &library, const QString &projectI
         for (const auto &v : data["segments"].toArray())
             addObservation(source, terms, v.toObject(), matches);
     };
+    QSet<QString> shared;
+    for (auto &source : sources) {
+        const auto digest = source.asset["contentId"].toString();
+        if (digest.isEmpty() || source.signature.isEmpty() || source.asset["contentSignature"] != source.signature) continue;
+        db.visitNewest("sourceAnalysis/" + digest, [&](const QString &, QJsonObject link) {
+            shared.insert(source.asset["id"].toString());
+            link["signature"] = source.signature;
+            read(source, link);
+            return true;
+        });
+    }
     if (!paths.isEmpty()) {
         db.visitNewest("jobHeads", [&](const QString &key, const QJsonObject &head) {
             if (head["projectId"] != projectId || head["manager"].toBool()) return true;
             for (const auto &v : db.get("jobs", key)["analysis"].toArray()) {
                 const auto link = v.toObject();
                 auto source = sources.find(link["assetId"].toString());
-                if (source != sources.end() && source->asset["path"] == link["path"]) read(*source, link);
+                if (!shared.contains(link["assetId"].toString()) && source != sources.end() && source->asset["path"] == link["path"]) read(*source, link);
             }
             return true;
         });
@@ -197,7 +208,8 @@ QJsonObject ShotAnalysis::search(const QString &library, const QString &projectI
             // The key starts with a canonical path and a separator. Paths can themselves contain '|'.
             for (auto pos = key.indexOf('|'); pos >= 0; pos = key.indexOf('|', pos + 1)) {
                 const auto ids = paths.value(key.left(pos));
-                for (const auto &id : ids) read(sources[id], link);
+                for (const auto &id : ids)
+                    if (!shared.contains(id) || key.sliced(pos + 1).startsWith("shot-search-v1|")) read(sources[id], link);
             }
             return true;
         });

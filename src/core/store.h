@@ -33,6 +33,7 @@ class Store {
     bool applied(const QString &key) const;
     void markApplied(const QString &key);
     void saveDocument(const QJsonObject &doc);
+    void discardTimelineDraft(const QString &id);
     void record(const QString &project, const QString &actor, const QString &label, const QString &round,
                 const QJsonArray &patch);
     QJsonArray history(const QString &project, int limit = 80, bool includeChanges = false,

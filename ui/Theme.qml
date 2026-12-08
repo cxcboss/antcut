@@ -69,9 +69,7 @@ QtObject {
 
     readonly property Settings preferences: Settings {
         category: "Appearance"
-        location: typeof studio !== "undefined" && studio.dataPath
-                  ? "file://" + studio.dataPath.split("/").map(encodeURIComponent).join("/") + "/appearance.ini"
-                  : ""
+        location: typeof studio !== "undefined" ? (studio.appearanceSettingsUrl || "") : ""
     }
     property bool initialized: false
     function validMode(value) {

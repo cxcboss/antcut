@@ -19,5 +19,5 @@ QJsonArray anchorGraphicsAndEffects(const QJsonObject &project, const QJsonArray
 bool pictureCommand(const QJsonObject &command, const QJsonArray &clips);
 QJsonArray prepare(QJsonObject document, const QJsonArray &commands, const QString &intent,
                    bool modelPlan, qint64 playhead, bool requireAssembly = true, bool allowEndAdjustment = false,
-                   const QString &originalIntent = {});
+                   const QString &originalIntent = {}, const QJsonObject &studiedRanges = {});
 }

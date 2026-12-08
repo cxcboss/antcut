@@ -2,6 +2,7 @@
 #include "audiocatalog.h"
 #include "common.h"
 #include "core/edits.h"
+#include "core/diagnostics.h"
 #include "core/managercontext.h"
 #include "editplan.h"
 #include "core/transitions.h"
@@ -61,7 +62,9 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
         if (EditPlan::pictureCommand(command, clips)) afterPicture = int(i) + 1;
         const auto type = command["type"].toString();
         producesMaterial = producesMaterial || type == "createGraphic" || type == "createMotionGraphic" || type == "generateSound" ||
-                           type == "setTransition" || type == "addLibraryAudio";
+                           type == "setTransition" || type == "addLibraryAudio" || type == "addClip" ||
+                           type == "addSticker" || type == "move" || type == "trim" || type == "setClipEnabled" ||
+                           type == "setTrackEnabled";
         writesVoiceOrCaption = writesVoiceOrCaption || type == "narrate" || type == "readClip" || type == "subtitle";
     }
     const auto previous = job["editReview"].toObject();
@@ -81,7 +84,7 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
     const bool preserve = containsAny(intent, {"保留黑场", "保留黑屏", "保留空白", "留出空白", "保留间距", "保持时间线", "保持摆放位置",
                                               "不改变位置", "不移动", "不要移动", "保持现有剪辑"});
     const bool continuous = !preserve && (EditPlan::continuous(intent) ||
-        (minDuration > 0 && containsAny(intent, {"剪出", "剪成", "剪一下", "精剪", "成片", "版本"})));
+        job["timelineRebuild"].toBool() || (minDuration > 0 && containsAny(intent, {"剪出", "剪成", "剪一下", "精剪", "成片", "版本"})));
     const bool whole = continuous && (afterPicture > 0 || previous["continuous"].toBool());
     const bool creative = overlayRequested || insertRequested || EditPlan::montage(intent) || std::any_of(commands.begin(), commands.end(), [](const auto &value) {
         return value.toObject()["type"] == "createMotionGraphic";
@@ -95,7 +98,7 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
         {"preflightIndex", whole && afterPicture >= completed && afterPicture < commands.size() && writesVoiceOrCaption ? afterPicture : -1},
         {"minMs", whole ? minDuration : 0}, {"maxMs", whole ? maxDuration : 0},
         {"originalGaps", previous["originalGaps"].isArray() ? previous.value("originalGaps") : QJsonValue(savedGaps(document))},
-        {"closedMs", previous["closedMs"].toInteger()}};
+        {"closedMs", previous["closedMs"].toInteger()}, {"tailClipsAdjusted", previous["tailClipsAdjusted"].toInt()}};
 }
 
 bool Studio::prepareRequestedEditReview(QJsonObject &job) {
@@ -149,7 +152,7 @@ void Studio::reviewEdit(QJsonObject job) {
     auto gaps = Edit::videoGaps(document);
     QStringList issues;
     if (repair && !gaps.isEmpty()) {
-        const auto step = id + "/review-close/" + pass;
+        const auto step = id + "/review-close/" + pass + "/" + QString::number(document["revision"].toInteger());
         qint64 removed = 0;
         for (const auto &[from, to] : std::as_const(gaps)) removed += to - from;
         try {
@@ -160,6 +163,25 @@ void Studio::reviewEdit(QJsonObject job) {
         } catch (const std::exception &error) {
             issues << QString::fromUtf8(error.what());
         }
+    }
+    if (final) {
+        auto corrected = document;
+        const auto adjusted = Edit::trimFilmTail(corrected);
+        if (adjusted > 0) {
+            try {
+                if (edit(pid, "trimFilmTail", {}, "AI", id, id + "/review-tail/" + QString::number(document["revision"].toInteger())))
+                    review["tailClipsAdjusted"] = review["tailClipsAdjusted"].toInt() + adjusted;
+                document = db.get("documents", pid);
+                Diagnostics::record("editor_review.tail_checked", {{"jobId", Diagnostics::id(id)},
+                    {"pictureEndMs", Edit::filmEnd(document)}, {"clipCount", adjusted}, {"result", "corrected"}});
+            } catch (const std::exception &error) {
+                issues << QStringLiteral("片尾仍有 %1 段越界内容 · %2").arg(adjusted).arg(QString::fromUtf8(error.what()));
+                Diagnostics::record("editor_review.tail_checked", {{"jobId", Diagnostics::id(id)},
+                    {"result", "failed"}, {"reason", Diagnostics::errorCode(QString::fromUtf8(error.what()))}},
+                    Diagnostics::Level::Warning);
+            }
+        }
+        gaps = Edit::videoGaps(document);
     }
     const auto ranges = Edit::videoTimelineRanges(document);
     const auto clips = document["clips"].toArray();
@@ -177,7 +199,7 @@ void Studio::reviewEdit(QJsonObject job) {
             if (issues.size() >= 3) break;
         }
     }
-    qint64 duration = 0;
+    const auto duration = Edit::filmEnd(document);
     int uncoveredCues = 0;
     QSet<QString> missing;
     for (const auto &entry : clips) {
@@ -185,7 +207,6 @@ void Studio::reviewEdit(QJsonObject job) {
         if (clip["disabled"].toBool()) continue;
         const auto track = clip["track"].toString();
         const auto start = clip["startMs"].toInteger(), length = clip["durationMs"].toInteger();
-        duration = qMax(duration, start + length);
         const auto assetId = clip["assetId"].toString();
         musicPresent |= track == "audio" && (clip["libraryAudioKind"] == "music" ||
                            (clip["libraryAudioKind"].toString().isEmpty() && clip["separatedFrom"].toString().isEmpty()));
@@ -210,6 +231,8 @@ void Studio::reviewEdit(QJsonObject job) {
         issues << QString("实际时长 %1，超出目标 %2 至 %3").arg(seconds(measured), seconds(minimum), seconds(maximum));
     QStringList report{QString("时间线时长 %1").arg(seconds(duration))};
     if (review["closedMs"].toInteger() > 0) report << QString("已收拢 %1 无画面空白").arg(seconds(review["closedMs"].toInteger()));
+    if (review["tailClipsAdjusted"].toInt() > 0)
+        report << QString("已清理 %1 个越过画面终点的片段").arg(review["tailClipsAdjusted"].toInt());
     if (issues.isEmpty() && !ranges.isEmpty() && gaps.isEmpty()) report << "画面连续";
     if (!issues.isEmpty()) report << issues;
     QStringList requestedMissing;

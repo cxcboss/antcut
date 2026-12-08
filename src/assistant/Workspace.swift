@@ -15,14 +15,15 @@ let optionalEditorFields: [String: [String]] = [
   "separateVocals": ["keep"],
   "setAudioEffects": ["audioTimbre", "audioEffects"],
   "volume": ["volume", "volumeDb"], "setAudioFade": ["audioFadeInMs", "audioFadeOutMs"],
+  "removeClips": ["ripple"], "setTrackEnabled": ["videoLane"], "setWorkRange": ["inMs", "outMs", "clear"],
   "saveStyle": ["id", "name", "writing", "pace", "voice", "voicePreset", "systemVoice", "ttsConnectionId"],
   "setLook": ["preset", "brightness", "contrast", "saturation"],
   "setFade": ["fadeInMs", "fadeOutMs"], "moveProject": ["projectId"], "favorite": ["projectId"],
   "setStyleDimensions": ["writingStyleId", "paceStyleId", "voiceStyleId"],
-  "readClip": ["voicePreset", "styleId"], "addClip": ["startMs", "inMs", "durationMs"],
+  "readClip": ["voicePreset", "styleId", "sourceVoice"], "addClip": ["startMs", "inMs", "durationMs", "volume"],
   "addSticker": ["stickerText", "stickerColor", "stickerTextColor", "stickerTextOpacity", "stickerBackgroundColor", "stickerBackgroundOpacity", "stickerOpacity", "stickerX", "stickerY", "stickerScale", "stickerRotation"],
   "setSticker": ["startMs", "durationMs", "stickerText", "stickerColor", "stickerTextColor", "stickerTextOpacity", "stickerBackgroundColor", "stickerBackgroundOpacity", "stickerOpacity", "stickerX", "stickerY", "stickerScale", "stickerRotation", "graphic", "graphicPatch", "graphicPoint"],
-  "narrate": ["caption", "rateWPM", "voicePreset", "fontSize", "color", "verticalAlign", "bold", "backplate", "backplateColor", "backplateOpacity", "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin"],
+  "narrate": ["caption", "captionLines", "replaceVoiceClipIds", "rateWPM", "voicePreset", "sourceVoice", "fontSize", "color", "verticalAlign", "bold", "backplate", "backplateColor", "backplateOpacity", "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin"],
   "subtitle": ["clipId", "startMs", "durationMs", "text", "fontSize", "color", "bold", "verticalAlign", "backplate", "fontFamily", "italic", "underline", "letterSpacing", "lineSpacing", "horizontalAlign", "backplateColor", "backplateOpacity", "outlineEnabled", "outlineColor", "outlineWidth", "outlineJoin"],
 ]
 func workspaceCommands(_ text: String, _ r: Obj) -> [Obj] {

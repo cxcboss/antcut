@@ -6,6 +6,7 @@ import QtCore
 
 Item {
     id: root
+    readonly property bool modalOpen: douyinPreview.visible || canvasDialog.visible || trim.visible
     objectName: "editingWorkspace"
     required property var host
     readonly property alias activeJob: shield.activeJob
@@ -16,6 +17,37 @@ Item {
     readonly property bool followingAssistant: studio.busy
     property string observedProject: ""
     property string highlightedAsset: ""
+    property var binSelection: []
+    property string binSelectionAnchor: ""
+    readonly property bool canDeleteBinSelection: bin.visible && binSelection.length > 0
+    function clearBinSelection() {
+        binSelection = []
+        binSelectionAnchor = ""
+    }
+    function selectBinAsset(id, modifiers) {
+        if (!id || studio.busy || root.interactionLocked) return
+        const extend = !!(modifiers & Qt.ShiftModifier), toggle = !!(modifiers & Qt.ControlModifier)
+        const visibleIds = Array.from(bin.filteredIds)
+        const from = visibleIds.indexOf(binSelectionAnchor), to = visibleIds.indexOf(id)
+        let ids = [id], anchor = id
+        if (extend && from >= 0 && to >= 0) {
+            ids = visibleIds.slice(Math.min(from, to), Math.max(from, to) + 1)
+            anchor = binSelectionAnchor
+        } else if (toggle) {
+            ids = binSelection.includes(id) ? binSelection.filter(selected => selected !== id) : [...binSelection, id]
+            if (!ids.includes(anchor)) anchor = ids[ids.length - 1] || ""
+        }
+        timeline.selectOne("")
+        binSelection = ids
+        binSelectionAnchor = anchor
+        bin.forceActiveFocus(Qt.MouseFocusReason)
+    }
+    function deleteBinSelection() {
+        if (!canDeleteBinSelection || studio.busy || root.interactionLocked) return
+        const ids = Array.from(binSelection)
+        if (ids.includes(sourceAsset.id)) clearSourcePreview()
+        studio.perform("removeAssets", {assetIds: ids})
+    }
     readonly property bool transitionBin: studio.panel === "转场"
     readonly property bool audioLibraryVisible: studio.panel === "音频" && audioLibrary.mode !== "project"
     readonly property bool canShowEdit: visible && host.editing && !host.editorObscured && !playerFocused && !douyinPreview.visible &&
@@ -252,6 +284,7 @@ Item {
         function onProjectChanged() {
             if (root.observedProject !== (studio.project.id || "")) {
                 root.clearSourcePreview()
+                root.clearBinSelection()
                 root.readingSources.clear()
                 root.clearEditResult()
             } else {
@@ -260,6 +293,9 @@ Item {
                 if (propertyFlight.destination && !propertyFlight.stillApplies()) propertyFlight.stop()
             }
             root.followEdits()
+        }
+        function onSelectionChanged() {
+            if (studio.selectedClipId && root.binSelection.length > 0) root.clearBinSelection()
         }
         function onAssetsChanged() {
             if (!root.sourceAsset.id) return
@@ -418,16 +454,7 @@ Item {
             id: workArea
             SplitView.fillWidth: true
             SplitView.minimumWidth: Math.min(590, outer.width * .70)
-            HoverHandler {
-                onHoveredChanged: {
-                    if (!hovered || root.interactionLocked) return
-                    for (let item = root.host.activeFocusItem; item; item = item.parent) {
-                        if (item !== assistantDock) continue
-                        workArea.forceActiveFocus(Qt.MouseFocusReason)
-                        break
-                    }
-                }
-            }
+
             SplitView {
                 id: docks
                 objectName: "workspaceSplit"
@@ -737,7 +764,15 @@ Item {
                     return studio.matchingAssetIds(term.text.trim(), studio.panel === "音频" ? "audio" : studio.assetCategory)
                 }
                 model: ListModel { id: assetCards }
-                onFilteredIdsChanged: if (visible) syncAssetKeys()
+                onFilteredIdsChanged: {
+                    const remaining = root.binSelection.filter(id => filteredIds.includes(id))
+                    if (remaining.length !== root.binSelection.length) {
+                        root.binSelection = remaining
+                        if (!remaining.includes(root.binSelectionAnchor))
+                            root.binSelectionAnchor = remaining[remaining.length - 1] || ""
+                    }
+                    if (visible) syncAssetKeys()
+                }
                 function syncAssetKeys() {
                     let first = 0
                     while (first < filteredIds.length && first < assetCards.count &&
@@ -780,6 +815,7 @@ Item {
                     }
                     GridView.onReused: pooled = false
                     readonly property int encoded: modelData.proxyState === "encoding" && studio.proxyEncoding.source === modelData.path ? studio.proxyEncoding.percent : -1
+                    readonly property bool chosen: root.binSelection.includes(assetKey)
                     readonly property string proxyLabel: encoded >= 0 ? "代理生成 " + encoded + "%" : ({"deferred":"按需生成代理", "queued":"代理排队中", "encoding":"代理生成中", "ready":"代理就绪", "failed":"代理失败"})[modelData.proxyState] || ""
                     Accessible.role: Accessible.ListItem
                     Accessible.name: modelData.name || ""
@@ -789,9 +825,6 @@ Item {
                         width: parent.width
                         height: 63
                         radius: 5
-                        border.width: root.pinnedAsset.id === modelData.id ||
-                            (root.highlightedAsset === modelData.id && studio.busy) ? 2 : 0
-                        border.color: Theme.focus
                         color: Theme.inset
                         clip: true
                         ThemedIcon {
@@ -866,6 +899,17 @@ Item {
                         color: Theme.primary
                         opacity: tileMouse.pressed ? .16 : tileMouse.containsMouse ? .055 : 0
                     }
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        height: 63
+                        radius: 5
+                        color: "transparent"
+                        border.color: Theme.focus
+                        border.width: 2
+                        visible: tile.chosen || root.pinnedAsset.id === modelData.id ||
+                            (root.highlightedAsset === modelData.id && studio.busy)
+                    }
                     MouseArea {
                         anchors.fill: parent
                         hoverEnabled: true
@@ -875,7 +919,8 @@ Item {
                         acceptedButtons: Qt.LeftButton | Qt.RightButton
                         property bool playable: ["video", "audio", "image"].includes(modelData.kind)
                         property bool placeable: playable || ["subtitle", "text"].includes(modelData.kind)
-                        drag.target: placeable && pressedButtons === Qt.LeftButton ? assetDrag : null
+                        property bool choosingMultiple: false
+                        drag.target: placeable && !choosingMultiple && pressedButtons === Qt.LeftButton ? assetDrag : null
                         drag.smoothed: false
                         ToolTip.text: modelData.kind === "video" ? "点击预览，左右移鼠标查看源片，双击加入时间线"
                             : playable ? "点击预览，双击或拖到时间线" : "双击显示文件"
@@ -893,6 +938,7 @@ Item {
                             tile.skimmedId = ""
                         }
                         function openMenu() {
+                            if (!tile.chosen) root.selectBinAsset(assetKey, Qt.NoModifier)
                             menuLoader.active = true
                             if (menuLoader.item) menuLoader.item.popup()
                         }
@@ -902,6 +948,7 @@ Item {
                             assetDrag.y = point.y
                         }
                         onPressed: mouse => {
+                            choosingMultiple = !!(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier))
                             if (mouse.button === Qt.LeftButton && placeable) {
                                 assetDrag.draggedAssetId = modelData.id
                                 assetDrag.draggedAssetTrack = ["subtitle", "text"].includes(modelData.kind) ? "subtitle"
@@ -927,11 +974,15 @@ Item {
                         onCanceled: if (assetDrag.Drag.active) assetDrag.Drag.cancel()
                         onClicked: mouse => {
                             if (mouse.button === Qt.RightButton) openMenu()
-                            else if (playable) root.pinSource(modelData)
+                            else {
+                                root.selectBinAsset(assetKey, mouse.modifiers)
+                                if (choosingMultiple) root.clearSourcePreview()
+                                else if (playable) root.pinSource(modelData)
+                            }
                         }
                         onPressAndHold: openMenu()
                         onDoubleClicked: mouse => {
-                            if (mouse.button !== Qt.LeftButton)
+                            if (mouse.button !== Qt.LeftButton || choosingMultiple)
                                 return
                             if (playable) {
                                 root.clearSourcePreview()
@@ -971,6 +1022,12 @@ Item {
                                 })
                             }
                             AntMenuItem {
+                                text: "重新识别素材内容"
+                                visible: ["video", "image"].includes(modelData.kind)
+                                enabled: !studio.busy
+                                onTriggered: studio.reidentifyAsset(modelData.id)
+                            }
+                            AntMenuItem {
                                 text: "重新关联原片…"
                                 onTriggered: root.host.relink(modelData.id)
                             }
@@ -982,6 +1039,11 @@ Item {
                             AntMenuItem {
                                 text: "显示文件位置"
                                 onTriggered: studio.showFile(modelData.path)
+                            }
+                            AntMenuItem {
+                                text: "从素材库移除"
+                                enabled: root.canDeleteBinSelection && !studio.busy
+                                onTriggered: root.deleteBinSelection()
                             }
                         }
                     }
@@ -1040,8 +1102,8 @@ Item {
         readonly property string sourceAssetId: root.sourceAsset.id || ""
         readonly property real sourcePositionMs: root.skimAsset.id ? root.skimPosition : root.sourcePlayer.positionMs
         readonly property var controlPlayer: root.showSource ? root.sourcePlayer : media
-        HoverHandler {
-            onHoveredChanged: if (hovered && !root.interactionLocked) playerPane.forceActiveFocus(Qt.MouseFocusReason)
+        TapHandler {
+            onTapped: if (!root.interactionLocked) playerPane.forceActiveFocus(Qt.MouseFocusReason)
         }
         parent: root.workspaceLayout === "portraitLeft" ? leftDock : root.workspaceLayout === "portraitRight" ? rightDock : playerDock
         anchors.fill: parent
@@ -1223,6 +1285,7 @@ Item {
     }
     Timeline {
         id: timeline
+        onSelectionUsed: root.clearBinSelection()
         objectName: "timelinePane"
         parent: timelineDock
         anchors.fill: parent

@@ -284,15 +284,11 @@ void Store::markApplied(const QString &id) {
 void Store::saveDocument(const QJsonObject &doc) {
     QString id = doc["id"].toString();
     put("documents", id, doc);
+    if (doc["internalTimelineDraft"].toBool()) return;
     auto head = doc;
     head.remove("assets");
     head.remove("clips");
-    qint64 duration = 0;
-    for (auto v : doc["clips"].toArray()) {
-        auto c = v.toObject();
-        duration = qMax(duration, c["startMs"].toInteger() + c["durationMs"].toInteger());
-    }
-    head["durationMs"] = duration;
+    head["durationMs"] = Edit::filmEnd(doc);
     head["assetCount"] = doc["assets"].toArray().size();
     for (auto v : doc["assets"].toArray()) {
         auto a = v.toObject();
@@ -302,6 +298,13 @@ void Store::saveDocument(const QJsonObject &doc) {
         }
     }
     put("projects", id, head);
+}
+void Store::discardTimelineDraft(const QString &id) {
+    if (!get("documents", id)["internalTimelineDraft"].toBool()) return;
+    erase("documents", id);
+    Query q(db, "DELETE FROM edits WHERE project=?");
+    q.bind(1, id);
+    q.next();
 }
 void Store::record(const QString &project, const QString &actor, const QString &label, const QString &round,
                    const QJsonArray &patch) {

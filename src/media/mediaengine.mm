@@ -2273,7 +2273,9 @@ void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
         emit exportFinished({}, QStringLiteral("请选择有效的空闲输出文件名"));
         return;
     }
-    Timeline t = build(doc);
+    auto bounded = doc;
+    Edit::trimFilmTail(bounded);
+    Timeline t = build(bounded);
     if (!t.error.isEmpty() || !t.composition) {
         emit exportFinished({}, t.error.isEmpty() ? QStringLiteral("请先添加时间线片段") : t.error);
         return;
@@ -2289,9 +2291,10 @@ void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
         target.dir().absoluteFilePath(".ant-" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".mp4");
     session.outputURL = fileURL(staging);
     session.outputFileType = AVFileTypeMPEG4;
-    const auto exportRange = doc["exportRange"].toObject();
-    const auto start = qBound<qint64>(0, exportRange["inMs"].toInteger(), t.duration);
-    const auto end = qBound<qint64>(0, exportRange["outMs"].toInteger(t.duration), t.duration);
+    const auto exportRange = bounded["exportRange"].toObject();
+    const auto duration = Edit::filmEnd(bounded);
+    const auto start = qBound<qint64>(0, exportRange["inMs"].toInteger(), duration);
+    const auto end = qBound<qint64>(0, exportRange["outMs"].toInteger(duration), duration);
     if (end <= start) {
         emit exportFinished({}, QStringLiteral("时间线选区为空，请调整入点或出点"));
         return;

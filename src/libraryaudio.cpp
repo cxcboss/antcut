@@ -199,11 +199,13 @@ void Studio::executeLibraryAudio(const QJsonObject &job, const QJsonObject &comm
             if (kind == "effect") length = length > 0 ? qMin(length, defaultEffectLength) : defaultEffectLength;
             if (length > 0) args["durationMs"] = length;
             if (command.contains("volumeDb")) args["volumeDb"] = command["volumeDb"];
-            edit(pid, "placeLibraryAudio", args, "AI", id, step);
+            args["reuseMusic"] = kind == "music";
+            const bool changed = edit(pid, "placeLibraryAudio", args, "AI", id, step);
             refreshAudioCache();
             emit libraryAudioChanged();
             const auto metadata = asset["audioLibrary"].toObject();
             auto j = db.get("jobs", id);
+            if (!changed && kind == "music") j["reusedMusicStep"] = step;
             auto audio = j["libraryAudioDelivered"].toArray();
             audio.append(QJsonObject{{"title", metadata["title"]}, {"kind", kind},
                                      {"requiresCredit", metadata["requiresCredit"]}});

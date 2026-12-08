@@ -82,7 +82,12 @@ func speak(_ r: Obj, voice: SpeechVoice) throws -> (Obj, Data) {
     ])
   let original = try mediaMs(trim)
   let slot = num(r, "durationMs")
-  let fitRate = slot > 0 ? min(1.16, Double(original) / Double(slot)) : desired
+  let replacingSourceVoice = r["fitVoiceSlot"] as? Bool == true
+  let paragraph = r["paragraphSpeech"] as? Bool == true
+  // atempo works in windows and may land a few milliseconds past its nominal duration.
+  let fittingSlot = replacingSourceVoice || paragraph ? max(1, slot - 24) : slot
+  let maxFitRate = paragraph ? 1.25 : replacingSourceVoice ? 1.4 : 1.16
+  let fitRate = slot > 0 ? min(maxFitRate, Double(original) / Double(fittingSlot)) : desired
   let factor = max(desired, fitRate)
   let finished = temp.appendingPathComponent("finished." + target.pathExtension)
   _ = try run(

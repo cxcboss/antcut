@@ -150,6 +150,7 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     lastBusy = busy();
 }
 Studio::~Studio() {
+    appShutdown->store(true);
     shuttingDown = true;
     safe([&] { flushDrafts(); });
     delete audioCatalog;
@@ -677,11 +678,17 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
     auto before = db.get("documents", id);
     require(!before.isEmpty(), "草稿不存在");
     auto after = before;
-    QString label = Edit::applyTimelineAction(after, type, args);
-    if (label.isEmpty())
-        label = Edit::apply(after, type, args);
-    else
-        Edit::updateFrameRate(after);
+    QString label;
+    if (type == "trimFilmTail" && actor == "AI") {
+        Edit::trimFilmTail(after);
+        label = QStringLiteral("清理画面结束后的片段");
+    } else {
+        label = Edit::applyTimelineAction(after, type, args);
+        if (label.isEmpty())
+            label = Edit::apply(after, type, args);
+        else
+            Edit::updateFrameRate(after);
+    }
     auto patch = Edit::diff(before, after);
     if (type == "rename" && patch.isEmpty())
         feedback("项目名称已保留");
@@ -700,9 +707,9 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
                              {"command", type}, {"actor", actor == "AI" ? "ai" : "user"}, {"revision", after["revision"]}});
         if (id != scope() && (type == "importAssets" || type == "dropAssets" || type == "relinkAsset" || type == "pasteClips"))
             prepareProxies(after);
-        const bool libraryOnly = type == "importAssets" && !args["append"].toBool(true) &&
+        const bool libraryOnly = type == "removeAssets" || (type == "importAssets" && !args["append"].toBool(true) &&
             (before["clips"].toArray().isEmpty() || (before["width"] == after["width"] &&
-                before["height"] == after["height"] && before["fps"] == after["fps"]));
+                before["height"] == after["height"] && before["fps"] == after["fps"])));
         refreshProject(id, !libraryOnly && type != "rename" && type != "favorite" && type != "moveProject" &&
                            type != "setWorkRange" && type != "addMarker" && !type.endsWith("ExportSegment") &&
                            type != "clearExportSegments", after);

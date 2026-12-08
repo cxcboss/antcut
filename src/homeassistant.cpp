@@ -177,7 +177,7 @@ QJsonObject localPlan(const QJsonObject &job, const QJsonObject &library, bool h
                 command = {{"type", "favorite"}, {"projectId", target["id"]}};
             else if (containsAny(prompt, {"导出目录", "导出位置"}) && containsAny(prompt, {"设置", "改为", "改成"})) {
                 const auto path = capture(prompt, QStringLiteral(
-                    R"rx((?:设为|改为|设置为|改成|设到|设置到)s*["'「]?((?:[A-Za-z]:[/\\]|~/|/)[^"'」\n。]+))rx"));
+                    R"rx((?:设为|改为|设置为|改成|设到|设置到)\s*["'「]?((?:[A-Za-z]:[/\\]|~/|/)[^"'」\n。]+))rx"));
                 if (!path.isEmpty()) command = {{"type", "setOutputDirectory"}, {"path", path}};
             }
         }
@@ -1190,7 +1190,8 @@ QJsonObject Studio::connectionFromMessage(const QString &text) const {
     auto matches = urls.globalMatch(text);
     if (keys.isEmpty() && matches.hasNext()) {
         const auto bare = bareKey.match(text).captured(1);
-        if (!bare.isEmpty()) keys.insert(bare);
+        if (!bare.isEmpty() && !bare.startsWith('/') && !bare.startsWith("~/") && !bare.startsWith("./") &&
+            !bare.startsWith("../") && pathKind(bare) == "other") keys.insert(bare);
     }
     if (keys.isEmpty())
         return {};

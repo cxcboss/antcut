@@ -81,6 +81,7 @@ class Endpoint {
     QString inspectedProject;
     QString freshProject, freshAsset;
     QString secondReferenceProject;
+    int visionBatches = 0;
     int groundedFollowups = 0;
     int delegatedAnalyses = 0, projectConsultations = 0, isolatedConversations = 0;
     bool holdEdits = true;
@@ -127,6 +128,7 @@ class Endpoint {
                         {"examples", QJsonArray{QJsonObject{{"frame", 0}, {"scene", "浅色方块"}, {"reason", "建立画面主体"}}}}});
                 } else if (client.isArray()) {
                     const auto images = client.toArray().size() - 1;
+                    ++visionBatches;
                     receivedImages += int(images);
                     if (model != "fixture-editor" || images < 1 || images > 4)
                         violations << "抽帧走错模型或数量不符";
@@ -431,7 +433,7 @@ int main(int argc, char **argv) {
         require(!studio.busy(), "任务计划消失后仍有忙碌状态");
         require(endpoint.managers == QStringList(2, "fixture-manager"), "项目助手使用了错误的模型");
         require(endpoint.edits == QStringList(5, "fixture-editor"), "五条剪辑规划未使用独立选定的剪辑助手模型");
-        require(endpoint.receivedImages > 0 && endpoint.violations.isEmpty(),
+        require(endpoint.visionBatches == 1 && endpoint.receivedImages > 0 && endpoint.violations.isEmpty(),
                 endpoint.violations.join("、") + " 缺少画面分析请求或证据");
         require(studio.exportTasks().isEmpty(), "不导出的任务出现在导出记录");
         for (const auto &entry : studio.projects()) {
@@ -519,7 +521,14 @@ int main(int argc, char **argv) {
 
         studio.newProject("新导入待分析项目");
         endpoint.freshProject = studio.project()["id"].toString();
-        studio.importBinUrls({QUrl::fromLocalFile(source)});
+        const auto freshSource = area.filePath("首次分析.mp4");
+        require(QFile::copy(source, freshSource), "无法准备首次识别的原片");
+        {
+            QFile fixture(freshSource);
+            require(fixture.open(QIODevice::Append) && fixture.write(QByteArray::fromHex("0000000866726565")) == 8,
+                    "无法区分首次分析与已识别副本");
+        }
+        studio.importBinUrls({QUrl::fromLocalFile(freshSource)});
         waitFor([&] { return studio.assets().size() == 1; }, "新视频放进素材库");
         endpoint.freshAsset = studio.assets().first().toMap()["id"].toString();
         const auto beforeAnalysis = studio.project();

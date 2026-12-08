@@ -35,22 +35,23 @@ Item {
         ["时间线","上一帧",["Left"],"prevFrame"], ["时间线","下一帧",["Right"],"nextFrame"],
         ["时间线","上一个分割点",["Up"],"prevCut"], ["时间线","下一个分割点",["Down"],"nextCut"],
         ["时间线","定位到首帧",["Home"],"start"], ["时间线","定位到尾帧",["End"],"end"],
-        ["时间线","音量 +0.1 dB",["Ctrl+."],"louder"], ["时间线","音量 −0.1 dB",["Ctrl+,"],"softer"],
+        ["时间线","音量 +0.1 dB",["Ctrl+Alt+."],"louder"], ["时间线","音量 −0.1 dB",["Ctrl+Alt+,"],"softer"],
         ["播放器","播放 / 暂停",["Space"],"play"], ["播放器","播放器全屏 / 退出",["Ctrl+Shift+F"],"playerFull"],
         ["基础","复制",["Ctrl+C"],"copy"], ["基础","剪切",["Ctrl+X"],"cut"], ["基础","粘贴",["Ctrl+V"],"paste"],
         ["基础","复制属性",["Ctrl+Shift+C"],"copyAttrs"], ["基础","粘贴属性",["Ctrl+Shift+V"],"pasteAttrs"],
         ["基础","删除",["Backspace","Delete"],"delete"], ["基础","撤销",["Ctrl+Z"],"undo"],
-        ["基础","重做",["Ctrl+Shift+Z"],"redo"], ["基础","导入媒体",["Ctrl+I"],"import"],
+        ["基础","重做",(Qt.platform.os === "windows" ? ["Ctrl+Shift+Z","Ctrl+Y"] : ["Ctrl+Shift+Z"]),"redo"], ["基础","导入媒体",["Ctrl+I"],"import"],
         ["基础","导出",["Ctrl+E"],"export"], ["基础","新建草稿",["Ctrl+N"],"new"],
-        ["基础","切换素材面板",["Tab"],"material"], ["基础","返回草稿页",["Ctrl+Alt+Q"],"home"],
+        ["基础","切换素材面板",["Alt+1"],"material"], ["基础","返回草稿页",["Ctrl+Alt+Q"],"home"],
         ["基础","全屏",["Ctrl+F"],"full"], ["基础","取消选择 / 退出预览或全屏",["Escape"],"escape"]
     ]
     function enabledFor(action) {
-        if (blocked || sheet.visible || typing || editor?.interactionLocked) return false
+        if (blocked || sheet.visible || editor?.modalOpen || typing || editor?.interactionLocked) return false
+        if (editor?.playerFocused && !["play","prevFrame","nextFrame","playerFull","escape"].includes(action)) return false
         if (action === "new") return !studio.busy
         if (!editor || !timeline || studio.busy) return false
-        if (action === "delete" && timeline.selectedCut) return true
-        if (["cut","delete"].includes(action) && timeline.selectedIds.length > 1) return false
+        if (action === "delete") return !!timeline.selectedCut || timeline.selectedIds.length > 0 || editor.canDeleteBinSelection
+        if (action === "cut" && timeline.selectedIds.length > 1) return false
         if (["copy","cut","copyAttrs","pasteAttrs","delete","leftTrim","rightTrim","clipRange","enable"].includes(action))
             return !!clip.id
         if (action === "detachAudio") return timeline.canDetach
@@ -72,7 +73,10 @@ Item {
         case "full": host.visibility === Window.FullScreen ? host.showNormal() : host.showFullScreen(); break
         case "escape":
             if (editor.playerFocused) editor.togglePlayerFocus()
-            else if (editor.showSource) editor.clearSourcePreview()
+            else if (editor.showSource || editor.canDeleteBinSelection) {
+                editor.clearSourcePreview()
+                editor.clearBinSelection()
+            }
             else if (host.visibility === Window.FullScreen) host.showNormal()
             else { t.selectOne(""); t.blade = false }
             break
@@ -81,7 +85,10 @@ Item {
         case "speed": editor.inspectorTab = "变速"; break
         case "copy": case "cut": case "copyAttrs": studio.copyTimeline(key === "cut", key === "copyAttrs", t.magnetic); break
         case "paste": case "pasteAttrs": studio.pasteTimeline(key === "pasteAttrs"); break
-        case "delete": t.remove(); break
+        case "delete":
+            if (t.selectedCut || t.selectedIds.length > 0) t.remove()
+            else editor.deleteBinSelection()
+            break
         case "split": t.split(); break
         case "all": studio.perform("splitAll", {atMs: at}); break
         case "leftTrim": case "rightTrim":
@@ -123,7 +130,7 @@ Item {
             sequences: modelData[2]
             objectName: "editorShortcut-" + modelData[3]
             context: Qt.WindowShortcut
-            autoRepeat: ["prevFrame","nextFrame","louder","softer"].includes(modelData[3])
+            autoRepeat: ["prevFrame","nextFrame"].includes(modelData[3])
             enabled: root.enabledFor(modelData[3])
             onActivated: root.run(modelData[3])
         }

@@ -119,7 +119,11 @@ QJsonArray layout(const QJsonObject &document, const QJsonObject &measurements, 
             auto effective = qMin(target - stats["rmsDb"].toDouble(), peakCap - stats["peakDb"].toDouble());
             if (original && (hasMusic || !regions.isEmpty())) effective = qMin(effective, -2.5);
             // An existing quiet manual mix stays quiet unless it is the foreground narration.
-            adjustment = qMin(narration ? 6. : 0., effective - decibel(manual));
+            if (narration) {
+                // Apply the fader after loudness normalization, with headroom for the final peak.
+                adjustment = qMin(qMin(6., target - stats["rmsDb"].toDouble()),
+                                  peakCap - stats["peakDb"].toDouble() - decibel(manual));
+            } else adjustment = qMin(0., effective - decibel(manual));
         } else if ((music && manual > .35) || (original && (hasMusic || !regions.isEmpty()) && manual > .85)) {
             adjustment = music ? -8. : -3.;
         }
