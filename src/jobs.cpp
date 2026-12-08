@@ -1218,9 +1218,9 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             auto sampling = analysisSampling(ranges, qMax(a["width"].toInt(), a["height"].toInt()),
                 QThread::idealThreadCount(), physicalMemoryBytes(), libraryOnly, titleScan, sourceStudy && a["kind"] == "video");
             QJsonArray previousFrames;
-            if (!refresh && ((sourceStudy && a["kind"] == "video") || reusable.isEmpty())) {
+            if (!refresh && reusable.isEmpty()) {
                 auto missing = sampling["samples"].toArray();
-                previousFrames = SourceAnalysis::reuseSamples(db, digest, missing, reusable);
+                previousFrames = SourceAnalysis::reuseSamples(db, digest, missing);
                 if (missing.isEmpty() && !previousFrames.isEmpty()) {
                     reusable["segments"] = previousFrames;
                     previousFrames = {};

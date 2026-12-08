@@ -1,3 +1,4 @@
+#include "core/sourceanalysis.h"
 #include "common.h"
 #include "core/analysisinput.h"
 #include "core/diagnostics.h"
@@ -451,6 +452,18 @@ int main(int argc, char **argv) {
 
         restored.clearError();
         const auto originalProject = restored.project()["id"].toString();
+        // Older title scans can have fewer frames than a new editing job would sample.
+        const QJsonArray sparse{seen.first()};
+        {
+            Store cache(directory.path());
+            const auto digest = restored.assets().first().toMap()["contentId"].toString();
+            const auto links = cache.list("sourceAnalysis/" + digest);
+            require(!links.isEmpty(), "没有可复用的原片分析记录");
+            const auto link = links.last().toObject();
+            auto data = cache.get("analysisData", link["ref"].toString());
+            data["segments"] = sparse;
+            SourceAnalysis::save(cache, digest, link["ranges"].toArray(), data, "test-sparse", "test-signature", true, true);
+        }
         restored.newProject("同文件跨项目复用");
         restored.setActiveConnectionId("vision-auto");
         require(restored.chooseChatModel("vision-auto", "image-model-z"), restored.error());
@@ -462,7 +475,7 @@ int main(int argc, char **argv) {
         restored.send("按照选择的风格剪辑视频");
         awaitCondition(restored, [&] { return visual.pending; });
         require(!visual.imageCount && visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject()
-                    ["segments"].toArray() == seen,
+                    ["segments"].toArray() == sparse,
                 "改名副本应直接使用前一个项目的画面识别");
         visual.answer(5, 0);
         awaitCondition(restored, [&] { return !restored.busy(); });

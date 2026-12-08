@@ -7,7 +7,7 @@ QString fileDigest(const QString &path, const QString &signature);
 QJsonObject identify(const QString &directory, const QString &path, const QString &signature, const QJsonArray &ranges);
 QJsonObject lookup(Store &db, const QString &digest, const QJsonArray &ranges);
 // Fill sampled windows from verified observations. Leave only unobserved windows in missing.
-QJsonArray reuseSamples(Store &db, const QString &digest, QJsonArray &missing, const QJsonObject &legacy);
+QJsonArray reuseSamples(Store &db, const QString &digest, QJsonArray &missing);
 QString save(Store &db, const QString &digest, const QJsonArray &ranges, const QJsonObject &data,
              const QString &pathIndex, const QString &signature, bool publish, bool refresh = false);
 }

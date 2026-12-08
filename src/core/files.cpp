@@ -71,15 +71,15 @@ QJsonArray probeFiles(const QStringList &paths, const QString &cacheRoot, QStrin
         a["name"] = info.fileName();
         a["path"] = info.canonicalFilePath();
         a["size"] = info.size();
+        const auto signature = analysisFileSignature(p);
+        const auto digest = SourceAnalysis::fileDigest(p, signature);
+        if (digest.isEmpty()) {
+            errors << info.fileName() + " 读取期间发生变化或无法读取";
+            continue;
+        }
+        a["contentId"] = digest;
+        a["contentSignature"] = signature;
         if (a["kind"] == "video" || a["kind"] == "image") {
-            const auto signature = analysisFileSignature(p);
-            const auto digest = SourceAnalysis::fileDigest(p, signature);
-            if (digest.isEmpty()) {
-                errors << info.fileName() + " 读取期间发生变化或无法读取";
-                continue;
-            }
-            a["contentId"] = digest;
-            a["contentSignature"] = signature;
             auto cover = cacheRoot + "/covers/" + digest + ".png";
             if (QFileInfo::exists(cover) || MediaEngine::thumbnail(p, cover))
                 a["thumbnail"] = QUrl::fromLocalFile(cover).toString();

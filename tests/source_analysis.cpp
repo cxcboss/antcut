@@ -43,7 +43,7 @@ int main() {
                 "跨项目复用越过启用区间");
         require(SourceAnalysis::lookup(db, digest, {range(1500, 2500)}).isEmpty(), "从未观察的区间被当成已识别");
         QJsonArray missing{range(0, 1000), range(1000, 2000), range(2000, 3000)};
-        const auto reused = SourceAnalysis::reuseSamples(db, digest, missing, {});
+        const auto reused = SourceAnalysis::reuseSamples(db, digest, missing);
         require(reused.size() == 1 && missing == QJsonArray{range(0, 1000), range(2000, 3000)}, "补识别应排除已观察的时间窗");
         auto fresh = frame;
         fresh["description"] = "新观察";

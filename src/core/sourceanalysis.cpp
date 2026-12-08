@@ -90,7 +90,7 @@ QJsonObject SourceAnalysis::lookup(Store &db, const QString &digest, const QJson
     return found;
 }
 
-QJsonArray SourceAnalysis::reuseSamples(Store &db, const QString &digest, QJsonArray &missing, const QJsonObject &legacy) {
+QJsonArray SourceAnalysis::reuseSamples(Store &db, const QString &digest, QJsonArray &missing) {
     QMap<qint64, QJsonObject> windows;
     for (const auto &v : missing) windows.insert(v.toObject()["startMs"].toInteger(), v.toObject());
     QMap<qint64, QJsonObject> found;
@@ -115,7 +115,6 @@ QJsonArray SourceAnalysis::reuseSamples(Store &db, const QString &digest, QJsonA
         collect(db.get("analysisData", link["ref"].toString()));
         return !windows.isEmpty();
     });
-    if (!windows.isEmpty()) collect(legacy);
     missing = {};
     for (const auto &frame : std::as_const(windows)) missing.append(frame);
     QJsonArray result;
