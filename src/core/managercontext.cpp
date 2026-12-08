@@ -420,11 +420,9 @@ ManagerContext::Dialogue ManagerContext::dialogue(const Store &store, const QJso
         (isRename(prompt) && compact.size() <= 24);
     const bool handoff = refersBack && !beginsNewTask(prompt) && job["sourcePaths"].toArray().isEmpty();
 
-    const auto history = store.list("chat/home");
     qsizetype current = 0;
-    for (; current < history.size(); ++current)
-        if (history.at(current).toObject()["id"] == job["messageId"]) break;
-    if (current == history.size()) current = 0;
+    const auto mid = job["messageId"].toString();
+    const auto history = mid.isEmpty() ? QJsonArray{} : store.chatContext("home", mid, {}, 10, current);
     result.messages = transcript(history, current, 10);
     result.projects = attachedProjects(projects, items, includeTrashed);
     if (result.projects.isEmpty()) result.projects = namedProjects(projects, prompt, result.messages, includeTrashed);
@@ -435,11 +433,14 @@ ManagerContext::Dialogue ManagerContext::dialogue(const Store &store, const QJso
         if (value.toObject()["role"] == "user") turnIds.insert(value.toObject()["id"].toString());
     QHash<QString, QJsonArray> savedFocus, producedProjects;
     QSet<QString> groundedTurns;
-    if (!turnIds.isEmpty()) store.visitNewest("jobHeads", [&](const QString &id, const QJsonObject &head) {
+    const auto relatedJobs = store.jobsForMessages(turnIds.values());
+    for (qsizetype i = relatedJobs.size(); i-- > 0;) {
+        const auto head = relatedJobs.at(i).toObject();
+        const auto id = head["id"].toString();
         const auto turn = head["messageId"].toString();
-        if (!turnIds.contains(turn) || head["scope"] != "home") return true;
+        if (head["scope"] != "home") continue;
         if (head["manager"].toBool()) {
-            if (savedFocus.contains(turn)) return true;
+            if (savedFocus.contains(turn)) continue;
             const auto historical = store.get("jobs", id).value("focusProjects");
             if (historical.isArray()) {
                 const auto saved = historical.toArray();
@@ -455,8 +456,7 @@ ManagerContext::Dialogue ManagerContext::dialogue(const Store &store, const QJso
             const auto project = store.get("projects", head["projectId"].toString());
             addProject(producedProjects[turn], project, includeTrashed, true);
         }
-        return true;
-    });
+    }
     auto previousProjects = [&](const QJsonObject &prior) {
         const auto turn = prior["id"].toString();
         if (savedFocus.contains(turn))
@@ -543,19 +543,11 @@ ManagerContext::Dialogue ManagerContext::dialogue(const Store &store, const QJso
 
 QJsonArray ManagerContext::projectConversation(const Store &store, const QString &projectId, const QJsonObject &job) {
     if (projectId.isEmpty()) return {};
-    const auto history = store.list("chat/" + projectId);
+    const bool direct = job["scope"] == projectId;
+    const auto mid = direct ? job["messageId"].toString() : QString();
+    if (direct && mid.isEmpty()) return {};
     qsizetype before = 0;
-    if (job["scope"] == projectId) {
-        for (; before < history.size(); ++before)
-            if (history.at(before).toObject()["id"] == job["messageId"]) break;
-        if (before == history.size()) return {};
-    } else {
-        const auto created = job["createdAt"].toString();
-        for (; before < history.size(); ++before) {
-            const auto row = history.at(before).toObject();
-            if (row["role"] == "user" && row["createdAt"].toString() >= created) break;
-        }
-    }
+    const auto history = store.chatContext(projectId, mid, job["createdAt"].toString(), 7, before);
     return transcript(history, before, 7);
 }
 

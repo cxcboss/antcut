@@ -19,16 +19,41 @@ Panel {
     Connections {
         target: studio
         function onSelectionChanged() {
+            if (studio.selectedClipId) root.focusedCut = null
             if (root.selection !== studio.selectedClipId)
                 root.selection = studio.selectedClipId
         }
     }
-    property var selected: (studio.project.clips || []).find(c => c.id === selection) || ({})
+    readonly property var clipLayout: {
+        const byId = new Map(), tracks = new Map()
+        for (const clip of studio.timelineClips) {
+            byId.set(clip.id, clip)
+            let lanes = tracks.get(clip.track)
+            if (!lanes) { lanes = new Map(); tracks.set(clip.track, lanes) }
+            const lane = clip.videoLane || ""
+            if (!lanes.has(lane)) lanes.set(lane, [])
+            lanes.get(lane).push(clip)
+        }
+        return {byId, tracks}
+    }
+    property var selected: clipLayout.byId.get(selection) || ({})
     readonly property var selectedIds: studio.selectedClipIds
     readonly property var selectedIdSet: new Set(Array.from(selectedIds))
+    readonly property var transitionCuts: studio.transitionCuts
+    readonly property var markedCuts: transitionCuts.filter(c => !!c.transitionId)
+    property var focusedCut: null
+    readonly property var selectedCut: focusedCut && focusedCut.projectId === studio.project.id
+        ? markedCuts.find(c => c.rightClipId === focusedCut.rightClipId && c.leftClipId === focusedCut.leftClipId) || null : null
+    function selectCut(cut) {
+        selectOne("")
+        focusedCut = {projectId: studio.project.id, rightClipId: cut.rightClipId, leftClipId: cut.leftClipId}
+        media.seek(cut.atMs)
+        forceActiveFocus(Qt.MouseFocusReason)
+    }
     property string selectionAnchor: ""
     readonly property string selectModifier: Qt.platform.os === "osx" ? "⌘" : "Ctrl"
     function selectOne(id) {
+        focusedCut = null
         studio.setClipSelection(id ? [id] : [], id)
         selectionAnchor = id
     }
@@ -133,18 +158,17 @@ Panel {
         ? ({inMs: Math.min(rangeFrom, rangeTo), outMs: Math.max(rangeFrom, rangeTo)}) : workRange
     ListModel { id: lanes }
     function updateLanes() {
-        const clips = studio.project.clips || []
         const rows = []
         for (const [track, title] of trackKinds) {
-            const matching = clips.filter(c => c.track === track)
-            if (!matching.length) continue
-            const ids = [...new Set(matching.map(c => c.videoLane || ""))]
-            ids.sort((a, b) => (matching.find(c => (c.videoLane || "") === a)?.videoLaneOrder || 0) -
-                              (matching.find(c => (c.videoLane || "") === b)?.videoLaneOrder || 0))
+            const matching = clipLayout.tracks.get(track)
+            if (!matching) continue
+            const ids = Array.from(matching.keys())
+            ids.sort((a, b) => (matching.get(a)[0].videoLaneOrder || 0) -
+                               (matching.get(b)[0].videoLaneOrder || 0))
             if (!["audio", "voice"].includes(track)) ids.reverse()
             const libraryLanes = {music: 0, effect: 0}
             ids.forEach((id, i) => {
-                const members = matching.filter(c => (c.videoLane || "") === id)
+                const members = matching.get(id)
                 const kind = members[0].libraryAudioKind
                 let name = ids.length <= 1 ? title : track === "video" && !id ? "主视频" : title + " " + (i + 1)
                 if (track === "audio" && (kind === "music" || kind === "effect") &&
@@ -237,6 +261,7 @@ Panel {
         const row = lanes.get(index)
         toggleTrack(row.trackType, row.laneId, row.shown)
     }
+    onClipLayoutChanged: if (laneColumn) updateLanes()
     Component.onCompleted: updateLanes()
     readonly property var selectedAsset: selected.assetId ? host.assetFor(selected.assetId) : ({})
     readonly property bool canSeparate: !!selected.id && ["video", "audio", "voice"].includes(selected.track)
@@ -301,7 +326,6 @@ Panel {
             })
         }
         function onProjectChanged() {
-            root.updateLanes()
             if (root.resultMatches && !root.resultMatches()) root.clearResult()
             if (root.lastSplitResult && !(studio.project.clips || []).some(c => c.id === root.lastSplitResult && c.separatedFrom === root.lastSplitSource && c.assetId === root.lastSplitAsset)) {
                 root.lastSplitResult = ""
@@ -461,7 +485,9 @@ Panel {
             studio.perform("split", {clipId: target.id, atMs: at})
     }
     function remove() {
-        if (selectedIds.length === 1)
+        if (selectedCut)
+            studio.perform("setTransition", {rightClipId: selectedCut.rightClipId, transitionId: "none"})
+        else if (selectedIds.length === 1)
             studio.perform("remove", {
                 clipId: selection, ripple: magnetic
             })
@@ -490,29 +516,43 @@ Panel {
             media.seek(points.reduce((p, n) => direction < 0 ? Math.max(p, n) : Math.min(p, n)))
     }
     readonly property var snapEdges: {
-        const project = studio.project
         const edges = []
-        for (const marker of project.markers || []) edges.push({time: marker.atMs})
-        for (const clip of project.clips || []) {
-            edges.push({id: clip.id, time: clip.startMs})
-            edges.push({id: clip.id, time: clip.startMs + clip.durationMs})
+        for (const marker of studio.project.markers || [])
+            edges.push({time: marker.atMs, order: edges.length})
+        for (const clip of studio.timelineClips) {
+            edges.push({id: clip.id, time: clip.startMs, order: edges.length})
+            edges.push({id: clip.id, time: clip.startMs + clip.durationMs, order: edges.length})
         }
-        return edges
+        return edges.sort((a, b) => a.time - b.time)
     }
     function snapPosition(at, clip) {
         if (!snapping || !scale) return Math.max(0, Math.round(at))
-        const clipEdges = [at, at + clip.durationMs]
-        let delta = 8 / scale, offset = 0
-        function checkTarget(time) {
-            for (const edge of clipEdges) {
-                const d = time - edge
-                if (Math.abs(d) < delta) { delta = Math.abs(d); offset = d }
+        const radius = 8 / scale
+        let delta = radius, offset = 0, bestOrder = Infinity
+        function consider(distance, rank) {
+            const magnitude = Math.abs(distance)
+            if (magnitude < delta || (magnitude === delta && magnitude < radius && rank < bestOrder)) {
+                delta = magnitude
+                offset = distance
+                bestOrder = rank
             }
         }
-        checkTarget(0)
-        checkTarget(media.positionMs)
-        for (const edge of snapEdges)
-            if (edge.id !== clip.id) checkTarget(edge.time)
+        const ends = [at, at + clip.durationMs]
+        for (let end = 0; end < ends.length; ++end) {
+            const time = ends[end]
+            consider(-time, -4 + end)
+            consider(media.positionMs - time, -2 + end)
+            let lo = 0, hi = snapEdges.length
+            while (lo < hi) {
+                const mid = Math.floor((lo + hi) / 2)
+                if (snapEdges[mid].time < time - radius) lo = mid + 1
+                else hi = mid
+            }
+            for (let i = lo; i < snapEdges.length && snapEdges[i].time <= time + radius; ++i) {
+                const edge = snapEdges[i]
+                if (edge.id !== clip.id) consider(edge.time - time, edge.order * 2 + end)
+            }
+        }
         return Math.max(0, Math.round(at + offset))
     }
     ColumnLayout {
@@ -552,8 +592,8 @@ Panel {
             ActionButton {
                 glyph: "editTrash"
                 plain: true
-                hint: "移除片段"
-                enabled: root.selectedIds.length === 1
+                hint: root.selectedCut ? "移除转场" : "移除片段"
+                enabled: !!root.selectedCut || root.selectedIds.length === 1
                 onClicked: root.remove()
             }
             Item {
@@ -754,11 +794,38 @@ Panel {
                         return row?.trackType === targetTrack ? index : root.laneIndex(targetTrack)
                     }
                     readonly property var targetLane: laneRows.itemAt(atY(drag.y))
+                    readonly property bool draggingTransition: containsDrag && !!drag.source?.draggedTransitionId
+                    function cutAt(x, y) {
+                        const row = laneRows.itemAt(Math.floor((y + trackScroll.contentY - 24) / root.laneHeight))
+                        if (!row || row.trackType !== "video" || row.laneId) return null
+                        const cuts = root.transitionCuts
+                        const position = (x + trackScroll.contentX) / root.scale
+                        let low = 0, high = cuts.length
+                        while (low < high) {
+                            const middle = Math.floor((low + high) / 2)
+                            if (cuts[middle].atMs < position) low = middle + 1
+                            else high = middle
+                        }
+                        const before = cuts[low - 1], after = cuts[low]
+                        const cut = before && (!after || position - before.atMs <= after.atMs - position) ? before : after
+                        return cut && Math.abs(cut.atMs - position) * root.scale <= 23 ? cut : null
+                    }
+                    readonly property var hoverCut: draggingTransition ? cutAt(drag.x, drag.y) : null
                     onEntered: event => {
-                        if (!event.hasUrls && !event.source?.draggedAssetId && !event.source?.draggedStickerId) event.accepted = false
+                        if (!event.hasUrls && !event.source?.draggedAssetId && !event.source?.draggedStickerId
+                            && !event.source?.draggedTransitionId) event.accepted = false
                     }
                     onDropped: event => {
-                        if (event.source?.draggedStickerId) {
+                        if (event.source?.draggedTransitionId) {
+                            const cursor = event.source.mapToItem(trackScroll, 0, 0)
+                            const cut = cutAt(cursor.x, cursor.y)
+                            if (!cut) { event.accepted = false; return }
+                            const preset = event.source.draggedTransitionId
+                            studio.perform("setTransition", {rightClipId: cut.rightClipId, transitionId: preset,
+                                            durationMs: event.source.transitionDuration})
+                            if (root.transitionCuts.some(c => c.rightClipId === cut.rightClipId && c.transitionId === preset))
+                                root.selectCut(cut)
+                        } else if (event.source?.draggedStickerId) {
                             const cursor = event.source.mapToItem(trackScroll, 0, 0)
                             root.stickerDropped(event.source.draggedStickerId, root.timeAt(cursor.x), root.dropPlacement("sticker", cursor.y))
                         } else if (event.source?.draggedAssetId) {
@@ -774,7 +841,7 @@ Panel {
                         event.accept(Qt.CopyAction)
                     }
                     Rectangle {
-                        visible: timelineDrop.containsDrag && !!timelineDrop.targetLane
+                        visible: timelineDrop.containsDrag && !timelineDrop.draggingTransition && !!timelineDrop.targetLane
                         y: timelineDrop.targetLane?.mapToItem(timelineDrop, 0, 0).y ?? 0
                         width: parent.width
                         height: timelineDrop.targetLane?.height ?? 0
@@ -782,11 +849,36 @@ Panel {
                         opacity: .11
                     }
                     Rectangle {
-                        visible: timelineDrop.containsDrag
+                        visible: timelineDrop.containsDrag && !timelineDrop.draggingTransition
                         x: timelineDrop.drag.x
                         width: 2
                         height: parent.height
                         color: Theme.focus
+                    }
+                    Rectangle {
+                        id: cutGuide
+                        visible: !!timelineDrop.hoverCut
+                        x: (timelineDrop.hoverCut?.atMs || 0) * root.scale - trackScroll.contentX - width / 2
+                        y: 24 + root.laneIndex("video", "") * root.laneHeight - trackScroll.contentY
+                        width: 3
+                        height: root.laneHeight
+                        color: Theme.focus
+                    }
+                    Rectangle {
+                        visible: cutGuide.visible
+                        x: Math.max(0, Math.min(timelineDrop.width - width, cutGuide.x - width / 2))
+                        y: Math.max(0, cutGuide.y - height)
+                        width: guideLabel.implicitWidth + 12
+                        height: 19
+                        color: Theme.accent
+                        radius: 3
+                        LabelText {
+                            id: guideLabel
+                            anchors.centerIn: parent
+                            text: timelineDrop.hoverCut?.transitionId ? "替换转场" : "添加转场"
+                            color: Theme.accentText
+                            font.pixelSize: 11
+                        }
                     }
                 }
                 Rectangle {
@@ -1028,6 +1120,40 @@ Panel {
                                 clip: true
                                 property var blocks: new Map()
                                 property string shownProject: ""
+                                Repeater {
+                                    model: lane.trackType === "video" && !lane.laneId ? root.markedCuts : []
+                                    AbstractButton {
+                                        id: cutBadge
+                                        required property var modelData
+                                        required property int index
+                                        objectName: "timelineTransition-" + modelData.rightClipId
+                                        readonly property bool selected: root.selectedCut?.rightClipId === modelData.rightClipId
+                                        readonly property real distanceToNeighbor: Math.min(
+                                            modelData.atMs - (root.markedCuts[index - 1]?.atMs ?? -Infinity),
+                                            (root.markedCuts[index + 1]?.atMs ?? Infinity) - modelData.atMs)
+                                        width: Math.max(2, Math.min(40, distanceToNeighbor * root.scale))
+                                        height: Math.min(25, lane.height - 4)
+                                        x: modelData.atMs * root.scale - width / 2
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        z: 6
+                                        enabled: !root.blade && !root.interactionLocked && !studio.busy
+                                        hoverEnabled: true
+                                        Accessible.name: modelData.name + "转场，" + root.host.formatTimecode(modelData.atMs)
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: modelData.name + " · " + (modelData.durationMs / 1000).toFixed(2) + " 秒"
+                                        background: Rectangle {
+                                            radius: 4
+                                            color: cutBadge.selected ? Theme.accent : cutBadge.hovered ? Theme.hover : Theme.raised
+                                            border.color: cutBadge.selected || cutBadge.visualFocus ? Theme.focus : Theme.strongLine
+                                        }
+                                        contentItem: ThemedIcon {
+                                            source: "icons/editTrans.svg"
+                                            sourceSize: Qt.size(18, 18)
+                                            color: cutBadge.selected ? Theme.accentText : Theme.text
+                                        }
+                                        onClicked: root.selectCut(modelData)
+                                    }
+                                }
                                 function flashEdit(start, operation, duration) {
                                     flashMotion.stop()
                                     editFlash.x = Math.max(0, start * root.scale - (operation === "cut" ? 2 : 0))
@@ -1070,9 +1196,8 @@ Panel {
                                     const animate = !switched && !Theme.reduceMotion
                                     const animateNew = animate && studio.busy && !["subtitle", "voice"].includes(lane.trackType)
                                     const alive = new Set()
-                                    for (const clip of project.clips || []) {
-                                        if (clip.track !== lane.trackType || (clip.videoLane || "") !== lane.laneId)
-                                            continue
+                                    const members = root.clipLayout.tracks.get(lane.trackType)?.get(lane.laneId) || []
+                                    for (const clip of members) {
                                         alive.add(clip.id)
                                         let block = blocks.get(clip.id)
                                         if (!block) {
@@ -1114,8 +1239,8 @@ Panel {
                                     }
                                 }
                                 Connections {
-                                    target: studio
-                                    function onProjectChanged() { lane.syncClips() }
+                                    target: root
+                                    function onClipLayoutChanged() { lane.syncClips() }
                                 }
                                 Component {
                                     id: clipComponent
@@ -1247,6 +1372,8 @@ Panel {
                                         color: modelData.track === "sticker" ? (Theme.dark ? "#524568" : "#eadcf9")
                                             : modelData.track === "subtitle" ? (Theme.dark ? "#594832" : "#fae9c9")
                                             : modelData.track === "video" ? (Theme.dark ? "#33574f" : "#c6ddd6") : (Theme.dark ? "#344b46" : "#dcece7")
+                                        readonly property bool nearViewport: x + width >= trackScroll.contentX - 120 &&
+                                            x <= trackScroll.contentX + trackScroll.width + 120
                                         property var frames: asset.filmstrip || []
                                         property bool hasPictures: modelData.track === "video" && (frames.length > 0 || !!asset.thumbnail)
                                         property bool hasWave: ["audio", "voice"].includes(modelData.track) && (asset.waveform || []).length > 0
@@ -1259,7 +1386,7 @@ Panel {
                                             height: Math.max(0, parent.height - 14)
                                             visible: block.hasPictures
                                             Repeater {
-                                                model: block.hasPictures ? Math.max(1, Math.min(96, Math.ceil(block.width / 55))) : 0
+                                                model: block.hasPictures && block.nearViewport ? Math.max(1, Math.min(96, Math.ceil(block.width / 55))) : 0
                                                 Image {
                                                     required property int index
                                                     width: block.width / Math.max(1, Math.min(96, Math.ceil(block.width / 55)))
@@ -1271,6 +1398,7 @@ Panel {
                                                         const center = (block.modelData.inMs || 0) + (index + 0.5) * block.sourceSpanMs / count
                                                         return block.frames[Math.min(block.frames.length - 1, Math.floor(center / block.totalMs * block.frames.length))]
                                                     }
+                                                    asynchronous: true
                                                     fillMode: Image.PreserveAspectCrop
                                                     clip: true
                                                 }
@@ -1282,7 +1410,7 @@ Panel {
                                             anchors.bottom: parent.bottom
                                             anchors.margins: 2
                                             height: Math.max(3, parent.height - 16)
-                                            peaks: block.hasWave ? block.asset.waveform : []
+                                            peaks: block.hasWave && block.nearViewport ? block.asset.waveform : []
                                             gain: block.modelData.volume ?? 1
                                             Behavior on gain {
                                                 enabled: !Theme.reduceMotion

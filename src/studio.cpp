@@ -1,5 +1,6 @@
 #include "studio.h"
 #include "audiocatalog.h"
+#include "core/diagnostics.h"
 #include "core/transitions.h"
 #include "editorskills.h"
 #include "platform/motion.h"
@@ -9,6 +10,7 @@
 #include "media/mediaengine.h"
 #include <QCoreApplication>
 #include <QDesktopServices>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFutureWatcher>
 #include <QSaveFile>
@@ -17,6 +19,7 @@
 #include <QTimer>
 #include <QtConcurrent>
 #include <algorithm>
+#include <limits>
 
 namespace {
 QVariantList newest(QJsonArray arr, const QString &field) {
@@ -61,6 +64,17 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
         if (value == reducedMotion) return;
         reducedMotion = value;
         emit reduceMotionChanged();
+    });
+    jobProgressTimer.setSingleShot(true);
+    jobProgressTimer.setInterval(80);
+    connect(&jobProgressTimer, &QTimer::timeout, this, &Studio::jobsChanged);
+    connect(this, &Studio::jobsChanged, this, [this] {
+        jobProgressTimer.stop();
+        const auto value = busy();
+        if (value != lastBusy) {
+            lastBusy = value;
+            emit busyChanged();
+        }
     });
     draftWriteTimer.setSingleShot(true);
     draftWriteTimer.setInterval(350);
@@ -122,14 +136,18 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     connect(media, &MediaEngine::playingChanged, this, refreshProxyTimeline, Qt::QueuedConnection);
     connect(media, &MediaEngine::scrubbingChanged, this, refreshProxyTimeline, Qt::QueuedConnection);
     connect(media, &MediaEngine::mediaError, this, [this](const QString &s) {
-        if (!s.isEmpty())
+        if (!s.isEmpty()) {
+            Diagnostics::record("media.preview_failed", {{"projectId", Diagnostics::id(current.value("id"))},
+                                {"reason", Diagnostics::errorCode(s)}}, Diagnostics::Level::Warning);
             failure(s);
+        }
     });
     connect(media, &MediaEngine::exportFinished, this, &Studio::finishManualExport);
     connect(media, &MediaEngine::exportChanged, this, &Studio::exportsChanged);
     connect(this, &Studio::jobsChanged, this, &Studio::exportsChanged);
     QDir().mkpath(directory + "/generated");
     QDir().mkpath(directory + "/analysis");
+    lastBusy = busy();
 }
 Studio::~Studio() {
     shuttingDown = true;
@@ -220,6 +238,12 @@ void Studio::reorderProjects(const QJsonArray &ids) {
             id = ids.at(visible++).toString();
     saveProjectOrdering("manual", order);
 }
+QVariantList Studio::activeJobsView() const {
+    return newest(db.activeJobHeads(), "createdAt");
+}
+QVariantMap Studio::jobSummaryById(const QString &id) const {
+    return db.get("jobHeads", id).toVariantMap();
+}
 QVariantList Studio::jobs() const {
     return newest(db.list("jobHeads"), "createdAt");
 }
@@ -237,6 +261,15 @@ QVariantList Studio::usage() const {
 }
 QVariantList Studio::messages() const {
     return db.list("chat/" + scope()).toVariantList();
+}
+QVariantMap Studio::messagePage(int limit) const {
+    const auto s = scope();
+    limit = qBound(1, limit, std::numeric_limits<int>::max() - 1);
+    auto recent = db.latestMessages(s, limit + 1);
+    const bool hasEarlier = recent.size() > limit;
+    if (hasEarlier) recent.removeFirst();
+    return {{"messages", recent.toVariantList()}, {"hasEarlier", hasEarlier},
+            {"hasQueued", !db.activeMessages(s, false, 1).isEmpty()}};
 }
 QVariantList Studio::attachments() const {
     return db.list("attachment/" + scope()).toVariantList();
@@ -284,7 +317,97 @@ void Studio::setActiveSkillId(const QString &id) {
 }
 
 QVariantList Studio::transitions() const { return Transition::catalog().toVariantList(); }
-QVariantList Studio::transitionCuts() const { return Transition::cutRows(current).toVariantList(); }
+QVariantList Studio::transitionCuts() const {
+    if (!cutView) cutView = Transition::cutRows(current).toVariantList();
+    return *cutView;
+}
+QVariantMap Studio::project() const {
+    if (current.value("id").toString().isEmpty()) return {};
+    if (!projectView) {
+        auto metadata = current;
+        metadata.remove("assets");
+        metadata.remove("clips");
+        projectView = metadata.toVariantMap();
+        projectView->insert("assets", assets());
+        projectView->insert("clips", timelineClips());
+    }
+    return *projectView;
+}
+QVariantList Studio::timelineClips() const {
+    if (!clipView) clipView = current.value("clips").toArray().toVariantList();
+    return *clipView;
+}
+QVariantList Studio::assets() const {
+    if (!assetView) assetView = current.value("assets").toArray().toVariantList();
+    return *assetView;
+}
+bool Studio::hasVisualAsset() const {
+    for (const auto &entry : current.value("assets").toArray()) {
+        const auto a = entry.toObject();
+        if ((a["kind"] == "video" || a["kind"] == "image") && !a["missing"].toBool()) return true;
+    }
+    return false;
+}
+int Studio::assetCount() const {
+    const auto entries = current.value("assets").toArray();
+    return int(std::count_if(entries.cbegin(), entries.cend(), [](const QJsonValue &entry) {
+        return Edit::isImportedAsset(entry.toObject());
+    }));
+}
+void Studio::setAssetCategory(const QString &category) {
+    if (category == binCategory || (category != "all" && category != "image" && category != "video" && category != "audio"))
+        return;
+    binCategory = category;
+    emit assetCategoryChanged();
+    Diagnostics::record("media.bin_category_changed", {{"projectId", Diagnostics::id(current.value("id"))},
+                        {"category", category}});
+}
+QStringList Studio::matchingAssetIds(const QString &query, const QString &category) const {
+    QStringList ids;
+    const auto entries = current.value("assets").toArray();
+    ids.reserve(entries.size());
+    for (const auto &entry : entries) {
+        const auto a = entry.toObject();
+        if (!Edit::isImportedAsset(a)) continue;
+        const auto kind = a["kind"].toString();
+        if (category != "all" && category != kind && !(category == "audio" && kind == "voice")) continue;
+        if (query.isEmpty() || a["name"].toString().contains(query, Qt::CaseInsensitive))
+            ids.append(a["id"].toString());
+    }
+    return ids;
+}
+QVariantMap Studio::assetById(const QString &id) const {
+    if (const auto found = visibleAssetViews.constFind(id); found != visibleAssetViews.constEnd()) return found.value();
+    const auto entries = current.value("assets").toArray();
+    if (!assetIndex) {
+        auto &index = assetIndex.emplace();
+        index.reserve(entries.size());
+        for (qsizetype i = 0; i < entries.size(); ++i)
+            index.insert(entries.at(i).toObject().value("id").toString(), i);
+    }
+    const auto found = assetIndex->constFind(id);
+    if (found == assetIndex->constEnd()) return {};
+    const auto row = entries.at(found.value()).toObject().toVariantMap();
+    visibleAssetViews.insert(id, row);
+    return row;
+}
+void Studio::invalidateAssetViews() {
+    ++assetGeneration;
+    ++catalogGeneration;
+    assetView.reset();
+    assetIndex.reset();
+    visibleAssetViews.clear();
+    projectView.reset();
+}
+void Studio::publishProxyAssets(const QString &source) {
+    const auto entries = current.value("assets").toArray();
+    for (const int row : proxyAssetRows.value(source))
+        visibleAssetViews.remove(entries.at(row).toObject().value("id").toString());
+    projectView.reset();
+    assetView.reset();
+    ++assetGeneration;
+    emit assetsChanged();
+}
 
 void Studio::setActiveStyleId(const QString &id) {
     safe([&] {
@@ -314,20 +437,28 @@ void Studio::selectChatConnection(const QString &id, bool management) {
         persistPrefs();
     });
 }
+bool Studio::containsClip(const QString &id) const {
+    if (!clipIds) {
+        auto &ids = clipIds.emplace();
+        const auto clips = current.value("clips").toArray();
+        ids.reserve(clips.size());
+        for (const auto &clip : clips) ids.insert(clip.toObject().value("id").toString());
+    }
+    return clipIds->contains(id);
+}
 void Studio::setSelectedClipId(const QString &id) {
-    if (!id.isEmpty() && indexOfId(current["clips"].toArray(), id) < 0)
+    if (!id.isEmpty() && !containsClip(id))
         return;
     setClipSelection(id.isEmpty() ? QStringList{} : QStringList{id}, id);
 }
 void Studio::setClipSelection(const QStringList &ids, const QString &primary) {
-    QSet<QString> available;
-    if (!ids.isEmpty())
-        for (const auto &clip : current["clips"].toArray())
-            available.insert(clip.toObject()["id"].toString());
     QStringList next;
-    for (const auto &id : ids)
-        if (!id.isEmpty() && available.remove(id))
-            next.append(id);
+    QSet<QString> seen;
+    for (const auto &id : ids) {
+        if (id.isEmpty() || seen.contains(id) || !containsClip(id)) continue;
+        seen.insert(id);
+        next.append(id);
+    }
     const QString nextPrimary = next.contains(primary) ? primary : next.value(next.size() - 1);
     if (next == clipSelection && nextPrimary == selection) return;
     clipSelection = next;
@@ -341,14 +472,14 @@ void Studio::setPanel(const QString &p) {
         emit panelChanged();
     }
 }
-void Studio::safe(const std::function<void()> &fn) {
+void Studio::safe(const std::function<void()> &fn, const std::source_location &where) {
     try {
         fn();
     } catch (const StoreError &e) {
         persisted = false;
-        failure("保存失败 · " + QString::fromUtf8(e.what()));
+        failure("保存失败 · " + QString::fromUtf8(e.what()), where);
     } catch (const std::exception &e) {
-        failure(QString::fromUtf8(e.what()));
+        failure(QString::fromUtf8(e.what()), where);
     }
 }
 void Studio::feedback(const QString &msg) {
@@ -356,7 +487,9 @@ void Studio::feedback(const QString &msg) {
     emit feedbackChanged();
     emit feedbackPosted(msg, false);
 }
-void Studio::failure(const QString &msg) {
+void Studio::failure(const QString &msg, const std::source_location &where) {
+    Diagnostics::record("studio.failed", {{"projectId", Diagnostics::id(current.value("id"))},
+                         {"reason", Diagnostics::errorCode(msg)}}, Diagnostics::Level::Warning, where);
     errorText = msg;
     statusText = msg;
     emit feedbackChanged();
@@ -403,25 +536,46 @@ void Studio::newProject(const QString &name) {
 }
 void Studio::openProject(const QString &id) {
     safe([&] {
+        QElapsedTimer elapsed;
+        elapsed.start();
         auto d = db.get("documents", id);
         require(!d.isEmpty(), "找不到这个草稿");
         stopLibraryAudio();
         require(d["trashedAt"].toString().isEmpty(), "请先在最近删除中恢复这个项目");
         d["openedAt"] = nowISO();
-        db.transaction([&] { db.saveDocument(d); });
+        auto nextPrefs = prefs;
+        nextPrefs["lastProject"] = id;
+        db.transaction([&] {
+            db.saveDocument(d);
+            db.put("app", "preferences", nextPrefs);
+        });
+        prefs = nextPrefs;
         if (current.value("id") != id)
             setSelectedClipId({});
         current = d;
+        savedAssetRows = d.value("assets").toArray();
+        clipView.reset();
+        clipIds.reset();
+        invalidateAssetViews();
+        setAssetCategory("all");
+        cutView.reset();
         prepareProxies(current);
         proxyTimelinePending = false;
         media->setTimeline(current);
-        prefs["lastProject"] = id;
-        persistPrefs();
+        emit settingsChanged();
+        emit assetCatalogChanged();
+        emit assetsChanged();
+        emit timelineClipsChanged();
+        Diagnostics::record("project.opened", {{"projectId", Diagnostics::id(d.value("id"))}, {"revision", d.value("revision").toInteger()},
+                            {"assetCount", d.value("assets").toArray().size()}, {"clipCount", d.value("clips").toArray().size()}});
         setPanel("素材");
         emit projectChanged();
         emit libraryChanged();
         emit conversationChanged();
         emit jobsChanged();
+        Diagnostics::record("project.editor_prepared", {{"projectId", Diagnostics::id(d.value("id"))},
+                            {"elapsedMs", elapsed.elapsed()}, {"assetCount", d.value("assets").toArray().size()}});
+        emit projectViewPrepared(id, elapsed.elapsed());
     });
 }
 void Studio::goHome() {
@@ -429,6 +583,14 @@ void Studio::goHome() {
         stopLibraryAudio();
         setSelectedClipId({});
         current = {};
+        savedAssetRows = {};
+        invalidateAssetViews();
+        clipView.reset();
+        clipIds.reset();
+        cutView.reset();
+        emit assetCatalogChanged();
+        emit assetsChanged();
+        emit timelineClipsChanged();
         proxyTimelinePending = false;
         if (media->playing()) media->playPause();
         prefs.remove("lastProject");
@@ -442,19 +604,52 @@ void Studio::goHome() {
         });
     });
 }
-void Studio::refreshProject(const QString &id, bool mediaChanged) {
+void Studio::refreshProject(const QString &id, bool mediaChanged, const QJsonObject &saved) {
     if (!id.isEmpty() && current.value("id") == id) {
-        current = db.get("documents", id);
-        prepareProxies(current);
+        const auto previousAssets = current.value("assets");
+        const auto previousClips = current.value("clips");
+        const auto previousFps = current.value("fps");
+        current = saved.isEmpty() ? db.get("documents", id) : saved;
+        projectView.reset();
+        const auto nextClips = current.value("clips").toArray();
+        const bool clipsChanged = previousClips != nextClips;
+        if (clipsChanged) {
+            clipView.reset();
+            clipIds.reset();
+        }
+        if (clipsChanged || previousFps != current.value("fps")) cutView.reset();
+        bool prepare = savedAssetRows != current.value("assets").toArray();
+        if (!prepare && clipsChanged) {
+            QSet<QString> referenced;
+            for (const auto &entry : nextClips) {
+                const auto clip = entry.toObject();
+                if (clip["track"] == "video" && !clip["disabled"].toBool())
+                    referenced.insert(clip["assetId"].toString());
+            }
+            prepare = referenced != timelineProxyAssets;
+        }
+        if (prepare) {
+            savedAssetRows = current.value("assets").toArray();
+            prepareProxies(current);
+            if (previousAssets != current.value("assets")) {
+                invalidateAssetViews();
+                emit assetCatalogChanged();
+                emit assetsChanged();
+            }
+        } else {
+            // Keep derived proxy metadata in memory without rechecking files on each edit.
+            current.insert("assets", previousAssets);
+        }
         setClipSelection(clipSelection, selection);
         if (mediaChanged)
             media->setTimeline(current, true);
+        if (clipsChanged) emit timelineClipsChanged();
         emit projectChanged();
     }
     emit libraryChanged();
 }
 bool Studio::isLocked(const QString &id) const {
-    for (const auto &j : db.list("jobHeads")) {
+    for (const auto &j : db.activeJobHeads()) {
         const auto v = j.toObject();
         if (v["projectId"] == id && v["status"] == "running" && !v["exportOnly"].toBool())
             return true;
@@ -462,14 +657,14 @@ bool Studio::isLocked(const QString &id) const {
     return false;
 }
 bool Studio::busy() const {
-    if (scope() != "home")
-        return isLocked(scope());
-    for (const auto &j : db.list("jobHeads")) {
-        auto v = j.toObject();
-        if (v["scope"] == "home" && (v["status"] == "running" || v["status"] == "queued"))
-            return true;
+    const auto s = scope();
+    if (dispatching.contains(s) && !db.get("paused", s)["value"].toBool()) return true;
+    if (s != "home") return isLocked(s);
+    for (const auto &entry : db.activeJobHeads()) {
+        const auto job = entry.toObject();
+        if (job["scope"] == "home" && (job["status"] == "running" || job["status"] == "queued")) return true;
     }
-    return dispatching.contains(scope());
+    return false;
 }
 void Studio::guardManual() const {
     require(scope() != "home", "请先打开草稿");
@@ -501,6 +696,8 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
     });
     if (!patch.isEmpty()) {
         persisted = true;
+        Diagnostics::record("edit.saved", {{"projectId", Diagnostics::id(id)}, {"jobId", Diagnostics::id(round)},
+                             {"command", type}, {"actor", actor == "AI" ? "ai" : "user"}, {"revision", after["revision"]}});
         if (id != scope() && (type == "importAssets" || type == "dropAssets" || type == "relinkAsset" || type == "pasteClips"))
             prepareProxies(after);
         const bool libraryOnly = type == "importAssets" && !args["append"].toBool(true) &&
@@ -508,7 +705,7 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
                 before["height"] == after["height"] && before["fps"] == after["fps"]));
         refreshProject(id, !libraryOnly && type != "rename" && type != "favorite" && type != "moveProject" &&
                            type != "setWorkRange" && type != "addMarker" && !type.endsWith("ExportSegment") &&
-                           type != "clearExportSegments");
+                           type != "clearExportSegments", after);
         feedback("已保存 · " + label);
         if (id == scope() && (type == "detachAudio" || type == "separateVocals")) {
             const auto source = args["clipId"].toString();
@@ -639,6 +836,9 @@ void Studio::reverseEdit(bool redoAction, bool round) {
             doc["revision"] = doc["revision"].toInteger() + 1;
             db.saveDocument(doc);
         });
+        Diagnostics::record("edit.replayed", {{"projectId", Diagnostics::id(doc["id"])}, {"revision", doc["revision"]},
+                             {"action", redoAction ? "redo" : round ? "undo_round" : "undo"},
+                             {"changes", rows.size()}, {"conflicts", conflicts}});
         refreshProject(scope());
         feedback((redoAction ? QString("已重做")
                   : round    ? QString("已撤销这轮 AI 剪辑")
@@ -697,6 +897,7 @@ void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination 
         QJsonObject subtitles;
     };
     const auto key = newId();
+    Diagnostics::record("import.started", {{"importId", key}, {"projectId", Diagnostics::id(id)}, {"inputCount", paths.size()}});
     importRows.append(QVariantMap{{"id",key},{"projectId",id},{"stage","scan"},{"completed",0},{"total",0}});
     emit importActivityChanged();
     auto watcher = new QFutureWatcher<Result>(this);
@@ -708,8 +909,10 @@ void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination 
     connect(watcher, &QFutureWatcherBase::progressValueChanged, this, progress);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, id, paths, key, destination, at, placement] {
         watcher->deleteLater();
+        qsizetype skipped = 0;
         try {
             auto [arr, errs, subtitles] = watcher->result();
+            skipped = errs.size();
             require(!arr.isEmpty(), errs.isEmpty() ? "没有可导入的文件" : errs.join("、"));
             require(!isLocked(id), "项目已由 AI 接手，请稍后重新导入");
             require(db.get("projects", id)["trashedAt"].toString().isEmpty(), "项目已移到最近删除");
@@ -737,6 +940,8 @@ void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination 
             }
             updateImport(key, {{"stage","saved"},{"count",arr.size()},{"skipped",errs.size()},
                                {"assetId",assetId},{"name",last["name"].toString()},{"detail",errs.join("、")}});
+            Diagnostics::record("import.finished", {{"importId", key}, {"projectId", Diagnostics::id(id)},
+                                {"assetCount", arr.size()}, {"skipped", skipped}});
             if (id == scope()) {
                 feedback(errs.isEmpty() ? (destination == ImportDestination::Timeline ? "已添加到时间线" : "素材已导入并保存")
                                         : QString("已导入 %1 项，%2").arg(arr.size()).arg(errs.join("、")));
@@ -744,6 +949,8 @@ void Studio::handleUrls(const QString &id, QStringList paths, ImportDestination 
             }
         } catch (const std::exception &e) {
             const auto error = QString::fromUtf8(e.what());
+            Diagnostics::record("import.failed", {{"importId", key}, {"projectId", Diagnostics::id(id)},
+                                {"reason", Diagnostics::errorCode(error)}, {"skipped", skipped}}, Diagnostics::Level::Warning);
             updateImport(key, {{"stage","failed"},{"detail",error}});
             if (id == scope()) failure(error);
         }
@@ -910,6 +1117,18 @@ void Studio::showFile(const QString &p) {
         QProcess::startDetached("/usr/bin/open", {"-R", path});
 #endif
     }
+}
+void Studio::openLogDirectory() {
+    const auto folder = Diagnostics::activeDirectory();
+    if (folder.isEmpty() || !QDir().mkpath(folder)) {
+        failure("无法创建日志目录，请检查系统存储空间和目录权限");
+        return;
+    }
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(folder))) {
+        failure("无法打开日志目录");
+        return;
+    }
+    Diagnostics::record("log.directory_opened");
 }
 void Studio::recordMessage(const QString &s, QJsonObject msg) {
     if (!msg.contains("id"))

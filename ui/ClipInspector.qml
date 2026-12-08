@@ -6,6 +6,7 @@ Panel {
     id: root
     required property var host
     required property var clip
+    property var selectedCut: null
     property string tab: ""
     property string recentKind: ""
     property string audioPage: "基础"
@@ -264,7 +265,7 @@ Panel {
             spacing: 2
             LabelText {
                 visible: !root.clipId
-                text: "草稿参数"
+                text: root.selectedCut ? "转场设置 · " + root.host.formatTimecode(root.selectedCut.atMs) : "草稿参数"
                 font.weight: Font.DemiBold
                 Layout.fillWidth: true
             }
@@ -287,6 +288,7 @@ Panel {
             }
             ActionButton {
                 objectName: "clipActions"
+                visible: !root.selectedCut
                 text: "⋯"
                 plain: true
                 implicitWidth: 25
@@ -413,7 +415,7 @@ Panel {
                     }
                 }
                 ColumnLayout {
-                    visible: !root.clipId
+                    visible: !root.clipId && !root.selectedCut
                     Layout.fillWidth: true
                     spacing: 10
                     Repeater {
@@ -764,7 +766,11 @@ Panel {
                         onClicked:root.change("setSpeed","speed",1)
                     }
                 }
-                CutInspector { visible: root.activeTab === "转场" && hasCuts; Layout.fillWidth: true }
+                CutInspector {
+                    pinnedCut: root.selectedCut
+                    visible: (!!pinnedCut || root.activeTab === "转场") && hasCuts
+                    Layout.fillWidth: true
+                }
                 ClipEffects {
                     visible: root.activeTab === "调节" || root.activeTab === "转场"
                     Layout.fillWidth: true

@@ -1,5 +1,7 @@
 #include "common.h"
+#include "core/diagnostics.h"
 #include "media/mediaengine.h"
+#include "reference_model_fixture.h"
 #include "studio.h"
 #include <QCryptographicHash>
 #include <QElapsedTimer>
@@ -8,6 +10,7 @@
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <sqlite3.h>
 
 namespace {
 QVariantMap find(const QVariantList &items, const QString &key, const QVariant &value) {
@@ -89,7 +92,14 @@ void verifySettings(const QString &directory, MediaEngine &media) {
 }
 
 void verifyReferenceCommit(const QString &directory, MediaEngine &media) {
+    const QDir logDir(Diagnostics::logDirectory(directory));
+    Diagnostics::Session diagnostics(logDir.path());
     Studio studio(directory, &media);
+    SampleEndpoint endpoint;
+    const auto address = QString("http://127.0.0.1:%1/v1").arg(endpoint.server.serverPort());
+    require(studio.saveConnection({{"id", "reference-fixture"}, {"name", "参考文案验收"}, {"kind", "api"},
+                                   {"model", "style"}, {"endpoint", address}}), "无法配置参考文案模型");
+    const auto learn = [&](const QUrl &url) { studio.learnStyleFiles("plain", {url}, {"writing"}, "reference-fixture", "style"); };
     const auto initial = find(studio.styles(), "id", "plain");
     const auto script = QDir(directory).filePath("文案.txt");
     QFile scriptFile(script);
@@ -109,14 +119,25 @@ void verifyReferenceCommit(const QString &directory, MediaEngine &media) {
                            "BEGIN INSERT INTO child VALUES(1); END;";
     require(QProcess::execute("/usr/bin/sqlite3", {database, inject}) == 0, "无法模拟提交失败");
     auto state = [&] { return studio.referenceTasks().value("plain").toMap().value("status").toString(); };
-    studio.learnStyle("plain", QUrl::fromLocalFile(script), {"writing"});
+    learn(QUrl::fromLocalFile(script));
     waitFor(studio, [&] { return state() == "failed"; });
     require(saved == 0 && find(studio.styles(), "id", "plain") == initial &&
-            studio.error().contains("保存失败"), "提交失败后仍报告了成功或改变了风格");
+            studio.error().contains("保存失败"), QString("参考风格提交失败校验未通过 · %1").arg(studio.error()));
+    const auto sessions = logDir.entryList({"AntCut-*.log"}, QDir::Files);
+    require(sessions.size() == 1, "参考风格任务缺少诊断日志");
+    QFile log(logDir.filePath(sessions.first()));
+    require(log.open(QIODevice::ReadOnly), "无法读取 SQLite 诊断日志");
+    bool sqliteFailure = false;
+    for (const auto &line : log.readAll().split('\n')) {
+        const auto entry = QJsonDocument::fromJson(line).object();
+        if (entry["event"] == "store.sqlite_error" && entry["data"].toObject()["extendedCode"].toInt() == SQLITE_CONSTRAINT_FOREIGNKEY)
+            sqliteFailure = true;
+    }
+    require(sqliteFailure, "延迟外键校验使提交失败时缺少 SQLite 扩展错误码");
     require(QProcess::execute("/usr/bin/sqlite3", {database, "DROP TRIGGER reject_reference;"}) == 0,
             "无法恢复验收数据库");
     studio.clearError();
-    studio.learnStyle("plain", QUrl::fromLocalFile(script), {"writing"});
+    learn(QUrl::fromLocalFile(script));
     waitFor(studio, [&] { return state() == "saved"; });
     require(saved == 1 && visibleAfterCommit, "成功通知到达时，其他数据库连接还看不到新风格");
 }

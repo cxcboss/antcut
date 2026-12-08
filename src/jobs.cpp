@@ -1,12 +1,14 @@
 #include "chatstylelearning.h"
 #include "common.h"
 #include "core/analysisinput.h"
+#include "core/diagnostics.h"
 #include "core/managercontext.h"
 #include "core/edits.h"
 #include "core/files.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFutureWatcher>
 #include <QThread>
@@ -170,7 +172,10 @@ QStringList findSource(const QString &q, const QStringList &roots, const QJsonAr
     return r;
 }
 } // namespace
-void Studio::send(const QString &input) {
+bool Studio::send(const QString &input) {
+    QElapsedTimer timer;
+    timer.start();
+    bool accepted = false;
     safe([&] {
         auto prompt = input.trimmed();
         require(!prompt.isEmpty(), "请输入消息");
@@ -181,22 +186,17 @@ void Studio::send(const QString &input) {
             require(management, "请在首页项目助手中添加 API 连接");
             prompt = QStringLiteral("检测并添加 API 连接");
         }
-        bool outstanding = dispatching.contains(s);
-        for (auto v : db.list("jobHeads")) {
-            auto j = v.toObject();
-            if ((!management || j["manager"].toBool()) &&
-                (j["scope"] == s || j["projectId"] == s) && live(j))
-                outstanding = true;
-        }
-        if (!outstanding)
-            for (auto entry : db.list("chat/" + s)) {
-                auto msg = entry.toObject();
-                if (msg["role"] == "user" &&
-                    (msg["status"] == "pending" || msg["status"] == "queued" || msg["status"] == "running")) {
+        bool outstanding = dispatching.contains(s) || !db.activeMessages(s, true, 1).isEmpty();
+        if (!outstanding) {
+            for (const auto &value : db.activeJobHeads()) {
+                const auto job = value.toObject();
+                if ((!management || job["manager"].toBool()) &&
+                    (job["scope"] == s || job["projectId"] == s) && live(job)) {
                     outstanding = true;
                     break;
                 }
             }
+        }
         const auto linked = db.list("attachment/" + s);
         const auto connection = management ? managerConnectionId() : activeConnectionId();
         QJsonObject msg{{"id", id},
@@ -226,26 +226,26 @@ void Studio::send(const QString &input) {
         pendingDrafts.remove(s);
         if (!credentials.isEmpty())
             pendingConnections.insert(id, credentials);
+        accepted = true;
+        Diagnostics::record("chat.accepted", {{"messageId", Diagnostics::id(id)}, {"scope", management ? "home" : "project"},
+                             {"queued", outstanding}, {"attachmentCount", linked.size()}, {"elapsedMs", timer.elapsed()}});
         emit conversationChanged();
         QTimer::singleShot(0, this, [this, s] { safe([&] { dispatchNext(s); }); });
     });
+    if (!accepted) Diagnostics::record("chat.rejected", {{"reason", Diagnostics::errorCode(errorText)}}, Diagnostics::Level::Warning);
+    return accepted;
 }
 void Studio::dispatchNext(const QString &s) {
     if (shuttingDown || dispatching.contains(s) || db.get("paused", s)["value"].toBool())
         return;
     if (s != "home")
-        for (auto v : db.list("jobHeads")) {
+        for (auto v : db.activeJobHeads()) {
             auto j = v.toObject();
             if ((j["scope"] == s || j["projectId"] == s) && live(j))
                 return;
         }
-    for (auto v : db.list("chat/" + s)) {
-        auto m = v.toObject();
-        if (m["role"] == "user" && (m["status"] == "queued" || m["status"] == "pending")) {
-            dispatchMessage(s, m);
-            return;
-        }
-    }
+    const auto waiting = db.activeMessages(s, false, 1);
+    if (!waiting.isEmpty()) dispatchMessage(s, waiting.first().toObject());
 }
 void Studio::dispatchMessage(const QString &s, QJsonObject m) {
     dispatching.insert(s);
@@ -335,24 +335,25 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
         recordMessage(s, m);
         emit conversationChanged();
     }
-    for (auto v : db.list("sources"))
-        roots << v.toObject()["path"].toString();
-    auto facts = db.list("facts");
-    QSet<QString> priorOutputs, directFiles;
-    for (auto v : db.list("jobHeads")) {
-        auto path = v.toObject()["outputPath"].toString();
-        if (!path.isEmpty())
-            priorOutputs.insert(QFileInfo(path).canonicalFilePath());
-    }
-    for (const auto &p : sources)
-        if (QFileInfo(p).isFile())
-            directFiles.insert(QFileInfo(p).canonicalFilePath());
-    const bool hasProjectMedia = s != "home" && !db.get("documents", s)["assets"].toArray().isEmpty();
+    const auto project = s == "home" ? QJsonObject{} : db.get("projects", s);
+    const bool hasProjectMedia = !project.isEmpty() && (project.contains("assetCount") ? project["assetCount"].toInt() > 0
+        : !db.get("documents", s)["assets"].toArray().isEmpty());
     const bool throughProjectBin = hasProjectMedia &&
         containsAny(p, {"素材库", "从素材里", "挑素材", "选材"}) && !p.contains("文件夹") &&
         !p.contains("素材目录") && !p.contains("本地目录");
     const bool search = sources.isEmpty() && att.isEmpty() && !throughProjectBin && (hasProjectMedia ? requestsOtherMedia(p) :
         containsAny(p, {"找", "搜索", "导入"}) && containsAny(p, {"录", "视频", "素材", "片段", "文件"}));
+    if (search) {
+        for (const auto &value : db.list("sources")) roots << value.toObject()["path"].toString();
+    }
+    const auto facts = search ? db.list("facts") : QJsonArray{};
+    QStringList exportedPaths;
+    if (!sources.isEmpty()) {
+        for (const auto &value : db.list("jobHeads")) {
+            const auto path = value.toObject()["outputPath"].toString();
+            if (!path.isEmpty()) exportedPaths << path;
+        }
+    }
     auto w = new QFutureWatcher<QPair<QStringList, bool>>(this);
     connect(w, &QFutureWatcherBase::finished, this, [this, s, m, w] {
         auto [files, ambiguous] = w->result();
@@ -360,6 +361,7 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
         dispatching.remove(s);
         if (db.get("chat/" + s, m["id"].toString())["status"] == "stopped") {
             emit jobsChanged();
+            safe([&] { dispatchNext(s); });
             return;
         }
         safe([&] {
@@ -382,10 +384,16 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
                 learnAttachedReferences(s, m, files, batchRequest(m["text"].toString()));
         });
     });
-    w->setFuture(QtConcurrent::run([sources, roots, p, search, facts, priorOutputs, directFiles] {
+    w->setFuture(QtConcurrent::run([sources, roots, p, search, facts, exportedPaths] {
         if (search) {
             auto found = findSource(p, roots, facts);
             return qMakePair(found, found.size() != 1);
+        }
+        QSet<QString> priorOutputs, directFiles;
+        for (const auto &path : exportedPaths) priorOutputs.insert(QFileInfo(path).canonicalFilePath());
+        for (const auto &path : sources) {
+            const QFileInfo file(path);
+            if (file.isFile()) directFiles.insert(file.canonicalFilePath());
         }
         auto paths = collectFiles(sources, true);
         paths.removeIf([&](const QString &p) { return priorOutputs.contains(p) && !directFiles.contains(p); });
@@ -699,11 +707,22 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
 void Studio::updateJob(QJsonObject j) {
     j["updatedAt"] = nowISO();
     const QString id = j["id"].toString();
+    const auto previous = db.get("jobHeads", id);
     db.transaction([&] {
         db.put("jobs", id, j);
         db.put("jobHeads", id, jobSummary(j));
     });
-    emit jobsChanged();
+    if (j["status"] != previous["status"] || j["stage"] != previous["stage"]) {
+        Diagnostics::record("job.state", {{"jobId", Diagnostics::id(j["id"])}, {"projectId", Diagnostics::id(j["projectId"])},
+                            {"stage", j["stage"]}, {"status", j["status"]}, {"commandIndex", j["index"].toInt()},
+                            {"commandCount", j["commands"].toArray().size()}});
+    }
+    if (j["status"] != previous["status"] || j["stage"] != previous["stage"] ||
+        j["index"] != previous["index"] || j["activityStepId"] != previous["activityStepId"]) {
+        emit jobsChanged();
+    } else if (!jobProgressTimer.isActive()) {
+        jobProgressTimer.start();
+    }
 }
 void Studio::pump() {
     if (pumping || shuttingDown)
@@ -1181,25 +1200,33 @@ void Studio::beginAnalysis(QJsonObject j) {
                                 {"cacheDir", directory + "/analysis"},
                                 {"progressToken", newId()},
                                 {"connection", connection}};
-            const auto onStage = [this, id, aid, libraryOnly, epoch = epochs.value(id)](const QString &event) {
+            const auto onStage = [this, id, aid, libraryOnly, epoch = epochs.value(id),
+                                  lastFrame = QElapsedTimer{}](const QString &event) mutable {
                 if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
-                auto job = db.get("jobs", id);
-                if (job["stage"] != "analyze" || job["analysisAssetId"] != aid) return;
+                int count = 0, total = 0;
                 QString phase;
                 if (event == "analysis-reading") phase = libraryOnly ? "读取素材库原片" : "读取时间线选中的画面";
                 else if (event == "analysis-observing") phase = "已抽取画面，正在识别物体和动作";
                 else if (event.startsWith("frames:")) {
                     const auto parts = event.split(':');
                     if (parts.size() != 3) return;
-                    const int count = parts[1].toInt(), total = parts[2].toInt();
-                    if (count <= job["analysisFrameCount"].toInt() || count > total) return;
-                    job["analysisFrameCount"] = count;
+                    count = parts[1].toInt();
+                    total = parts[2].toInt();
+                    if (count < 1 || count > total ||
+                        (count < total && lastFrame.isValid() && lastFrame.elapsed() < 80)) return;
                     phase = QStringLiteral("已分析 %1/%2 帧画面").arg(count).arg(total);
+                } else {
+                    return;
                 }
-                if (!phase.isEmpty() && phase != job["phase"].toString()) {
-                    job["phase"] = phase;
-                    updateJob(job);
+                auto job = db.get("jobs", id);
+                if (job["stage"] != "analyze" || job["analysisAssetId"] != aid || job["phase"] == phase) return;
+                if (count) {
+                    if (count <= job["analysisFrameCount"].toInt()) return;
+                    job["analysisFrameCount"] = count;
+                    lastFrame.start();
                 }
+                job["phase"] = phase;
+                updateJob(job);
             };
             if (connection["id"] == "local-vision") {
                 const auto epoch = epochs.value(id);

@@ -13,6 +13,8 @@
 #include <functional>
 #include <atomic>
 #include <memory>
+#include <optional>
+#include <source_location>
 class MediaEngine;
 class VoicePlayer;
 class AudioCatalog;
@@ -25,9 +27,16 @@ class Studio : public QObject {
     Q_PROPERTY(QStringList manualProjectOrder READ manualProjectOrder NOTIFY projectOrderingChanged)
     Q_PROPERTY(QVariantMap proxyEncoding READ proxyEncoding NOTIFY proxyEncodingChanged)
     Q_PROPERTY(QVariantList importActivity READ importActivity NOTIFY importActivityChanged)
-    Q_PROPERTY(QVariantList assets READ assets NOTIFY projectChanged)
+    Q_PROPERTY(QVariantList assets READ assets NOTIFY assetsChanged)
+    Q_PROPERTY(int assetRevision READ assetRevision NOTIFY assetsChanged)
+    Q_PROPERTY(int assetCatalogRevision READ assetCatalogRevision NOTIFY assetCatalogChanged)
+    Q_PROPERTY(int assetCount READ assetCount NOTIFY assetCatalogChanged)
+    Q_PROPERTY(QString assetCategory READ assetCategory WRITE setAssetCategory NOTIFY assetCategoryChanged)
+    Q_PROPERTY(bool hasVisualAsset READ hasVisualAsset NOTIFY assetCatalogChanged)
+    Q_PROPERTY(QVariantMap shotSearch READ shotSearch NOTIFY shotSearchChanged)
     Q_PROPERTY(QVariantList transitions READ transitions CONSTANT)
     Q_PROPERTY(QVariantList transitionCuts READ transitionCuts NOTIFY projectChanged)
+    Q_PROPERTY(QVariantMap beatDraft READ beatDraft NOTIFY beatDraftChanged)
     Q_PROPERTY(QVariantList libraryAudioRows READ libraryAudioRows NOTIFY libraryAudioChanged)
     Q_PROPERTY(QVariantList cachedLibraryAudio READ cachedLibraryAudio NOTIFY libraryAudioChanged)
     Q_PROPERTY(QString libraryAudioStatus READ libraryAudioStatus NOTIFY libraryAudioChanged)
@@ -40,12 +49,18 @@ class Studio : public QObject {
     Q_PROPERTY(QVariantList activeAssistantMessages READ activeAssistantMessages NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList attachments READ attachments NOTIFY conversationChanged)
     Q_PROPERTY(QVariantList jobs READ jobs NOTIFY jobsChanged)
+    Q_PROPERTY(QVariantList activeJobsView READ activeJobsView NOTIFY jobsChanged)
+    Q_PROPERTY(QVariantList timelineClips READ timelineClips NOTIFY timelineClipsChanged)
     Q_PROPERTY(QVariantList exportTasks READ exportTasks NOTIFY exportsChanged)
     Q_PROPERTY(QVariantList homePlans READ homePlans NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList styles READ styles NOTIFY settingsChanged)
     Q_PROPERTY(QVariantMap referenceTasks READ referenceTasks NOTIFY referenceTasksChanged)
     Q_PROPERTY(QVariantMap stemTasks READ stemTasks NOTIFY stemTasksChanged)
     Q_PROPERTY(QVariantMap transcriptionTasks READ transcriptionTasks NOTIFY transcriptionTasksChanged)
+    Q_PROPERTY(QVariantMap speechReview READ speechReview NOTIFY speechReviewChanged)
+    Q_PROPERTY(QVariantMap portraitReport READ portraitReport NOTIFY finishToolsChanged)
+    Q_PROPERTY(QVariantMap qualityReport READ qualityReport NOTIFY finishToolsChanged)
+    Q_PROPERTY(bool finishToolsRunning READ finishToolsRunning NOTIFY finishToolsChanged)
     Q_PROPERTY(bool stemModelReady READ stemModelReady NOTIFY stemTasksChanged)
     Q_PROPERTY(QVariantList connections READ connections NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList voiceOptions READ voiceOptions NOTIFY settingsChanged)
@@ -61,7 +76,7 @@ class Studio : public QObject {
     Q_PROPERTY(QString panel READ panel WRITE setPanel NOTIFY panelChanged)
     Q_PROPERTY(QString selectedClipId READ selectedClipId WRITE setSelectedClipId NOTIFY selectionChanged)
     Q_PROPERTY(QStringList selectedClipIds READ selectedClipIds NOTIFY selectionChanged)
-    Q_PROPERTY(bool busy READ busy NOTIFY jobsChanged)
+    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(bool reduceMotion READ reduceMotion NOTIFY reduceMotionChanged)
     Q_PROPERTY(bool saved READ saved NOTIFY feedbackChanged)
     Q_PROPERTY(QString previewQuality READ previewQuality WRITE setPreviewQuality NOTIFY settingsChanged)
@@ -85,30 +100,48 @@ class Studio : public QObject {
     QVariantList folders() const;
     QString projectSortMode() const;
     QStringList manualProjectOrder() const;
-    QVariantMap project() const {
-        return current["id"].toString().isEmpty() ? QVariantMap{} : current.toVariantMap();
-    }
+    QVariantMap project() const;
     QString previewQuality() const { return prefs["previewQuality"].toString("720"); }
     QString speechMode() const { return prefs["speechMode"].toString("performance"); }
     void setPreviewQuality(const QString &value);
     void setSpeechMode(const QString &value);
     QVariantMap proxyEncoding() const { return encodingState; }
     QVariantList importActivity() const { return importRows; }
-    QVariantList assets() const {
-        return current["assets"].toArray().toVariantList();
-    }
+    QVariantList assets() const;
+    int assetCount() const;
+    QString assetCategory() const { return binCategory; }
+    void setAssetCategory(const QString &category);
+    int assetRevision() const { return assetGeneration; }
+    int assetCatalogRevision() const { return catalogGeneration; }
+    bool hasVisualAsset() const;
+    Q_INVOKABLE QVariantMap assetById(const QString &id) const;
+    Q_INVOKABLE QStringList matchingAssetIds(const QString &query, const QString &category) const;
     QVariantList transitions() const;
     QVariantList transitionCuts() const;
+    QVariantMap beatDraft() const { return beatDraftState.toVariantMap(); }
+    Q_INVOKABLE QVariantList beatMusicChoices() const;
+    Q_INVOKABLE void generateBeatDraft(const QString &musicKey, int targetSeconds, int beatsPerCut);
+    Q_INVOKABLE void replanBeatDraft(int beatsPerCut);
+    Q_INVOKABLE void changeBeatShot(int row);
+    Q_INVOKABLE void lockBeatShot(int row);
+    Q_INVOKABLE void loadBeatPreview(QObject *player);
+    Q_INVOKABLE bool commitBeatDraft();
+    Q_INVOKABLE void clearBeatDraft();
     QVariantList messages() const;
+    Q_INVOKABLE QVariantMap messagePage(int limit) const;
     QVariantList activeAssistantMessages() const;
     QVariantList attachments() const;
     QVariantList jobs() const;
+    QVariantList activeJobsView() const;
+    Q_INVOKABLE QVariantMap jobSummaryById(const QString &id) const;
+    QVariantList timelineClips() const;
     QVariantList exportTasks() const;
     QVariantList homePlans() const;
     QVariantList styles() const;
     QVariantMap referenceTasks() const { return referenceStates; }
     QVariantMap stemTasks() const { return stemStates; }
     QVariantMap transcriptionTasks() const { return transcriptionStates; }
+    QVariantMap speechReview() const { return speechReviewData.toVariantMap(); }
     bool stemModelReady() const;
     QVariantList connections() const;
     QVariantList voiceOptions() const;
@@ -172,6 +205,13 @@ class Studio : public QObject {
     Q_INVOKABLE void importBinUrls(const QVariantList &urls);
     Q_INVOKABLE void dropTimelineUrls(const QVariantList &urls, qint64 at, const QVariantMap &placement = {});
     Q_INVOKABLE void dropTimelineAsset(const QString &assetId, qint64 at, const QVariantMap &placement = {});
+    QVariantMap shotSearch() const { return shotState; }
+    Q_INVOKABLE void requestShotSearch(const QString &query, bool wholeSource = false);
+    Q_INVOKABLE void indexShotAsset(const QString &assetId);
+    Q_INVOKABLE void cancelShotIndex();
+    Q_INVOKABLE QVariantMap shotPreviewAsset(const QString &resultId);
+    Q_INVOKABLE bool appendSearchShot(const QString &resultId);
+    Q_INVOKABLE void requestPreviewProxy(const QString &assetId);
     Q_INVOKABLE void retryProxy(const QString &assetId);
     QVariantList libraryAudioRows() const { return audioRows.toVariantList(); }
     QVariantList cachedLibraryAudio() const;
@@ -191,7 +231,7 @@ class Studio : public QObject {
     Q_INVOKABLE void attachLibraryItems(const QVariantList &items);
     Q_INVOKABLE void setAttachmentRole(const QString &id, const QString &role);
     Q_INVOKABLE void removeAttachment(const QString &id);
-    Q_INVOKABLE void send(const QString &text);
+    Q_INVOKABLE bool send(const QString &text);
     Q_INVOKABLE void technicalEdit(const QString &type);
     Q_INVOKABLE void steer(const QString &messageId);
     Q_INVOKABLE void stopTask();
@@ -230,9 +270,20 @@ class Studio : public QObject {
     Q_INVOKABLE void importVoiceReference(const QString &styleId, const QUrl &url);
     Q_INVOKABLE void separateVocals(const QString &clipId, const QString &keep = "both");
     Q_INVOKABLE void cancelStemSeparation(const QString &clipId);
+    QVariantMap portraitReport() const { return portraitResult.toVariantMap(); }
+    QVariantMap qualityReport() const { return qualityResult.toVariantMap(); }
+    bool finishToolsRunning() const { return bool(finishCancel); }
+    Q_INVOKABLE void analyzePortrait();
+    Q_INVOKABLE void applyPortraitSuggestions(const QStringList &selected);
+    Q_INVOKABLE void scanFinishedVideo(const QString &path, const QString &exportId);
+    Q_INVOKABLE void cancelFinishAnalysis();
     Q_INVOKABLE void generateTimelineCaptions();
     Q_INVOKABLE void generateCaptions(const QString &clipId);
     Q_INVOKABLE void cancelCaptions(const QString &clipId);
+    Q_INVOKABLE void prepareSpeechReview(const QString &clipId);
+    Q_INVOKABLE void clearSpeechReview();
+    Q_INVOKABLE bool loadSpeechReviewPreview(QObject *engine);
+    Q_INVOKABLE bool applySpeechReview(const QVariantList &selectedRows);
     Q_INVOKABLE void previewVoice(const QString &presetId, const QString &styleId, const QString &draftReferencePreset = {});
     Q_INVOKABLE void stopVoicePreview();
     Q_INVOKABLE bool addCaption(const QString &text, qint64 at);
@@ -247,6 +298,7 @@ class Studio : public QObject {
     Q_INVOKABLE void cancelJob(const QString &id);
     Q_INVOKABLE void resolveProjectTitle(const QString &messageId, bool adopt);
     Q_INVOKABLE void showFile(const QString &path);
+    Q_INVOKABLE void openLogDirectory();
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void setDraft(const QString &text);
     Q_INVOKABLE QString draft() const;
@@ -254,13 +306,20 @@ class Studio : public QObject {
   signals:
     void proxyEncodingChanged();
     void importActivityChanged();
+    void shotSearchChanged();
     void assetsArrived(QString projectId, QString assetId, int count);
     void libraryChanged();
     void libraryAudioChanged();
     void projectOrderingChanged();
+    void timelineClipsChanged();
     void projectChanged();
+    void projectViewPrepared(QString id, qint64 elapsedMs);
+    void assetsChanged();
+    void assetCatalogChanged();
+    void assetCategoryChanged();
     void connectionSaved(QString id);
     void jobsChanged();
+    void busyChanged();
     void exportsChanged();
     void conversationChanged();
     void settingsChanged();
@@ -279,6 +338,9 @@ class Studio : public QObject {
     void audioSplitCommitted(QString projectId, QString sourceClipId, QString resultClipId, QString label);
     void stemTasksChanged();
     void transcriptionTasksChanged();
+    void speechReviewChanged();
+    void finishToolsChanged();
+    void beatDraftChanged();
     void stemsSeparated(QString projectId, QString clipId);
     void feedbackChanged();
     void feedbackPosted(QString message, bool error);
@@ -289,11 +351,21 @@ class Studio : public QObject {
   private:
     QVariantMap encodingState;
     QVariantList importRows;
+    QVariantMap shotState;
+    QHash<QString, QJsonObject> shotResults;
+    QString shotQuery, shotProject, shotIndexKey;
+    bool shotWholeSource = false;
+    int shotRequest = 0;
+    qint64 shotDocumentRevision = -1;
+    std::shared_ptr<std::atomic_bool> shotCancel;
+    QJsonObject checkedShot(const QString &resultId);
+    void endShotIndex(const QString &key, const QString &reason, const QString &message, int scenes = 0, int frames = 0);
     void updateImport(const QString &key, const QVariantMap &changes);
     bool reducedMotion = false;
     QString directory;
     Store db;
-    QTimer draftWriteTimer;
+    QTimer draftWriteTimer, jobProgressTimer;
+    bool lastBusy = false;
     QHash<QString, QString> pendingDrafts;
     void flushDrafts();
     MediaEngine *media;
@@ -312,6 +384,18 @@ class Studio : public QObject {
     void executeLibraryAudio(const QJsonObject &job, const QJsonObject &command, const QString &step,
                              const std::function<void()> &done);
     QJsonObject current, prefs, projectOrdering;
+    QJsonArray savedAssetRows;
+    QString binCategory = QStringLiteral("all");
+    mutable std::optional<QVariantMap> projectView;
+    mutable std::optional<QVariantList> clipView;
+    mutable std::optional<QSet<QString>> clipIds;
+    bool containsClip(const QString &id) const;
+    mutable std::optional<QVariantList> assetView, cutView;
+    mutable std::optional<QHash<QString, qsizetype>> assetIndex;
+    mutable QHash<QString, QVariantMap> visibleAssetViews;
+    int assetGeneration = 0, catalogGeneration = 0;
+    void invalidateAssetViews();
+    void publishProxyAssets(const QString &source);
     QStringList completeManualProjectOrder(QVariantList projectHeads) const;
     void saveProjectOrdering(const QString &mode, const QStringList &ids);
     void reorderProjects(const QJsonArray &ids);
@@ -325,11 +409,22 @@ class Studio : public QObject {
     QVariantMap referenceStates;
     QVariantMap stemStates;
     QVariantMap transcriptionStates;
+    QJsonObject portraitResult, qualityResult;
+    std::shared_ptr<std::atomic_bool> finishCancel;
+    void runFinishAnalysis(bool portrait, const QString &projectId,
+                           std::function<QJsonObject(const std::function<bool()> &)> operation);
+    QJsonObject beatDraftState, beatDraftInput;
+    qint64 beatDraftEpoch = 0;
+    void beatDraftIssue(const QString &reason, const QString &message);
     QString activeTranscriptionClip;
     QPointer<QProcess> transcriptionProcess;
     struct CaptionRun;
-    void startCaptions(const QString &key, bool wholeTimeline);
+    void startCaptions(const QString &key, bool wholeTimeline, bool review = false);
     void recognizeNextCaptionClip(const std::shared_ptr<CaptionRun> &run);
+    bool speechReviewRunning(const QString &clipId) const;
+    QJsonObject checkedSpeechReview() const;
+    QJsonObject speechReviewData, speechReviewSource;
+    QString speechReviewProject, speechReviewSignature;
     void updateTranscription(const QString &clipId, const QString &state, const QString &message, int count = 0);
     void finishTranscription(const QString &clipId, const QString &state, const QString &message, int count = 0);
     void launchTranscriptionProcess(const QString &projectId, const QString &clipId, const QString &program,
@@ -353,22 +448,30 @@ class Studio : public QObject {
     struct ProxyTask {
         QString source, state, error;
         int hasAudio = -1;
+        qint64 size = -1, modified = -1;
     };
     QHash<QString, ProxyTask> previewProxies;
     QQueue<QString> proxyQueue;
+    QHash<QString, QList<int>> proxyAssetRows;
+    QHash<QString, QString> proxyAssetTargets;
+    QSet<QString> timelineProxyAssets, timelineProxyTargets, previewedProxySources;
+    QString preferredProxy, activeProxy, activeProxyProject, proxyProject;
     QThreadPool proxyPool;
     std::shared_ptr<std::atomic_bool> stopProxy = std::make_shared<std::atomic_bool>(false);
     bool proxyActive = false, proxyTimelinePending = false;
-    void scheduleProxy(const QString &source, const QString &target);
+    bool cachedProxy(const QString &source, const QString &target, int hasAudio, bool &adopted);
+    void saveProxyRecord(const QString &target);
+    void scheduleProxy(const QString &source, const QString &target, bool persist = true);
     void pumpProxies();
     void prepareProxies(QJsonObject &document, const QString &onlySource = {});
     void notifyProxyChange(const QString &source, bool ready);
     void restoreProxyQueue();
+    void prioritizeProxy(const QString &assetId, bool retry);
     bool pumping = false, shuttingDown = false;
     QString scope() const;
-    void safe(const std::function<void()> &fn);
+    void safe(const std::function<void()> &fn, const std::source_location &where = std::source_location::current());
     void feedback(const QString &text);
-    void failure(const QString &text);
+    void failure(const QString &text, const std::source_location &where = std::source_location::current());
     void persistPrefs();
     QString createDocument(const QString &name, bool manualName = false);
     QString uniqueGeneratedTitle(const QString &title, const QString &projectId) const;
@@ -382,7 +485,7 @@ class Studio : public QObject {
                           const std::function<void()> &done);
     void executeAudioTiming(const QJsonObject &job, const QJsonObject &command, const QString &step,
                             const std::function<void()> &done);
-    void refreshProject(const QString &id, bool mediaChanged = true);
+    void refreshProject(const QString &id, bool mediaChanged = true, const QJsonObject &saved = {});
     void attach(QJsonObject value);
     QJsonObject connectionConfig(QString id) const;
     QJsonObject learningConnection(const QString &connectionId = {}, const QString &model = {}, bool needsVision = true) const;
@@ -450,7 +553,7 @@ class Studio : public QObject {
     void advance(const QString &id);
     void queueAdvance(const QString &id, int ms = 0);
     void updateJob(QJsonObject job);
-    void failJob(const QString &id, const QString &reason);
+    void failJob(const QString &id, const QString &reason, const std::source_location &where = std::source_location::current());
     void executeMotion(const QJsonObject &job, const QJsonObject &command, const QString &step,
                        const std::function<void()> &done);
     void finishJob(QJsonObject job);

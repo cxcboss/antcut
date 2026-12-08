@@ -1,7 +1,10 @@
 #include "edits.h"
+#include "beatdraft.h"
+#include "diagnostics.h"
 #include "transitions.h"
 #include "store.h"
 #include "media/audioeffects.h"
+#include "media/finishanalysis.h"
 #include "media/stickers.h"
 #include "media/generatedgraphics.h"
 #include "media/motiongraphics.h"
@@ -197,14 +200,22 @@ QString assetPath(const QJsonObject &a) {
     QString path = file.canonicalFilePath();
     return path.isEmpty() ? file.absoluteFilePath() : path;
 }
-QJsonObject addAsset(QJsonObject &doc, QJsonObject asset, bool &added) {
+QJsonObject addAsset(QJsonObject &doc, QJsonObject asset, bool &added, bool timelineResult = false) {
     if (asset["path"].toString().isEmpty())
         fail(QStringLiteral("素材路径不能为空"));
+    if (timelineResult) asset["imported"] = false;
     QJsonArray assets = doc["assets"].toArray();
     const QString path = assetPath(asset);
-    for (auto entry : assets) {
-        const auto existing = entry.toObject();
+    for (qsizetype i = 0; i < assets.size(); ++i) {
+        auto existing = assets.at(i).toObject();
         if (assetPath(existing) == path) {
+            if (asset["imported"].toBool() && !Edit::isImportedAsset(existing)) {
+                existing["imported"] = true;
+                for (const auto key : {"name", "size"})
+                    if (asset.contains(key)) existing[key] = asset[key];
+                assets[i] = existing;
+                doc["assets"] = assets;
+            }
             added = false;
             return existing;
         }
@@ -502,6 +513,8 @@ void moveSourceCaptions(const QJsonArray &before, QJsonArray &after) {
 }
 
 QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
+    if (type == "commitBeatDraft") return BeatDraft::apply(doc, args);
+    if (type == "smartPortrait") return FinishAnalysis::applyPortrait(doc, args);
     if (type == "rename") {
         bool manual = args["manual"].toBool(true);
         if (!manual && doc["nameManual"].toBool())
@@ -547,8 +560,9 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             }
             for (const auto key : {"proxyPath", "thumbnail", "waveform", "filmstrip"})
                 asset.remove(key);
+            asset["imported"] = Edit::isImportedAsset(asset);
             for (auto it = next.begin(); it != next.end(); ++it)
-                if (it.key() != "id")
+                if (it.key() != "id" && it.key() != "imported")
                     asset.insert(it.key(), it.value());
         }
         assets[i] = asset;
@@ -640,7 +654,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
                 if (audio["kind"] != "audio" || audio["durationMs"].toInteger() + 50 < original["inMs"].toInteger() + sourceSpan(original))
                     fail(QStringLiteral("分离结果不完整，请重新处理"));
                 bool added = false;
-                audio = addAsset(doc, audio, added);
+                audio = addAsset(doc, audio, added, true);
                 const QString track = voice ? "voice" : "audio";
                 writeSound(audio, track, stem, !isVideo && (keep != "both" || lane == track));
             }
@@ -760,7 +774,9 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         QJsonArray assembled;
         QSet<QString> reused;
         qint64 at = 0;
+        int segmentNumber = 0;
         for (const auto &entry : segments) {
+            ++segmentNumber;
             const auto request = entry.toObject();
             const auto assetId = requiredText(request, "assetId");
             const auto media = entity(assets, assetId);
@@ -769,23 +785,39 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             if (length <= 0 || at + length > std::numeric_limits<qint32>::max() ||
                 (media["kind"] != "video" && media["kind"] != "image"))
                 fail(QStringLiteral("连续剪辑包含无效的画面区间"));
+            const auto originalClips = originals.value(assetId);
+            const auto assetDuration = media["durationMs"].toInteger();
+            const auto rejectRange = [&](const QString &reason, const QString &message) {
+                QJsonArray ranges;
+                for (const auto &original : originalClips) {
+                    if (ranges.size() == 12) break;
+                    const auto start = original["inMs"].toInteger();
+                    ranges.append(QJsonObject{{"inMs", start}, {"outMs", start + sourceSpan(original)}});
+                }
+                Diagnostics::record("edit.assemble_rejected", {{"reason", reason}, {"projectId", Diagnostics::id(doc.value("id"))},
+                    {"assetId", Diagnostics::id(media["id"])}, {"assetKind", media["kind"]}, {"segment", segmentNumber},
+                    {"inMs", in}, {"durationMs", length}, {"outMs", in + length}, {"assetDurationMs", assetDuration},
+                    {"assetOnTimeline", placed.contains(assetId)}, {"enabledRangeCount", originalClips.size()},
+                    {"enabledRanges", ranges}}, Diagnostics::Level::Warning);
+                fail(message);
+            };
             QJsonObject selected;
-            for (const auto &original : originals.value(assetId)) {
+            for (const auto &original : originalClips) {
                 const auto source = original["inMs"].toInteger();
                 if (media["kind"] == "image" || (source <= in && in + length <= source + sourceSpan(original))) {
                     selected = original;
                     break;
                 }
             }
-            if (in < 0 || (media["kind"] == "image" ? in != 0 : in + length > media["durationMs"].toInteger()))
-                fail(QStringLiteral("连续剪辑超出原片时长，请核对源时间"));
+            if (in < 0 || (media["kind"] == "image" ? in != 0 : in + length > assetDuration))
+                rejectRange("source_out_of_bounds", QStringLiteral("连续剪辑超出原片时长，请核对源时间"));
             if (selected.isEmpty() && !placed.contains(assetId)) {
                 if (!QFileInfo(media["path"].toString()).isFile())
-                    fail(QStringLiteral("连续剪辑引用了缺失的素材，请重新关联原片"));
+                    rejectRange("source_unavailable", QStringLiteral("连续剪辑引用了缺失的素材，请重新关联原片"));
                 selected = clip(assetId, "video", length);
             }
             if (selected.isEmpty())
-                fail(QStringLiteral("连续剪辑超出启用的原片区间，请核对素材和源时间"));
+                rejectRange("enabled_source_out_of_bounds", QStringLiteral("连续剪辑超出启用的原片区间，请核对素材和源时间"));
             auto id = selected["id"].toString();
             if (reused.contains(id)) id = newId();
             reused.insert(id);
@@ -828,7 +860,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         if (incoming["kind"] != "video" || incoming["durationMs"].toInteger() != length || incoming["motion"] != spec)
             fail(QStringLiteral("动效素材与设计不匹配"));
         bool added = false;
-        const auto asset = addAsset(doc, incoming, added);
+        const auto asset = addAsset(doc, incoming, added, true);
         const auto replacement = requested["clipId"].toString();
         if (!replacement.isEmpty()) {
             const auto index = indexOf(clips, replacement);
@@ -884,7 +916,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         const auto gainDb = args.contains("volumeDb") ? bounded(args, "volumeDb", -60, 6)
                                                      : (kind == "music" ? -18.0 : -8.0);
         bool added = false;
-        const auto asset = addAsset(doc, incoming, added);
+        const auto asset = addAsset(doc, incoming, added, true);
         auto audio = clip(asset["id"].toString(), "audio", duration);
         audio["volume"] = std::pow(10.0, gainDb / 20.0);
         audio["libraryAudioKind"] = kind;
@@ -918,7 +950,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         if (pair != args["expectedPair"].toObject())
             fail(QStringLiteral("片段在生成期间已更改，请重新朗读"));
         bool added = false;
-        const auto asset = addAsset(doc, args["asset"].toObject(), added);
+        const auto asset = addAsset(doc, args["asset"].toObject(), added, true);
         const auto duration = number(asset, "durationMs");
         const bool replacing = !voice.isEmpty();
         const auto at = start(replacing ? voice : caption);
@@ -970,7 +1002,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         label = replacing ? QStringLiteral("更换配音") : QStringLiteral("字幕朗读");
     } else if (type == "voiceClip") {
         bool added = false;
-        auto a = addAsset(doc, args["asset"].toObject(), added);
+        auto a = addAsset(doc, args["asset"].toObject(), added, true);
         upsertVoice(clips, doc["assets"].toArray(), a, args);
         label =
             args["committingCaption"].toBool() ? QStringLiteral("添加同步字幕") : QStringLiteral("添加配音");
@@ -1473,6 +1505,20 @@ QJsonObject Edit::newDocument(const QString &name) {
             {"openedAt", now},
             {"revision", 0}};
 }
+bool Edit::isImportedAsset(const QJsonObject &asset) {
+    if (asset["imported"].isBool()) return asset["imported"].toBool();
+    if (asset["generated"].toBool() || asset.contains("audioLibrary") || asset.contains("generatedSound") ||
+        asset.contains("motion") || asset.contains("stemModel")) return false;
+    // Older narration takes, including ones that have since been replaced, have no import file size.
+    // The speech workers wrote them to generated/<job or manual>/<take>.wav.
+    if (asset["kind"] == "audio" && !asset.contains("size")) {
+        const auto path = asset["path"].toString();
+        if (path.endsWith(".wav", Qt::CaseInsensitive) && path.section('/', -3, -3) == "generated")
+            return false;
+    }
+    return true;
+}
+
 QString Edit::apply(QJsonObject &doc, const QString &type, const QJsonObject &args) {
     QJsonObject updated = doc;
     QString label = change(updated, type, args);
@@ -1546,19 +1592,28 @@ void fieldChanges(QJsonArray &patch, const QString &space, const QString &id, co
 }
 QJsonArray entityChanges(const QString &space, const QJsonArray &a, const QJsonArray &b) {
     QJsonArray patch;
-    for (int i = 0; i < a.size(); ++i) {
-        auto old = a.at(i).toObject();
-        QString id = old["id"].toString();
-        int next = indexOf(b, id);
-        if (next < 0)
+    if (a == b) return patch;
+    QHash<QString, qsizetype> nextById;
+    QSet<QString> existing;
+    nextById.reserve(b.size());
+    existing.reserve(a.size());
+    // Preserve the first occurrence lookup and the patch order used by conditional undo.
+    for (qsizetype i = b.size(); i > 0; --i)
+        nextById.insert(b.at(i - 1).toObject().value("id").toString(), i - 1);
+    for (qsizetype i = 0; i < a.size(); ++i) {
+        const auto old = a.at(i).toObject();
+        const auto id = old["id"].toString();
+        existing.insert(id);
+        const auto next = nextById.constFind(id);
+        if (next == nextById.constEnd())
             patch.append(QJsonObject{{"space", space}, {"id", id}, {"before", old}, {"index", i}});
-        else
-            fieldChanges(patch, space, id, old, b.at(next).toObject());
+        else if (const auto updated = b.at(*next).toObject(); updated != old)
+            fieldChanges(patch, space, id, old, updated);
     }
-    for (int i = 0; i < b.size(); ++i) {
-        auto item = b.at(i).toObject();
-        QString id = item["id"].toString();
-        if (indexOf(a, id) < 0)
+    for (qsizetype i = 0; i < b.size(); ++i) {
+        const auto item = b.at(i).toObject();
+        const auto id = item["id"].toString();
+        if (!existing.contains(id))
             patch.append(QJsonObject{{"space", space}, {"id", id}, {"after", item}, {"index", i}});
     }
     return patch;

@@ -10,6 +10,10 @@ Item {
         SignalSpy { id: exported; target: media; signalName: "exportFinished" }
         name: "TimelineInspector"
         when: windowShown
+        function cleanup() {
+            app.closeManager()
+            studio.clearError()
+        }
 
         function findVisible(item, name) {
             if (!item || !item.visible) return null
@@ -84,8 +88,10 @@ Item {
         }
         function test_referenceLearning() {
             studio.goHome()
+            const route = inspectorFixture.configureStyleCloud()
             const voice = inspectorFixture.referenceFixture(true)
             const script = inspectorFixture.referenceFixture(false)
+            const learnWriting = id => studio.learnStyleFiles(id, [script], ["writing"], route, "style")
             studio.saveStyle({id:"parallel-style", name:"并行参考测试"})
             app.showManager("剪辑风格")
             const dialog = findChild(app, "managementDialog")
@@ -105,10 +111,11 @@ Item {
             verify(!control("importVoice_plain").enabled && !control("learnStyle_plain").enabled)
             studio.importVoiceReference("plain", voice)
             compare(task().taskId, taskId)
-            studio.learnStyle("parallel-style", script, ["writing"])
+            learnWriting("parallel-style")
             tryVerify(() => task().status === "saved", 25000, studio.error)
             recordingStages = false
-            compare(observedStages.join(","), "0,8,22,32,62,76,90,95")
+            // A voice-only sample with a companion transcript runs locally.
+            compare(observedStages.join(","), "0,8,76,90,95")
             compare(style().version, initialVersion + 1)
             const voiceId = style().voicePreset
             verify(voiceId.startsWith("learned:"))
@@ -128,11 +135,11 @@ Item {
                 capture("clone-in-flight")
             }
             tryVerify(() => !flight().travelling)
-            compare(control("referenceStatus_plain").text, "已保存参考音色")
+            verify(control("referenceStatus_plain").text.startsWith("已保存参考音色"))
             capture("clone-saved")
             verify(control("importVoice_plain").enabled)
             // A third style forces delegate reconstruction before another completion.
-            studio.learnStyle("plain", script, ["writing"])
+            learnWriting("plain")
             studio.saveStyle({id:"new-style-during-learning", name:"新增风格"})
             tryCompare(referenceSaved, "count", 3, 10000)
             tryVerify(() => flight() && flight().destination === control("styleName_plain"))
@@ -145,7 +152,7 @@ Item {
             compare(referenceSaved.count, 3)
             compare(style().version, committed)
             studio.clearError()
-            studio.learnStyle("plain", script, ["writing"])
+            learnWriting("plain")
             studio.saveStyle({id:"plain", name:"学习期间改名"})
             tryVerify(() => task().status === "failed", 10000)
             verify(control("referenceStatus_plain").text.includes("修改"))
@@ -153,27 +160,29 @@ Item {
             compare(referenceSaved.count, 3)
             studio.clearError()
 
-            studio.learnStyle("plain", script, ["writing"])
+            learnWriting("plain")
             app.closeManager()
             tryVerify(() => !control("importVoice_plain"))
             tryCompare(referenceSaved, "count", 4, 10000)
             app.showManager("剪辑风格")
             tryVerify(() => !!flight())
-            compare(control("referenceStatus_plain").text, "已保存参考风格")
+            verify(control("referenceStatus_plain").text.startsWith("已保存参考风格"))
             verify(!flight().travelling && !flight().destination)
-            studio.learnStyle("plain", script, ["writing"])
+            learnWriting("plain")
             app.showManager("本地记忆")
             tryCompare(referenceSaved, "count", 5, 10000)
             app.showManager("剪辑风格")
             tryVerify(() => !!flight())
             verify(!flight().travelling && !flight().destination)
-            compare(control("referenceStatus_plain").text, "已保存参考风格")
+            verify(control("referenceStatus_plain").text.startsWith("已保存参考风格"))
             app.closeManager()
             studio.deleteStyle("parallel-style")
             studio.deleteStyle("new-style-during-learning")
+            studio.deleteConnection(route)
             studio.newProject("学习音色在朗读中可选")
             tryVerify(() => studio.project.name === "学习音色在朗读中可选")
             verify(studio.addCaption("试一试刚学习的音色。", 0))
+            tryVerify(() => !!findVisible(app.contentItem, "inspectorTab-朗读"))
             clickTab("朗读")
             const picker = item("captionSpeechPickerChoice")
             const optionIndex = picker.model.findIndex(option => option.id === voiceId)

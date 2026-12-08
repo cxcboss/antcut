@@ -1,9 +1,11 @@
 #include "common.h"
 #include "core/edits.h"
 #include "core/connectionkeys.h"
+#include "core/diagnostics.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QHostAddress>
 #include <QProcessEnvironment>
@@ -1126,15 +1128,34 @@ QString Studio::helperPath() const {
 void Studio::launchWorker(const QString &key, QJsonObject request,
                           std::function<void(QJsonObject, QString)> done,
                           std::function<void(const QString &)> onStage) {
+    const auto operation = request.value("op").toString();
+    const auto connection = request.value("connection").toObject();
+    const auto provider = connection["kind"].toString();
+    const QJsonObject worker{{"requestId", newId()}, {"jobId", Diagnostics::id(key)}, {"operation", operation},
+        {"provider", QStringList{"api", "local", "codex", "gemini", "antigravity", "fish", "azure"}.contains(provider)
+            ? provider : QString{}}};
+    QElapsedTimer started;
+    started.start();
+    const auto report = [worker, started](const QString &reason, int jsonError = 0) {
+        auto data = worker;
+        data["elapsedMs"] = started.elapsed();
+        data["status"] = reason.isEmpty() ? "completed" : "failed";
+        if (!reason.isEmpty()) data["reason"] = reason;
+        if (jsonError) data["jsonError"] = jsonError;
+        Diagnostics::record("worker.finished", data, reason.isEmpty() ? Diagnostics::Level::Info : Diagnostics::Level::Warning);
+    };
     const auto exe = helperPath();
     if (exe.isEmpty()) {
+        report("worker_not_found");
         done({}, "找不到应用内置的 AI 助手");
         return;
     }
     if (workers.contains(key) || cliWorkers.contains(key)) {
+        report("worker_busy");
         done({}, "操作已经在进行");
         return;
     }
+    Diagnostics::record("worker.started", worker);
     auto p = new AssistantProcess(this);
     workers.insert(key, p);
     if (request["op"] == "speak" || request["op"] == "separateVocals")
@@ -1176,7 +1197,7 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         };
         connect(p, &AssistantProcess::readyReadStandardError, this, drainStages);
     }
-    auto finish = [this, key, p, done, delivered, drainStages](QString err) {
+    auto finish = [this, key, p, done, delivered, drainStages, report](QString err, const QString &processReason = {}) {
         if (*delivered)
             return;
         *delivered = true;
@@ -1185,11 +1206,14 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         if (workers.value(key) == p)
             workers.remove(key);
         auto data = p->readAllStandardOutput();
-        auto json = QJsonDocument::fromJson(data).object();
+        QJsonParseError parseError;
+        auto json = QJsonDocument::fromJson(data, &parseError).object();
         if (err.isEmpty())
             err = json["error"].toString();
         if (err.isEmpty() && json.isEmpty())
             err = "AI 助手没有返回可读结果";
+        const auto reason = !processReason.isEmpty() ? processReason : err.isEmpty() ? QString{} : Diagnostics::errorCode(err);
+        report(reason, !data.isEmpty() ? int(parseError.error) : 0);
         if (!shuttingDown) {
             try {
                 done(json, err);
@@ -1204,7 +1228,7 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
 #ifdef Q_OS_MAC
     connect(p, &AssistantProcess::failedToStart, this, [finish, p](const QString &error) {
         p->deleteLater();
-        finish(error);
+        finish(error, "worker_start_failed");
     });
 #else
     p->setProgram(exe);
@@ -1216,7 +1240,7 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
     connect(p, &AssistantProcess::errorOccurred, this, [finish, p](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart) {
             p->deleteLater();
-            finish(p->errorString());
+            finish(p->errorString(), "worker_start_failed");
         }
     });
 #endif
@@ -1226,8 +1250,6 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
     });
     auto timeout = new QTimer(p);
     timeout->setSingleShot(true);
-    const auto operation = request["op"].toString();
-    const auto connection = request["connection"].toObject();
     const bool httpConnection = connection["kind"] == "api" ||
         (connection["kind"] == "gemini" && !connection["apiKey"].toString().isEmpty());
     const bool apiTest = operation == "test" && httpConnection;

@@ -19,7 +19,14 @@ class Store {
     void transaction(const std::function<void()> &operation);
     QJsonObject get(const QString &space, const QString &id) const;
     int count(const QString &space) const;
+    QJsonArray activeJobHeads() const;
     QJsonArray list(const QString &space) const;
+    QJsonArray latestMessages(const QString &scope, int limit) const;
+    QJsonArray activeMessages(const QString &scope, bool includeRunning = true, int limit = -1) const;
+    QJsonArray chatContext(const QString &scope, const QString &messageId, const QString &delegatedAt,
+                           int turnLimit, qsizetype &before) const;
+    QJsonArray messagesById(const QString &scope, const QStringList &ids) const;
+    QJsonArray jobsForMessages(const QStringList &messageIds) const;
     void visitNewest(const QString &space, const std::function<bool(const QString &, const QJsonObject &)> &visit) const;
     void put(const QString &space, const QString &id, const QJsonObject &value);
     void erase(const QString &space, const QString &id);

@@ -129,6 +129,7 @@ ColumnLayout {
                 }
                 onPressed: mouse => {
                     root.dragProxy.draggedAssetId = ""
+                    root.dragProxy.draggedTransitionId = ""
                     root.dragProxy.draggedStickerId = card.modelData.id
                     root.dragProxy.assetName = card.text
                     positionProxy(mouse.x, mouse.y)

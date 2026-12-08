@@ -29,6 +29,37 @@ Item {
             return chip ? findChild(chip, "chatAttachmentLabel").text : ""
         }
 
+        function test_sendKeepsRejectedDraftAndPreventsDuplicate() {
+            studio.newProject("聊天发送验收")
+            const draft = item("assistantDraft")
+            const button = item("assistantSend")
+            const thread = item("assistantConversation")
+            tryVerify(() => !!item("assistantStyleStarter").visible)
+            studio.attachUrls([fixtureFiles[0]])
+            const attachment = studio.attachments[0].id
+            const rejected = "API key: synthetic-test-only-001"
+            draft.text = rejected
+            button.clicked()
+            compare(draft.text, rejected)
+            compare(studio.attachments[0].id, attachment)
+            compare(thread.count, 0)
+            verify(studio.error.includes("首页"))
+
+            studio.stopTask()
+            const prompt = "给当前视频做个剪辑计划"
+            draft.text = prompt
+            button.clicked()
+            button.clicked()
+            compare(draft.text, "")
+            compare(studio.attachments.length, 0)
+            compare(thread.count, 1)
+            const sent = JSON.parse(thread.model.get(0).payload)
+            compare(sent.text, prompt)
+            compare(sent.attachments[0].id, attachment)
+            compare(studio.messages.length, 1)
+            studio.goHome()
+        }
+
         function test_livePlanningDisclosure() {
             studio.newProject("实时编排验收")
             const pid = studio.project.id

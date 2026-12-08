@@ -1,5 +1,6 @@
 #include "common.h"
 #include "core/analysisinput.h"
+#include "core/diagnostics.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include <QElapsedTimer>
@@ -142,6 +143,8 @@ int main(int argc, char **argv) {
                 lowCpu["samples"].toArray().at(1).toObject()["startMs"] == 300000,
                 "长视频未按设备预算抽帧，或跳过了保留区间");
         QTemporaryDir directory;
+        const QDir logDir(Diagnostics::logDirectory(directory.path()));
+        Diagnostics::Session diagnosticSession(logDir.path());
         require(directory.isValid(), "临时资料库不可用");
         Endpoint first, second;
         MediaEngine media;
@@ -642,6 +645,60 @@ int main(int argc, char **argv) {
         restored.undoRound();
         require(restored.project()["clips"].toList().isEmpty() && restored.assets().size() == 2,
                 "撤销时未恢复空时间线或错误移除了素材");
+
+        const auto asset = availableAssets.first().toObject();
+        const auto assetDuration = asset["durationMs"].toInteger();
+        require(assetDuration > 100, "越界测试原片时长无效");
+        const QJsonArray shots{QJsonObject{{"assetId", "A1"}, {"inMs", assetDuration - 50}, {"durationMs", 100}}};
+        const QJsonArray invalidCommands{QJsonObject{{"type", "assembleVideo"}, {"segments", shots}}};
+        const auto invalid = QString::fromUtf8(QJsonDocument(QJsonObject{{"reply", "private-model-output-fixture"},
+            {"commands", invalidCommands}}).toJson());
+        restored.send("按照选择的风格剪辑视频");
+        awaitCondition(restored, [&] { return second.pending; });
+        second.answer(8, 0, invalid);
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        const auto fixedClips = restored.project()["clips"].toList();
+        require(fixedClips.size() == 1 && fixedClips.first().toMap()["inMs"].toLongLong() == assetDuration - 100 &&
+                fixedClips.first().toMap()["durationMs"].toInt() == 100,
+                "AI 自由选片尾端越界时，应移动入点保住镜头长度并完成剪辑");
+        restored.undoRound();
+        require(restored.project()["clips"].toList().isEmpty(), "修正后的剪辑没有整轮撤销");
+
+        restored.send("请按我给的原片区间剪进去 private-user-prompt-fixture");
+        awaitCondition(restored, [&] { return second.pending; });
+        second.answer(8, 0, invalid);
+        awaitCondition(restored, [&] { return second.pending; });
+        require(second.lastPlan["planFeedback"].toString().startsWith("连续剪辑超出原片时长"), "首次越界应把错误返回给规划器");
+        second.answer(8, 0, invalid);
+        awaitCondition(restored, [&] { return !restored.busy(); });
+        const auto failed = restored.jobs().first().toMap();
+        require(failed["status"] == "failed" && failed["error"] == "方案校验未通过 · 连续剪辑超出原片时长，请核对源时间" &&
+                restored.project()["clips"].toList().isEmpty(), "连续越界的方案应报错且不写入草稿");
+        const auto files = logDir.entryList({"AntCut-*.log"}, QDir::Files);
+        require(files.size() == 1, "编辑回归应写入一个诊断日志");
+        QFile logs(logDir.filePath(files.first()));
+        require(logs.open(QIODevice::ReadOnly), "无法读取编辑诊断日志");
+        const auto contents = logs.readAll();
+        require(!contents.contains("private-model-output-fixture") && !contents.contains("private-user-prompt-fixture") &&
+                !contents.contains(QFile::encodeName(source)), "编辑日志泄露了素材路径、提示词或模型回复");
+        int rangeEvents = 0, planEvents = 0;
+        bool jobFailed = false, sourceAdjusted = false;
+        for (const auto &line : contents.split('\n')) {
+            const auto row = QJsonDocument::fromJson(line).object();
+            const auto data = row["data"].toObject();
+            if (row["event"] == "plan.source_range_adjusted" && data["projectId"] == binProject &&
+                data["assetId"] == asset["id"] && data["requestedInMs"].toInteger() == assetDuration - 50 &&
+                data["inMs"].toInteger() == assetDuration - 100) sourceAdjusted = true;
+            if (data["reason"] != "source_out_of_bounds" || data["projectId"] != binProject) continue;
+            if (row["event"] == "edit.assemble_rejected" && data["assetId"] == asset["id"] &&
+                data["inMs"].toInteger() == assetDuration - 50 && data["outMs"].toInteger() == assetDuration + 50 &&
+                data["assetDurationMs"].toInteger() == assetDuration) ++rangeEvents;
+            if (data["jobId"] != failed["id"].toString()) continue;
+            if (row["event"] == "plan.rejected" && data["retry"].toBool() == (planEvents == 0)) ++planEvents;
+            if (row["event"] == "job.failed") jobFailed = true;
+        }
+        require(sourceAdjusted && rangeEvents == 2 && planEvents == 2 && jobFailed,
+                "越界日志应同时覆盖自由选片的自动修正和指定区间的严格拒绝");
         return 0;
     } catch (const std::exception &e) {
         qCritical() << e.what();

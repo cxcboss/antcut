@@ -100,7 +100,8 @@ QJsonArray cutRows(const QJsonObject &doc) {
         const auto preset = find(cut.kind);
         QJsonObject row{{"atMs", cut.at}, {"leftClipId", cut.leftId}, {"rightClipId", cut.rightId},
                                   {"transitionId", preset ? preset->id : QString()},
-                                  {"name", preset ? preset->name : QString()}, {"durationMs", cut.duration}};
+                                  {"name", preset ? preset->name : QString()}, {"durationMs", cut.duration},
+                                  {"minDurationMs", minimum(doc)}, {"maxDurationMs", maxDuration(cut, cut.kind)}};
         if (cut.kind == Kind::CameraMove)
             row["motion"] = QJsonObject{{"zoom", cut.camera.zoom}, {"x", cut.camera.x}, {"y", cut.camera.y}};
         result.append(row);

@@ -1,16 +1,20 @@
+#include "core/diagnostics.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include "update.h"
 #include "platform/titlebar.h"
 #include <QCommandLineParser>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QLockFile>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QScopeGuard>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QTimer>
 #include <cstdio>
 
@@ -19,7 +23,6 @@ int main(int argc, char **argv) {
     QGuiApplication::setApplicationName("剪辑蚁");
     QGuiApplication::setApplicationVersion(ANT_VERSION);
     QGuiApplication app(argc, argv);
-    QQuickStyle::setStyle("Basic");
     QCommandLineParser args;
     args.addHelpOption();
     args.addVersionOption();
@@ -28,29 +31,67 @@ int main(int argc, char **argv) {
     args.addOption({"open-media", "新建草稿并导入视频", "file"});
     args.process(app);
     QString dir = args.value("data-dir");
+    Diagnostics::Session diagnostics(Diagnostics::logDirectory(dir));
+    const QString launchTarget = args.isSet("open-project") ? "project" : args.isSet("open-media") ? "media" : "home";
+    Diagnostics::record("app.started", {{"version", ANT_VERSION}, {"build", ANT_BUILD}, {"qt", qVersion()},
+                         {"os", QSysInfo::productType()}, {"osVersion", QSysInfo::productVersion()},
+                         {"arch", QSysInfo::currentCpuArchitecture()}, {"launchTarget", launchTarget}});
+    int exitCode = 1;
+    const auto logExit = qScopeGuard([&] { Diagnostics::record("app.stopped", {{"exitCode", exitCode}}); });
+    QQuickStyle::setStyle("Basic");
     if (dir.isEmpty())
         dir = QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)).filePath("剪辑蚁");
-    QDir().mkpath(dir);
+    if (!QDir().mkpath(dir)) {
+        Diagnostics::record("app.start_failed", {{"reason", "library_directory_unavailable"}}, Diagnostics::Level::Error);
+        qCritical("无法创建草稿目录");
+        return exitCode;
+    }
     QLockFile lock(QDir(dir).filePath("studio.lock"));
     lock.setStaleLockTime(0);
     if (!lock.tryLock(100)) {
+        const auto reason = lock.error() == QLockFile::LockFailedError ? "library_locked" : "library_lock_unavailable";
+        Diagnostics::record("app.start_failed", {{"reason", reason}}, Diagnostics::Level::Error);
         qCritical("这个资料库已在另一个剪辑蚁窗口使用");
-        return 2;
+        exitCode = 2;
+        return exitCode;
     }
+    // The library lock also prevents competing instances from cleaning up a session still writing here.
+    diagnostics.pruneExpired();
+    QTimer logCleanup;
+    QObject::connect(&logCleanup, &QTimer::timeout, &app, [&] { diagnostics.pruneExpired(); });
+    logCleanup.start(60 * 60 * 1000);
+    QString startupStage = "studio";
     try {
         MediaEngine media;
         Studio studio(dir, &media);
         ReleaseUpdater updater(QStringLiteral(ANT_VERSION));
         registerMediaTypes();
+        startupStage = "qml";
         QQmlApplicationEngine qml;
         qml.rootContext()->setContextProperty("studio", &studio);
         qml.rootContext()->setContextProperty("media", &media);
         qml.setInitialProperties({{"updateService", QVariant::fromValue(&updater)}});
         qml.load(QUrl("qrc:/ui/Main.qml"));
-        if (qml.rootObjects().isEmpty())
-            return 1;
+        if (qml.rootObjects().isEmpty()) {
+            Diagnostics::record("app.start_failed", {{"reason", "qml_load_failed"}}, Diagnostics::Level::Error);
+            return exitCode;
+        }
         auto window = qobject_cast<QQuickWindow *>(qml.rootObjects().first());
         hideNativeTitle(window);
+        QMetaObject::Connection nextProjectFrame;
+        if (window) QObject::connect(&studio, &Studio::projectViewPrepared, window,
+            [&](const QString &id, qint64 preparedMs) {
+                QObject::disconnect(nextProjectFrame);
+                QElapsedTimer sincePrepared;
+                sincePrepared.start();
+                nextProjectFrame = QObject::connect(window, &QQuickWindow::frameSwapped, &studio,
+                    [&, id, preparedMs, sincePrepared] {
+                        if (studio.project().value("id").toString() == id)
+                            Diagnostics::record("project.first_frame_submitted",
+                                {{"projectId", Diagnostics::id(id)}, {"elapsedMs", preparedMs + sincePrepared.elapsed()}});
+                    }, Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection));
+                window->update();
+            });
         QTimer::singleShot(2500, &updater, &ReleaseUpdater::check);
         QTimer updateTimer;
         QObject::connect(&updateTimer, &QTimer::timeout, &updater, &ReleaseUpdater::check);
@@ -73,9 +114,14 @@ int main(int argc, char **argv) {
                 studio.importUrls({QUrl::fromLocalFile(file)});
             }
         });
-        return app.exec();
+        Diagnostics::record("app.ready");
+        startupStage = "event_loop";
+        exitCode = app.exec();
+        return exitCode;
     } catch (const std::exception &err) {
+        Diagnostics::record("app.exception", {{"stage", startupStage},
+                            {"reason", Diagnostics::errorCode(QString::fromUtf8(err.what()))}}, Diagnostics::Level::Error);
         qCritical("%s", err.what());
-        return 1;
+        return exitCode;
     }
 }

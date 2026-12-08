@@ -1,5 +1,6 @@
 #include "editplan.h"
 #include "common.h"
+#include "core/diagnostics.h"
 #include "core/edits.h"
 #include "core/store.h"
 #include "core/transitions.h"
@@ -47,6 +48,13 @@ bool hasCommand(const QJsonArray &commands, const QString &type) {
     return std::any_of(commands.begin(), commands.end(), [&](const auto &value) { return value.toObject()["type"] == type; });
 }
 
+bool specifiesSourceTimes(const QString &intent) {
+    static const QRegularExpression range(QStringLiteral(
+        R"((?:\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?|(?:从|剪取|截取|保留|剪掉|裁掉)\s*(?:(?:原片|源片|素材)(?:的)?)?\s*(?:第\s*)?(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百]+)\s*(?:毫秒|秒|分钟)))"));
+    return containsAny(intent, {"按我给的时间", "原片区间", "原片的第", "源片时间", "源时间", "素材时间码"}) ||
+           range.match(intent).hasMatch();
+}
+
 QJsonArray fitSourceRanges(const QJsonObject &doc, const QJsonArray &segments) {
     const auto clips = doc["clips"].toArray();
     const auto assets = doc["assets"].toArray();
@@ -57,34 +65,56 @@ QJsonArray fitSourceRanges(const QJsonObject &doc, const QJsonArray &segments) {
         const auto index = indexOfId(assets, assetId);
         const auto sourceIn = segment.value("inMs").toInteger(-1);
         const auto duration = segment.value("durationMs").toInteger();
-        if (index < 0 || sourceIn < 0 || duration < 1 || duration > std::numeric_limits<qint32>::max() ||
-            sourceIn > std::numeric_limits<qint32>::max() || assets.at(index).toObject()["kind"] != "video") {
+        constexpr qint64 maxTime = std::numeric_limits<qint32>::max();
+        if (index < 0 || sourceIn < 0 || duration < 1 || duration > maxTime || sourceIn > maxTime) {
+            result.append(entry);
+            continue;
+        }
+        const auto asset = assets.at(index).toObject();
+        const auto assetDuration = asset["durationMs"].toInteger();
+        if (asset["kind"] == "video" && assetDuration <= 0) {
             result.append(entry);
             continue;
         }
         qint64 bestCost = std::numeric_limits<qint64>::max();
         qint64 start = sourceIn, length = duration;
+        const auto consider = [&](qint64 first, qint64 last, qint64 requested, qint64 remapPenalty) {
+            first = qMax<qint64>(0, first);
+            last = qMin(last, assetDuration);
+            const auto candidateLength = qMin(duration, last - first);
+            if (candidateLength <= 0 || first > maxTime) return;
+            const auto candidate = qBound(first, requested, qMin(last - candidateLength, maxTime));
+            const auto cost = qAbs(candidate - requested) + 3 * (duration - candidateLength) + remapPenalty;
+            if (cost >= bestCost) return;
+            bestCost = cost;
+            start = candidate;
+            length = candidateLength;
+        };
+        bool placed = false;
         for (const auto &value : clips) {
             const auto clip = value.toObject();
-            if (clip["assetId"] != assetId || clip["track"] != "video" ||
-                !clip["videoLane"].toString().isEmpty() || clip["disabled"].toBool() ||
-                clip["opacity"].toDouble(1) <= 0) continue;
+            if (clip["assetId"] != assetId) continue;
+            placed = true;
+            if (asset["kind"] != "video" || clip["track"] != "video" || !clip["videoLane"].toString().isEmpty() ||
+                clip["disabled"].toBool() || clip["opacity"].toDouble(1) <= 0) continue;
             const auto clipIn = clip["inMs"].toInteger(), at = clip["startMs"].toInteger();
             const auto speed = clip["speed"].toDouble(1);
-            const auto span = clip["sourceDurationMs"].toInteger(qRound64(clip["durationMs"].toInteger() * speed));
-            const auto candidateLength = qMin(duration, span);
-            if (candidateLength <= 0) continue;
-            const auto consider = [&](qint64 requested, qint64 remapPenalty) {
-                const auto candidate = qBound(clipIn, requested, clipIn + span - candidateLength);
-                const auto cost = qAbs(candidate - requested) + 3 * (duration - candidateLength) + remapPenalty;
-                if (cost >= bestCost) return;
-                bestCost = cost;
-                start = candidate;
-                length = candidateLength;
-            };
-            consider(sourceIn, 0);
-            if (sourceIn >= at && sourceIn < at + clip["durationMs"].toInteger())
-                consider(clipIn + qRound64((sourceIn - at) * speed), 1);
+            if (clipIn < 0 || clipIn > maxTime || clipIn >= assetDuration || speed < .1 || speed > 10) continue;
+            const auto clipLength = clip["durationMs"].toInteger();
+            if (clipLength <= 0 || clipLength > maxTime) continue;
+            const auto span = qMin(assetDuration - clipIn, clip["sourceDurationMs"].toInteger(qRound64(clipLength * speed)));
+            if (span <= 0) continue;
+            consider(clipIn, clipIn + span, sourceIn, 0);
+            if (at >= 0 && sourceIn >= at && sourceIn - at < clipLength)
+                consider(clipIn, clipIn + span, clipIn + qRound64((sourceIn - at) * speed), 1);
+        }
+        if (!placed && asset["kind"] == "video" && sourceIn + duration > assetDuration && QFileInfo(asset["path"].toString()).isFile())
+            consider(0, assetDuration, sourceIn, 0);
+        if (asset["kind"] == "image") start = 0;
+        if (start != sourceIn || length != duration) {
+            Diagnostics::record("plan.source_range_adjusted", {{"projectId", Diagnostics::id(doc["id"])},
+                {"assetId", Diagnostics::id(asset["id"])}, {"assetDurationMs", assetDuration},
+                {"requestedInMs", sourceIn}, {"requestedDurationMs", duration}, {"inMs", start}, {"durationMs", length}});
         }
         segment["inMs"] = start;
         segment["durationMs"] = length;
@@ -427,6 +457,7 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
             protectedMusicAssets.insert(clip["assetId"].toString());
         }
     const bool noDownloadedEffects = containsAny(intent, {"不要下载音效", "不要额外下载音效", "只用合成音效", "不下载音效"});
+    const bool exactSourceTimes = specifiesSourceTimes(intent) || specifiesSourceTimes(originalIntent);
     const auto original = doc;
     QJsonArray resolved, deferred;
     QJsonObject beatAlignment;
@@ -453,10 +484,8 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
             "move", "remove", "setClipEnabled", "setSpeed", "setTransform", "volume", "setLook", "setFade",
             "setAudioFade", "setAdjustments", "setAudioEffects", "addSticker", "setSticker", "createGraphic", "framePicture", "setTransition"
         };
-        if (type == "assembleVideo" && allowEndAdjustment && montage(intent) &&
-            !containsAny(intent, {"按我给的时间", "原片区间", "原片的第", "源片时间", "源时间"})) {
+        if (type == "assembleVideo" && !exactSourceTimes)
             command["segments"] = fitSourceRanges(doc, command.value("segments").toArray());
-        }
         if (type == "createMotionGraphic") {
             const auto draft = MotionGraphics::plan(doc,command);
             const auto material = MotionGraphics::placeholder(doc,draft,newId());
@@ -489,7 +518,7 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         const auto ranges = Edit::videoTimelineRanges(doc);
         const auto measured = ranges.isEmpty() ? 0 : ranges.last().second;
         if (measured >= minimum && measured <= maximum) return;
-        const auto adjustment = allowEndAdjustment && lastPicture >= 0
+        const auto adjustment = allowEndAdjustment && !exactSourceTimes && lastPicture >= 0
             ? fitLastShot(original, doc, measured, minimum, maximum) : QJsonObject{};
         if (!adjustment.isEmpty()) {
             const auto clipId = adjustment["clipId"].toString();

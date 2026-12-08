@@ -1,4 +1,5 @@
 #include "core/store.h"
+#include "core/diagnostics.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include <QCryptographicHash>
@@ -85,6 +86,7 @@ int main(int argc, char **argv) {
         }
         QTemporaryDir temp;
         check(temp.isValid(), "temporary directory");
+        Diagnostics::Session diagnosticSession(temp.filePath("logs"));
         QString movie = temp.filePath("4k.mp4"), source = temp.filePath("portrait.mp4");
         run("ffmpeg", {"-v",        "error",
                        "-f",        "lavfi",
@@ -119,6 +121,8 @@ int main(int argc, char **argv) {
             auto history = studio.history();
             check(history.size() == 1 && db.count("pendingPreviewProxies") == 1, "history/pending at import");
             media.seek(800);
+            waitFor("source frame while proxy locked", [&] { return media.hasPreviewFrame(); });
+            check(media.positionMs() == 800 && !QFileInfo::exists(target), "source waited for proxy");
             ::flock(lock.handle(), LOCK_UN);
             check(ready(studio) == target, "unexpected cache location");
             check(media.positionMs() == 800 && !media.playing(), "proxy activation moved paused playhead");
@@ -160,9 +164,110 @@ int main(int argc, char **argv) {
             Store db(library);
             studio.resumeAfterOpen();
             studio.openProject(project);
-            check(ready(studio) == target && QFileInfo(target).lastModified() == mtime,
-                  "reopen reencoded proxy");
+            check(firstAsset(studio)["proxyState"] == "ready" && firstAsset(studio)["proxyPath"] == target &&
+                  studio.proxyEncoding().isEmpty() && QFileInfo(target).lastModified() == mtime,
+                  "reopen queued a previously validated proxy");
             check(db.count("pendingPreviewProxies") == 0, "pending queue on reopen");
+        }
+        {
+            // A pre-manifest cache needs to work on the first open after upgrading.
+            Store db(library);
+            db.erase("readyPreviewProxies", target);
+            MediaEngine media;
+            Studio studio(library, &media);
+            studio.openProject(project);
+            check(firstAsset(studio)["proxyState"] == "ready" && QFileInfo(target).lastModified() == mtime &&
+                  db.count("pendingPreviewProxies") == 0 && !db.get("readyPreviewProxies", target).isEmpty(),
+                  "legacy cache was not adopted on first open");
+
+            auto doc = db.get("documents", project);
+            doc["id"] = newId();
+            auto assets = doc["assets"].toArray();
+            const auto used = assets.first().toObject();
+            QJsonObject dormant = used;
+            dormant["id"] = newId();
+            dormant["path"] = temp.filePath("bin-preview.mp4");
+            check(QFile::copy(source, dormant["path"].toString()), "copy bin preview source");
+            assets.append(dormant);
+            for (int i = 0; i < 1000; ++i) {
+                auto unmounted = used;
+                unmounted["id"] = newId();
+                unmounted["path"] = temp.filePath("unmounted/" + QString::number(i) + ".mp4");
+                assets.append(unmounted);
+            }
+            doc["assets"] = assets;
+            db.saveDocument(doc);
+            QElapsedTimer opened;
+            opened.start();
+            studio.openProject(doc["id"].toString());
+            const auto rows = studio.project()["assets"].toList();
+            check(rows.size() == 1002 && rows[0].toMap()["proxyState"] == "ready" &&
+                  rows[1].toMap()["proxyState"] == "deferred" && rows.last().toMap()["proxyState"] == "deferred" &&
+                  db.count("pendingPreviewProxies") == 0, "opening touched unused or offline bin sources");
+            qInfo() << "open and inspect 1002 assets (1 cached timeline source)" << opened.elapsed() << "ms";
+            studio.requestPreviewProxy(dormant["id"].toString());
+            waitFor("explicit bin preview did not create a proxy", [&] {
+                return studio.assetById(dormant["id"].toString())["proxyState"] == "ready";
+            });
+            studio.requestPreviewProxy(assets.last().toObject()["id"].toString());
+            check(studio.assetById(assets.last().toObject()["id"].toString())["proxyState"] == "failed" &&
+                  db.count("pendingPreviewProxies") == 0, "missing bin file left a pending proxy");
+            // Remove or damage a verified target while the original remains available.
+            QFile damaged(target);
+            check(damaged.open(QIODevice::WriteOnly | QIODevice::Truncate) && damaged.write("broken") == 6, "damage cache fixture");
+            damaged.close();
+            studio.openProject(project);
+            check(firstAsset(studio)["proxyState"] == "queued" && !firstAsset(studio).contains("proxyPath"),
+                  "damaged cache entered the player");
+            check(ready(studio) == target && MediaEngine::probe(target)["kind"] == "video", "damaged cache was not repaired");
+        }
+        {
+            Store db(library);
+            MediaEngine media;
+            Studio studio(library, &media);
+            const auto seed = db.get("documents", project);
+            const auto makeDocument = [&](const QStringList &paths, const QList<int> &starts) {
+                auto doc = seed;
+                doc["id"] = newId();
+                QJsonArray assets, clips;
+                for (int i = 0; i < paths.size(); ++i) {
+                    check(QFile::copy(source, paths[i]), "copy priority fixture");
+                    auto asset = seed["assets"].toArray().first().toObject();
+                    auto clip = seed["clips"].toArray().first().toObject();
+                    asset["id"] = newId();
+                    asset["path"] = paths[i];
+                    clip["id"] = newId();
+                    clip["assetId"] = asset["id"];
+                    clip["startMs"] = starts[i];
+                    assets.append(asset);
+                    clips.append(clip);
+                }
+                doc["assets"] = assets;
+                doc["clips"] = clips;
+                db.saveDocument(doc);
+                return doc["id"].toString();
+            };
+            const auto old = temp.filePath("old.mp4"), distant = temp.filePath("later.mp4"), near = temp.filePath("near.mp4");
+            const auto oldProject = makeDocument({old}, {0});
+            const auto newProject = makeDocument({distant, near}, {2400, 0});
+            QFile oldLock(MediaEngine::proxyFilePath(old, library + "/proxies") + ".lock");
+            QFile nearLock(MediaEngine::proxyFilePath(near, library + "/proxies") + ".lock");
+            check(oldLock.open(QIODevice::ReadWrite) && ::flock(oldLock.handle(), LOCK_EX) == 0 &&
+                  nearLock.open(QIODevice::ReadWrite) && ::flock(nearLock.handle(), LOCK_EX) == 0, "hold priority fixtures");
+            studio.openProject(oldProject);
+            waitFor("old project did not start encoding", [&] { return studio.proxyEncoding()["source"] == old; });
+            studio.openProject(newProject);
+            waitFor("new project playhead did not preempt previous work", [&] { return studio.proxyEncoding()["source"] == near; });
+            check(db.count("pendingPreviewProxies") == 3, "switch dropped a pending job");
+            ::flock(nearLock.handle(), LOCK_UN);
+            waitFor("remaining visible project clips did not get priority", [&] {
+                const auto rows = studio.project()["assets"].toList();
+                return rows[0].toMap()["proxyState"] == "ready" && rows[1].toMap()["proxyState"] == "ready";
+            });
+            ::flock(oldLock.handle(), LOCK_UN);
+            waitFor("preempted encode did not resume", [&] { return db.count("pendingPreviewProxies") == 0; });
+            studio.openProject(oldProject);
+            check(firstAsset(studio)["proxyState"] == "ready", "old project's proxy state lost");
         }
         const auto crashLib = temp.filePath("crash-library");
         const auto crashTarget = MediaEngine::proxyFilePath(source, crashLib + "/proxies");
@@ -198,6 +303,7 @@ int main(int argc, char **argv) {
                     [&] { return firstAsset(retry)["proxyState"] == "failed"; });
             check(!firstAsset(retry)["proxyError"].toString().isEmpty(), "empty failure reason");
             check(blocked.remove(), "remove cache obstruction");
+            waitFor("source first frame in retry project", [&] { return retryMedia.hasPreviewFrame(); });
             retryMedia.seek(100);
             retryMedia.playPause();
             waitFor("source playback before retry", [&] { return retryMedia.positionMs() > 230; });
@@ -212,6 +318,16 @@ int main(int argc, char **argv) {
             check(!retryMedia.playing() && retryMedia.positionMs()==pausedAt,"switch on pause moved playhead");
             check(retry.history().size() == 1, "retry created undo entry");
         }
+        const QDir logs(temp.filePath("logs"));
+        const auto names = logs.entryList({"*.log"}, QDir::Files);
+        check(names.size() == 1, "diagnostics session");
+        QFile log(logs.filePath(names.first()));
+        check(log.open(QIODevice::ReadOnly), "read proxy diagnostics");
+        const auto bytes = log.readAll();
+        check(bytes.contains("media.proxies_prepared") && bytes.contains("media.proxy_ready") &&
+              bytes.contains("cache_directory_unavailable") && bytes.contains("media.proxy_queue_restored") &&
+              bytes.contains("media.proxy_deferred") &&
+              !bytes.contains(source.toUtf8()), "proxy diagnostics missing or exposed a private path");
         check(digest(source) == originalHash, "input file was modified");
         qInfo() << "automatic proxy: import, history, cross-project cache, paused playhead, restart, abrupt "
                    "exit and original export passed";

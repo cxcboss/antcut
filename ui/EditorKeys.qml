@@ -49,6 +49,7 @@ Item {
         if (blocked || sheet.visible || typing || editor?.interactionLocked) return false
         if (action === "new") return !studio.busy
         if (!editor || !timeline || studio.busy) return false
+        if (action === "delete" && timeline.selectedCut) return true
         if (["cut","delete"].includes(action) && timeline.selectedIds.length > 1) return false
         if (["copy","cut","copyAttrs","pasteAttrs","delete","leftTrim","rightTrim","clipRange","enable"].includes(action))
             return !!clip.id

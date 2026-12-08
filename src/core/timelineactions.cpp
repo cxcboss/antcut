@@ -1,4 +1,5 @@
 #include "edits.h"
+#include "analysisinput.h"
 #include "exportselection.h"
 #include "store.h"
 #include "common.h"
@@ -41,12 +42,13 @@ void insertTranscription(QJsonObject &doc, const QJsonObject &args) {
         const auto caption = value.toObject();
         if (caption["track"] == "subtitle" && caption["transcribedFrom"] == id) {
             const auto snapshot = caption["transcriptionOriginal"].toObject();
-            if (!snapshot.isEmpty() && snapshot == without(caption, {"id", "transcriptionOriginal"})) continue;
+            if (!snapshot.isEmpty() && without(snapshot, {"sourceEvidence"}) == without(caption, {"id", "transcriptionOriginal"})) continue;
             editedCaptions.append(caption);
         }
         clips.append(value);
     }
 
+    const auto signature = analysisFileSignature(source["path"].toString());
     qint64 last = 0;
     for (const auto &value : cues) {
         const auto cue = value.toObject();
@@ -73,7 +75,13 @@ void insertTranscription(QJsonObject &doc, const QJsonObject &args) {
         Edit::apply(captionDoc, "subtitle", {{"text", cue["text"]}, {"startMs", start + from}, {"durationMs", to - from}});
         auto caption = captionDoc["clips"].toArray().first().toObject();
         caption["transcribedFrom"] = id;
-        caption["transcriptionOriginal"] = without(caption, {"id"});
+        auto baseline = without(caption, {"id"});
+        if (!signature.isEmpty()) {
+            const auto origin = source["inMs"].toInteger();
+            baseline["sourceEvidence"] = QJsonObject{{"assetId", source["assetId"]}, {"signature", signature},
+                {"startMs", origin + first}, {"endMs", origin + end}, {"text", cue["text"]}};
+        }
+        caption["transcriptionOriginal"] = baseline;
         clips.append(caption);
     }
     doc["clips"] = clips;

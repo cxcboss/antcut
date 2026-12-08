@@ -1,6 +1,8 @@
 #include "common.h"
+#include "core/diagnostics.h"
 #include "core/exportselection.h"
 #include "core/files.h"
+#include "media/finishanalysis.h"
 #include "media/mediaengine.h"
 #include "studio.h"
 #include <algorithm>
@@ -8,7 +10,8 @@
 namespace {
 QJsonObject exportRecord(const QJsonObject &snapshot, const QString &path, const QString &id) {
     return {{"id", id}, {"projectId", snapshot["id"]}, {"name", snapshot["name"]},
-            {"path", path}, {"status", "running"}, {"createdAt", nowISO()}};
+            {"path", path}, {"status", "running"}, {"createdAt", nowISO()},
+            {"expectedStillRanges", FinishAnalysis::stillRanges(snapshot)}};
 }
 QJsonObject exportSnapshot(QJsonObject doc, const QJsonObject &part) {
     doc.remove("exportRange");
@@ -255,6 +258,9 @@ void Studio::exportTo(const QUrl &url) {
             db.put("exports", id, exportRecord(snapshot, path, id));
             db.put("app", "manualExport", {{"id", id}, {"document", snapshot}, {"path", path}});
         });
+        Diagnostics::record("export.started", {{"exportId", id}, {"projectId", Diagnostics::id(snapshot["id"])},
+                            {"width", snapshot["width"].toInt()}, {"height", snapshot["height"].toInt()},
+                            {"fps", snapshot["fps"].toDouble()}, {"clipCount", snapshot["clips"].toArray().size()}});
         emit exportsChanged();
         feedback("正在导出");
         media->exportProject(snapshot, path);
@@ -277,6 +283,9 @@ void Studio::finishManualExport(const QString &path, const QString &error) {
             db.put("exports", id, row);
             db.erase("app", "manualExport");
         });
+        Diagnostics::record("export.finished", {{"exportId", Diagnostics::id(id)}, {"projectId", Diagnostics::id(row["projectId"])},
+                            {"status", row["status"]}, {"reason", error.isEmpty() ? QString{} : Diagnostics::errorCode(error)}},
+                            row["status"] == "failed" ? Diagnostics::Level::Error : Diagnostics::Level::Info);
         emit exportsChanged();
         if (error.isEmpty())
             feedback("已导出 · " + path);
@@ -301,6 +310,7 @@ void Studio::restoreManualExport() {
             db.put("app", "manualExport", marker);
         });
     }
+    Diagnostics::record("export.recovered", {{"exportId", Diagnostics::id(id)}, {"projectId", Diagnostics::id(snapshot["id"])}});
     if (QFileInfo::exists(path)) {
         const bool readable = MediaEngine::probe(path)["durationMs"].toInteger() > 0;
         finishManualExport(path, readable ? QString() : QStringLiteral("待恢复的导出位置已有文件"));

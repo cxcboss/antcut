@@ -227,9 +227,20 @@ function Test-Package([string]$Archive, [string]$Work) {
         $captionClick = Get-Content -LiteralPath "$Work/caption-click.txt" -Raw -Encoding utf8
         if ($captionClick -notmatch 'PASS\s*:\s*.*test_oneClickVideoAndNarration') { throw "Timed caption button did not pass: $captionClick" }
         Write-Output 'Clicked the timeline caption button, recognized video and offset narration, and verified cue times, undo and redo.'
-        foreach ($suite in @('multiselect', 'bulk_properties', 'cut_motion_properties', 'stickers')) {
+        $checks = [ordered]@{
+            multiselect = @()
+            bulk_properties = @()
+            cut_motion_properties = @()
+            stickers = @()
+            workbench = @()
+            shot_search = @()
+            preview_modes = @('PreviewModes::test_importedMaterialCategories')
+            chat_presentation = @('ChatPresentation::test_sendKeepsRejectedDraftAndPreventsDuplicate')
+        }
+        foreach ($suite in $checks.Keys) {
             $report = "$Work/inspector-$suite.txt"
-            & "$packageRoot/inspector_ui.exe" -input "$repo/tests/inspector_ui/tst_$suite.qml" -o "$report,txt"
+            $cases = $checks[$suite]
+            & "$packageRoot/inspector_ui.exe" -input "$repo/tests/inspector_ui/tst_$suite.qml" @cases -o "$report,txt"
             $code = $LASTEXITCODE
             $result = Get-Content -LiteralPath $report -Raw -Encoding utf8
             Write-Output $result
@@ -237,6 +248,9 @@ function Test-Package([string]$Archive, [string]$Work) {
                 throw "Inspector interaction suite failed: $suite ($code)"
             }
         }
+        # Local vision model files and Node ship alongside the editor in the ZIP.
+        Copy-Item "$build/Release/shot_search.exe" "$packageRoot/shot_search.exe"
+        Invoke-Checked "$packageRoot/shot_search.exe" @()
         Invoke-Checked "$build\Release\motion_flow.exe" @()
     } finally {
         $env:PATH = $originalPath
@@ -348,7 +362,8 @@ if ($Test) {
     try {
         $env:QT_QPA_PLATFORM = 'offscreen'
         $env:QT_QUICK_BACKEND = 'software'
-        Invoke-Checked ctest @('--test-dir', $build, '-C', 'Release', '--output-on-failure')
+        # shot_search exercises the shipped visual model and runs inside Test-Package.
+        Invoke-Checked ctest @('--test-dir', $build, '-C', 'Release', '--output-on-failure', '-E', '^shot_search$')
     } finally {
         $env:PATH = $originalPath
         Remove-Item Env:QT_QPA_PLATFORM, Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue

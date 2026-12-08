@@ -101,6 +101,12 @@ ColumnLayout {
                     font.pixelSize: 11
                 }
                 ActionButton {
+                    objectName: "checkExport-" + row.modelData.id
+                    visible: row.completed && !!row.modelData.path
+                    text: "成品质检"
+                    onClicked: page.host.showExportQuality(row.modelData)
+                }
+                ActionButton {
                     objectName: "revealExport-" + row.modelData.id
                     visible: row.completed
                     text: "打开位置"

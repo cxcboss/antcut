@@ -1,4 +1,5 @@
 #include "update.h"
+#include "core/diagnostics.h"
 
 #include <QDesktopServices>
 #include <QDir>
@@ -91,7 +92,9 @@ QString ReleaseUpdater::downloads() const {
     return QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
 }
 
-void ReleaseUpdater::reportError(const QString &message) {
+void ReleaseUpdater::reportError(const QString &message, const std::source_location &where) {
+    Diagnostics::record("update.failed", {{"stage", currentState}, {"reason", Diagnostics::errorCode(message)}},
+                        Diagnostics::Level::Warning, where);
     currentState = "error";
     lastError = message;
     emit changed();

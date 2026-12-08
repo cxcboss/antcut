@@ -1,17 +1,27 @@
 #include "store.h"
+#include "diagnostics.h"
 #include "edits.h"
 #include <QDateTime>
 #include <QDir>
 #include <QJsonDocument>
 #include <QUuid>
 #include <algorithm>
+#include <limits>
 #include <sqlite3.h>
 #include <stdexcept>
 
 namespace {
-void check(sqlite3 *db, int rc) {
-    if (rc != SQLITE_OK && rc != SQLITE_ROW && rc != SQLITE_DONE)
-        throw StoreError(sqlite3_errmsg(db));
+void logSqliteError(sqlite3 *db, int rc, const std::source_location &where = std::source_location::current()) {
+    Diagnostics::record("store.sqlite_error", {{"code", rc}, {"extendedCode", db ? sqlite3_extended_errcode(db) : rc}},
+                        Diagnostics::Level::Error, where);
+}
+
+void check(sqlite3 *db, int rc, const std::source_location &where = std::source_location::current()) {
+    if (rc != SQLITE_OK && rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        const std::string message = sqlite3_errmsg(db);
+        logSqliteError(db, rc, where);
+        throw StoreError(message);
+    }
 }
 class Query {
   public:
@@ -59,6 +69,19 @@ class Query {
     sqlite3 *db;
     sqlite3_stmt *st = nullptr;
 };
+constexpr char activeMessageFilter[] =
+    "space GLOB 'chat/*' AND json_extract(CAST(body AS TEXT),'$.role')='user' "
+    "AND json_extract(CAST(body AS TEXT),'$.status') IN ('pending','queued','running')";
+
+QJsonArray rows(Query &query) {
+    QJsonArray result;
+    while (query.next()) result.append(query.data(0).object());
+    return result;
+}
+
+QString jsonStrings(const QStringList &values) {
+    return QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(values)).toJson(QJsonDocument::Compact));
+}
 } // namespace
 QString newId() {
     return QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -71,8 +94,10 @@ Store::Store(const QString &dir, Access access) {
         throw std::runtime_error("无法创建草稿目录");
     auto name = QDir(dir).filePath("library.sqlite3").toUtf8();
     const int flags = access == Access::ReadOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-    if (sqlite3_open_v2(name.constData(), &db, flags | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+    const int rc = sqlite3_open_v2(name.constData(), &db, flags | SQLITE_OPEN_FULLMUTEX, nullptr);
+    if (rc != SQLITE_OK) {
         const std::string message = sqlite3_errmsg(db);
+        logSqliteError(db, rc);
         sqlite3_close(db);
         throw StoreError(message);
     }
@@ -90,8 +115,15 @@ Store::Store(const QString &dir, Access access) {
         "label TEXT NOT NULL,roundid TEXT NOT NULL,created TEXT NOT NULL,patch BLOB NOT NULL,undone INTEGER "
         "NOT NULL DEFAULT 0,"
         "retired INTEGER NOT NULL DEFAULT 0,undoOrder INTEGER NOT NULL DEFAULT 0);"
+        "CREATE INDEX IF NOT EXISTS job_heads_status ON items(json_extract(CAST(body AS TEXT),'$.status')) "
+        "WHERE space='jobHeads';"
         "CREATE INDEX IF NOT EXISTS edits_project ON edits(project,seq);"
         "CREATE TABLE IF NOT EXISTS applied(id TEXT PRIMARY KEY);");
+    // A single space is ordered by its implicit rowid in this index, including legacy libraries.
+    sql("CREATE INDEX IF NOT EXISTS items_space_sequence ON items(space);"
+        "CREATE INDEX IF NOT EXISTS jobs_message ON items(json_extract(CAST(body AS TEXT),'$.messageId')) "
+        "WHERE space='jobHeads';");
+    sql((QByteArray("CREATE INDEX IF NOT EXISTS chat_work_queue ON items(space) WHERE ") + activeMessageFilter).constData());
 }
 Store::~Store() {
     if (db)
@@ -123,6 +155,13 @@ int Store::count(const QString &space) const {
     q.bind(1, space);
     return q.next() ? q.number(0) : 0;
 }
+QJsonArray Store::activeJobHeads() const {
+    Query q(db, "SELECT body FROM items WHERE space='jobHeads' AND "
+                "json_extract(CAST(body AS TEXT),'$.status') IN ('pending','queued','running','paused') ORDER BY rowid");
+    QJsonArray rows;
+    while (q.next()) rows.append(q.data(0).object());
+    return rows;
+}
 QJsonArray Store::list(const QString &space) const {
     Query q(db, "SELECT body FROM items WHERE space=? ORDER BY rowid");
     q.bind(1, space);
@@ -130,6 +169,80 @@ QJsonArray Store::list(const QString &space) const {
     while (q.next())
         arr.append(q.data(0).object());
     return arr;
+}
+QJsonArray Store::latestMessages(const QString &scope, int limit) const {
+    Query query(db, "SELECT body FROM (SELECT rowid AS seq,body FROM items WHERE space=? "
+                    "ORDER BY rowid DESC LIMIT ?) ORDER BY seq");
+    query.bind(1, "chat/" + scope);
+    query.bind(2, limit);
+    return rows(query);
+}
+QJsonArray Store::activeMessages(const QString &scope, bool includeRunning, int limit) const {
+    auto statement = QByteArray("SELECT body FROM items WHERE space=? AND ") + activeMessageFilter;
+    if (!includeRunning) statement += " AND json_extract(CAST(body AS TEXT),'$.status')!='running'";
+    statement += " ORDER BY rowid LIMIT ?";
+    Query query(db, statement.constData());
+    query.bind(1, "chat/" + scope);
+    query.bind(2, limit);
+    return rows(query);
+}
+QJsonArray Store::messagesById(const QString &scope, const QStringList &ids) const {
+    if (ids.isEmpty()) return {};
+    Query query(db, "SELECT body FROM items WHERE space=? AND id IN (SELECT value FROM json_each(?)) ORDER BY rowid");
+    query.bind(1, "chat/" + scope);
+    query.bind(2, jsonStrings(ids));
+    return rows(query);
+}
+QJsonArray Store::jobsForMessages(const QStringList &ids) const {
+    if (ids.isEmpty()) return {};
+    Query query(db, "SELECT body FROM items WHERE space='jobHeads' AND json_extract(CAST(body AS TEXT),'$.messageId') "
+                    "IN (SELECT value FROM json_each(?)) ORDER BY rowid");
+    query.bind(1, jsonStrings(ids));
+    return rows(query);
+}
+QJsonArray Store::chatContext(const QString &scope, const QString &messageId, const QString &delegatedAt,
+                              int turnLimit, qsizetype &before) const {
+    before = 0;
+    const auto space = "chat/" + scope;
+    qint64 boundary = std::numeric_limits<qint64>::max();
+    if (!messageId.isEmpty()) {
+        Query query(db, "SELECT rowid FROM items WHERE space=? AND id=?");
+        query.bind(1, space);
+        query.bind(2, messageId);
+        if (!query.next()) return {};
+        boundary = query.number(0);
+    } else {
+        // Handed-off home requests have no message in the project's chat.
+        Query query(db, "SELECT rowid FROM items WHERE space=? AND json_extract(CAST(body AS TEXT),'$.role')='user' "
+                        "AND coalesce(json_extract(CAST(body AS TEXT),'$.createdAt'),'')>=? ORDER BY rowid LIMIT 1");
+        query.bind(1, space);
+        query.bind(2, delegatedAt);
+        if (query.next()) boundary = query.number(0);
+    }
+    QList<QJsonObject> newest;
+    QStringList turns;
+    Query earlier(db, "SELECT body FROM items WHERE space=? AND rowid<? ORDER BY rowid DESC");
+    earlier.bind(1, space);
+    earlier.bind(2, boundary);
+    while (turns.size() < turnLimit && earlier.next()) {
+        const auto row = earlier.data(0).object();
+        newest.append(row);
+        if (row["role"] == "user" && !row["credentialSetup"].toBool()) turns.append(row["id"].toString());
+    }
+    QJsonArray history;
+    for (auto it = newest.crbegin(); it != newest.crend(); ++it) history.append(*it);
+    before = history.size();
+    // A queued request may predate the assistant's reply to an earlier turn.
+    if (!turns.isEmpty() && boundary != std::numeric_limits<qint64>::max()) {
+        Query replies(db, "SELECT body FROM items WHERE space=? AND rowid>=? "
+                          "AND json_extract(CAST(body AS TEXT),'$.role')='assistant' "
+                          "AND json_extract(CAST(body AS TEXT),'$.replyTo') IN (SELECT value FROM json_each(?)) ORDER BY rowid");
+        replies.bind(1, space);
+        replies.bind(2, boundary);
+        replies.bind(3, jsonStrings(turns));
+        while (replies.next()) history.append(replies.data(0).object());
+    }
+    return history;
 }
 void Store::visitNewest(const QString &space, const std::function<bool(const QString &, const QJsonObject &)> &visit) const {
     Query query(db, "SELECT id,body FROM items WHERE space=? ORDER BY rowid DESC");

@@ -56,10 +56,30 @@ ApplicationWindow {
     }
     function dismissNotice(id) { notice.dismiss(id) }
     function showSettings() { settingsDialog.open() }
+    function showExportQuality(record) {
+        managementDialog.close()
+        toolDialog(finishDialog).openExport(record)
+    }
+    // Keep each tool's state after first use; its player and controls needn't
+    // participate in startup or edit notifications before then.
+    component ToolLoader: Loader {
+        active: false
+        anchors.fill: parent
+    }
+    ToolLoader { id: beatDialog; sourceComponent: BeatDraftTool { parent: app.contentItem } }
+    ToolLoader { id: searchDialog; sourceComponent: ShotSearchTool { parent: app.contentItem } }
+    ToolLoader { id: speechDialog; sourceComponent: SpeechReviewTool { parent: app.contentItem } }
+    ToolLoader { id: finishDialog; sourceComponent: FinishTools {} }
+    function toolDialog(loader) {
+        loader.active = true
+        return loader.item
+    }
+    readonly property bool editingToolOpen: !!(beatDialog.item?.visible || searchDialog.item?.visible ||
+                                               speechDialog.item?.visible || finishDialog.item?.visible)
     Shortcut {
         sequences: [StandardKey.Preferences]
         context: Qt.ApplicationShortcut
-        enabled: !nameDialog.visible && !managementDialog.visible && !files.visible && !sample.visible &&
+        enabled: !app.editingToolOpen && !nameDialog.visible && !managementDialog.visible && !files.visible && !sample.visible &&
                  !output.visible && !folderSource.visible && !folderOutput.visible && !replacementFile.visible
         onActivated: app.showSettings()
     }
@@ -144,8 +164,7 @@ ApplicationWindow {
         return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60, frame % nominal]
             .map(n => String(n).padStart(2, "0")).join(":")
     }
-    readonly property var assetsById: new Map(studio.assets.map(asset => [asset.id, asset]))
-    function assetFor(id) { return assetsById.get(id) || {} }
+    function assetFor(id) { return id && studio.assetRevision ? studio.assetById(id) : {} }
     property bool onlyRegisterSource: false
     function pickFolder(registerOnly = false) {
         onlyRegisterSource = registerOnly
@@ -347,6 +366,21 @@ ApplicationWindow {
                 color: Theme.secondary
                 font.pixelSize: 11
             }
+            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
+            RowLayout {
+                Layout.fillWidth: true
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 5
+                    LabelText { text: "诊断日志"; font.weight: Font.Medium }
+                    LabelText { text: "每次启动单独记录，保留 7 天。"; color: Theme.secondary; font.pixelSize: 11 }
+                }
+                ActionButton {
+                    objectName: "openLogDirectory"
+                    text: "打开日志目录"
+                    onClicked: studio.openLogDirectory()
+                }
+            }
             Rectangle {
                 visible: !!app.updateService
                 Layout.fillWidth: true
@@ -458,8 +492,9 @@ ApplicationWindow {
             }
             LabelText {
                 anchors.centerIn: parent
-                width: parent.width * .35
+                width: Math.min(parent.width * .35, Math.max(0, parent.width - 2 * (titleActions.width + 22)))
                 horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
                 text: app.editing ? studio.project.name : "项目文件"
                 font.weight: Font.DemiBold
             }
@@ -474,6 +509,7 @@ ApplicationWindow {
                 onClicked: studio.goHome()
             }
             Row {
+                id: titleActions
                 anchors.right: parent.right
                 anchors.rightMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
@@ -508,6 +544,23 @@ ApplicationWindow {
                     glyph: "editCheckCircle"
                     text: studio.saved ? "已保存" : "保存中"
                     onClicked: app.showManager("编辑历史")
+                }
+                ActionButton {
+                    id: editingToolsButton
+                    objectName: "editingToolsButton"
+                    visible: app.editing
+                    text: "剪辑工具"
+                    glyph: "editTune"
+                    onClicked: editingToolsMenu.popup(editingToolsButton, 0, editingToolsButton.height)
+                    AntMenu {
+                        id: editingToolsMenu
+                        objectName: "editingToolsMenu"
+                        popupType: Popup.Item
+                        AntMenuItem { objectName: "beatDraftAction"; text: "卡点草稿"; onTriggered: app.toolDialog(beatDialog).open() }
+                        AntMenuItem { objectName: "shotSearchAction"; text: "素材搜索"; onTriggered: app.toolDialog(searchDialog).open() }
+                        AntMenuItem { objectName: "speechReviewAction"; text: "口播文稿"; onTriggered: app.toolDialog(speechDialog).open() }
+                        AntMenuItem { objectName: "finishToolsAction"; text: "竖屏构图与质检"; onTriggered: app.toolDialog(finishDialog).open() }
+                    }
                 }
                 ActionButton {
                     id: exportAction
@@ -580,7 +633,7 @@ ApplicationWindow {
         id: editorKeys
         host: app
         editor: app.editing ? workspaceLoader.item : null
-        blocked: settingsDialog.visible || managementDialog.visible || modelsDialog.visible || nameDialog.visible || files.visible || sample.visible || exportSegmentsDialog.visible ||
+        blocked: app.editingToolOpen || settingsDialog.visible || managementDialog.visible || modelsDialog.visible || nameDialog.visible || files.visible || sample.visible || exportSegmentsDialog.visible ||
                  output.visible || folderSource.visible || folderOutput.visible || replacementFile.visible
     }
 }

@@ -13,6 +13,7 @@ inline constexpr const char *captionAppearanceKeys[] = {
     "captionX", "captionY", "fontSizeRatio", "outlineWidthRatio"
 };
 QJsonObject newDocument(const QString &name);
+bool isImportedAsset(const QJsonObject &asset);
 void updateFrameRate(QJsonObject &doc);
 QJsonObject videoSourceRanges(const QJsonObject &doc);
 QList<QPair<qint64, qint64>> videoTimelineRanges(const QJsonObject &doc);

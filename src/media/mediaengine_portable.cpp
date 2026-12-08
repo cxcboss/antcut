@@ -1,4 +1,5 @@
 #include "mediaengine.h"
+#include "proxycache.h"
 #include "audiomix.h"
 #include "core/transitions.h"
 #include "audioeffects.h"
@@ -885,7 +886,10 @@ QString MediaEngine::makeProxy(const QString &path, const QString &cacheDir,
     const auto source = probe(path);
     if (sourceHasAudio) *sourceHasAudio = source["hasAudio"].toBool();
     if (source["kind"] != "video") throw std::runtime_error("找不到素材画面");
-    if (QFileInfo(target).size() > 0) return target;
+    if (completeProxyContainer(target)) {
+        const auto existing = probe(target);
+        if (existing["kind"] == "video" && existing["durationMs"].toInteger() > 0) return target;
+    }
     const auto staging = target + "." + uniqueName() + ".mp4";
     QStringList args{"-nostdin", "-v", "error", "-y", "-progress", "pipe:1", "-i", path, "-map", "0:v:0",
                      "-vf", scaledFilter(1280), "-fps_mode", "passthrough", "-an", "-pix_fmt", "yuv420p"};
@@ -897,7 +901,8 @@ QString MediaEngine::makeProxy(const QString &path, const QString &cacheDir,
     const auto result = run("ffmpeg", args, 0, cancel, [&](qint64 done) {
         if (progress) progress(qBound(0, int(done * 100 / length), 100));
     });
-    if (!result.error.isEmpty() || (cancel && cancel->load()) || !QFile::rename(staging, target)) {
+    if (!result.error.isEmpty() || (cancel && cancel->load()) || !completeProxyContainer(staging) ||
+        (QFileInfo::exists(target) && !QFile::remove(target)) || !QFile::rename(staging, target)) {
         QFile::remove(staging);
         throw std::runtime_error(result.error.isEmpty() ? "无法保存预览代理" : result.error.toUtf8().toStdString());
     }

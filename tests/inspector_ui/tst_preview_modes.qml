@@ -7,6 +7,7 @@ Item {
     TestCase {
         name: "PreviewModes"
         when: windowShown
+        SignalSpy { id: binChanges; signalName: "filteredIdsChanged" }
 
         function item(name) {
             const dialog = findChild(app, "douyinPreviewDialog")
@@ -29,18 +30,93 @@ Item {
         }
         function cleanup() { studio.goHome() }
 
+        function test_importedMaterialCategories() {
+            const bin = item("assetBin")
+            const files = [fixtureFiles[2], fixtureFiles[3], inspectorFixture.referenceFixture(false)]
+            studio.importBinUrls(files)
+            tryCompare(bin, "count", 4, 10000)
+            const recording = Object.assign({}, studio.assets.find(a => a.kind === "audio"))
+            studio.undo()
+            tryCompare(bin, "count", 1)
+
+            studio.perform("voiceClip", {asset: recording, startMs: 0, durationMs: 800, caption: true, text: "配音回归"})
+            verify(studio.project.clips.some(c => c.track === "voice"), studio.error)
+            verify(studio.project.clips.some(c => c.track === "subtitle" && c.text === "配音回归"))
+            compare(studio.assets.length, 2)
+            compare(studio.assetCount, 1)
+            const binTab = name => item("assetCategory-" + name)
+            inspectorFixture.startLogFolderCheck()
+            try {
+                mouseClick(binTab("audio"))
+                tryCompare(bin, "count", 0)
+                verify(inspectorFixture.projectLogContains("media.bin_category_changed", "category", "audio"))
+            } finally { inspectorFixture.stopLogFolderCheck() }
+            studio.importBinUrls(files)
+            tryCompare(bin, "count", 1, 10000)
+            compare(bin.model.get(0).assetKey, recording.id)
+            compare(studio.assetCount, 4)
+            compare(studio.assets.length, 4)
+            compare(studio.project.clips.length, 3)
+            for (const kind of ["image", "video"]) {
+                mouseClick(binTab(kind))
+                tryCompare(bin, "count", 1)
+                compare(studio.assetById(bin.model.get(0).assetKey).kind, kind)
+            }
+            const search = item("assetBinSearch")
+            search.text = recording.name
+            tryCompare(bin, "count", 0)
+            mouseClick(binTab("audio"))
+            tryCompare(bin, "count", 1)
+            search.clear()
+            mouseClick(binTab("all"))
+            tryCompare(bin, "count", 4)
+            const projectId = studio.project.id
+            studio.goHome()
+            studio.openProject(projectId)
+            tryCompare(item("assetBin"), "count", 4)
+            studio.undo()
+            tryCompare(item("assetBin"), "count", 1)
+            verify(studio.project.clips.some(c => c.track === "voice" && c.assetId === recording.id))
+            studio.redo()
+            tryCompare(item("assetBin"), "count", 4)
+        }
+
         function test_batchImportKeepsBinScrollable() {
             const total = 48
             studio.importBinUrls(inspectorFixture.binImages(total))
             const bin = item("assetBin")
             tryCompare(bin, "count", total + 1, 16000)
             compare(studio.project.clips.length, 1)
+            const firstId = bin.model.get(0).assetKey
             bin.positionViewAtEnd()
             const last = item("assetTile-" + studio.assets[studio.assets.length - 1].id)
             tryVerify(() => last.mapToItem(bin, 0, 0).y < bin.height)
+            let materialized = 0
+            for (let i = 0; i < bin.count; ++i) {
+                verify(bin.model.get(i).assetPayload === undefined)
+                if (bin.itemAtIndex(i)) ++materialized
+            }
+            verify(materialized < total / 2, "只为视口及附近的素材创建卡片")
             mouseClick(last, last.width / 2, 20)
             tryCompare(item("playerPane"), "sourceAssetId", studio.assets[studio.assets.length - 1].id)
             tryCompare(item("assetSkimFrame"), "decodedPositionMs", 0)
+            binChanges.target = bin
+            binChanges.clear()
+            const revision = studio.project.revision
+            const y = bin.contentY
+            studio.perform("addMarker", {atMs: 400})
+            verify(studio.project.revision > revision)
+            compare(binChanges.count, 0)
+            compare(bin.contentY, y)
+            compare(item("editingWorkspace").snapshots, null)
+            binChanges.target = null
+            const search = item("assetBinSearch")
+            search.text = "素材-17"
+            tryCompare(bin, "count", 1)
+            tryVerify(() => bin.itemAtIndex(0)?.modelData.name === "批量素材-17.png")
+            search.clear()
+            tryCompare(bin, "count", total + 1)
+            compare(bin.model.get(0).assetKey, firstId)
             bin.positionViewAtBeginning()
             tryCompare(bin, "atYBeginning", true)
             compare(media.positionMs, 400)

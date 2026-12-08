@@ -11,7 +11,10 @@
 #include <QtConcurrentRun>
 
 bool MediaEngine::openSource(const QVariantMap &asset) {
-    const auto source = QJsonObject::fromVariantMap(asset);
+    auto playbackFields = asset;
+    playbackFields.remove("filmstrip");
+    playbackFields.remove("waveform");
+    const auto source = QJsonObject::fromVariantMap(playbackFields);
     const auto kind = source["kind"].toString();
     const auto duration = source["durationMs"].toInteger();
     if ((kind != "video" && kind != "audio") || duration <= 0 ||
@@ -39,14 +42,15 @@ public:
         connect(&timer, &QTimer::timeout, this, &SourceFrame::decode);
         connect(&watcher, &QFutureWatcherBase::finished, this, [this] {
             auto frame = watcher.result();
+            decoding = false;
             if (!frame.isNull())
-                cache.insert(inFlight.key(), new QImage(frame), frame.sizeInBytes());
+                cache.insert(inFlight.cacheKey, new QImage(frame), frame.sizeInBytes());
             // Draw arrivals for the active source, even while its requested time keeps moving.
-            if (inFlight.identity() == requested.identity() && !frame.isNull() &&
+            if (inFlight.sameSource(requested) && !frame.isNull() &&
                 decodedPosition != requested.position) {
                 showFrame(std::move(frame), inFlight.position);
             }
-            if (requested.valid() && inFlight.key() != requested.key()) decode();
+            if (requested.valid() && inFlight.cacheKey != requested.cacheKey) decode();
         });
     }
     Q_INVOKABLE void requestFrame(const QVariantMap &asset, qint64 at) {
@@ -55,7 +59,7 @@ public:
         const bool still = asset.value("kind").toString() == "image";
         const auto proxy = still ? QString{} : asset.value("proxyPath").toString();
         Request next = requested;
-        if (id != requested.asset || original != requested.original || proxy != requested.proxy) {
+        if (id != requested.asset || original != requested.original || proxy != requested.proxy || still != requested.image) {
             next.asset = id;
             next.original = original;
             next.proxy = proxy;
@@ -66,11 +70,14 @@ public:
         }
         const auto span = asset.value("durationMs").toLongLong();
         next.position = next.image ? 0 : qBound<qint64>(0, at / 40 * 40, qMax<qint64>(0, span - 1));
-        if (next.key() == requested.key()) return;
-        if (next.identity() != requested.identity()) showFrame({}, -1);
+        const bool same = next.sameSource(requested);
+        if (same && next.position == requested.position) return;
+        if (!same && !image.isNull()) showFrame({}, -1);
+        next.cacheKey = next.asset + QChar(0) + next.path + QChar(0) + QString::number(next.modified)
+                      + QChar(0) + QString::number(next.position);
         requested = std::move(next);
-        if (const auto *saved = cache.object(requested.key())) showFrame(*saved, requested.position);
-        else if (!watcher.isRunning() && !timer.isActive()) timer.start();
+        if (const auto *saved = cache.object(requested.cacheKey)) showFrame(*saved, requested.position);
+        else if (!decoding && !timer.isActive()) timer.start();
     }
     Q_INVOKABLE void clearFrame() {
         requested = {};
@@ -94,12 +101,14 @@ private:
         QString original;
         QString proxy;
         QString path;
+        QString cacheKey;
         qint64 modified = 0;
         qint64 position = 0;
         bool image = false;
         bool valid() const { return !path.isEmpty(); }
-        QString identity() const { return asset + QChar(0) + path + QChar(0) + QString::number(modified); }
-        QString key() const { return identity() + QChar(0) + QString::number(position); }
+        bool sameSource(const Request &other) const {
+            return asset == other.asset && path == other.path && modified == other.modified;
+        }
     };
     void showFrame(QImage frame, qint64 at) {
         image = std::move(frame);
@@ -108,12 +117,13 @@ private:
         emit decodedChanged();
     }
     void decode() {
-        if (!requested.valid() || watcher.isRunning()) return;
-        if (const auto *saved = cache.object(requested.key())) {
+        if (!requested.valid() || decoding || decodedPosition == requested.position) return;
+        if (const auto *saved = cache.object(requested.cacheKey)) {
             showFrame(*saved, requested.position);
             return;
         }
         inFlight = requested;
+        decoding = true;
         watcher.setFuture(QtConcurrent::run([request = inFlight] {
             constexpr int edge = 640;
             if (!request.image) return MediaEngine::sourceVideoFrame(request.path, request.position, edge);
@@ -127,6 +137,7 @@ private:
     }
     MediaEngine player;
     QFutureWatcher<QImage> watcher;
+    bool decoding = false;
     QTimer timer;
     QCache<QString, QImage> cache{24 * 1024 * 1024};
     Request requested;

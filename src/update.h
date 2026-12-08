@@ -1,4 +1,5 @@
 #pragma once
+#include <source_location>
 
 #include <QCryptographicHash>
 #include <QNetworkAccessManager>
@@ -48,7 +49,7 @@ class ReleaseUpdater final : public QObject {
     void changed();
 
   private:
-    void reportError(const QString &message);
+    void reportError(const QString &message, const std::source_location &where = std::source_location::current());
     QString downloads() const;
     QString installed, currentState = "idle", lastError, saved;
     AppRelease release;

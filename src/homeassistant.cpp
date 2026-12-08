@@ -268,14 +268,21 @@ bool requestsLibraryOrganization(const QJsonObject &job) {
 }
 
 QVariantList Studio::homePlans() const {
-    QHash<QString, QList<QJsonObject>> byMessage;
-    for (const auto &value : db.list("jobHeads")) {
+    QSet<QString> candidates;
+    for (const auto &value : db.activeMessages("home"))
+        candidates.insert(value.toObject()["id"].toString());
+    for (const auto &value : db.activeJobHeads()) {
         const auto head = value.toObject();
-        if (head["scope"] == "home")
-            byMessage[head["messageId"].toString()].append(head);
+        if (head["scope"] == "home") candidates.insert(head["messageId"].toString());
+    }
+    const auto ids = candidates.values();
+    QHash<QString, QList<QJsonObject>> byMessage;
+    for (const auto &value : db.jobsForMessages(ids)) {
+        const auto head = value.toObject();
+        if (head["scope"] == "home") byMessage[head["messageId"].toString()].append(head);
     }
     QVariantList plans;
-    for (const auto &value : db.list("chat/home")) {
+    for (const auto &value : db.messagesById("home", ids)) {
         const auto message = value.toObject();
         if (message["role"] != "user")
             continue;

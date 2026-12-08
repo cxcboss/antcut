@@ -1,12 +1,16 @@
+#include "core/diagnostics.h"
 #include "media/mediaengine.h"
 #include "media/motiongraphics.h"
 #include "studio.h"
 #include "../reference_model_fixture.h"
 #include <QDateTime>
+#include <QDesktopServices>
+#include <QDir>
 #include <QFile>
 #include <QGuiApplication>
 #include <QImage>
 #include <QInputMethodEvent>
+#include <QJsonDocument>
 #include <QKeyEvent>
 #include <QNativeGestureEvent>
 #include <QPointingDevice>
@@ -29,6 +33,8 @@ class InspectorTest final : public QObject {
     std::unique_ptr<MediaEngine> media;
     std::unique_ptr<Studio> studio;
     std::unique_ptr<SampleEndpoint> styleCloud;
+    std::unique_ptr<Diagnostics::Session> logSession;
+    QUrl openedLogFolder;
 
     void ffmpeg(QStringList arguments) {
         arguments.prepend("-y");
@@ -75,6 +81,32 @@ class InspectorTest final : public QObject {
     }
 
   public:
+    Q_INVOKABLE void startLogFolderCheck() {
+        openedLogFolder = QUrl{};
+        logSession = std::make_unique<Diagnostics::Session>(Diagnostics::logDirectory(sandbox.path()));
+        QDesktopServices::setUrlHandler("file", this, "captureLogFolder");
+    }
+    Q_INVOKABLE bool logFolderWasOpened() const {
+        return openedLogFolder == QUrl::fromLocalFile(Diagnostics::logDirectory(sandbox.path()));
+    }
+    Q_INVOKABLE bool projectLogContains(const QString &event, const QString &field, const QString &value) const {
+        const QDir dir(Diagnostics::activeDirectory());
+        for (const auto &name : dir.entryList({"AntCut-*.log"}, QDir::Files)) {
+            QFile file(dir.filePath(name));
+            if (!file.open(QIODevice::ReadOnly)) continue;
+            while (!file.atEnd()) {
+                const auto entry = QJsonDocument::fromJson(file.readLine()).object();
+                const auto data = entry["data"].toObject();
+                if (entry["event"] == event && data[field] == value &&
+                    data["projectId"].toString() == studio->project().value("id").toString()) return true;
+            }
+        }
+        return false;
+    }
+    Q_INVOKABLE void stopLogFolderCheck() {
+        QDesktopServices::unsetUrlHandler("file");
+        logSession.reset();
+    }
     Q_INVOKABLE void setEditJobStatus(const QString &jobId, const QString &projectId, const QString &status,
                                       double progress = 0, const QString &stage = QStringLiteral("plan")) {
         Store store(sandbox.path());
@@ -244,6 +276,8 @@ class InspectorTest final : public QObject {
     }
 
   public slots:
+    void captureLogFolder(const QUrl &url) { openedLogFolder = url; }
+
     void applicationAvailable() {
         QCoreApplication::setOrganizationName("AntInspectorFlowTest");
         QCoreApplication::setApplicationName("inspector-ui");

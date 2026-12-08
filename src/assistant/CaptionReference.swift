@@ -243,7 +243,9 @@ private func captionInk(_ image: CGImage, _ bounds: CGRect) -> CaptionInk? {
       return distances[index]
     }.sorted()
     let glyphPixels = glyphRows.reduce(0, +)
-    let trimming = max(1, glyphPixels / 25)
+    // Keep sparse ascenders and descenders when most of a line is lowercase.
+    // Discard just the outermost 1% at each edge to filter isolated compression noise.
+    let trimming = max(1, glyphPixels / 100)
     func edge<T: Sequence>(_ rows: T) -> Int where T.Element == Int {
       var pixels = 0
       for (index, count) in rows.enumerated() {

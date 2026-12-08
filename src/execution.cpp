@@ -4,6 +4,8 @@
 #include "core/transitions.h"
 #include "media/generatedsound.h"
 #include "common.h"
+#include "core/diagnostics.h"
+#include "media/finishanalysis.h"
 #include "media/motiongraphics.h"
 #include "core/exportselection.h"
 #include "core/analysisinput.h"
@@ -222,7 +224,7 @@ QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
 QVariantList Studio::activeAssistantMessages() const {
     QVariantList rows;
     const auto activeScope = scope();
-    for (const auto &value : db.list("jobHeads")) {
+    for (const auto &value : db.activeJobHeads()) {
         const auto head = value.toObject();
         const bool paused = head["status"] == "paused";
         if (head["scope"] == "export" || (!paused && head["status"] != "running") ||
@@ -713,7 +715,11 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
             }
         } catch (const std::exception &exception) {
             const auto reason = QString::fromUtf8(exception.what());
-            if (!j.value("planFeedback").isString() && !localProvider) {
+            const bool retry = !j.value("planFeedback").isString() && !localProvider;
+            Diagnostics::record("plan.rejected", {{"jobId", Diagnostics::id(j["id"])},
+                {"projectId", Diagnostics::id(j["projectId"])}, {"reason", Diagnostics::errorCode(reason)},
+                {"commandCount", commands.size()}, {"retry", retry}}, Diagnostics::Level::Warning);
+            if (retry) {
                 j["planFeedback"] = reason;
                 j["phase"] = "正在校正未执行的剪辑方案";
                 updateJob(j);
@@ -1415,6 +1421,8 @@ void Studio::finishJob(QJsonObject j) {
                  : j["commands"].toArray().isEmpty() && !j["analysis"].toArray().isEmpty() ? "未修改时间线"
                  : "已完成";
     j["progress"] = 1.0;
+    if (j.value("exportDocument").isObject())
+        j["expectedStillRanges"] = FinishAnalysis::stillRanges(j.value("exportDocument").toObject());
     j.remove("exportDocument");
     updateJob(j);
     bool grouped = !j["batchId"].toString().isEmpty();
@@ -1512,10 +1520,13 @@ void Studio::finishJob(QJsonObject j) {
         });
     });
 }
-void Studio::failJob(const QString &id, const QString &reason) {
+void Studio::failJob(const QString &id, const QString &reason, const std::source_location &where) {
     auto j = db.get("jobs", id);
     if (j.isEmpty())
         return;
+    Diagnostics::record("job.failed", {{"jobId", Diagnostics::id(j.value("id"))}, {"projectId", Diagnostics::id(j.value("projectId"))},
+                        {"stage", j.value("stage")}, {"commandIndex", j.value("index").toInt()},
+                        {"reason", Diagnostics::errorCode(reason)}}, Diagnostics::Level::Error, where);
     activeJobs.remove(id);
     safe([&] { suggestProjectTitle(j, false); });
     j["status"] = "failed";
@@ -1594,7 +1605,7 @@ void Studio::stopTask() {
                 stopJob(r["id"].toString(), false);
         }
         if (dispatching.contains(s)) {
-            for (auto m : db.list("chat/" + s))
+            for (auto m : db.activeMessages(s))
                 if (m.toObject()["status"] == "running")
                     setMessageStatus(s, m.toObject()["id"].toString(), "stopped");
         }
@@ -1689,7 +1700,7 @@ void Studio::steer(const QString &mid) {
             ++n;
         }
         if (n == 0 && dispatching.contains(s)) {
-            for (auto entry : db.list("chat/" + s)) {
+            for (auto entry : db.activeMessages(s)) {
                 auto owner = entry.toObject();
                 if (owner["role"] != "user" || owner["status"] != "running")
                     continue;
@@ -1781,6 +1792,7 @@ void Studio::resumeAfterOpen() {
                     db.put("jobHeads", id, jobSummary(job));
                 }
             });
+            Diagnostics::record("job.recovered", {{"count", interrupted.size()}});
             emit jobsChanged();
         }
         QStringList scopes{"home"}, pendingScopes;
@@ -1790,7 +1802,7 @@ void Studio::resumeAfterOpen() {
         }
         for (const auto &scope : scopes) {
             bool dispatchPending = false;
-            for (const auto &entry : db.list("chat/" + scope)) {
+            for (const auto &entry : db.activeMessages(scope)) {
                 const auto message = entry.toObject();
                 if (message["role"] != "user") continue;
                 if (message["status"] == "pending" || message["status"] == "queued") dispatchPending = true;

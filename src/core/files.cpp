@@ -66,6 +66,7 @@ QJsonArray probeFiles(const QStringList &paths, const QString &cacheRoot, QStrin
         if (!a.contains("kind") || a["kind"].toString().isEmpty())
             a["kind"] = kind;
         a["id"] = newId();
+        a["imported"] = true;
         a["name"] = info.fileName();
         a["path"] = info.canonicalFilePath();
         a["size"] = info.size();

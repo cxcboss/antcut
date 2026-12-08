@@ -58,6 +58,8 @@ int recognitionFixture(const QStringList &args, const QString &mode) {
         output.write(R"({"transcription":[]})");
     } else if (mode == "malformed") {
         output.write(R"({"transcription":[{"offsets":{"from":"0","to":500},"text":"错误"}]})");
+    } else if (mode == "review") {
+        output.write(R"({"transcription":[{"offsets":{"from":50,"to":300},"text":"我要出发。"},{"offsets":{"from":330,"to":570},"text":"我要出发"},{"offsets":{"from":1450,"to":1630},"text":"嗯。"},{"offsets":{"from":1720,"to":1980},"text":"最后再说。"}]})");
     } else {
         output.write(R"({"transcription":[{"offsets":{"from":0,"to":500},"text":" 开头 "},{"offsets":{"from":500,"to":800},"text":"[音乐]"},{"offsets":{"from":1000,"to":2400},"text":" 结尾 "}]})");
     }
@@ -201,8 +203,46 @@ int main(int argc, char **argv) {
         Studio studio(storePath, &media);
         studio.openProject(doc["id"].toString());
 
-        qputenv("ANT_TRANSCRIPTION_TEST_MODE", "success");
         const auto originalClips = studio.project().value("clips");
+        qputenv("ANT_TRANSCRIPTION_TEST_MODE", "review");
+        studio.prepareSpeechReview(source);
+        QElapsedTimer reviewTimer;
+        reviewTimer.start();
+        while (studio.speechReview().value("state") == "running") {
+            require(reviewTimer.elapsed() < 5000, "等待口播文稿超时");
+            pumpEvents();
+        }
+        const auto speech = studio.speechReview();
+        const auto rows = speech.value("rows").toList();
+        require(speech.value("state") == "succeeded" && rows.size() == 5 &&
+                rows[0].toMap().value("kind") == "repeat" && rows[2].toMap().value("kind") == "pause" &&
+                rows[3].toMap().value("kind") == "filler", "口播候选识别错误 · " + speech.value("message").toString());
+        require(studio.project().value("clips") == originalClips && rows[0].toMap().value("sourceInMs") == 800 &&
+                rows[0].toMap().value("playInMs") == 25, "文稿预览改动草稿或源时间映射错误");
+        {
+            Store reader(storePath);
+            const auto evidence = reader.get("speechEvidence/" + doc["id"].toString(), source);
+            require(evidence["assetId"] == "asset" && evidence["segments"].toArray().size() == 4 &&
+                    !evidence["signature"].toString().isEmpty(), "口播文稿没有加入可溯源的素材搜索证据");
+        }
+        MediaEngine speechPreview;
+        require(studio.loadSpeechReviewPreview(&speechPreview) && speechPreview.durationMs() == 1000, "口播试听应隔离所选片段");
+        require(!studio.applySpeechReview({99}) && studio.project().value("clips") == originalClips, "失效选区不应写入剪辑");
+        studio.clearError();
+        require(studio.applySpeechReview({2, 3}), "未剪去勾选的口播范围 · " + studio.error());
+        qint64 remainingSpeech = 0;
+        for (const auto &entry : studio.project().value("clips").toList()) {
+            const auto clip = entry.toMap();
+            if (clip.value("track") == "audio" && clip.value("assetId") == "asset" &&
+                clip.value("startMs").toLongLong() >= 2000 && clip.value("startMs").toLongLong() < 3000)
+                remainingSpeech += clip.value("durationMs").toLongLong();
+        }
+        require(remainingSpeech == 590 && clipById(studio, other).value("startMs") == 6000,
+                "口播剪去范围超出勾选或修改了无关片段");
+        studio.undo();
+        require(studio.project().value("clips") == originalClips, "口播文稿编辑应一次撤销");
+
+        qputenv("ANT_TRANSCRIPTION_TEST_MODE", "success");
         studio.generateTimelineCaptions();
         require(waitForTask(studio, "@timeline", "succeeded").value("captionCount") == 4,
                 "全片应仅识别两个有效声音片段");

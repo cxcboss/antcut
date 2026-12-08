@@ -25,6 +25,21 @@ Item {
     TestCase {
         name: "UpdateSettings"
         when: windowShown
+        function test_openDiagnosticLogDirectory() {
+            const settings = findChild(app, "applicationSettings")
+            inspectorFixture.startLogFolderCheck()
+            try {
+                mouseClick(findChild(app, "appSettingsButton"))
+                tryCompare(settings, "visible", true)
+                const button = findChild(settings.contentItem, "openLogDirectory")
+                verify(!!button && button.visible && button.enabled)
+                mouseClick(button)
+                tryVerify(() => inspectorFixture.logFolderWasOpened())
+            } finally {
+                inspectorFixture.stopLogFolderCheck()
+                settings.close()
+            }
+        }
         function test_checkAndDownloadProgress() {
             const settings = findChild(app, "applicationSettings")
             const indicator = findChild(app, "appSettingsButton")

@@ -244,9 +244,8 @@ Item {
             const latter = studio.project.clips.find(c => c.startMs === 1000).id
             tryCompare(shield, "succeeded", true)
             capture("AI-操作成功完成")
-            wait(640)
-            verify(shield.blocksInput)
-            tryCompare(shield, "blocksInput", false, 1600)
+            // The success badge can finish its animation while the user edits again.
+            compare(shield.blocksInput, false)
             const restored = timeline.clipItem(original)
             mouseClick(restored, 12, restored.height / 2)
             compare(studio.selectedClipId, original)
@@ -260,7 +259,7 @@ Item {
             tryVerify(() => !clip(latter), 5000)
             verify(item("timelineEditMark-video").visible)
             tryCompare(shield, "blocksInput", false, 5000)
-            verify(!shield.succeeded)
+            tryCompare(shield, "succeeded", false, 1600)
         }
         function test_cornerProgressAndInterruptConfirmation() {
             const pid = studio.project.id

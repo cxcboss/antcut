@@ -5,11 +5,15 @@ import QtQuick.Layouts
 ColumnLayout {
     id: root
     required property var host
+    required property Item dragProxy
     required property bool canEdit
     property string chosenCut: ""
+    property string focusedCutId: ""
+    onFocusedCutIdChanged: if (focusedCutId) chosenCut = focusedCutId
     readonly property bool multiple: studio.selectedClipIds.length > 1
-    readonly property var cuts: multiple ? studio.transitionCuts.filter(c =>
-        studio.selectedClipIds.includes(c.leftClipId) && studio.selectedClipIds.includes(c.rightClipId)) : studio.transitionCuts
+    readonly property var availableCuts: studio.transitionCuts
+    readonly property var cuts: multiple ? availableCuts.filter(c =>
+        studio.selectedClipIds.includes(c.leftClipId) && studio.selectedClipIds.includes(c.rightClipId)) : availableCuts
     readonly property var selectedClips: (studio.project.clips || []).filter(c => studio.selectedClipIds.includes(c.id))
     readonly property bool canFade: selectedClips.length > 0 && (selectedClips.every(c => c.track === "video")
         || selectedClips.every(c => c.track === "audio" || c.track === "voice"))
@@ -133,11 +137,11 @@ ColumnLayout {
             width: grid.cellWidth - 5
             height: grid.cellHeight - 5
             objectName: "transitionPreset-" + modelData.id
-            enabled: root.canEdit && !!root.cut.rightClipId
+            enabled: root.canEdit && root.availableCuts.length > 0
             hoverEnabled: true
             Accessible.name: modelData.name
-            ToolTip.visible: hovered
-            ToolTip.text: modelData.scene
+            ToolTip.visible: hovered && !pointer.pressed
+            ToolTip.text: modelData.scene + "。拖到主轨切点可添加或替换转场。"
             property real phase: 0.35
             NumberAnimation on phase {
                 running: tile.hovered
@@ -189,6 +193,45 @@ ColumnLayout {
                 }
             }
             onClicked: root.setTransition(modelData.id, root.durationOverride || modelData.durationMs)
+            MouseArea {
+                id: pointer
+                anchors.fill: parent
+                preventStealing: true
+                cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                drag.target: root.dragProxy
+                drag.smoothed: false
+                property bool dragged: false
+                function moveProxy(x, y) {
+                    const p = mapToItem(root.dragProxy.parent, x, y)
+                    root.dragProxy.x = p.x
+                    root.dragProxy.y = p.y
+                }
+                onPressed: mouse => {
+                    dragged = false
+                    root.dragProxy.draggedAssetId = ""
+                    root.dragProxy.draggedStickerId = ""
+                    root.dragProxy.draggedTransitionId = tile.modelData.id
+                    root.dragProxy.transitionDuration = root.durationOverride || tile.modelData.durationMs
+                    root.dragProxy.assetName = tile.modelData.name
+                    moveProxy(mouse.x, mouse.y)
+                }
+                drag.onActiveChanged: if (drag.active) {
+                    dragged = true
+                    root.dragProxy.Drag.start(Qt.CopyAction)
+                }
+                onReleased: mouse => {
+                    if (root.dragProxy.Drag.active) {
+                        moveProxy(mouse.x, mouse.y)
+                        root.dragProxy.Drag.drop()
+                    }
+                }
+                onCanceled: if (root.dragProxy.Drag.active) root.dragProxy.Drag.cancel()
+                onClicked: {
+                    if (dragged) return
+                    tile.forceActiveFocus(Qt.MouseFocusReason)
+                    tile.clicked()
+                }
+            }
         }
     }
     RowLayout {

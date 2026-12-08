@@ -18,7 +18,7 @@ Item {
     readonly property bool analyzing: activeJob.stage === "analyze"
     readonly property bool reviewing: ["review", "expertReview"].includes(activeJob.stage)
     readonly property int statusHeight: activity.visible ? activity.height + 7 : 0
-    visible: blocksInput
+    visible: blocksInput || succeeded || shade > 0
     onVisibleChanged: if (visible) blocker.hideTooltip()
 
     function askToInterrupt() {
@@ -48,8 +48,9 @@ Item {
             if (Theme.reduceMotion) shade = 1
             else enter.restart()
         } else if (runningId) {
-            const finished = jobs.find(j => j.id === runningId && j.projectId === projectId)
+            const finished = studio.jobSummaryById(runningId)
             runningId = ""
+            blocksInput = false
             enter.stop()
             succeeded = finished?.status === "completed" && finished.phase !== "未修改时间线" &&
                         (finished.index > 0 || !!finished.outputPath || !!finished.sourcePath)
@@ -87,12 +88,14 @@ Item {
     Timer { id: hold; interval: 1000; onTriggered: root.dismiss() }
     Rectangle {
         objectName: "assistantEditShade"
+        visible: root.blocksInput
         anchors.fill: parent
         color: Theme.canvas
         opacity: (Theme.dark ? .36 : .32) * root.shade
     }
     MouseArea {
         id: blocker
+        enabled: root.blocksInput
         objectName: "assistantEditPointerBlocker"
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons
@@ -108,6 +111,7 @@ Item {
         HoverHandler { blocking: true }
     }
     DropArea {
+        enabled: root.blocksInput
         anchors.fill: parent
         onDropped: drop => {
             drop.acceptProposedAction()

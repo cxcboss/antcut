@@ -9,12 +9,14 @@ Panel {
     readonly property alias resultAnchor: assistantIcon
     property bool projectChat: host.editing
     readonly property bool activeScope: projectChat === host.editing
-    property var pausedJob: studio.jobs.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
+    property var pausedJob: studio.activeJobsView.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
     property string scopeKey: studio.project.id || "home"
     property var expandedMessages: ({})
     property double currentClock: Date.now()
-    property var history: []
-    readonly property int historyCount: history.length
+    property int historyCount: 0
+    property bool hasEarlier: false
+    property bool hasQueuedMessages: false
+    property bool submitting: false
     readonly property int historyPageSize: 30
     property int historyLimit: historyPageSize
     property var liveMessages: []
@@ -22,10 +24,9 @@ Panel {
     readonly property string styleStarterPrompt: "按照选择的风格剪辑视频"
     readonly property bool showStyleStarter: projectChat && scopeKey !== "home" && historyCount === 0 && liveMessages.length === 0
     readonly property bool hasStarterVideo: showStyleStarter && ((studio.project.clips || []).some(clip =>
-        clip.track === "video" && !clip.disabled && (clip.opacity ?? 1) > 0) || studio.assets.some(asset =>
-        ["video", "image"].includes(asset.kind) && !asset.missing) || studio.attachments.some(attachment =>
+        clip.track === "video" && !clip.disabled && (clip.opacity ?? 1) > 0) || studio.hasVisualAsset || studio.attachments.some(attachment =>
         attachment.role !== "reference" && (attachment.kind === "video" || attachment.kind === "directory")))
-    readonly property var plans: projectChat ? [] : studio.homePlans
+    readonly property var plans: activeScope && !projectChat ? studio.homePlans : []
     readonly property var attachmentRoles: [["auto", "自动识别"], ["source", "主素材"], ["reference", "参考"],
         ["music", "音乐"], ["subtitles", "字幕"], ["script", "文案"]]
     property bool plansExpanded: true
@@ -39,7 +40,6 @@ Panel {
     property bool restoringDraft: false
     readonly property int columnWidth: Math.max(0, Math.min(width - 32, 660))
     readonly property bool compact: columnWidth < 260
-    readonly property bool hasQueuedMessages: history.some(m => m.status === "queued" || m.status === "pending")
 
     ListModel { id: messageRows }
     Connections {
@@ -57,25 +57,46 @@ Panel {
     }
     Timer { id: refreshThread; interval: 50; onTriggered: root.refreshMessages() }
     function refreshMessages() {
-        if (historyDirty) history = activeScope ? studio.messages : []
-        if (liveDirty) liveMessages = activeScope && projectChat ? studio.activeAssistantMessages : []
+        const readHistory = historyDirty
+        const readLive = liveDirty
         historyDirty = false
         liveDirty = false
-        const entries = history.slice(-historyLimit).concat(liveMessages)
+        let entries = []
+        let firstRow = historyCount
+        if (readHistory) {
+            const page = activeScope ? studio.messagePage(historyLimit) : ({messages: []})
+            entries = page.messages
+            historyCount = entries.length
+            hasEarlier = !!page.hasEarlier
+            hasQueuedMessages = !!page.hasQueued
+            firstRow = 0
+        }
+        if (readLive)
+            liveMessages = activeScope && projectChat ? studio.activeAssistantMessages : []
+        if (!readHistory && !readLive) return
+
+        // Progress updates touch only the live rows after the saved conversation.
+        entries = entries.concat(liveMessages)
         const desired = new Set(entries.map(entry => entry.id))
-        for (let i = messageRows.count - 1; i >= 0; --i)
+        for (let i = messageRows.count - 1; i >= firstRow; --i)
             if (!desired.has(messageRows.get(i).messageId)) messageRows.remove(i)
         for (let i = 0; i < entries.length; ++i) {
+            const row = firstRow + i
             const entry = entries[i]
             const progress = entry.progress ?? -1
             const payload = JSON.stringify(entry, (key, value) => key === "progress" ? undefined : value)
-            if (i >= messageRows.count || messageRows.get(i).messageId !== entry.id)
-                messageRows.insert(i, {messageId: entry.id, payload: payload, progressValue: progress})
-            else {
-                const saved = messageRows.get(i)
-                if (saved.payload !== payload) messageRows.setProperty(i, "payload", payload)
-                if (saved.progressValue !== progress) messageRows.setProperty(i, "progressValue", progress)
+            if (row >= messageRows.count || messageRows.get(row).messageId !== entry.id) {
+                let existing = row + 1
+                while (existing < messageRows.count && messageRows.get(existing).messageId !== entry.id) ++existing
+                if (existing === messageRows.count || row >= messageRows.count) {
+                    messageRows.insert(row, {messageId: entry.id, payload: payload, progressValue: progress})
+                    continue
+                }
+                messageRows.move(existing, row, 1)
             }
+            const saved = messageRows.get(row)
+            if (saved.payload !== payload) messageRows.setProperty(row, "payload", payload)
+            if (saved.progressValue !== progress) messageRows.setProperty(row, "progressValue", progress)
         }
     }
     onScopeKeyChanged: scopeReset.restart()
@@ -125,14 +146,25 @@ Panel {
         draft.insert(start, "@「" + style.name + "」 ")
         draft.forceActiveFocus()
     }
-    function sendDraft() {
-        if (!draft.text.trim())
-            return
-        let t = draft.text
-        draft.clear()
-        conversation.showLatest()
-        studio.send(t)
+    function submitMessage(text, fromDraft) {
+        if (submitting || !activeScope || !text.trim()) return
+        submitting = true
+        try {
+            if (!studio.send(text)) return
+            if (fromDraft) {
+                restoringDraft = true
+                draft.clear()
+                restoringDraft = false
+            } else if (draft.text.length) {
+                studio.setDraft(draft.text)
+            }
+            refreshMessages()
+            conversation.showLatest()
+        } finally {
+            submitting = false
+        }
     }
+    function sendDraft() { submitMessage(draft.text, true) }
     function receive(drop) {
         if (drop.hasUrls)
             studio.attachUrls(drop.urls)
@@ -552,12 +584,13 @@ Panel {
                 Qt.callLater(positionAtLatest)
             }
             function loadEarlier() {
-                const previousCount = Math.min(root.historyCount, root.historyLimit)
+                const previousCount = root.historyCount
                 followingLatest = false
                 root.historyLimit += root.historyPageSize
+                root.historyDirty = true
                 root.refreshMessages()
                 forceLayout()
-                positionViewAtIndex(Math.min(root.historyCount, root.historyLimit) - previousCount, ListView.Beginning)
+                positionViewAtIndex(root.historyCount - previousCount, ListView.Beginning)
             }
             onHeightChanged: if (followingLatest) Qt.callLater(positionAtLatest)
             onContentHeightChanged: if (followingLatest) Qt.callLater(positionAtLatest)
@@ -589,10 +622,7 @@ Panel {
                                 styleMenu.popup()
                                 return
                             }
-                            const unsent = draft.text
-                            conversation.showLatest()
-                            studio.send(root.styleStarterPrompt)
-                            if (unsent.length) studio.setDraft(unsent)
+                            if (root.showStyleStarter) root.submitMessage(root.styleStarterPrompt, false)
                         }
                     }
                     LabelText {
@@ -606,7 +636,7 @@ Panel {
                 ActionButton {
                     id: earlier
                     objectName: root.activeScope ? "loadEarlierChatMessages" : ""
-                    visible: root.historyCount > root.historyLimit
+                    visible: root.hasEarlier
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: "查看更早消息"
                     plain: true
@@ -915,7 +945,7 @@ Panel {
                         text: root.projectChat ? (studio.busy ? "排队" : "") : "发送"
                         primary: true
                         implicitHeight: 24
-                        enabled: draft.text.trim().length > 0
+                        enabled: !root.submitting && draft.text.trim().length > 0
                         onClicked: root.sendDraft()
                     }
                 }

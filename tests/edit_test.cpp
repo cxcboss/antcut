@@ -255,6 +255,13 @@ int main() {
     auto oldAudio = asset("legacy1", "audio", 1400);
     oldAudio["path"] = root.filePath("generated/run1/a.wav");
     oldAudio["name"] = "旧句";
+    CHECK(!Edit::isImportedAsset(oldAudio));
+    auto oldImport = oldAudio;
+    oldImport["size"] = 1024;
+    CHECK(Edit::isImportedAsset(oldImport));
+    CHECK(!Edit::isImportedAsset({{"kind", "audio"}, {"generated", true}}));
+    CHECK(!Edit::isImportedAsset({{"kind", "audio"}, {"audioLibrary", QJsonObject{}}}));
+    CHECK(!Edit::isImportedAsset({{"kind", "video"}, {"motion", QJsonObject{}}}));
     QJsonObject oldArgs{
         {"startMs", 300}, {"durationMs", 1400}, {"text", "旧句"}, {"caption", true}, {"asset", oldAudio}};
     Edit::apply(legacy, "voiceClip", oldArgs);

@@ -8,10 +8,12 @@ Item {
     id: root
     objectName: "editingWorkspace"
     required property var host
-    property var activeJob: studio.jobs.find(j => j.projectId === studio.project.id && j.status === "running") || ({})
+    readonly property alias activeJob: shield.activeJob
     readonly property bool interactionLocked: shield.blocksInput
     readonly property int assistantStatusHeight: shield.statusHeight
-    property var snapshots: ({})
+    property var snapshots: null
+    property int observedRevision: -1
+    readonly property bool followingAssistant: studio.busy
     property string observedProject: ""
     property string highlightedAsset: ""
     readonly property bool transitionBin: studio.panel === "转场"
@@ -29,7 +31,12 @@ Item {
         if (asset.missing || asset.kind !== "video" || assetDrag.Drag.active || bin.moving) return
         const position = Math.round(Math.max(0, Math.min(1, fraction)) * Math.max(0, asset.durationMs - 1))
         if (skimAsset.id === asset.id && skimPosition === position) return
-        skimAsset = asset
+        if (skimAsset.id !== asset.id) {
+            studio.requestPreviewProxy(asset.id)
+            asset = studio.assetById(asset.id)
+        }
+        if (skimAsset.id !== asset.id || skimAsset.path !== asset.path ||
+            skimAsset.proxyPath !== asset.proxyPath || skimAsset.thumbnail !== asset.thumbnail) skimAsset = asset
         skimPosition = position
         sourceFrame.requestFrame(asset, position)
     }
@@ -42,6 +49,10 @@ Item {
     function pinSource(asset) {
         if (asset.missing || !["video", "image", "audio"].includes(asset.kind)) return
         const position = skimAsset.id === asset.id ? skimPosition : 0
+        if (asset.kind === "video") {
+            studio.requestPreviewProxy(asset.id)
+            asset = studio.assetById(asset.id)
+        }
         if (asset.kind !== "image" && !sourcePlayer.openSource(asset)) {
             clearSourcePreview()
             return
@@ -68,6 +79,7 @@ Item {
     }
     Connections {
         target: media
+        enabled: !!root.pinnedAsset.id
         function onPositionChanged() {
             if (root.pinnedAsset.id) root.clearSourcePreview()
         }
@@ -199,22 +211,33 @@ Item {
             showCaption()
     }
     function followEdits() {
-        let pid = studio.project.id || "", previous = observedProject === pid ? snapshots : {}, next = {}, changed = null
-
-        for (let c of (studio.project.clips || [])) {
-            let signature = JSON.stringify(c)
+        const pid = studio.project.id || ""
+        const revision = studio.project.revision || 0
+        const previous = pid === observedProject ? snapshots : null
+        observedProject = pid
+        if (!followingAssistant) {
+            snapshots = null
+            observedRevision = -1
+            return
+        }
+        if (previous && observedRevision === revision) return
+        const next = {}
+        let changed = null
+        for (const c of (studio.project.clips || [])) {
+            const signature = JSON.stringify(c)
             next[c.id] = signature
-            if (previous[c.id] !== signature)
+            if (previous && previous[c.id] !== signature)
                 changed = c
         }
-        if (observedProject === pid && studio.busy && changed) {
+        if (changed) {
             timeline.selection = changed.id
             highlightedAsset = changed.assetId || ""
             media.seek(changed.startMs)
         }
         snapshots = next
-        observedProject = pid
+        observedRevision = revision
     }
+    onFollowingAssistantChanged: followEdits()
     Component.onCompleted: {
         followEdits()
         initialLayout.start()
@@ -232,15 +255,16 @@ Item {
                 root.readingSources.clear()
                 root.clearEditResult()
             } else {
-                if (root.sourceAsset.id) {
-                    const source = studio.assets.find(asset => asset.id === root.sourceAsset.id)
-                    if (!source || source.missing || source.path !== root.sourceAsset.path) root.clearSourcePreview()
-                }
                 for (const f of [voiceFlight, captionFlight])
                     if (f.destination && !root.sameWrite(f.projectId, f.expected)) f.stop()
                 if (propertyFlight.destination && !propertyFlight.stillApplies()) propertyFlight.stop()
             }
             root.followEdits()
+        }
+        function onAssetsChanged() {
+            if (!root.sourceAsset.id) return
+            const source = studio.assetById(root.sourceAsset.id)
+            if (!source.id || source.missing || source.path !== root.sourceAsset.path) root.clearSourcePreview()
         }
         function onTimelineEditCommitted(projectId, operation, sourceClipId, assistant, clips) {
             root.showCommittedEdit(projectId, operation, sourceClipId, assistant, clips)
@@ -467,6 +491,8 @@ Item {
         property string draggedAssetId: ""
         property string draggedAssetTrack: ""
         property string draggedStickerId: ""
+        property string draggedTransitionId: ""
+        property int transitionDuration: 0
         property string assetName: ""
         z: 20
         Drag.supportedActions: Qt.CopyAction
@@ -504,10 +530,10 @@ Item {
         function onAssetsArrived(projectId, assetId, count) {
             Qt.callLater(() => {
                 if (projectId !== studio.project.id || !bin.visible) return
-                const index = bin.filteredAssets.findIndex(a => a.id === assetId)
+                const index = bin.filteredIds.indexOf(assetId)
                 const tile = index < 0 ? null : bin.itemAtIndex(index)
                 if (tile) importFlight.startFrom(binAction, tile,
-                    count > 1 ? count + " 项素材" : bin.filteredAssets[index].name, "editFilm")
+                    count > 1 ? count + " 项素材" : tile.modelData.name, "editFilm")
             })
         }
     }
@@ -612,6 +638,8 @@ Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 host: root.host
+                dragProxy: assetDrag
+                focusedCutId: timeline.selectedCut?.rightClipId || ""
                 canEdit: !root.interactionLocked && !studio.busy
             }
             RowLayout {
@@ -621,6 +649,7 @@ Item {
                     id: binAction
                     objectName: studio.panel === "字幕" ? "insertCaption" : "importAssets"
                     text: studio.panel === "字幕" ? "添加字幕" : "导入"
+                    Layout.fillWidth: studio.panel === "字幕"
                     enabled: !studio.busy
                     hint: studio.panel === "字幕" ? "在播放头处添加字幕" : ""
                     glyph: "editPlus1"
@@ -628,6 +657,8 @@ Item {
                 }
                 AntField {
                     id: term
+                    objectName: "assetBinSearch"
+                    visible: studio.panel !== "字幕"
                     glyph: "homeSearch"
                     Layout.fillWidth: true
                     implicitHeight: 30
@@ -646,21 +677,41 @@ Item {
                 enabled: running || (!studio.busy && !Object.values(studio.transcriptionTasks).some(t => t.state === "running"))
                 onClicked: running ? studio.cancelCaptions("@timeline") : studio.generateTimelineCaptions()
             }
+            RowLayout {
+                visible: studio.panel === "素材"
+                Layout.fillWidth: true
+                spacing: 3
+                Repeater {
+                    model: [["all", "全部"], ["image", "图片"], ["video", "视频"], ["audio", "音频"]]
+                    ActionButton {
+                        required property var modelData
+                        objectName: "assetCategory-" + modelData[0]
+                        text: modelData[1]
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        implicitHeight: 27
+                        active: studio.assetCategory === modelData[0]
+                        plain: !active
+                        onClicked: studio.assetCategory = modelData[0]
+                    }
+                }
+            }
             LabelText {
-                visible: !root.transitionBin && studio.panel !== "贴纸" && !root.audioLibraryVisible
-                text: studio.panel === "字幕" ? "时间线字幕" : studio.panel === "音频" ? "音频素材" : "全部素材  ·  " + studio.assets.length
+                visible: studio.panel === "音频" && !root.audioLibraryVisible
+                text: "已导入音频 · " + bin.count
                 font.pixelSize: 11
                 color: Theme.secondary
             }
             ImportFeedback {
-                visible: studio.panel !== "贴纸" && !root.audioLibraryVisible
+                visible: (studio.panel === "素材" || (studio.panel === "音频" && !root.audioLibraryVisible)) && rows.length > 0
                 Layout.fillWidth: true
                 projectId: studio.project.id || ""
                 onLocate: assetId => {
                     studio.panel = "素材"
+                    studio.assetCategory = "all"
                     term.clear()
                     Qt.callLater(() => {
-                        const index = bin.filteredAssets.findIndex(a => a.id === assetId)
+                        const index = bin.filteredIds.indexOf(assetId)
                         if (index < 0) return
                         bin.positionViewAtIndex(index, GridView.Contain)
                         Qt.callLater(() => importFlight.startFrom(null, bin.itemAtIndex(index), "", ""))
@@ -680,49 +731,58 @@ Item {
                 cacheBuffer: cellHeight * 2
                 onMovementStarted: root.clearSourceSkim()
                 onVisibleChanged: if (!visible) root.clearSourceSkim()
-                readonly property var filteredAssets: {
-                    const query = term.text.trim().toLowerCase()
-                    return studio.assets.filter(a => (studio.panel !== "音频" || ["audio", "voice"].includes(a.kind))
-                        && (!query || a.name.toLowerCase().includes(query)))
+                readonly property var filteredIds: {
+                    if (!visible) return []
+                    const revision = studio.assetCatalogRevision
+                    return studio.matchingAssetIds(term.text.trim(), studio.panel === "音频" ? "audio" : studio.assetCategory)
                 }
                 model: ListModel { id: assetCards }
-                onFilteredAssetsChanged: syncAssets()
-                Component.onCompleted: syncAssets()
-                function syncAssets() {
-                    const ids = new Set(filteredAssets.map(asset => asset.id))
-                    for (let i = assetCards.count - 1; i >= 0; --i)
-                        if (!ids.has(assetCards.get(i).assetKey)) assetCards.remove(i)
-                    for (let i = 0; i < filteredAssets.length; ++i) {
-                        const asset = filteredAssets[i]
-                        const card = Object.assign({}, asset)
-                        delete card.filmstrip
-                        if (card.kind !== "audio") delete card.waveform
-                        const payload = JSON.stringify(card)
-                        if (i >= assetCards.count || assetCards.get(i).assetKey !== asset.id) {
+                onFilteredIdsChanged: if (visible) syncAssetKeys()
+                function syncAssetKeys() {
+                    let first = 0
+                    while (first < filteredIds.length && first < assetCards.count &&
+                           filteredIds[first] === assetCards.get(first).assetKey) ++first
+                    if (first === assetCards.count) {
+                        for (let i = first; i < filteredIds.length; ++i)
+                            assetCards.append({assetKey: filteredIds[i]})
+                        return
+                    }
+                    const wanted = new Set(filteredIds.slice(first))
+                    const existing = new Set()
+                    for (let i = assetCards.count - 1; i >= first; --i) {
+                        const id = assetCards.get(i).assetKey
+                        if (wanted.has(id)) existing.add(id)
+                        else assetCards.remove(i)
+                    }
+                    for (let i = first; i < filteredIds.length; ++i) {
+                        const id = filteredIds[i]
+                        if (!existing.has(id)) {
+                            assetCards.insert(i, {assetKey: id})
+                        } else if (assetCards.get(i).assetKey !== id) {
                             let old = i + 1
-                            while (old < assetCards.count && assetCards.get(old).assetKey !== asset.id) ++old
-                            if (old < assetCards.count) assetCards.move(old, i, 1)
-                            else assetCards.insert(i, {assetKey: asset.id, assetPayload: payload})
+                            while (assetCards.get(old).assetKey !== id) ++old
+                            assetCards.move(old, i, 1)
                         }
-                        if (assetCards.get(i).assetPayload !== payload)
-                            assetCards.setProperty(i, "assetPayload", payload)
                     }
                 }
                 delegate: Item {
-                    required property string assetPayload
-                    readonly property var modelData: JSON.parse(assetPayload)
+                    required property string assetKey
+                    property bool pooled: false
+                    readonly property var modelData: bin.visible && !pooled ? root.host.assetFor(assetKey) : ({})
                     id: tile
-                    objectName: "assetTile-" + modelData.id
+                    objectName: "assetTile-" + assetKey
                     property string skimmedId: ""
                     GridView.onPooled: {
+                        pooled = true
                         if (skimmedId) root.clearSourceSkim(skimmedId)
                         skimmedId = ""
                         menuLoader.active = false
                     }
+                    GridView.onReused: pooled = false
                     readonly property int encoded: modelData.proxyState === "encoding" && studio.proxyEncoding.source === modelData.path ? studio.proxyEncoding.percent : -1
-                    readonly property string proxyLabel: encoded >= 0 ? "代理生成 " + encoded + "%" : ({"queued":"代理排队中", "encoding":"代理生成中", "ready":"代理就绪", "failed":"代理失败"})[modelData.proxyState] || ""
+                    readonly property string proxyLabel: encoded >= 0 ? "代理生成 " + encoded + "%" : ({"deferred":"按需生成代理", "queued":"代理排队中", "encoding":"代理生成中", "ready":"代理就绪", "failed":"代理失败"})[modelData.proxyState] || ""
                     Accessible.role: Accessible.ListItem
-                    Accessible.name: modelData.name
+                    Accessible.name: modelData.name || ""
                     width: bin.cellWidth - 6
                     height: 102
                     Rectangle {
@@ -739,7 +799,7 @@ Item {
                             anchors.centerIn: parent
                             width: 22
                             height: 22
-                            visible: !(modelData.waveform || []).length
+                            visible: modelData.kind !== "audio" || !(modelData.waveform || []).length
                             source: modelData.kind === "audio" ? "icons/editWave.svg" : "icons/editFilm.svg"
                         }
                         Image {
@@ -760,7 +820,7 @@ Item {
                             visible: root.skimAsset.id === modelData.id
                             width: 2
                             height: parent.height
-                            x: Math.min(parent.width - width, parent.width * root.skimPosition / Math.max(1, modelData.durationMs - 1))
+                            x: visible ? Math.min(parent.width - width, parent.width * root.skimPosition / Math.max(1, modelData.durationMs - 1)) : 0
                             color: Theme.focus
                         }
                         Rectangle {
@@ -783,7 +843,7 @@ Item {
                     LabelText {
                         y: 67
                         width: parent.width
-                        text: modelData.name
+                        text: modelData.name || ""
                         font.pixelSize: 12
                         font.weight: Font.DemiBold
                     }
@@ -847,6 +907,7 @@ Item {
                                 assetDrag.draggedAssetTrack = ["subtitle", "text"].includes(modelData.kind) ? "subtitle"
                                     : modelData.kind === "audio" ? "audio" : "video"
                                 assetDrag.draggedStickerId = ""
+                                assetDrag.draggedTransitionId = ""
                                 assetDrag.assetName = modelData.name
                                 moveDrag(mouse.x, mouse.y)
                             }
@@ -931,7 +992,10 @@ Item {
                     spacing: 9
                     LabelText {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: term.text ? "没有匹配素材" : "暂无素材"
+                        text: term.text ? "没有匹配素材"
+                            : studio.panel === "音频" || studio.assetCategory === "audio" ? "还没有导入音频"
+                            : studio.assetCategory === "image" ? "还没有导入图片"
+                            : studio.assetCategory === "video" ? "还没有导入视频" : "暂无素材"
                         color: Theme.secondary
                     }
                     ActionButton {
@@ -963,23 +1027,10 @@ Item {
                     }
                 }
             }
-            ListView {
+            Item {
                 visible: studio.panel === "字幕"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
-                spacing: 4
-                model: (studio.project.clips || []).filter(c => c.track === "subtitle" && (c.text || "").includes(term.text))
-                delegate: ActionButton {
-                    required property var modelData
-                    width: ListView.view.width
-                    text: root.host.formatTime(modelData.startMs) + "   " + modelData.text
-                    active: timeline.selection === modelData.id
-                    onClicked: {
-                        timeline.selectOne(modelData.id)
-                        media.seek(modelData.startMs)
-                    }
-                }
             }
         }
     }
@@ -1090,9 +1141,10 @@ Item {
                     width: Math.min(parent.width, parent.height * aspect)
                     height: width / aspect
                     sticker: timeline.selected.track === "sticker" ? timeline.selected : ({})
-                    positionMs: media.positionMs
-                    visible: !root.showSource && !!sticker.id && !sticker.disabled && !media.playing && !root.interactionLocked
-                        && positionMs >= sticker.startMs && positionMs < sticker.startMs + sticker.durationMs
+                    readonly property bool canAdjust: !root.showSource && !!sticker.id && !sticker.disabled &&
+                                                      !media.playing && !root.interactionLocked
+                    positionMs: canAdjust ? media.positionMs : -1
+                    visible: canAdjust && positionMs >= sticker.startMs && positionMs < sticker.startMs + sticker.durationMs
                 }
                 LabelText {
                     anchors.centerIn: parent
@@ -1119,8 +1171,9 @@ Item {
                 Layout.margins: 5
                 spacing: 1
                 LabelText {
-                    text: root.showSource ? root.timecode(playerPane.sourcePositionMs) + " / " + root.timecode(root.sourceAsset.durationMs || 0)
-                        : root.timecode(media.hoverPositionMs >= 0 ? media.hoverPositionMs : media.positionMs) + " / " + root.timecode(media.durationMs)
+                    readonly property string totalTime: root.timecode(root.showSource ? root.sourceAsset.durationMs || 0 : media.durationMs)
+                    text: root.timecode(root.showSource ? playerPane.sourcePositionMs :
+                                        media.hoverPositionMs >= 0 ? media.hoverPositionMs : media.positionMs) + " / " + totalTime
                     font.pixelSize: 10
                     Layout.fillWidth: true
                 }
@@ -1156,6 +1209,7 @@ Item {
         anchors.fill: parent
         host: root.host
         clip: timeline.selected
+        selectedCut: timeline.selectedCut
         canDetachAudio: timeline.canDetach
         canSeparateStems: timeline.canSeparate && !timeline.selected.audioStem
         onSeparateStems: keep => timeline.requestStem(keep)
@@ -1202,7 +1256,7 @@ Item {
         anchors.fill: parent
         z: 10
         projectId: studio.project.id || ""
-        jobs: studio.jobs
+        jobs: studio.activeJobsView
         onBlockedInteraction: root.host.showNotice("AI 正在操作", "info", 1300)
     }
     AntDialog {

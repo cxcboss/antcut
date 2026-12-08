@@ -1,5 +1,7 @@
 #include "studio.h"
 #include "common.h"
+#include "core/analysisinput.h"
+#include "core/diagnostics.h"
 #include "core/edits.h"
 #include "media/audiotiming.h"
 #include "media/mediaengine.h"
@@ -73,18 +75,68 @@ QStringList captionSources(const QJsonObject &doc) {
     }
     return ids;
 }
+
+QString normalizedSpeech(QString text) {
+    static const QRegularExpression separators(QStringLiteral(R"([\p{P}\p{Z}\s]+)"));
+    return text.toCaseFolded().remove(separators);
+}
+
+QJsonArray speechReviewRows(const QJsonArray &cues, const QJsonObject &source) {
+    const auto sourceIn = source["inMs"].toInteger();
+    const double scale = double(source["durationMs"].toInteger()) / source["sourceDurationMs"].toInteger();
+    static const QRegularExpression filler(QStringLiteral(R"(^(?:嗯|呃|额|啊|唔|uh|um|erm|hmm){1,4}$)"));
+    QJsonArray rows;
+    const auto add = [&](qint64 from, qint64 to, const QString &text, const QString &kind) {
+        if (from >= to) return;
+        rows.append(QJsonObject{{"fromMs", from}, {"toMs", to}, {"sourceInMs", sourceIn + from}, {"sourceOutMs", sourceIn + to},
+            {"playInMs", qRound64(from * scale)}, {"playOutMs", qRound64(to * scale)}, {"text", text}, {"kind", kind}});
+    };
+    qint64 last = 0;
+    for (qsizetype i = 0; i < cues.size(); ++i) {
+        const auto cue = cues.at(i).toObject();
+        const auto from = qMax(last, cue["fromMs"].toInteger()), to = cue["toMs"].toInteger();
+        if (to <= from) continue;
+        if (from - last >= 850 && i > 0) add(last + 120, from - 120, {}, "pause");
+        const auto text = cue["text"].toString();
+        const auto normalized = normalizedSpeech(text);
+        QString kind = "speech";
+        if (filler.match(normalized).hasMatch()) kind = "filler";
+        else if (i + 1 < cues.size() && normalized.size() >= 3) {
+            const auto next = cues.at(i + 1).toObject();
+            if (next["fromMs"].toInteger() - to <= 1500 && normalized == normalizedSpeech(next["text"].toString()))
+                kind = "repeat";
+        }
+        add(from, to, text, kind);
+        last = to;
+    }
+    return rows;
+}
 } // namespace
 
 void Studio::updateTranscription(const QString &clipId, const QString &state, const QString &message, int count) {
+    if (speechReviewRunning(clipId)) {
+        speechReviewData["message"] = message;
+        emit speechReviewChanged();
+        return;
+    }
     transcriptionStates.insert(clipId, QVariantMap{{"state", state}, {"message", message}, {"captionCount", count}});
     emit transcriptionTasksChanged();
 }
 
 void Studio::finishTranscription(const QString &clipId, const QString &state, const QString &message, int count) {
+    const bool review = speechReviewRunning(clipId);
     if (activeTranscriptionClip == clipId) activeTranscriptionClip.clear();
-    updateTranscription(clipId, state, message, count);
+    if (review) {
+        speechReviewData["state"] = state;
+        speechReviewData["message"] = state == "cancelled" ? QStringLiteral("已取消口播识别") : message;
+        Diagnostics::record("speech.review_finished", {{"projectId", Diagnostics::id(speechReviewProject)},
+            {"clipId", Diagnostics::id(clipId)}, {"status", state}, {"cueCount", count},
+            {"reason", state == "failed" ? Diagnostics::errorCode(message) : QString()}},
+            state == "failed" ? Diagnostics::Level::Warning : Diagnostics::Level::Info);
+        emit speechReviewChanged();
+    } else updateTranscription(clipId, state, message, count);
     if (state == "failed") failure(message);
-    else feedback(message);
+    else if (!review) feedback(message);
 }
 
 void Studio::cancelCaptions(const QString &clipId) {
@@ -155,12 +207,12 @@ void Studio::launchTranscriptionProcess(const QString &projectId, const QString 
 }
 
 struct Studio::CaptionRun {
-    struct Input { QString id; QJsonObject source; QFileInfo file; qint64 size; QDateTime modified; };
+    struct Input { QString id; QJsonObject source; QFileInfo file; QString signature; };
     QString key, project, ffmpeg, whisper, model;
     QList<Input> inputs;
     QJsonArray parts;
     int next = 0, cueCount = 0;
-    bool wholeTimeline = false;
+    bool wholeTimeline = false, review = false;
 };
 
 void Studio::generateCaptions(const QString &clipId) {
@@ -171,7 +223,101 @@ void Studio::generateTimelineCaptions() {
     startCaptions(timelineTask, true);
 }
 
-void Studio::startCaptions(const QString &key, bool wholeTimeline) {
+bool Studio::speechReviewRunning(const QString &clipId) const {
+    return speechReviewData.value("state") == "running" && speechReviewData.value("clipId").toString() == clipId;
+}
+
+void Studio::prepareSpeechReview(const QString &clipId) {
+    if (!activeTranscriptionClip.isEmpty()) {
+        failure("已有本地识别任务正在进行");
+        return;
+    }
+    clearSpeechReview();
+    speechReviewProject = scope();
+    speechReviewData = {{"state", "running"}, {"clipId", clipId}};
+    emit speechReviewChanged();
+    Diagnostics::record("speech.review_started", {{"projectId", Diagnostics::id(speechReviewProject)}, {"clipId", Diagnostics::id(clipId)}});
+    startCaptions(clipId, false, true);
+}
+
+void Studio::clearSpeechReview() {
+    const auto clip = speechReviewData.value("clipId").toString();
+    if (speechReviewRunning(clip)) cancelCaptions(clip);
+    speechReviewData = {};
+    speechReviewSource = {};
+    speechReviewProject.clear();
+    speechReviewSignature.clear();
+    emit speechReviewChanged();
+}
+
+QJsonObject Studio::checkedSpeechReview() const {
+    require(speechReviewData.value("state") == "succeeded" && scope() == speechReviewProject, "请在当前草稿先生成口播文稿");
+    const auto doc = db.get("documents", speechReviewProject);
+    const auto clip = speechReviewData.value("clipId").toString();
+    require(Edit::transcriptionSource(doc, clip) == speechReviewSource &&
+            analysisFileSignature(speechReviewSource.value("path").toString()) == speechReviewSignature,
+            "口播片段或原片已变化，请重新识别");
+    return doc;
+}
+
+bool Studio::loadSpeechReviewPreview(QObject *engine) {
+    bool loaded = false;
+    safe([&] {
+        const auto preview = qobject_cast<MediaEngine *>(engine);
+        require(preview && preview != media, "口播预览播放器不可用");
+        auto doc = checkedSpeechReview();
+        const auto clips = doc.value("clips").toArray();
+        const auto clipId = speechReviewData.value("clipId").toString();
+        auto clip = clips.at(indexOfId(clips, clipId)).toObject();
+        clip["startMs"] = 0;
+        clip.remove("transition");
+        const auto assets = doc.value("assets").toArray();
+        const auto assetId = speechReviewSource.value("assetId").toString();
+        doc["clips"] = QJsonArray{clip};
+        doc["assets"] = QJsonArray{assets.at(indexOfId(assets, assetId))};
+        preview->setTimeline(doc);
+        loaded = true;
+    });
+    return loaded;
+}
+
+bool Studio::applySpeechReview(const QVariantList &selectedRows) {
+    bool saved = false;
+    safe([&] {
+        guardManual();
+        checkedSpeechReview();
+        const auto rows = speechReviewData.value("rows").toArray();
+        QSet<int> chosen;
+        for (const auto &row : selectedRows) {
+            bool ok = false;
+            const int index = row.toInt(&ok);
+            require(ok && index >= 0 && index < rows.size(), "选中的口播区间已失效");
+            chosen.insert(index);
+        }
+        require(!chosen.isEmpty(), "请勾选要剪去的区间");
+        QJsonArray ranges;
+        for (int i = 0; i < rows.size(); ++i) {
+            if (!chosen.contains(i)) continue;
+            const auto row = rows.at(i).toObject();
+            const auto from = row["fromMs"].toInteger(), to = row["toMs"].toInteger();
+            if (!ranges.isEmpty() && ranges.last().toObject()["toMs"].toInteger() >= from) {
+                auto previous = ranges.last().toObject();
+                previous["toMs"] = to;
+                ranges[ranges.size() - 1] = previous;
+            } else ranges.append(QJsonObject{{"fromMs", from}, {"toMs", to}});
+        }
+        const auto clipId = speechReviewData.value("clipId").toString();
+        saved = edit(speechReviewProject, "cleanSpeechRanges", {{"clipId", clipId}, {"source", speechReviewSource}, {"ranges", ranges}});
+        if (saved) {
+            Diagnostics::record("speech.review_applied", {{"projectId", Diagnostics::id(speechReviewProject)},
+                {"clipId", Diagnostics::id(clipId)}, {"removedRangeCount", ranges.size()}});
+            clearSpeechReview();
+        }
+    });
+    return saved;
+}
+
+void Studio::startCaptions(const QString &key, bool wholeTimeline, bool review) {
     if (!activeTranscriptionClip.isEmpty()) {
         if (activeTranscriptionClip != key) feedback("已有字幕识别任务正在进行");
         return;
@@ -182,14 +328,21 @@ void Studio::startCaptions(const QString &key, bool wholeTimeline) {
         run->key = key;
         run->project = scope();
         run->wholeTimeline = wholeTimeline;
+        run->review = review;
         const auto doc = db.get("documents", run->project);
         const auto ids = wholeTimeline ? captionSources(doc) : QStringList{key};
         require(!ids.isEmpty(), "当前时间线没有需要识别的原声或口播片段");
         for (const auto &id : ids) {
             const auto source = Edit::transcriptionSource(doc, id);
+            if (review) {
+                const auto clips = doc["clips"].toArray();
+                const auto clip = clips.at(indexOfId(clips, id)).toObject();
+                require(clip["track"] != "video" || clip["videoLane"].toString().isEmpty(), "请选择主轨口播或独立口播音频");
+                require(clip["pairId"].toString().isEmpty(), "字幕配音可通过修改文案后重新朗读");
+            }
             const QFileInfo file(source["path"].toString());
             require(file.isAbsolute() && file.isFile() && file.isReadable(), "原始素材已失效，请先重新链接：" + file.fileName());
-            run->inputs.append({id, source, file, file.size(), file.lastModified()});
+            run->inputs.append({id, source, file, analysisFileSignature(file.absoluteFilePath())});
         }
         run->ffmpeg = AudioTiming::executable("ffmpeg");
         run->whisper = qEnvironmentVariable("ANT_WHISPER_CLI");
@@ -202,7 +355,7 @@ void Studio::startCaptions(const QString &key, bool wholeTimeline) {
         require(!run->ffmpeg.isEmpty(), "缺少本地音频工具 FFmpeg");
         activeTranscriptionClip = key;
         recognizeNextCaptionClip(run);
-        if (activeTranscriptionClip == key) feedback("正在本地生成字幕…");
+        if (activeTranscriptionClip == key && !review) feedback("正在本地生成字幕…");
     } catch (const std::exception &error) {
         finishTranscription(key, "failed", QString::fromUtf8(error.what()));
     }
@@ -217,14 +370,37 @@ void Studio::recognizeNextCaptionClip(const std::shared_ptr<CaptionRun> &run) {
         QStringList ids;
         for (const auto &input : run->inputs) {
             ids << input.id;
-            const QFileInfo latest(input.file.absoluteFilePath());
-            require(latest.isFile() && latest.size() == input.size && latest.lastModified() == input.modified,
-                    "原始素材已变化，请重新生成字幕");
+            require(!input.signature.isEmpty() && analysisFileSignature(input.file.absoluteFilePath()) == input.signature,
+                    "原始素材已变化，请重新识别");
             require(Edit::transcriptionSource(doc, input.id) == input.source, "片段的源区间已变化，请重新生成字幕");
         }
         if (run->wholeTimeline)
             require(captionSources(doc) == ids, "时间线的声音片段已变化，请重新生成字幕");
         require(!run->parts.isEmpty(), "片段内没有识别到语音");
+        if (run->review) {
+            const auto input = run->inputs.first();
+            const auto cues = run->parts.first().toObject()["cues"].toArray();
+            const auto rows = speechReviewRows(cues, input.source);
+            require(!rows.isEmpty(), "片段内没有可剪辑的语音区间");
+            speechReviewSource = input.source;
+            speechReviewSignature = input.signature;
+            speechReviewData["rows"] = rows;
+            speechReviewData["track"] = input.source["track"];
+            QJsonArray evidence;
+            for (const auto &item : rows) {
+                const auto row = item.toObject();
+                if (row["kind"] != "pause") evidence.append(QJsonObject{{"startMs", row["sourceInMs"]},
+                    {"endMs", row["sourceOutMs"]}, {"text", row["text"]}});
+            }
+            try {
+                db.put("speechEvidence/" + run->project, input.id,
+                       {{"assetId", input.source["assetId"]}, {"signature", input.signature}, {"segments", evidence}});
+            } catch (const StoreError &) {
+                Diagnostics::record("speech.search_evidence_failed", {{"reason", "store_error"}}, Diagnostics::Level::Warning);
+            }
+            finishTranscription(run->key, "succeeded", "勾选要剪去的区间，可先试听", run->cueCount);
+            return;
+        }
         bool changed;
         if (run->wholeTimeline)
             changed = edit(run->project, "transcribeTimelineCaptions", {{"parts", run->parts}});
