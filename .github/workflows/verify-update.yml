@@ -4,8 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       previous_tag:
-        description: Previous stable release tag (vX.Y.Z). Run this workflow on the new release tag.
+        description: Previous stable release tag (vX.Y.Z).
         required: true
+        type: string
+      current_tag:
+        description: Published stable release tag to verify. Defaults to the selected tag.
+        required: false
         type: string
 
 permissions:
@@ -37,6 +41,9 @@ jobs:
         shell: pwsh
         env:
           OLD_TAG: ${{ inputs.previous_tag }}
+          CURRENT_TAG: ${{ inputs.current_tag }}
         run: |
-          if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Select the new stable release tag to run this check.' }
-          python scripts/verify-release-update.py $env:OLD_TAG $env:GITHUB_REF_NAME
+          $target = $env:CURRENT_TAG
+          if (!$target -and $env:GITHUB_REF_TYPE -eq 'tag') { $target = $env:GITHUB_REF_NAME }
+          if (!$target) { throw 'Provide the current stable release tag to check.' }
+          python scripts/verify-release-update.py $env:OLD_TAG $target

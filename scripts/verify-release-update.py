@@ -70,14 +70,14 @@ def main(previous, current):
         for name, tag in (("previous", previous), ("current", current)):
             extract_client(tag, work / name)
         configure = ["cmake", "-S", str(ROOT / "tests/live_update"), "-B", str(build), "-G", "Ninja",
-                     "-DCMAKE_BUILD_TYPE=Release", f"-DCLIENT_DIR={work}"]
+                     "-DCMAKE_BUILD_TYPE=Release", f"-DCLIENT_DIR:PATH={work.as_posix()}"]
         sdk = os.environ.get("QT_ROOT_DIR") or os.environ.get("ANT_QT_PREFIX")
         if not sdk and not os.environ.get("CMAKE_PREFIX_PATH") and platform.system() == "Darwin":
             cached = Path.home() / "Library/Caches/AntCutSDK/6.9.3/macos"
             if cached.is_dir():
                 sdk = str(cached)
         if sdk:
-            configure.append(f"-DCMAKE_PREFIX_PATH={sdk}")
+            configure.append(f"-DCMAKE_PREFIX_PATH={Path(sdk).as_posix()}")
         subprocess.run(configure, check=True)
         subprocess.run(["cmake", "--build", str(build), "--config", "Release"], check=True)
         ext = ".exe" if platform.system() == "Windows" else ""
