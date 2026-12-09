@@ -3,6 +3,7 @@
 #include "core/analysisinput.h"
 #include "core/diagnostics.h"
 #include "core/edits.h"
+#include "core/sourceanalysis.h"
 #include "media/audiotiming.h"
 #include "media/mediaengine.h"
 #include <QScopeGuard>
@@ -126,7 +127,7 @@ void Studio::analyzeOriginalVoice(QJsonObject job, const QJsonObject &document, 
             const auto assetId = record["assetId"].toString();
             const auto source = sources.constFind(assetId);
             if (source == sources.cend() || record["signature"] != source->signature || record["path"] != source->asset["path"]) continue;
-            const auto audio = db.get("analysisData", record["ref"].toString())["audio"].toObject();
+            const auto audio = db.get(SourceAnalysis::dataSpace, record["ref"].toString())["audio"].toObject();
             if (audio.isEmpty() || audio["status"] == "unavailable") continue;
             chooseReference(best, *source, audio);
             const auto examined = record["sourceRanges"].toArray();

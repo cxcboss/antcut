@@ -27,15 +27,17 @@ Panel {
     }
     readonly property var clipLayout: {
         const byId = new Map(), tracks = new Map()
+        let duration = 0
         for (const clip of studio.timelineClips) {
             byId.set(clip.id, clip)
+            duration = Math.max(duration, clip.startMs + clip.durationMs)
             let lanes = tracks.get(clip.track)
             if (!lanes) { lanes = new Map(); tracks.set(clip.track, lanes) }
             const lane = clip.videoLane || ""
             if (!lanes.has(lane)) lanes.set(lane, [])
             lanes.get(lane).push(clip)
         }
-        return {byId, tracks}
+        return {byId, tracks, duration}
     }
     property var selected: clipLayout.byId.get(selection) || ({})
     readonly property var selectedIds: studio.selectedClipIds
@@ -101,16 +103,17 @@ Panel {
     }
     property real rulerWidth: Math.max(200, trackScroll.width) * zoom
     property real span: {
-        if (!media.durationMs)
+        const duration = media.preparingTimeline || !media.durationMs ? clipLayout.duration : media.durationMs
+        if (!duration)
             return 30000
-        const rawStep = Math.max(100, media.durationMs / 6)
+        const rawStep = Math.max(100, duration / 6)
         const unit = Math.pow(10, Math.floor(Math.log10(rawStep)))
         const niceStep = ([1, 2, 5, 10].find(value => value * unit >= rawStep) || 10) * unit
         return niceStep * 6
     }
     property real scale: rulerWidth / span
     readonly property real hoverTimeMs: previewHover.hovered && !previewPress.active && !timelinePinch.active
-        && !interactionLocked && !studio.busy && media.durationMs > 0
+        && !interactionLocked && !studio.busy && !media.preparingTimeline && media.durationMs > 0
         ? Math.min(timeAt(previewHover.point.position.x), Math.max(0, media.durationMs - 2)) : -1
     readonly property real previewTimeMs: media.playing ? -1 : hoverTimeMs
     property bool ownsHoverFrame: false
@@ -618,7 +621,7 @@ Panel {
             ActionButton {
                 text: "标记"
                 hint: "在播放头添加标记 (M)"
-                enabled: !studio.busy && media.durationMs > 0
+                enabled: !studio.busy && !media.preparingTimeline && media.durationMs > 0
                 onClicked: studio.perform("addMarker", {atMs: media.positionMs})
             }
             ActionButton {

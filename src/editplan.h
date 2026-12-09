@@ -16,6 +16,7 @@ QString musicClip(const QJsonObject &document, const QString &musicId);
 QJsonArray preferNamedMusic(const QJsonArray &commands, const QJsonObject &music);
 QJsonArray resolveReferences(const QJsonObject &project, const QJsonArray &commands);
 QJsonArray anchorGraphicsAndEffects(const QJsonObject &project, const QJsonArray &commands, const QString &intent);
+bool timelineCommand(const QString &type);
 bool pictureCommand(const QJsonObject &command, const QJsonArray &clips);
 QJsonArray prepare(QJsonObject document, const QJsonArray &commands, const QString &intent,
                    bool modelPlan, qint64 playhead, bool requireAssembly = true, bool allowEndAdjustment = false,

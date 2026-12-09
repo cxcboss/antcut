@@ -2,6 +2,7 @@
 #include "analysisinput.h"
 #include "common.h"
 #include "edits.h"
+#include "sourceanalysis.h"
 #include <QJsonDocument>
 #include <algorithm>
 
@@ -323,7 +324,7 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
     const auto asset = request["assetId"].toString();
     const auto jobId = request["jobId"].toString();
     if (pid.isEmpty() && asset.isEmpty() && jobId.isEmpty()) {
-        store.visitNewest("analysisData", [&](const QString &, const QJsonObject &analysis) {
+        store.visitNewest(SourceAnalysis::dataSpace, [&](const QString &, const QJsonObject &analysis) {
             const auto record = videoSummary(analysis, {}, request);
             return record.isEmpty() || page.append(record);
         });
@@ -335,7 +336,7 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
         const auto ref = reference["ref"].toString();
         if (ref.isEmpty() || seen.contains(ref)) return true;
         seen.insert(ref);
-        const auto analysis = store.get("analysisData", ref);
+        const auto analysis = store.get(SourceAnalysis::dataSpace, ref);
         if (analysis.isEmpty()) return true;
         const auto record = videoSummary(analysis, reference, request);
         return record.isEmpty() || page.append(record);
@@ -349,7 +350,7 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
         sources.insert(id, row);
         const auto digest = row["contentId"].toString();
         if (!jobId.isEmpty() || digest.isEmpty() || row["contentSignature"] != analysisFileSignature(row["path"].toString())) continue;
-        store.visitNewest("sourceAnalysis/" + digest, [&](const QString &, const QJsonObject &link) {
+        store.visitNewest(SourceAnalysis::indexSpace(digest), [&](const QString &, const QJsonObject &link) {
             shared.insert(id);
             return add({{"ref", link["ref"]}, {"assetId", id}, {"sourceRanges", link["ranges"]},
                         {"fileName", row["name"]}});
@@ -383,7 +384,7 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
     });
     if (page.more || document.isEmpty()) return;
 
-    // Old libraries can contain a cached analysis whose original job is no longer in the list.
+    // The source path index also covers projects whose original analysis job is gone.
     QList<QPair<QString, QString>> paths;
     for (const auto &entry : document["assets"].toArray()) {
         const auto row = entry.toObject();
@@ -397,7 +398,7 @@ void readVideos(const Store &store, const QJsonObject &request, const QJsonObjec
         if (!canonical.isEmpty() && canonical != source.absoluteFilePath()) paths.append({canonical + "|", id});
     }
     if (paths.isEmpty()) return;
-    store.visitNewest("analysisIndex", [&](const QString &key, const QJsonObject &index) {
+    store.visitNewest(SourceAnalysis::pathSpace, [&](const QString &key, const QJsonObject &index) {
         for (const auto &[path, id] : paths) {
             if (key.startsWith(path) && index["signature"] == analysisFileSignature(sources.value(id)["path"].toString()))
                 return add({{"ref", index["ref"]}, {"assetId", id}});

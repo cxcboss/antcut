@@ -34,7 +34,14 @@ ApplicationWindow {
     font.pixelSize: 13
     property var updateService: null
     readonly property bool hasUpdate: !!updateService && !!updateService.latestVersion
-    property bool editing: !!studio.project.id
+    readonly property bool editing: !!studio.projectId
+    readonly property string visibleProjectId: workspaceLoader.visible ? studio.projectId : ""
+    onVisibleProjectIdChanged: if (visibleProjectId) studio.projectWorkspaceReady(visibleProjectId)
+    property bool keepWorkspace: false
+    FrameAnimation {
+        running: !app.keepWorkspace
+        onTriggered: app.keepWorkspace = true
+    }
     readonly property var exportSegments: studio.project.exportSegments || []
     readonly property bool editorObscured: editorKeys.blocked
     property string management: ""
@@ -567,7 +574,7 @@ ApplicationWindow {
                     objectName: "exportAction"
                     readonly property alias segmentsMenu: exportSegmentsMenu
                     visible: app.editing
-                    enabled: media.exporting || (!studio.busy && media.durationMs > 0)
+                    enabled: media.exporting || (!studio.busy && !media.preparingTimeline && media.durationMs > 0)
                     primary: enabled
                     primaryColor: Theme.accent
                     glyph: enabled ? "editExportActive" : "editExport"
@@ -608,9 +615,18 @@ ApplicationWindow {
             Loader {
                 id: workspaceLoader
                 anchors.fill: parent
-                active: app.editing
-                visible: app.editing
+                active: app.editing || app.keepWorkspace
+                asynchronous: app.keepWorkspace
+                visible: app.editing && status === Loader.Ready
+                enabled: visible
+                onLoaded: app.keepWorkspace = true
                 sourceComponent: editor
+            }
+            LabelText {
+                anchors.centerIn: parent
+                visible: app.editing && !workspaceLoader.visible
+                text: "正在打开项目…"
+                color: Theme.secondary
             }
         }
     }
@@ -632,7 +648,7 @@ ApplicationWindow {
     EditorKeys {
         id: editorKeys
         host: app
-        editor: app.editing ? workspaceLoader.item : null
+        editor: workspaceLoader.visible ? workspaceLoader.item : null
         blocked: app.editingToolOpen || settingsDialog.visible || managementDialog.visible || modelsDialog.visible || nameDialog.visible || files.visible || sample.visible || exportSegmentsDialog.visible ||
                  output.visible || folderSource.visible || folderOutput.visible || replacementFile.visible
     }

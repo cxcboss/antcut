@@ -1,6 +1,7 @@
 #include "common.h"
 #include "core/analysisinput.h"
 #include "core/diagnostics.h"
+#include "core/sourceanalysis.h"
 #include "media/audiotiming.h"
 #include "media/mediaengine.h"
 #include "media/shotanalysis.h"
@@ -77,10 +78,12 @@ int main(int argc, char **argv) {
             Store store(dir);
             // The synthetic video has no audio track. The speech cache is a separate signed fixture.
             store.saveDocument(doc);
-            store.put("analysisData", "evidence", {{"segments", evidence}, {"title", "火箭起飞"}});
-            store.put("analysisIndex", QFileInfo(path).canonicalFilePath() + "|local", {{"signature", sig}, {"ref", "evidence"}});
-            store.put("analysisData", "spare", {{"segments", QJsonArray{segment(0, 6000, 2400, "路边的猫", "")}}});
-            store.put("analysisIndex", QFileInfo(sparePath).canonicalFilePath() + "|local",
+            store.put("analysisData", "obsolete", {{"segments", QJsonArray{segment(2000, 4000, 2850, "旧版识别的景物", "")}}});
+            store.put("analysisIndex", QFileInfo(path).canonicalFilePath() + "|obsolete", {{"signature", sig}, {"ref", "obsolete"}});
+            store.put(SourceAnalysis::dataSpace, "evidence", {{"segments", evidence}, {"title", "火箭起飞"}});
+            store.put(SourceAnalysis::pathSpace, QFileInfo(path).canonicalFilePath() + "|local", {{"signature", sig}, {"ref", "evidence"}});
+            store.put(SourceAnalysis::dataSpace, "spare", {{"segments", QJsonArray{segment(0, 6000, 2400, "路边的猫", "")}}});
+            store.put(SourceAnalysis::pathSpace, QFileInfo(sparePath).canonicalFilePath() + "|local",
                       {{"signature", analysisFileSignature(sparePath)}, {"ref", "spare"}});
             store.put("speechEvidence/" + pid, "original-clip", {{"signature", sig}, {"assetId", aid},
                 {"segments", QJsonArray{QJsonObject{{"startMs", 2500}, {"endMs", 2900}, {"text", "我们出发吧"}}}}});
@@ -88,6 +91,7 @@ int main(int argc, char **argv) {
         MediaEngine media;
         Studio studio(dir, &media);
         studio.openProject(pid);
+        require(search(studio, "旧版识别的景物", true).isEmpty(), "镜头搜索仍在读取旧版识别结果");
         require(search(studio, "火箭").isEmpty(), "文件名和无时间码的标题不能产生语义命中");
         require(search(studio, "山洞").isEmpty() && search(studio, "白鹤").isEmpty(), "已剪除区间参与了搜索");
         require(search(studio, "山洞", true).size() == 1 && search(studio, "越界时间码", true).isEmpty(),
@@ -134,8 +138,8 @@ int main(int argc, char **argv) {
             const auto cacheKey = QFileInfo(path).canonicalFilePath() + "|shot-search-v1|" +
                 QString::fromUtf8(QJsonDocument(full).toJson(QJsonDocument::Compact));
             Store reader(dir, Store::Access::ReadOnly);
-            const auto ref = reader.get("analysisIndex", cacheKey)["ref"].toString();
-            require(reader.get("analysisData", ref)["segments"].toArray().size() >= 3,
+            const auto ref = reader.get(SourceAnalysis::pathSpace, cacheKey)["ref"].toString();
+            require(reader.get(SourceAnalysis::dataSpace, ref)["segments"].toArray().size() >= 3,
                     "本机视觉助手没有为三个真实镜头分别保存观察");
         }
         require(!search(studio, {}, true).isEmpty(), "本机索引没有生成可浏览的镜头");

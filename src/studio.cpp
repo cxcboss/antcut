@@ -70,11 +70,17 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     connect(&jobProgressTimer, &QTimer::timeout, this, &Studio::jobsChanged);
     connect(this, &Studio::jobsChanged, this, [this] {
         jobProgressTimer.stop();
+        projectJobStateView.reset();
         const auto value = busy();
         if (value != lastBusy) {
             lastBusy = value;
             emit busyChanged();
         }
+    });
+    connect(this, &Studio::libraryChanged, this, [this] {
+        projectHeadsView.reset();
+        folderView.reset();
+        projectJobStateView.reset();
     });
     draftWriteTimer.setSingleShot(true);
     draftWriteTimer.setInterval(350);
@@ -130,13 +136,13 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     auto refreshProxyTimeline = [this] {
         if (!media->playing() && !media->scrubbing() && proxyTimelinePending) {
             proxyTimelinePending = false;
-            media->setTimeline(current, true);
+            media->setTimeline(current, true, media->preparingTimeline());
         }
     };
     connect(media, &MediaEngine::playingChanged, this, refreshProxyTimeline, Qt::QueuedConnection);
     connect(media, &MediaEngine::scrubbingChanged, this, refreshProxyTimeline, Qt::QueuedConnection);
     connect(media, &MediaEngine::mediaError, this, [this](const QString &s) {
-        if (!s.isEmpty()) {
+        if (!s.isEmpty() && !current.isEmpty()) {
             Diagnostics::record("media.preview_failed", {{"projectId", Diagnostics::id(current.value("id"))},
                                 {"reason", Diagnostics::errorCode(s)}}, Diagnostics::Level::Warning);
             failure(s);
@@ -175,10 +181,12 @@ QString Studio::scope() const {
     return current["id"].toString("home");
 }
 QVariantList Studio::projects() const {
-    return newest(db.list("projects"), "updatedAt");
+    if (!projectHeadsView) projectHeadsView = newest(db.list("projects"), "updatedAt");
+    return *projectHeadsView;
 }
 QVariantList Studio::folders() const {
-    return db.list("folders").toVariantList();
+    if (!folderView) folderView = db.list("folders").toVariantList();
+    return *folderView;
 }
 QString Studio::projectSortMode() const {
     return projectOrdering["mode"].toString("modified");
@@ -247,6 +255,10 @@ QVariantMap Studio::jobSummaryById(const QString &id) const {
 }
 QVariantList Studio::jobs() const {
     return newest(db.list("jobHeads"), "createdAt");
+}
+QVariantMap Studio::projectJobStates() const {
+    if (!projectJobStateView) projectJobStateView = db.projectJobStates();
+    return *projectJobStateView;
 }
 QVariantList Studio::styles() const {
     return db.list("styles").toVariantList();
@@ -536,13 +548,24 @@ void Studio::newProject(const QString &name) {
     });
 }
 void Studio::openProject(const QString &id) {
+    activateProject(id, false);
+}
+
+void Studio::openProjectFromLibrary(const QString &id) {
+    activateProject(id, true);
+}
+
+void Studio::activateProject(const QString &id, bool preparePreviewInBackground) {
     safe([&] {
         QElapsedTimer elapsed;
         elapsed.start();
         auto d = db.get("documents", id);
-        require(!d.isEmpty(), "找不到这个草稿");
-        stopLibraryAudio();
-        require(d["trashedAt"].toString().isEmpty(), "请先在最近删除中恢复这个项目");
+        if (d.isEmpty() || !d["trashedAt"].toString().isEmpty()) {
+            Diagnostics::record("project.open_failed", {{"projectId", Diagnostics::id(id)}, {"elapsedMs", elapsed.elapsed()},
+                                {"reason", d.isEmpty() ? "project_missing" : "project_trashed"}}, Diagnostics::Level::Warning);
+            require(!d.isEmpty(), "找不到这个草稿");
+            require(d["trashedAt"].toString().isEmpty(), "请先在最近删除中恢复这个项目");
+        }
         d["openedAt"] = nowISO();
         auto nextPrefs = prefs;
         nextPrefs["lastProject"] = id;
@@ -550,9 +573,19 @@ void Studio::openProject(const QString &id) {
             db.saveDocument(d);
             db.put("app", "preferences", nextPrefs);
         });
+        const auto storageMs = elapsed.elapsed();
         prefs = nextPrefs;
-        if (current.value("id") != id)
+        const bool alreadyOpen = projectId() == id;
+        stopLibraryAudio();
+        if (!alreadyOpen)
             setSelectedClipId({});
+        proxyTimelinePending = false;
+        if (!mediaProjectId.isEmpty() && mediaProjectId != id) {
+            if (media->scrubbing()) media->endScrub();
+            if (media->playing()) media->playPause();
+            media->setTimeline({});
+        }
+        mediaProjectId = id;
         current = d;
         savedAssetRows = d.value("assets").toArray();
         clipView.reset();
@@ -561,8 +594,10 @@ void Studio::openProject(const QString &id) {
         setAssetCategory("all");
         cutView.reset();
         prepareProxies(current);
-        proxyTimelinePending = false;
-        media->setTimeline(current);
+        media->setTimeline(current, false, preparePreviewInBackground);
+        const auto previewQueuedMs = elapsed.elapsed();
+        openingProjectId = id;
+        projectOpenTime = elapsed;
         emit settingsChanged();
         emit assetCatalogChanged();
         emit assetsChanged();
@@ -575,13 +610,34 @@ void Studio::openProject(const QString &id) {
         emit conversationChanged();
         emit jobsChanged();
         Diagnostics::record("project.editor_prepared", {{"projectId", Diagnostics::id(d.value("id"))},
-                            {"elapsedMs", elapsed.elapsed()}, {"assetCount", d.value("assets").toArray().size()}});
-        emit projectViewPrepared(id, elapsed.elapsed());
+                            {"elapsedMs", elapsed.elapsed()}, {"storageMs", storageMs},
+                            {"previewSetupMs", previewQueuedMs - storageMs}, {"previewPending", media->preparingTimeline()},
+                            {"assetCount", d.value("assets").toArray().size()}});
+        if (alreadyOpen) projectWorkspaceReady(id);
     });
 }
+
+void Studio::projectWorkspaceReady(const QString &id) {
+    if (openingProjectId != id || projectId() != id || !projectOpenTime.isValid()) return;
+    const auto elapsed = projectOpenTime.elapsed();
+    projectOpenTime.invalidate();
+    emit projectViewPrepared(id, elapsed);
+}
+
 void Studio::goHome() {
     safe([&] {
+        const auto previous = projectId();
+        if (previous.isEmpty()) return;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        projectOpenTime.invalidate();
+        openingProjectId.clear();
         stopLibraryAudio();
+        proxyTimelinePending = false;
+        media->cancelTimelinePreparation();
+        if (media->scrubbing()) media->endScrub();
+        if (media->playing()) media->playPause();
+        media->clearHoverPreview();
         setSelectedClipId({});
         current = {};
         savedAssetRows = {};
@@ -589,20 +645,15 @@ void Studio::goHome() {
         clipView.reset();
         clipIds.reset();
         cutView.reset();
+        emit projectChanged();
         emit assetCatalogChanged();
         emit assetsChanged();
         emit timelineClipsChanged();
-        proxyTimelinePending = false;
-        if (media->playing()) media->playPause();
         prefs.remove("lastProject");
-        emit projectChanged();
         emit conversationChanged();
         emit jobsChanged();
         persistPrefs();
-        // Let the project library render before releasing the previous AV composition.
-        QTimer::singleShot(24, this, [this] {
-            if (current.isEmpty()) media->setTimeline({});
-        });
+        emit libraryViewPrepared(previous, elapsed.elapsed());
     });
 }
 void Studio::refreshProject(const QString &id, bool mediaChanged, const QJsonObject &saved) {
@@ -643,7 +694,7 @@ void Studio::refreshProject(const QString &id, bool mediaChanged, const QJsonObj
         }
         setClipSelection(clipSelection, selection);
         if (mediaChanged)
-            media->setTimeline(current, true);
+            media->setTimeline(current, true, media->preparingTimeline());
         if (clipsChanged) emit timelineClipsChanged();
         emit projectChanged();
     }

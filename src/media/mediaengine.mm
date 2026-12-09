@@ -2,6 +2,7 @@
 #include "audioeffects.h"
 #include "audiomix.h"
 #include "stickers.h"
+#include "core/diagnostics.h"
 #include "core/edits.h"
 #include "core/transitions.h"
 
@@ -20,6 +21,7 @@
 #include <QThread>
 #include <QDir>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTextLayout>
@@ -38,6 +40,7 @@
 #include <QTimer>
 #include <QUuid>
 #include <QtQml/qqml.h>
+#include <QtConcurrent>
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -45,6 +48,7 @@
 #include <sys/file.h>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -589,6 +593,8 @@ class PreviewCaptions {
 
 // A one-frame native H.264 clock keeps AVFoundation rendering gaps, stills and audio-only projects.
 AVAsset *clockAsset(QString &error) {
+    static std::mutex mutex;
+    const std::lock_guard lock(mutex);
     static AVAsset *clock = nil;
     if (clock)
         return clock;
@@ -663,7 +669,7 @@ bool matchingProxy(AVAssetTrack *source, AVAssetTrack *proxy) {
            std::abs(milliseconds(source.timeRange.duration) - milliseconds(proxy.timeRange.duration)) <= 2;
 }
 Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions = true,
-               NSCache<NSString *, AVURLAsset *> *previewSources = nil) {
+               NSCache<NSString *, AVURLAsset *> *previewSources = nil, const std::atomic_bool *cancel = nullptr) {
     Timeline timeline;
     const int width = std::clamp(doc["width"].toInt(1920), 2, 8192) & ~1;
     const int height = std::clamp(doc["height"].toInt(1080), 2, 8192) & ~1;
@@ -727,6 +733,7 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
         return source;
     };
     for (const auto entry : clips) {
+        if (cancel && cancel->load()) return {};
         const QJsonObject c = entry.toObject();
         qint64 start = std::max<qint64>(0, c["startMs"].toInteger());
         qint64 length = c["durationMs"].toInteger();
@@ -1218,10 +1225,16 @@ class PreviewSurface : public QQuickItem {
 };
 } // namespace
 
+struct MediaEngine::PreparedTimeline {
+    Timeline playback, proxy;
+};
+
 struct MediaEngine::Impl {
     int previewLimit = 1920;
     AVPlayer *player = [AVPlayer playerWithPlayerItem:nil];
     NSCache<NSString *, AVURLAsset *> *previewSources = [NSCache new];
+    QThreadPool previewBuildPool;
+    std::shared_ptr<std::atomic_bool> previewBuildCancel;
     AVPlayerItemVideoOutput *output = nil;
     AVAssetImageGenerator *stills = nil;
     AVAssetImageGenerator *hoverGenerator = nil;
@@ -1281,6 +1294,7 @@ struct MediaEngine::Impl {
 
 MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<Impl>()) {
     d->previewSources.countLimit = 48;
+    d->previewBuildPool.setMaxThreadCount(1);
     d->hoverTimer.setSingleShot(true);
     d->hoverTimer.setTimerType(Qt::PreciseTimer);
     connect(&d->hoverTimer, &QTimer::timeout, this, &MediaEngine::decodeHover);
@@ -1291,6 +1305,9 @@ MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<
 }
 
 MediaEngine::~MediaEngine() {
+    if (d->previewBuildCancel) d->previewBuildCancel->store(true);
+    d->previewBuildPool.clear();
+    d->previewBuildPool.waitForDone();
     [d->hoverGenerator cancelAllCGImageGeneration];
     [d->playbackStills cancelAllCGImageGeneration];
     [d->stills cancelAllCGImageGeneration];
@@ -1351,7 +1368,22 @@ const QImage &MediaEngine::previewFrame() const {
 void MediaEngine::setPreviewLimit(int longEdge) {
     d->previewLimit = longEdge;
 }
-void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame) {
+
+void MediaEngine::setPreparingTimeline(bool value) {
+    if (timelinePreparing == value) return;
+    timelinePreparing = value;
+    emit preparingTimelineChanged();
+}
+
+void MediaEngine::cancelTimelinePreparation() {
+    if (!d->previewBuildCancel) return;
+    d->previewBuildCancel->store(true);
+    d->previewBuildCancel.reset();
+    setPreparingTimeline(false);
+}
+
+void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame, bool prepareInBackground) {
+    cancelTimelinePreparation();
     QJsonObject relevant{{"previewLimit", d->previewLimit}};
     for (const auto key : {"id", "width", "height", "fps"})
         relevant[key] = doc[key];
@@ -1421,8 +1453,66 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
             d->refreshCaption();
             emit frameChanged();
         }
+        if (prepareInBackground && fullDuration)
+            Diagnostics::record("project.preview_reused", {{"projectId", Diagnostics::id(doc["id"])}});
         return;
     }
+    const bool useProxy = d->previewLimit > 0;
+    const bool buildHoverProxy = !useProxy && std::any_of(sources.constBegin(), sources.constEnd(), [](const auto &source) {
+        return source.toObject()["proxyExists"].toBool();
+    });
+    const auto prepare = [doc, useProxy, buildHoverProxy, cache = d->previewSources](const std::atomic_bool *cancel) {
+        @autoreleasepool {
+            PreparedTimeline result;
+            if (cancel && cancel->load()) return result;
+            result.playback = build(doc, useProxy, false, cache, cancel);
+            // An original-quality player can still use an all-intra proxy for random access.
+            if (buildHoverProxy && result.playback.composition && result.playback.error.isEmpty() &&
+                (!cancel || !cancel->load()))
+                result.proxy = build(doc, true, false, cache, cancel);
+            return result;
+        }
+    };
+    const auto project = doc["id"].toString();
+    if (!prepareInBackground || !fullDuration) {
+        installTimeline(prepare(nullptr), project, sources, audioSettings, fingerprint, captionsChanged, preservePreviewFrame);
+        return;
+    }
+    const auto cancel = std::make_shared<std::atomic_bool>(false);
+    if (d->playing) playPause();
+    d->previewBuildCancel = cancel;
+    setPreparingTimeline(true);
+    QElapsedTimer elapsed;
+    elapsed.start();
+    auto watcher = new QFutureWatcher<PreparedTimeline>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [=, this] {
+        watcher->deleteLater();
+        if (cancel->load()) {
+            Diagnostics::record("project.preview_cancelled", {{"projectId", Diagnostics::id(project)},
+                                {"elapsedMs", elapsed.elapsed()}, {"reason", "navigation_changed"}});
+            return;
+        }
+        PreparedTimeline result;
+        try {
+            result = watcher->result();
+        } catch (const std::exception &) {
+            result.playback.error = QStringLiteral("无法准备时间线预览");
+        }
+        d->previewBuildCancel.reset();
+        installTimeline(result, project, sources, audioSettings, fingerprint, captionsChanged, preservePreviewFrame);
+        setPreparingTimeline(false);
+        const auto &error = result.playback.error;
+        const auto reason = error.isEmpty() ? QStringLiteral("ready") :
+            error.startsWith(u"找不到素材文件") ? QStringLiteral("source_missing") : Diagnostics::errorCode(error);
+        Diagnostics::record("project.preview_prepared", {{"projectId", Diagnostics::id(project)}, {"elapsedMs", elapsed.elapsed()},
+                            {"reason", reason}}, error.isEmpty() ? Diagnostics::Level::Info : Diagnostics::Level::Warning);
+    });
+    watcher->setFuture(QtConcurrent::run(&d->previewBuildPool, [prepare, cancel] { return prepare(cancel.get()); }));
+}
+
+void MediaEngine::installTimeline(const PreparedTimeline &prepared, const QString &project, const QJsonObject &sources,
+                                  const QJsonArray &audioSettings, const QByteArray &fingerprint, bool captionsChanged,
+                                  bool preservePreviewFrame) {
     clearHoverPreview();
     d->recentHoverFrames.clear();
     d->lastHoverDecode.invalidate();
@@ -1431,20 +1521,19 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
     d->playbackStills = nil;
     ++d->playbackRecovery;
     d->playbackRecoveryPending = false;
-    const Timeline t = build(doc, d->previewLimit > 0, false, d->previewSources);
+    const auto &t = prepared.playback;
     if (!t.error.isEmpty())
         emit mediaError(t.error);
     d->fingerprint = t.error.isEmpty() ? fingerprint : QByteArray{};
     bool resume = d->playing;
     AVPlayerItem *previous = d->player.currentItem;
-    const auto project = doc["id"].toString();
     const bool reusePlayer = !d->seeking && !d->failed && previous.status == AVPlayerItemStatusReadyToPlay &&
         t.error.isEmpty() && d->duration == t.duration && d->timelineProject == project && d->timelineSources == sources &&
         sameMediaTracks((AVComposition *)previous.asset, t.composition);
     const bool replaceAudio = d->audioSettings != audioSettings;
     d->timelineProject = project;
     d->timelineSources = sources;
-    d->audioSettings = std::move(audioSettings);
+    d->audioSettings = audioSettings;
     if (!reusePlayer) [d->player pause];
     d->seeking = false;
     ++d->seekSerial;
@@ -1491,16 +1580,10 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame)
             hoverVideo = [small mutableCopy];
             hoverVideo.renderSize = hoverRenderSize;
         }
-        if (d->previewLimit <= 0 && std::any_of(sources.constBegin(), sources.constEnd(), [](const auto &source) {
-                return source.toObject()["proxyExists"].toBool();
-            })) {
-            // Cached all-intra proxies preserve the source timestamps while accelerating random access.
-            const Timeline proxy = build(doc, true, false, d->previewSources);
-            if (proxy.composition && proxy.error.isEmpty()) {
-                hoverComposition = proxy.composition;
-                hoverVideo = proxy.video;
-                hoverVideo.renderSize = hoverRenderSize;
-            }
+        if (prepared.proxy.composition && prepared.proxy.error.isEmpty()) {
+            hoverComposition = prepared.proxy.composition;
+            hoverVideo = prepared.proxy.video;
+            hoverVideo.renderSize = hoverRenderSize;
         }
         d->hoverGenerator = [AVAssetImageGenerator assetImageGeneratorWithAsset:hoverComposition];
         d->hoverGenerator.videoComposition = hoverVideo;
@@ -1691,6 +1774,7 @@ void MediaEngine::seek(qint64 pos) {
         }];
 }
 void MediaEngine::playPause() {
+    if (timelinePreparing) return;
     clearHoverPreview();
     if (!d->player.currentItem || d->failed)
         return;

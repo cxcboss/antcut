@@ -629,7 +629,7 @@ Item {
                                     ActionButton {
                                         visible: !!modelData.projectId
                                         text: "打开草稿"
-                                        onClicked: studio.openProject(modelData.projectId)
+                                        onClicked: studio.openProjectFromLibrary(modelData.projectId)
                                     }
                                 }
                             }

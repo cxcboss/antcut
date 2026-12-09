@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
-import "JobState.js" as JobState
 
 RowLayout {
     id: root
@@ -44,17 +43,7 @@ RowLayout {
         for (const folder of folders) names.set(folder.id, folder.name)
         catalog = {projects, folders, byId, folderCounts: counts, folderNames: names}
     }
-    readonly property var projectJobStates: {
-        const byProject = {}
-        if (!browsingProjects || trash) return byProject
-        for (const job of studio.jobs) {
-            if (!JobState.isProjectEdit(job)) continue
-            const current = byProject[job.projectId]
-            if (!current || JobState.priority(job.status) > JobState.priority(current.status))
-                byProject[job.projectId] = job
-        }
-        return byProject
-    }
+    readonly property var projectJobStates: browsingProjects && !trash ? studio.projectJobStates : ({})
     readonly property var projectRows: {
         const query = search.text.toLowerCase()
         const rows = catalog.projects.filter(p => (!!p.trashedAt === trash)
@@ -903,7 +892,7 @@ RowLayout {
                             event.accepted = true
                         else if (event.modifiers === Qt.NoModifier && !root.trash
                                  && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
-                            studio.openProject(modelData.id)
+                            studio.openProjectFromLibrary(modelData.id)
                             event.accepted = true
                         }
                     }
@@ -923,7 +912,7 @@ RowLayout {
                             if (!didDrag && !mouse.modifiers)
                                 root.chooseReference("project", referenceId, 0, false)
                         }
-                        onDoubleClicked: mouse => { if (!root.trash && !mouse.modifiers) studio.openProject(referenceId) }
+                        onDoubleClicked: mouse => { if (!root.trash && !mouse.modifiers) studio.openProjectFromLibrary(referenceId) }
                     }
                     TapHandler {
                         acceptedButtons: Qt.RightButton
@@ -1023,7 +1012,7 @@ RowLayout {
         AntMenuItem {
             visible: !root.trash
             text: "打开项目"
-            onTriggered: studio.openProject(projectOptions.targetId)
+            onTriggered: studio.openProjectFromLibrary(projectOptions.targetId)
         }
         AntMenuItem {
             visible: !root.trash
@@ -1138,7 +1127,7 @@ RowLayout {
                 glyph: root.trash ? "" : "homeFilm"
                 onClicked: {
                     if (root.trash) studio.perform("restoreProject", {projectId: root.selectedId})
-                    else studio.openProject(root.selectedId)
+                    else studio.openProjectFromLibrary(root.selectedId)
                     detailsDialog.close()
                 }
             }

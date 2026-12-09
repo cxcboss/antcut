@@ -6,6 +6,14 @@
 #include <QMap>
 #include <algorithm>
 
+QString SourceAnalysis::indexSpace(const QString &digest) {
+    return QStringLiteral("sourceAnalysis/v%1/").arg(knowledgeVersion) + digest;
+}
+
+QString SourceAnalysis::cacheDirectory(const QString &library) {
+    return library + QStringLiteral("/analysis/source-v%1").arg(knowledgeVersion);
+}
+
 QString SourceAnalysis::fileDigest(const QString &path, const QString &signature) {
     QFile file(path);
     QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -45,46 +53,16 @@ QJsonObject scoped(QJsonObject data, const QJsonArray &available, const QJsonArr
 }
 }
 
-QJsonObject SourceAnalysis::identify(const QString &directory, const QString &path, const QString &signature,
-                                     const QJsonArray &ranges) {
+QJsonObject SourceAnalysis::identify(const QString &path, const QString &signature, const QJsonArray &ranges) {
     const auto digest = fileDigest(path, signature);
     if (digest.isEmpty()) return {};
-    QJsonObject result{{"digest", digest}, {"path", path}, {"signature", signature}, {"ranges", ranges}};
-    try {
-        Store db(directory, Store::Access::ReadOnly);
-        if (db.count("sourceAnalysis/" + digest)) return result;
-        const auto currentPath = QFileInfo(path).canonicalFilePath();
-        const auto sizePrefix = signature.section('/', 0, 0) + '/';
-        QHash<QString, QString> checked;
-        db.visitNewest("analysisIndex", [&](const QString &key, const QJsonObject &link) {
-            const auto sig = link["signature"].toString();
-            if (link.contains("contentId") || !sig.startsWith(sizePrefix)) return true;
-            const auto sep = key.lastIndexOf("|[");
-            if (sep < 0) return true;
-            const auto available = QJsonDocument::fromJson(key.mid(sep + 1).toUtf8()).array();
-            // Legacy keys contain an unescaped path. Only accept an existing file with the exact saved signature.
-            for (auto at = key.indexOf('|'); at >= 0 && at < sep; at = key.indexOf('|', at + 1)) {
-                const auto old = key.left(at);
-                if (analysisFileSignature(old) != sig) continue;
-                if (!checked.contains(old)) checked[old] = old == currentPath ? digest : fileDigest(old, sig);
-                if (checked[old] != digest) continue;
-                const auto data = scoped(db.get("analysisData", link["ref"].toString()), available, ranges);
-                if (data.isEmpty()) continue;
-                result["legacy"] = data;
-                return false;
-            }
-            return true;
-        });
-    } catch (const std::exception &) {
-        result["error"] = "index_read_failed";
-    }
-    return result;
+    return {{"digest", digest}, {"path", path}, {"signature", signature}, {"ranges", ranges}};
 }
 
 QJsonObject SourceAnalysis::lookup(Store &db, const QString &digest, const QJsonArray &ranges) {
     QJsonObject found;
-    db.visitNewest("sourceAnalysis/" + digest, [&](const QString &, const QJsonObject &link) {
-        found = scoped(db.get("analysisData", link["ref"].toString()), link["ranges"].toArray(), ranges);
+    db.visitNewest(indexSpace(digest), [&](const QString &, const QJsonObject &link) {
+        found = scoped(db.get(dataSpace, link["ref"].toString()), link["ranges"].toArray(), ranges);
         return found.isEmpty();
     });
     return found;
@@ -111,8 +89,8 @@ QJsonArray SourceAnalysis::reuseSamples(Store &db, const QString &digest, QJsonA
             if (windows.isEmpty()) break;
         }
     };
-    db.visitNewest("sourceAnalysis/" + digest, [&](const QString &, const QJsonObject &link) {
-        collect(db.get("analysisData", link["ref"].toString()));
+    db.visitNewest(indexSpace(digest), [&](const QString &, const QJsonObject &link) {
+        collect(db.get(dataSpace, link["ref"].toString()));
         return !windows.isEmpty();
     });
     missing = {};
@@ -127,10 +105,10 @@ QString SourceAnalysis::save(Store &db, const QString &digest, const QJsonArray 
     const auto bytes = QJsonDocument(data).toJson(QJsonDocument::Compact);
     const auto ref = digest + "/" + QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
     db.transaction([&] {
-        if (db.get("analysisData", ref).isEmpty()) db.put("analysisData", ref, data);
-        db.put("analysisIndex", pathIndex, {{"ref", ref}, {"signature", signature}, {"contentId", digest}});
+        if (db.get(dataSpace, ref).isEmpty()) db.put(dataSpace, ref, data);
+        db.put(pathSpace, pathIndex, {{"ref", ref}, {"signature", signature}, {"contentId", digest}});
         if (!publish) return;
-        const auto space = "sourceAnalysis/" + digest;
+        const auto space = indexSpace(digest);
         const auto key = QString::fromUtf8(QJsonDocument(ranges).toJson(QJsonDocument::Compact));
         if (refresh) {
             // Manual recognition covers the entire original. Retain job snapshots and replace current observations.

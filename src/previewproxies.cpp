@@ -177,7 +177,7 @@ void Studio::notifyProxyChange(const QString &source, bool ready) {
     QTimer::singleShot(300, this, [this] {
         if (!proxyTimelinePending || media->playing() || media->scrubbing()) return;
         proxyTimelinePending = false;
-        media->setTimeline(current, true);
+        media->setTimeline(current, true, media->preparingTimeline());
     });
 }
 

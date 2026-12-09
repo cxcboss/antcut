@@ -2,6 +2,7 @@
 #include "common.h"
 #include "core/analysisinput.h"
 #include "core/diagnostics.h"
+#include "core/sourceanalysis.h"
 #include "media/shotanalysis.h"
 #include <QCryptographicHash>
 #include <QFutureWatcher>
@@ -159,7 +160,8 @@ void Studio::indexShotAsset(const QString &assetId) {
     const auto ref = QString::fromLatin1(QCryptographicHash::hash((cacheKey + "|" + signature).toUtf8(),
                                                                 QCryptographicHash::Sha256).toHex());
     try {
-        if (db.get("analysisIndex", cacheKey)["ref"] == ref && !db.get("analysisData", ref)["segments"].toArray().isEmpty()) {
+        if (db.get(SourceAnalysis::pathSpace, cacheKey)["ref"] == ref &&
+            !db.get(SourceAnalysis::dataSpace, ref)["segments"].toArray().isEmpty()) {
             endShotIndex(key, {}, "本机索引已是最新");
             requestShotSearch(shotQuery, shotWholeSource);
             return;
@@ -207,7 +209,7 @@ void Studio::indexShotAsset(const QString &assetId) {
         QJsonObject request{{"op", "analyze"}, {"path", path}, {"assetKind", "video"}, {"durationMs", asset["durationMs"]},
                             {"sourceRanges", selected}, {"sampling", policy}, {"sourceKey", ref},
                             {"connection", QJsonObject{{"kind", "local"}, {"vision", false}}},
-                            {"progressToken", key}, {"cacheDir", directory + "/analysis"}};
+                            {"progressToken", key}, {"cacheDir", SourceAnalysis::cacheDirectory(directory)}};
         shotState["indexMessage"] = QStringLiteral("检测到 %1 个镜头，正在本机识别 %2 帧画面和文字…")
             .arg(scenes["totalScenes"].toInt()).arg(samples.size());
         emit shotSearchChanged();
@@ -247,8 +249,8 @@ void Studio::indexShotAsset(const QString &assetId) {
                 auto record = data;
                 record["segments"] = valid;
                 db.transaction([&] {
-                    db.put("analysisData", ref, record);
-                    db.put("analysisIndex", cacheKey, {{"ref", ref}, {"signature", signature}});
+                    db.put(SourceAnalysis::dataSpace, ref, record);
+                    db.put(SourceAnalysis::pathSpace, cacheKey, {{"ref", ref}, {"signature", signature}});
                 });
             } catch (const std::exception &) {
                 endShotIndex(key, "index_write_failed", "无法保存本机索引，请检查资料库写入权限");

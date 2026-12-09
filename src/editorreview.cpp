@@ -4,6 +4,7 @@
 #include "core/diagnostics.h"
 #include "core/edits.h"
 #include "core/managercontext.h"
+#include "core/sourceanalysis.h"
 #include "core/transitions.h"
 #include "media/mediaengine.h"
 #include <QBuffer>
@@ -221,7 +222,7 @@ QJsonArray preservedSpeech(const Store &store, const QJsonObject &job, const QJs
     QHash<QString, QJsonArray> original;
     for (const auto &entry : job["analysis"].toArray()) {
         const auto row = entry.toObject();
-        const auto evidence = store.get("analysisData", row["ref"].toString())["audio"].toObject();
+        const auto evidence = store.get(SourceAnalysis::dataSpace, row["ref"].toString())["audio"].toObject();
         original.insert(row["assetId"].toString(), evidence["speech"].toArray());
     }
     QJsonArray tracked;
@@ -361,7 +362,7 @@ void Studio::expertReview(QJsonObject job) {
     QJsonArray available;
     if (sourceStudy) for (const auto &value : job["analysis"].toArray()) {
         const auto entry = value.toObject();
-        const auto evidence = db.get("analysisData", entry["ref"].toString());
+        const auto evidence = db.get(SourceAnalysis::dataSpace, entry["ref"].toString());
         sources.insert(entry["assetId"].toString(), evidence);
         if (available.size() < 60 && evidence["summary"].isString())
             available.append(QJsonObject{{"asset", evidence["fileName"]}, {"observed", evidence["summary"].toString().left(270)}});

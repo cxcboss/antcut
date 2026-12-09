@@ -1,5 +1,6 @@
 #pragma once
 #include "core/store.h"
+#include <QElapsedTimer>
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
@@ -45,10 +46,12 @@ class Studio : public QObject {
     Q_PROPERTY(QString libraryAudioPreviewId READ libraryAudioPreviewId NOTIFY libraryAudioChanged)
     Q_PROPERTY(QStringList libraryAudioAdding READ libraryAudioAdding NOTIFY libraryAudioChanged)
     Q_PROPERTY(QVariantMap project READ project NOTIFY projectChanged)
+    Q_PROPERTY(QString projectId READ projectId NOTIFY projectChanged)
     Q_PROPERTY(QVariantList messages READ messages NOTIFY conversationChanged)
     Q_PROPERTY(QVariantList activeAssistantMessages READ activeAssistantMessages NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList attachments READ attachments NOTIFY conversationChanged)
     Q_PROPERTY(QVariantList jobs READ jobs NOTIFY jobsChanged)
+    Q_PROPERTY(QVariantMap projectJobStates READ projectJobStates NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList activeJobsView READ activeJobsView NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList timelineClips READ timelineClips NOTIFY timelineClipsChanged)
     Q_PROPERTY(QVariantList exportTasks READ exportTasks NOTIFY exportsChanged)
@@ -102,6 +105,7 @@ class Studio : public QObject {
     QString projectSortMode() const;
     QStringList manualProjectOrder() const;
     QVariantMap project() const;
+    QString projectId() const { return current.value("id").toString(); }
     QString previewQuality() const { return prefs["previewQuality"].toString("720"); }
     QString speechMode() const { return prefs["speechMode"].toString("performance"); }
     void setPreviewQuality(const QString &value);
@@ -133,6 +137,7 @@ class Studio : public QObject {
     QVariantList activeAssistantMessages() const;
     QVariantList attachments() const;
     QVariantList jobs() const;
+    QVariantMap projectJobStates() const;
     QVariantList activeJobsView() const;
     Q_INVOKABLE QVariantMap jobSummaryById(const QString &id) const;
     QVariantList timelineClips() const;
@@ -197,6 +202,8 @@ class Studio : public QObject {
     void setPanel(const QString &);
     Q_INVOKABLE void newProject(const QString &name);
     Q_INVOKABLE void openProject(const QString &id);
+    Q_INVOKABLE void openProjectFromLibrary(const QString &id);
+    Q_INVOKABLE void projectWorkspaceReady(const QString &id);
     Q_INVOKABLE void goHome();
     Q_INVOKABLE void reviseMotionGraphics(const QStringList &clipIds, const QVariantMap &design);
     Q_INVOKABLE void reviseMotionGraphic(const QString &clipId, const QVariantMap &design);
@@ -317,6 +324,7 @@ class Studio : public QObject {
     void timelineClipsChanged();
     void projectChanged();
     void projectViewPrepared(QString id, qint64 elapsedMs);
+    void libraryViewPrepared(QString previousId, qint64 elapsedMs);
     void assetsChanged();
     void assetCatalogChanged();
     void assetCategoryChanged();
@@ -372,6 +380,9 @@ class Studio : public QObject {
     QHash<QString, QString> pendingDrafts;
     void flushDrafts();
     MediaEngine *media;
+    QString mediaProjectId, openingProjectId;
+    QElapsedTimer projectOpenTime;
+    void activateProject(const QString &id, bool preparePreviewInBackground);
     AudioCatalog *audioCatalog = nullptr;
     VoicePlayer *audioPlayer = nullptr;
     QJsonArray audioRows;
@@ -387,6 +398,8 @@ class Studio : public QObject {
     void executeLibraryAudio(const QJsonObject &job, const QJsonObject &command, const QString &step,
                              const std::function<void()> &done);
     QJsonObject current, prefs, projectOrdering;
+    mutable std::optional<QVariantList> projectHeadsView, folderView;
+    mutable std::optional<QVariantMap> projectJobStateView;
     QJsonArray savedAssetRows;
     QString binCategory = QStringLiteral("all");
     mutable std::optional<QVariantMap> projectView;

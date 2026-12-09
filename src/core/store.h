@@ -20,6 +20,7 @@ class Store {
     QJsonObject get(const QString &space, const QString &id) const;
     int count(const QString &space) const;
     QJsonArray activeJobHeads() const;
+    QVariantMap projectJobStates() const;
     QJsonArray list(const QString &space) const;
     QJsonArray latestMessages(const QString &scope, int limit) const;
     QJsonArray activeMessages(const QString &scope, bool includeRunning = true, int limit = -1) const;

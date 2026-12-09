@@ -15,6 +15,7 @@ class MediaEngine final : public QObject {
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(bool scrubbing READ scrubbing NOTIFY scrubbingChanged)
     Q_PROPERTY(qint64 durationMs READ durationMs NOTIFY durationChanged)
+    Q_PROPERTY(bool preparingTimeline READ preparingTimeline NOTIFY preparingTimelineChanged)
     Q_PROPERTY(bool hasPreviewFrame READ hasPreviewFrame NOTIFY frameChanged)
     Q_PROPERTY(bool exporting READ exporting NOTIFY exportChanged)
     Q_PROPERTY(double exportProgress READ exportProgress NOTIFY exportChanged)
@@ -26,6 +27,7 @@ class MediaEngine final : public QObject {
     bool playing() const;
     bool scrubbing() const { return scrubActive; }
     qint64 durationMs() const;
+    bool preparingTimeline() const { return timelinePreparing; }
     bool hasPreviewFrame() const { return !previewSize().isEmpty(); }
     bool exporting() const;
     double exportProgress() const;
@@ -41,7 +43,8 @@ class MediaEngine final : public QObject {
     Q_INVOKABLE bool openSource(const QVariantMap &asset);
     Q_INVOKABLE void closeSource() { setTimeline({}); }
     void setPreviewLimit(int longEdge);
-    void setTimeline(const QJsonObject &, bool preservePreviewFrame = false);
+    void setTimeline(const QJsonObject &, bool preservePreviewFrame = false, bool prepareInBackground = false);
+    void cancelTimelinePreparation();
     static QJsonObject probe(const QString &path);
     static QString proxyFilePath(const QString &path, const QString &cacheDir);
     static QString makeProxy(const QString &path, const QString &cacheDir,
@@ -65,6 +68,7 @@ class MediaEngine final : public QObject {
     void playingChanged();
     void scrubbingChanged();
     void durationChanged();
+    void preparingTimelineChanged();
     void exportChanged();
     void exportFinished(QString path, QString error);
     void mediaError(QString message);
@@ -74,6 +78,14 @@ class MediaEngine final : public QObject {
   private:
     struct Impl;
     std::unique_ptr<Impl> d;
+#ifdef Q_OS_MACOS
+    struct PreparedTimeline;
+    void installTimeline(const PreparedTimeline &, const QString &project, const QJsonObject &sources,
+                         const QJsonArray &audioSettings, const QByteArray &fingerprint, bool captionsChanged,
+                         bool preservePreviewFrame);
+    void setPreparingTimeline(bool value);
+#endif
+    bool timelinePreparing = false;
     void tick();
     void decodeHover();
     void updateScrubPosition(qint64 position);

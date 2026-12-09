@@ -79,19 +79,24 @@ int main(int argc, char **argv) {
         auto window = qobject_cast<QQuickWindow *>(qml.rootObjects().first());
         hideNativeTitle(window);
         QMetaObject::Connection nextProjectFrame;
-        if (window) QObject::connect(&studio, &Studio::projectViewPrepared, window,
-            [&](const QString &id, qint64 preparedMs) {
+        const auto logViewFrame = [&](const QString &id, qint64 preparedMs, bool library) {
                 QObject::disconnect(nextProjectFrame);
                 QElapsedTimer sincePrepared;
                 sincePrepared.start();
                 nextProjectFrame = QObject::connect(window, &QQuickWindow::frameSwapped, &studio,
-                    [&, id, preparedMs, sincePrepared] {
-                        if (studio.project().value("id").toString() == id)
-                            Diagnostics::record("project.first_frame_submitted",
+                    [&, id, preparedMs, sincePrepared, library] {
+                        if (library ? studio.projectId().isEmpty() : studio.projectId() == id)
+                            Diagnostics::record(library ? "project.library_frame_submitted" : "project.first_frame_submitted",
                                 {{"projectId", Diagnostics::id(id)}, {"elapsedMs", preparedMs + sincePrepared.elapsed()}});
                     }, Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection));
                 window->update();
-            });
+        };
+        if (window) {
+            QObject::connect(&studio, &Studio::projectViewPrepared, window,
+                             [&](const QString &id, qint64 elapsed) { logViewFrame(id, elapsed, false); });
+            QObject::connect(&studio, &Studio::libraryViewPrepared, window,
+                             [&](const QString &id, qint64 elapsed) { logViewFrame(id, elapsed, true); });
+        }
         QTimer::singleShot(2500, &updater, &ReleaseUpdater::check);
         QTimer updateTimer;
         QObject::connect(&updateTimer, &QTimer::timeout, &updater, &ReleaseUpdater::check);
@@ -107,7 +112,7 @@ int main(int argc, char **argv) {
         QTimer::singleShot(500, &studio, restore);
         QTimer::singleShot(0, &studio, [&] {
             if (args.isSet("open-project"))
-                studio.openProject(args.value("open-project"));
+                studio.openProjectFromLibrary(args.value("open-project"));
             else if (args.isSet("open-media")) {
                 const QString file = args.value("open-media");
                 studio.newProject(QFileInfo(file).completeBaseName());

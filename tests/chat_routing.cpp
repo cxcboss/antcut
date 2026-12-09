@@ -23,6 +23,7 @@ class Endpoint {
     QTcpServer server;
     QStringList models;
     QString lastTarget;
+    QString lastInstruction;
     QJsonObject lastPlan;
     int imageCount = 0;
     int expertReviews = 0;
@@ -65,6 +66,7 @@ class Endpoint {
                 models << payload["model"].toString();
                 const auto messages = payload["messages"].toArray();
                 if (!messages.isEmpty()) {
+                    lastInstruction = messages.first().toObject()["content"].toString();
                     const auto content = messages.last().toObject().value("content");
                     imageCount = 0;
                     for (const auto &part : content.toArray()) {
@@ -128,9 +130,231 @@ void awaitCondition(Studio &studio, const std::function<bool()> &ready,
         QThread::msleep(3);
     }
 }
+
+void verifyMiMoStyleEdit(bool emptyFirstPlan) {
+    QTemporaryDir directory;
+    require(directory.isValid(), "临时资料库不可用");
+    const auto source = directory.filePath("gameplay.mp4");
+#ifdef Q_OS_WIN
+    constexpr auto encoder = "libopenh264";
+#else
+    constexpr auto encoder = "libx264";
+#endif
+    require(QProcess::execute("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi",
+                                         "-i", "color=blue:s=160x90:r=25:d=3",
+                                         "-c:v", encoder, "-pix_fmt", "yuv420p", source}) == 0,
+            "无法生成风格剪辑视频");
+    const QDir logDir(Diagnostics::logDirectory(directory.path()));
+    Diagnostics::Session diagnostics(logDir.path());
+    Endpoint endpoint;
+    MediaEngine media;
+    Studio studio(directory.path(), &media);
+    studio.newProject("风格剪辑测试");
+    studio.saveStyle({{"id", "gameplay"}, {"name", "06-小游戏-僵尸潮来袭"},
+                      {"pace", "开头快切"}, {"writing", "直接说明画面动作"}});
+    studio.setActiveStyleId("gameplay");
+    require(studio.saveConnection({{"id", "mimo"}, {"name", "本地测试端点"},
+        {"endpoint", endpoint.url()}, {"kind", "api"}, {"model", "mimo-v2.6-flash"},
+        {"vision", true}, {"visionModel", "mimo-v2.6-flash"}}), studio.error());
+    studio.setActiveConnectionId("mimo");
+    studio.importUrls({QUrl::fromLocalFile(source)});
+    awaitCondition(studio, [&] { return studio.timelineClips().size() == 1; });
+    const auto imported = studio.timelineClips();
+    const auto awaitPlan = [&] {
+        awaitCondition(studio, [&] { return endpoint.pending; });
+        while (!endpoint.lastPlan.value("prompt").isString() && endpoint.imageCount > 0) {
+            QJsonArray descriptions, segments;
+            for (int i = 0; i < endpoint.imageCount; ++i) {
+                descriptions.append("蓝色游戏画面");
+                segments.append(QJsonObject{{"description", "蓝色游戏画面"}, {"ocr", QJsonArray{}}});
+            }
+            endpoint.answer(8, 0, QString::fromUtf8(QJsonDocument(QJsonObject{
+                {"descriptions", descriptions}, {"segments", segments}}).toJson(QJsonDocument::Compact)));
+            awaitCondition(studio, [&] { return endpoint.pending; });
+        }
+    };
+    const auto request = QStringLiteral("按照选择的风格剪辑视频");
+    require(studio.send(request), studio.error());
+    awaitPlan();
+    require(endpoint.lastPlan["executionMode"] == "plan" &&
+            endpoint.lastPlan["style"].toObject()["name"] == "06-小游戏-僵尸潮来袭" &&
+            !endpoint.lastPlan["analysis"].toArray().isEmpty(),
+            QStringLiteral("按风格剪辑时未把选中风格和画面一起交给规划器（%1，%2，%3 帧组，%4 张图片）")
+                .arg(endpoint.lastPlan["executionMode"].toString(), endpoint.lastPlan["style"].toObject()["name"].toString())
+                .arg(endpoint.lastPlan["analysis"].toArray().size()).arg(endpoint.imageCount));
+    const bool windowsPlanner = endpoint.lastPlan["requiresTimelineEdit"].isBool();
+#ifdef Q_OS_WIN
+    require(windowsPlanner, "Windows 规划器未收到明确剪辑意图");
+#endif
+    if (emptyFirstPlan) {
+        endpoint.answer(8, 0, R"({"reply":"已按风格剪辑","commands":[]})");
+        awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+        require(endpoint.pending && endpoint.lastPlan["executionMode"] == "plan" &&
+                !endpoint.lastPlan["planFeedback"].toString().isEmpty() && studio.timelineClips() == imported,
+                "空剪辑方案必须先按具体错误重新规划，再写入和验收");
+    }
+    endpoint.answer(8, 0, R"({"reply":"拟缩短主画面","commands":[
+        {"type":"trim","clipId":"C1","inMs":400,"durationMs":1600}]})");
+    awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+    require(endpoint.pending && endpoint.lastPlan["executionMode"] == "verify" &&
+            endpoint.lastPlan["project"].toObject()["clips"].toArray().first().toObject()["durationMs"] == 1600 &&
+            endpoint.lastPlan["verifiedSteps"].toArray().size() == 1 &&
+            endpoint.lastInstruction.startsWith("你是剪辑蚁的验收助手"), "验收没有收到剪后实测时间线和独立验收要求");
+    if (!emptyFirstPlan) {
+        endpoint.answer(8, 0, R"({"reply":"已按原要求核对","commands":[]})");
+        awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+        require(endpoint.pending && endpoint.lastPlan["executionMode"] == "verify" &&
+                endpoint.lastPlan["validationFeedback"].toString().contains("completionCheck"),
+                "缺少验收字段必须以原草稿和具体字段错误请求修正");
+    }
+    endpoint.answer(8, 0, R"({"completionCheck":{"status":"passed","summary":"主轨原片入点为 0.4 秒，剪后长度为 1.6 秒"}})");
+    awaitCondition(studio, [&] { return !studio.busy(); });
+    const auto done = studio.jobs().first().toMap();
+    require(done["status"] == "completed" && done["outputPath"].toString().isEmpty(),
+            QStringLiteral("核对有效后应该完成草稿且不导出 · ") + done["error"].toString());
+    require(studio.timelineClips().first().toMap()["inMs"] == 400 &&
+            studio.timelineClips().first().toMap()["durationMs"] == 1600, "草稿未保存已验证的原片入点和片长");
+    {
+        Store reopened(directory.path());
+        const auto doc = reopened.get("documents", done["projectId"].toString());
+        require(doc["clips"].toArray().first().toObject()["durationMs"] == 1600, "验收通过的时间线未写入资料库");
+    }
+    studio.undo();
+    require(studio.timelineClips() == imported, "一次撤销应回到发送剪辑请求前的时间线");
+
+    QString failedJobId, failureEvent, failureReason, protocolFailureId;
+    if (emptyFirstPlan) {
+        require(studio.send(request + "，不要下载音效。"), studio.error());
+        awaitPlan();
+        endpoint.answer(8, 0, R"({"reply":"拟下载音效","commands":[
+            {"type":"addLibraryAudio","kind":"effect","query":"riser","startMs":0,"durationMs":800}]})");
+        awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+        require(endpoint.pending && endpoint.lastPlan["executionMode"] == "plan" &&
+                !endpoint.lastPlan["planFeedback"].toString().isEmpty(),
+                "过滤掉违背要求的指令后，如果没有可执行操作，应重新规划");
+        endpoint.answer(8, 0, R"({"reply":"已按风格剪辑","commands":[]})");
+        awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+        const auto failed = studio.jobs().first().toMap();
+        require(!endpoint.pending && failed["status"] == "failed" && studio.timelineClips() == imported,
+                "重试后仍没有剪辑指令时应保留时间线，并且无需进入验收");
+        failedJobId = failed["id"].toString();
+        failureEvent = "plan.rejected";
+        failureReason = "empty_timeline_plan";
+
+        require(studio.send("如何按照选择的风格剪辑视频？"), studio.error());
+        awaitPlan();
+        endpoint.answer(8, 0, R"({"reply":"请选择风格，再发送剪辑指令","commands":[]})");
+        awaitPlan();
+        require(endpoint.lastPlan["executionMode"] == "verify", "正常咨询无需补写剪辑指令");
+        endpoint.answer(8, 0, R"({"reply":"请选择风格，再发送剪辑指令","commands":[],
+            "completionCheck":{"status":"informational","summary":"仅咨询使用方法"}})");
+        awaitCondition(studio, [&] { return !studio.busy(); });
+        require(studio.jobs().first().toMap()["status"] == "completed" && studio.timelineClips() == imported,
+                "纯咨询应回复用户且保留草稿");
+
+        studio.newProject("没有素材的风格剪辑");
+        studio.setActiveConnectionId("mimo");
+        require(studio.send(request), studio.error());
+        awaitPlan();
+        endpoint.answer(8, 0, R"({"reply":"请先导入原片","commands":[]})");
+        awaitPlan();
+        require(endpoint.lastPlan["executionMode"] == "verify", "缺少素材时不应强制要求剪辑指令");
+        endpoint.answer(8, 0, R"({"completionCheck":{"status":"blocked","summary":"项目还没有可剪辑的素材"}})");
+        awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+        require(!endpoint.pending && studio.jobs().first().toMap()["status"] == "failed" && studio.timelineClips().isEmpty(),
+                "明确的素材障碍应保留草稿并结束");
+    } else {
+        require(studio.send(request), studio.error());
+        awaitPlan();
+        const auto original = imported.first().toMap();
+        const QJsonObject noChange{{"type", "trim"}, {"clipId", "C1"},
+            {"inMs", QJsonValue::fromVariant(original["inMs"])}, {"durationMs", QJsonValue::fromVariant(original["durationMs"])}};
+        endpoint.answer(8, 0, QString::fromUtf8(QJsonDocument(QJsonObject{
+            {"reply", "拟剪辑"}, {"commands", QJsonArray{noChange}}}).toJson(QJsonDocument::Compact)));
+        awaitPlan();
+        require(endpoint.lastPlan["executionMode"] == "verify", "应核对编辑操作的实际保存结果");
+        endpoint.answer(8, 0, R"({"completionCheck":{"status":"passed","summary":"已剪辑完成"}})");
+        awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+        const auto failed = studio.jobs().first().toMap();
+        require(!endpoint.pending && failed["status"] == "failed" && studio.timelineClips() == imported,
+                "操作未改变草稿时不能把明确的剪辑任务验收为完成");
+        failedJobId = failed["id"].toString();
+        failureEvent = "editor.completion_checked";
+        failureReason = "completion_no_saved_edit";
+
+        if (windowsPlanner) {
+            require(studio.send(request), studio.error());
+            awaitPlan();
+            endpoint.answer(8, 0, R"({"reply":"拟缩短主画面","commands":[
+                {"type":"trim","clipId":"C1","inMs":400,"durationMs":1500}]})");
+            awaitPlan();
+            require(endpoint.lastPlan["executionMode"] == "verify", "编辑后应进入验收");
+            endpoint.answer(8, 0, R"({"completionCheck":{"status":"passed","summary":" "},"commands":[]})");
+            awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+            require(endpoint.pending && endpoint.lastPlan["validationFeedback"].toString().contains("completionCheck.summary"),
+                    "摘要缺失时应明确请求补齐该字段");
+            endpoint.answer(8, 0, R"({"completionCheck":{"status":"unknown","summary":"内部模型文案"},"commands":[]})");
+            awaitCondition(studio, [&] { return endpoint.pending || !studio.busy(); });
+            const auto failure = studio.jobs().first().toMap();
+            require(!endpoint.pending && failure["status"] == "failed" &&
+                    studio.timelineClips().first().toMap()["durationMs"] == 1500,
+                    "连续两次返回无效验收结果时应结束请求，并保留已写入的草稿");
+            protocolFailureId = failure["id"].toString();
+        }
+    }
+
+    QFile log(logDir.filePath(logDir.entryList({"*.log"}, QDir::Files).value(0)));
+    require(log.open(QIODevice::ReadOnly), "无法读取风格剪辑诊断日志");
+    const auto contents = log.readAll();
+    require(!contents.contains(request.toUtf8()) && !contents.contains(QString("蓝色游戏画面").toUtf8()) &&
+            !contents.contains(QString("主轨原片入点为").toUtf8()) && !contents.contains(source.toUtf8()) &&
+            !contents.contains(QString("内部模型文案").toUtf8()),
+            "风格剪辑的诊断日志包含提示词、模型文案或素材路径");
+    int savedSteps = 0;
+    bool initialPlan = false, acceptedEdits = false, checked = false, rejected = false;
+    bool protocolRetry = false, protocolFailed = false, workerFailed = false;
+    for (const auto &line : contents.split('\n')) {
+        const auto row = QJsonDocument::fromJson(line).object();
+        const auto data = row["data"].toObject();
+        if (data["jobId"] == done["id"].toString()) {
+            initialPlan |= row["event"] == "plan.requested" && data["mode"] == "plan" &&
+                data["requiresTimelineEdit"].toBool() && data["analysisCount"].toInt() == 1;
+            acceptedEdits |= row["event"] == "plan.accepted" && data["workerCommandCount"] == 1 &&
+                data["effectiveCommandCount"] == 1 && data["exportCommandCount"] == 0;
+            if (row["event"] == "edit.saved") ++savedSteps;
+            checked |= row["event"] == "editor.completion_checked" && data["result"] == "passed" &&
+                data["savedTimelineEdit"].toBool();
+        }
+        if (data["jobId"] == failedJobId) {
+            require(row["event"] != "edit.saved", "失败的空计划或空修改不应留下写入事件");
+            rejected |= row["event"] == failureEvent && data["reason"] == failureReason &&
+                (emptyFirstPlan ? data["retry"].toBool() && data["workerCommandCount"] == 1 &&
+                    data["commandCount"] == 0 : !data["savedTimelineEdit"].toBool());
+        }
+        if (!protocolFailureId.isEmpty() && data["jobId"] == protocolFailureId) {
+            protocolRetry |= row["event"] == "plan.reply_checked" && data["mode"] == "verify" && data["attempt"] == 1 &&
+                data["rawCommandCount"] == 0 && data["retry"].toBool() && data["reason"] == "completion_summary_missing" &&
+                data["field"] == "completionCheck.summary";
+            protocolFailed |= row["event"] == "plan.reply_checked" && data["mode"] == "verify" && data["attempt"] == 2 &&
+                !data["retry"].toBool() && data["reason"] == "completion_status_invalid";
+            workerFailed |= row["event"] == "worker.finished" && data["operation"] == "plan" &&
+                data["status"] == "failed" && data["reason"] == "completion_status_invalid";
+        }
+    }
+    require(initialPlan && acceptedEdits && savedSteps == 1 && checked && rejected,
+            "风格剪辑成功和拒绝应有可串联的安全日志");
+    require(protocolFailureId.isEmpty() || (protocolRetry && protocolFailed && workerFailed),
+            "验收协议重试及失败应记录具体字段、次数和原因");
+}
+
 int main(int argc, char **argv) {
     QGuiApplication app(argc,argv);
     try {
+        if (app.arguments().contains("--mimo-style-plan") || app.arguments().contains("--mimo-style-verify")) {
+            verifyMiMoStyleEdit(app.arguments().contains("--mimo-style-plan"));
+            return 0;
+        }
+#ifndef Q_OS_WIN
         const auto range = [](qint64 start, qint64 end) {
             return QJsonObject{{"startMs", start}, {"endMs", end}};
         };
@@ -406,12 +630,31 @@ int main(int argc, char **argv) {
         visual.pending = nullptr;
         awaitCondition(restored, [&] { return restored.project()["name"] == "流式改名成功" && !restored.busy(); });
         require(restored.chooseChatModel("vision-auto", "image-model-z"), restored.error());
-        restored.importUrls({QUrl::fromLocalFile(directory.filePath("trim-test.mp4"))});
+        const auto migrationSource = directory.filePath("升级资料库里的原片.mp4");
+        require(QFile::copy(directory.filePath("trim-test.mp4"), migrationSource), "无法准备独立的升级素材");
+        {
+            // Distinct original bytes in a valid MP4 without changing its frames or duration.
+            QFile source(migrationSource);
+            const auto freeBox = QByteArray::fromHex("0000001066726565") + "upgrade2";
+            require(source.open(QIODevice::Append) && source.write(freeBox) == freeBox.size(), "无法追加测试文件的 MP4 free box");
+        }
+        restored.importUrls({QUrl::fromLocalFile(migrationSource)});
         awaitCondition(restored, [&] { return restored.project().value("clips").toList().size() == 1; });
+        {
+            // Simulate a library that already analyzed this original with 0.8.7.
+            Store cache(directory.path());
+            const auto asset = restored.assets().first().toMap();
+            const auto duration = asset["durationMs"].toLongLong();
+            const QJsonArray fullRange{QJsonObject{{"startMs", 0}, {"endMs", duration}}};
+            cache.put("analysisData", "old-shared", {{"segments", QJsonArray{QJsonObject{
+                {"startMs", 0}, {"endMs", duration}, {"sampleMs", duration / 2}, {"description", "旧版素材识别结果"}}}}});
+            cache.put("sourceAnalysis/" + asset["contentId"].toString(), "old-range",
+                      {{"ref", "old-shared"}, {"ranges", fullRange}});
+        }
         restored.send("按照选择的风格剪辑视频");
         awaitCondition(restored, [&] { return visual.pending; });
         require(visual.models.last() == "image-model-z" && visual.imageCount > 0,
-                "剪辑任务未先把抽帧交给对话里选择的视觉模型");
+                "升级后第一次按风格剪辑没有把旧素材重新交给视觉模型");
         require(visual.sampledSize == QSize(160, 90), "短视频的小尺寸画面被二次缩放");
         QJsonArray observed;
         for (int i = 0; i < visual.imageCount; ++i) observed.append("读取了第" + QString::number(i + 1) + "张画面");
@@ -424,6 +667,7 @@ int main(int argc, char **argv) {
                            activity["detail"].toString().contains(observed.first().toString());
                 }), "画面分析完成后，等待计划时没有显示实际观察");
         const auto seen = visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject()["segments"].toArray();
+        const auto migratedJobId = restored.jobs().first().toMap()["id"].toString();
         require(std::any_of(seen.begin(), seen.end(), [&](const QJsonValue &frame) {
                     return frame.toObject()["description"] == observed.first() &&
                            frame.toObject()["visualProvider"] == "image-model-z";
@@ -457,10 +701,10 @@ int main(int argc, char **argv) {
         {
             Store cache(directory.path());
             const auto digest = restored.assets().first().toMap()["contentId"].toString();
-            const auto links = cache.list("sourceAnalysis/" + digest);
+            const auto links = cache.list(SourceAnalysis::indexSpace(digest));
             require(!links.isEmpty(), "没有可复用的原片分析记录");
             const auto link = links.last().toObject();
-            auto data = cache.get("analysisData", link["ref"].toString());
+            auto data = cache.get(SourceAnalysis::dataSpace, link["ref"].toString());
             data["segments"] = sparse;
             SourceAnalysis::save(cache, digest, link["ranges"].toArray(), data, "test-sparse", "test-signature", true, true);
         }
@@ -468,7 +712,7 @@ int main(int argc, char **argv) {
         restored.setActiveConnectionId("vision-auto");
         require(restored.chooseChatModel("vision-auto", "image-model-z"), restored.error());
         const auto copyPath = directory.filePath("已经改名的副本.mp4");
-        require(QFile::copy(directory.filePath("trim-test.mp4"), copyPath), "无法准备跨项目副本");
+        require(QFile::copy(migrationSource, copyPath), "无法准备跨项目副本");
         restored.importUrls({QUrl::fromLocalFile(copyPath)});
         awaitCondition(restored, [&] { return restored.assets().size() == 1; });
         require(restored.assets().first().toMap()["contentId"].toString().size() == 64, "导入素材缺少内容标识");
@@ -477,6 +721,7 @@ int main(int argc, char **argv) {
         require(!visual.imageCount && visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject()
                     ["segments"].toArray() == sparse,
                 "改名副本应直接使用前一个项目的画面识别");
+        const auto reusedJobId = restored.jobs().first().toMap()["id"].toString();
         visual.answer(5, 0);
         awaitCondition(restored, [&] { return !restored.busy(); });
         restored.reidentifyAsset(restored.assets().first().toMap()["id"].toString());
@@ -492,6 +737,30 @@ int main(int argc, char **argv) {
         visual.answer(5, 0, R"({"descriptions":[]})");
         awaitCondition(restored, [&] { return !restored.busy(); });
         require(restored.jobs().first().toMap()["status"] == "failed", "无有效观察的重新识别应报告失败");
+        const auto failedRefreshJobId = restored.jobs().first().toMap()["id"].toString();
+        {
+            QFile evidenceLog(logDir.filePath(logDir.entryList({QStringLiteral("*.log")}, QDir::Files).first()));
+            require(evidenceLog.open(QIODevice::ReadOnly), "无法读取素材识别测试日志");
+            bool migrationMiss = false, migrationSaved = false, sharedHit = false, refreshFailed = false;
+            while (!evidenceLog.atEnd()) {
+                const auto event = QJsonDocument::fromJson(evidenceLog.readLine()).object();
+                const auto fields = event["data"].toObject();
+                if (event["event"] == "analysis.cache_checked") {
+                    migrationMiss |= fields["jobId"] == migratedJobId && fields["knowledgeVersion"] == 2 &&
+                        fields["cacheResult"] == "miss" && fields["requestedFrames"].toInt() > 0 &&
+                        fields["reusedFrames"] == 0 && !fields["sourceRanges"].toArray().isEmpty();
+                    sharedHit |= fields["jobId"] == reusedJobId && fields["cacheResult"] == "hit" &&
+                        fields["reusedFrames"].toInt() > 0 && fields["requestedFrames"] == 0;
+                }
+                migrationSaved |= event["event"] == "analysis.content_resolved" && fields["jobId"] == migratedJobId &&
+                    fields["result"] == "recognized" && fields["published"].toBool();
+                refreshFailed |= event["event"] == "analysis.content_failed" && fields["jobId"] == failedRefreshJobId &&
+                    fields["stage"] == "recognize_frames" && fields["reason"] == "vision_observation_invalid";
+            }
+            require(migrationMiss && migrationSaved && sharedHit && refreshFailed,
+                    QStringLiteral("素材日志未区分升级后首次识别、保存、跨项目命中及模型描述错误 (%1/%2/%3/%4)")
+                        .arg(migrationMiss).arg(migrationSaved).arg(sharedHit).arg(refreshFailed));
+        }
         restored.clearError();
         restored.openProject(originalProject);
         restored.send("按照选择的风格剪辑视频");
@@ -997,6 +1266,9 @@ int main(int argc, char **argv) {
         require(finalLogs.open(QIODevice::ReadOnly) && finalLogs.readAll().contains("editor_review.tail_checked"),
                 "审片自动清理片尾时应留下诊断事件");
         return 0;
+#else
+        require(false, "请选择要运行的小米风格计划或验收测试");
+#endif
     } catch (const std::exception &e) {
         qCritical() << e.what();
         return 1;

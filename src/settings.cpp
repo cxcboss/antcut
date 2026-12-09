@@ -128,7 +128,7 @@ void Studio::setPreviewQuality(const QString &value) {
         prefs["previewQuality"] = value;
         db.put("app", "preferences", prefs);
         media->setPreviewLimit(value == "480" ? 854 : value == "720" ? 1280 : 0);
-        media->setTimeline(current, true);
+        media->setTimeline(current, true, media->preparingTimeline());
         emit settingsChanged();
     });
 }

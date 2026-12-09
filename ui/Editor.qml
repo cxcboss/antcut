@@ -282,11 +282,15 @@ Item {
     Connections {
         target: studio
         function onProjectChanged() {
-            if (root.observedProject !== (studio.project.id || "")) {
+            if (root.observedProject !== studio.projectId) {
                 root.clearSourcePreview()
                 root.clearBinSelection()
                 root.readingSources.clear()
                 root.clearEditResult()
+                if (root.playerFocused) root.togglePlayerFocus()
+                if (douyinPreview.visible) douyinPreview.close()
+                if (canvasDialog.visible) canvasDialog.close()
+                if (trim.visible) trim.close()
             } else {
                 for (const f of [voiceFlight, captionFlight])
                     if (f.destination && !root.sameWrite(f.projectId, f.expected)) f.stop()
@@ -447,6 +451,7 @@ Item {
                 id: assistantPane
                 anchors.fill: parent
                 host: root.host
+                projectChat: true
                 onStopRequested: shield.askToInterrupt()
             }
         }
@@ -925,12 +930,12 @@ Item {
                         ToolTip.text: modelData.kind === "video" ? "点击预览，左右移鼠标查看源片，双击加入时间线"
                             : playable ? "点击预览，双击或拖到时间线" : "双击显示文件"
                         onPositionChanged: mouse => {
-                            if (pressed || mouse.y > 63) {
+                            if (!assetKey || pressed || mouse.y > 63) {
                                 if (tile.skimmedId) root.clearSourceSkim(tile.skimmedId)
                                 tile.skimmedId = ""
                                 return
                             }
-                            tile.skimmedId = modelData.id
+                            tile.skimmedId = assetKey
                             root.skimSource(modelData, mouse.x / Math.max(1, width))
                         }
                         onExited: {
@@ -1134,7 +1139,7 @@ Item {
                     text: "抖音预览"
                     plain: true
                     implicitHeight: 26
-                    enabled: media.durationMs > 0
+                    enabled: !media.preparingTimeline && media.durationMs > 0
                     onClicked: douyinPreview.open()
                 }
                 AntComboBox {
@@ -1154,7 +1159,7 @@ Item {
                     objectName: "playerFullscreen"
                     visible: !root.showSource
                     hint: "播放器全屏"
-                    enabled: media.durationMs > 0
+                    enabled: !media.preparingTimeline && media.durationMs > 0
                     glyph: "editFit"
                     plain: true
                     implicitHeight: 24
@@ -1169,7 +1174,7 @@ Item {
                 PreviewSurface {
                     anchors.fill: parent
                     engine: visible ? media : null
-                    visible: !root.showSource && media.durationMs > 0 && !douyinPreview.visible
+                    visible: !root.showSource && !media.preparingTimeline && media.durationMs > 0 && !douyinPreview.visible
                 }
                 Image {
                     anchors.fill: parent
@@ -1210,8 +1215,8 @@ Item {
                 }
                 LabelText {
                     anchors.centerIn: parent
-                    visible: !root.showSource && !media.durationMs
-                    text: "暂无预览"
+                    visible: !root.showSource && (media.preparingTimeline || !media.durationMs)
+                    text: media.preparingTimeline ? "正在准备预览…" : "暂无预览"
                     color: Theme.secondary
                 }
             }

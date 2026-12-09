@@ -2,6 +2,7 @@
 #include "common.h"
 #include "core/analysisinput.h"
 #include "core/projectnaming.h"
+#include "core/sourceanalysis.h"
 
 #include <algorithm>
 
@@ -49,7 +50,7 @@ void Studio::suggestProjectTitle(QJsonObject &job, bool allowAutomaticName) {
         const auto source = assets.at(index).toObject()["path"].toString();
         const auto signature = analysisFileSignature(source);
         if (signature.isEmpty() || source != record["path"].toString() || record["signature"] != signature) continue;
-        const auto data = db.get("analysisData", record["ref"].toString());
+        const auto data = db.get(SourceAnalysis::dataSpace, record["ref"].toString());
         analysis.append(QJsonObject{{"assetId", assetId}, {"analysis", data}});
     }
     const auto observations = ProjectNaming::timelineObservations(document, analysis);

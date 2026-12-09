@@ -2,6 +2,7 @@
 #include "audiotiming.h"
 #include "common.h"
 #include "core/analysisinput.h"
+#include "core/sourceanalysis.h"
 #include "core/store.h"
 #include <QElapsedTimer>
 #include <QProcess>
@@ -179,7 +180,7 @@ QJsonObject ShotAnalysis::search(const QString &library, const QString &projectI
         if (ref.isEmpty() || source.signature.isEmpty() || source.refs.contains(ref) ||
             link["signature"] != source.signature) return;
         source.refs.insert(ref);
-        const auto data = db.get("analysisData", ref);
+        const auto data = db.get(SourceAnalysis::dataSpace, ref);
         for (const auto &v : data["segments"].toArray())
             addObservation(source, terms, v.toObject(), matches);
     };
@@ -187,7 +188,7 @@ QJsonObject ShotAnalysis::search(const QString &library, const QString &projectI
     for (auto &source : sources) {
         const auto digest = source.asset["contentId"].toString();
         if (digest.isEmpty() || source.signature.isEmpty() || source.asset["contentSignature"] != source.signature) continue;
-        db.visitNewest("sourceAnalysis/" + digest, [&](const QString &, QJsonObject link) {
+        db.visitNewest(SourceAnalysis::indexSpace(digest), [&](const QString &, QJsonObject link) {
             shared.insert(source.asset["id"].toString());
             link["signature"] = source.signature;
             read(source, link);
@@ -204,7 +205,7 @@ QJsonObject ShotAnalysis::search(const QString &library, const QString &projectI
             }
             return true;
         });
-        db.visitNewest("analysisIndex", [&](const QString &key, const QJsonObject &link) {
+        db.visitNewest(SourceAnalysis::pathSpace, [&](const QString &key, const QJsonObject &link) {
             // The key starts with a canonical path and a separator. Paths can themselves contain '|'.
             for (auto pos = key.indexOf('|'); pos >= 0; pos = key.indexOf('|', pos + 1)) {
                 const auto ids = paths.value(key.left(pos));

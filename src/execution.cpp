@@ -9,6 +9,7 @@
 #include "media/motiongraphics.h"
 #include "core/exportselection.h"
 #include "core/analysisinput.h"
+#include "core/sourceanalysis.h"
 #include "core/projectnaming.h"
 #include "core/managercontext.h"
 #include "core/edits.h"
@@ -327,7 +328,7 @@ QJsonObject sourceVoiceReference(const Store &store, const QJsonObject &job, con
         const auto row = entry.toObject();
         const auto path = row["path"].toString();
         if (row["assetId"] != id || row["signature"].toString().isEmpty() || row["signature"] != analysisFileSignature(path)) continue;
-        const auto audio = store.get("analysisData", row["ref"].toString())["audio"].toObject();
+        const auto audio = store.get(SourceAnalysis::dataSpace, row["ref"].toString())["audio"].toObject();
         for (const auto &value : AudioTiming::voiceReferences(audio)) {
             auto cue = value.toObject();
             if (cue["startMs"].toInteger() != start || cue["endMs"].toInteger() != end) continue;
@@ -487,6 +488,54 @@ bool liveJob(const QJsonObject &j) {
 bool doneJob(const QJsonObject &j) {
     return j["status"] == "completed" || j["status"] == "failed" || j["status"] == "cancelled";
 }
+
+bool requiresTimelineEdit(const QString &intent, bool hasStyle, bool hasObservations, bool hasClips) {
+    if (containsAny(intent, {"怎么", "如何", "想知道", "有哪些", "什么风格", "只给方案", "只给建议",
+                             "只分析", "先别动", "不修改", "不用剪", "不要剪", "别剪"}))
+        return false;
+    static const QRegularExpression applyStyle(QStringLiteral(
+        R"(^(?:(?:请|帮我|麻烦|直接)\s*)*(?:按(?:照)?|用|依照)\s*(?:选择的|选中的|已选的|所选(?:的)?|当前(?:的)?)\s*(?:剪辑)?风格\s*(?:来)?剪(?:辑)?)"));
+    if (applyStyle.match(intent.trimmed()).hasMatch()) return hasStyle && hasObservations;
+    if ((EditPlan::montage(intent) || EditPlan::durationGoal(intent).second > 0) && hasObservations) return true;
+    static const QRegularExpression directEdit(QStringLiteral(
+        R"(^(?:(?:请|帮我|麻烦|直接|先|把|将)\s*)*(?:修剪|裁剪|剪短|分割|删掉|删除|添加|加上|修改|调整)[^，。！？\n]{0,32}(?:视频|片段|镜头|字幕|配音|旁白|音轨|贴纸|转场|时间线))"));
+    return (hasClips || hasObservations) &&
+        (directEdit.match(intent.trimmed()).hasMatch() || !explicitTimedSubtitle(intent).isEmpty());
+}
+
+QJsonObject planLogFields(const QJsonObject &job, bool guiding) {
+    const auto mode = guiding ? "guidance" : job["checkingCompletion"].toBool() ? "verify"
+        : job["executionFeedback"].isObject() ? "repair" : job["manualContinuation"].toBool() ? "resume"
+        : job["reviewRevision"].isObject() ? "review" : "plan";
+    return {{"jobId", Diagnostics::id(job["id"])}, {"projectId", Diagnostics::id(job["projectId"])},
+        {"mode", mode}, {"validationAttempt", job["planValidationAttempts"].toInt()}};
+}
+
+bool recordPlanChecks(const QJsonObject &context, const QJsonArray &checks) {
+    static const QSet<QString> reasons{"plan_reply_not_json", "plan_lookup_limit", "plan_commands_invalid",
+        "plan_command_type_missing", "plan_reply_missing", "completion_lookup_not_allowed", "completion_check_missing",
+        "completion_status_invalid", "completion_summary_missing", "completion_commands_inconsistent"};
+    static const QSet<QString> fields{"managerLookups", "commands", "commands.type", "reply",
+        "completionCheck", "completionCheck.status", "completionCheck.summary"};
+    bool rejected = false;
+    for (qsizetype i = 0; i < qMin<qsizetype>(checks.size(), 2); ++i) {
+        const auto check = checks.at(i).toObject();
+        const auto reason = check["reason"].toString(), field = check["field"].toString();
+        const bool invalid = reasons.contains(reason);
+        auto data = context;
+        data["attempt"] = i + 1;
+        data["result"] = invalid ? "rejected" : "accepted";
+        if (check["rawCommandCount"].isDouble()) data["rawCommandCount"] = check["rawCommandCount"];
+        if (invalid) {
+            data["reason"] = reason;
+            data["retry"] = check["retry"].toBool();
+            if (fields.contains(field)) data["field"] = field;
+            rejected = !check["retry"].toBool();
+        }
+        Diagnostics::record("plan.reply_checked", data, invalid ? Diagnostics::Level::Warning : Diagnostics::Level::Info);
+    }
+    return rejected;
+}
 } // namespace
 QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
     // Only host-authored labels and persisted execution state belong in the disclosure.
@@ -620,6 +669,7 @@ void Studio::planJob(QJsonObject j) {
     }
     QJsonArray refs;
     QSet<QString> ready;
+    bool needsFreshEvidence = false;
     for (const auto &entry : j["analysis"].toArray()) {
         auto ref = entry.toObject();
         const auto aid = ref["assetId"].toString();
@@ -627,8 +677,11 @@ void Studio::planJob(QJsonObject j) {
             (!ranges.contains(aid) || ref["sourceRanges"] != ranges[aid])) ||
             paths[aid] != ref["path"] || !ref["signature"].isString() ||
             ref["signature"] != analysisFileSignature(ref["path"].toString())) continue;
-        auto data = db.get("analysisData", ref["ref"].toString());
-        if (data.isEmpty()) continue;
+        auto data = db.get(SourceAnalysis::dataSpace, ref["ref"].toString());
+        if (data.isEmpty()) {
+            needsFreshEvidence = true;
+            continue;
+        }
         if (data["audio"].isObject() && j["sourceStudy"].toBool()) {
             auto audio = data["audio"].toObject();
             audio["voiceReferences"] = AudioTiming::voiceReferences(audio);
@@ -638,7 +691,7 @@ void Studio::planJob(QJsonObject j) {
         ref["analysis"] = data;
         refs.append(without(ref, {"path", "signature", "contentId", "ref", "activityName", "activityFrames", "activityDetail"}));
     }
-    if (!checking && !recovering && !pid.isEmpty() && (ready.size() != ranges.size() ||
+    if (((!checking && !recovering) || needsFreshEvidence) && !pid.isEmpty() && (ready.size() != ranges.size() ||
         (!ranges.isEmpty() && j["analysisRanges"] != ranges))) {
         beginAnalysis(j);
         return;
@@ -839,7 +892,10 @@ void Studio::planJob(QJsonObject j) {
     }
     req["conversation"] = ManagerContext::projectConversation(db, pid, j);
     if (j["verifiedEditing"].toBool()) {
+        if ((!checking && !recovering) || !j.value("requiresTimelineEdit").isBool())
+            j["requiresTimelineEdit"] = requiresTimelineEdit(intent, !style.isEmpty(), !refs.isEmpty(), !doc["clips"].toArray().isEmpty());
         req["executionMode"] = checking ? "verify" : recovering ? "repair" : "plan";
+        req["requiresTimelineEdit"] = j["requiresTimelineEdit"];
         req["verifiedSteps"] = j["verifiedSteps"].toArray();
         req["executionFeedback"] = j["executionFeedback"];
         req["pendingExport"] = j["wantsExport"].toBool();
@@ -883,8 +939,17 @@ void Studio::planJob(QJsonObject j) {
     const QJsonObject route{{"id", id}, {"connectionId", connCfg["id"]}, {"connectionName", connCfg["name"]},
                             {"model", connCfg["model"]}, {"projectId", pid}};
     req["progressToken"] = newId();
-    launchWorker(id, req, [this, id, epoch, guiding, checking, route, doc](QJsonObject result, QString err) {
+    const auto context = planLogFields(j, guiding);
+    auto requestLog = context;
+    requestLog["assetCount"] = assets.size();
+    requestLog["analysisCount"] = refs.size();
+    requestLog["styleSelected"] = !style.isEmpty();
+    requestLog["requiresTimelineEdit"] = j["requiresTimelineEdit"].toBool();
+    requestLog["hasFeedback"] = j["planFeedback"].isString() || recovering;
+    Diagnostics::record("plan.requested", requestLog);
+    launchWorker(id, req, [this, id, epoch, guiding, checking, route, doc, context](QJsonObject result, QString err) {
         logUsage(result, route, checking ? "completion_check" : guiding ? "guidance" : "plan");
+        const bool protocolRejected = recordPlanChecks(context, result["planChecks"].toArray());
         if (epochs.value(id) != epoch || !activeJobs.contains(id))
             return;
         auto job = db.get("jobs", id);
@@ -900,7 +965,7 @@ void Studio::planJob(QJsonObject j) {
                 queueAdvance(id, (transientRetries + 1) * 800);
                 return;
             }
-            if (job["verifiedEditing"].toBool() && job["repairCount"].toInt() < 3 && containsAny(err, {
+            if (!protocolRejected && job["verifiedEditing"].toBool() && job["repairCount"].toInt() < 3 && containsAny(err, {
                     "captionLines", "durationMs", "clipIds", "completionCheck", "剪辑指令",
                     "未知编辑操作", "不存在的片段", "素材音色需要", "模型回复缺少", "格式不正确"})) {
                 job["repairCount"] = job["repairCount"].toInt() + 1;
@@ -948,16 +1013,14 @@ void Studio::planJob(QJsonObject j) {
             result["commands"] = EditPlan::resolveReferences(doc, result.value("commands").toArray());
         if (checking) acceptCompletionCheck(job, result);
         else acceptCommands(job, result, guiding);
-    }, [this, id, epoch](const QString &event) {
+    }, [this, id, epoch, checking](const QString &event) {
         if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
         auto job = db.get("jobs", id);
         if (job["stage"] != "plan") return;
-        static const QHash<QString, QString> phases{
-            {"plan-waiting", "等待模型返回剪辑方案"},
-            {"plan-checking", "核对时间点与剪辑操作"},
-            {"plan-retrying", "返回的方案未通过校验，正在重新编排"},
-        };
-        const auto phase = phases.value(event);
+        QString phase;
+        if (event == "plan-waiting") phase = checking ? "等待模型核对已保存的草稿" : "等待模型返回剪辑方案";
+        else if (event == "plan-checking") phase = checking ? "核对验收结果" : "核对时间点与剪辑操作";
+        else if (event == "plan-retrying") phase = checking ? "验收回复未通过校验，正在重新核对" : "返回的方案未通过校验，正在重新编排";
         if (!phase.isEmpty() && phase != job["phase"].toString()) {
             job["phase"] = phase;
             updateJob(job);
@@ -989,6 +1052,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     auto id = j["id"].toString(), s = j["scope"].toString();
     auto old = j["commands"].toArray();
     auto commands = reply["commands"].toArray();
+    const auto workerCommandCount = commands.size();
     const bool recovering = j["executionFeedback"].isObject();
     if (recovering) {
         QJsonArray remaining;
@@ -1020,7 +1084,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                                   "脚步声", "撞击声", "转场声", "背景音", "背景曲", "声音素材"})) {
             QString observations;
             for (const auto &entry : j["analysis"].toArray()) {
-                const auto record = db.get("analysisData", entry.toObject()["ref"].toString());
+                const auto record = db.get(SourceAnalysis::dataSpace, entry.toObject()["ref"].toString());
                 for (const auto &value : record["segments"].toArray()) {
                     const auto description = value.toObject()["description"].toString().simplified();
                     if (!description.isEmpty()) observations += description.left(220) + "\n";
@@ -1075,9 +1139,13 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     const auto message = skippedGeneratedName && commands.isEmpty()
         ? QStringLiteral("整段视频的主题还不够明确，已保留原名。") : reply["reply"].toString();
     const bool needsFilm = j["sourceStudy"].toBool() && !guiding && !resumingAfterEdit && !recovering && !j["reviewRevision"].isObject();
-    const bool clarification = commands.isEmpty() && containsAny(message, {"？", "?"}) &&
+    const bool needsTimelineEdit = j["requiresTimelineEdit"].toBool() && !localProvider && !guiding &&
+        !resumingAfterEdit && !recovering && !j["reviewRevision"].isObject();
+    const bool clarification = !needsTimelineEdit && commands.isEmpty() && containsAny(message, {"？", "?"}) &&
         (!needsFilm || containsAny(message, {"请确认", "请提供", "需要确认"})) &&
         !containsAny(message, {"没有可用的音乐", "没有找到配乐", "等你提供音乐", "先提供一段音乐", "没有音乐素材"});
+    auto planLog = planLogFields(j, guiding);
+    planLog["workerCommandCount"] = workerCommandCount;
     if (!clarification && !j["manager"].toBool() && !j["projectId"].toString().isEmpty()) {
         int omittedNarration = 0;
         try {
@@ -1218,14 +1286,20 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
                                              {}, needsFilm ? j["analysisRanges"].toObject() : QJsonObject{});
                 if (rebuild) checkRebuildNarrationSchedule(document, commands);
             }
+            if (needsTimelineEdit) {
+                require(std::any_of(commands.cbegin(), commands.cend(), [](const auto &value) {
+                    return EditPlan::timelineCommand(value.toObject()["type"].toString());
+                }), "模型未返回可执行的时间线剪辑指令。请按用户要求和当前素材、风格或片段，返回能实际修改草稿的 commands。");
+            }
         } catch (const std::exception &exception) {
             const auto reason = QString::fromUtf8(exception.what());
             const auto validationAttempts = j["planValidationAttempts"].toInt(j["planFeedback"].isString() ? 1 : 0);
             const int validationLimit = j["timelineRebuildTarget"].isString() ? 3 : 1;
             const bool retry = validationAttempts < validationLimit && !localProvider;
-            Diagnostics::record("plan.rejected", {{"jobId", Diagnostics::id(j["id"])},
-                {"projectId", Diagnostics::id(j["projectId"])}, {"reason", Diagnostics::errorCode(reason)},
-                {"commandCount", commands.size()}, {"retry", retry}}, Diagnostics::Level::Warning);
+            planLog["reason"] = Diagnostics::errorCode(reason);
+            planLog["commandCount"] = commands.size();
+            planLog["retry"] = retry;
+            Diagnostics::record("plan.rejected", planLog, Diagnostics::Level::Warning);
             if (retry) {
                 auto feedback = reason;
                 const auto prior = j["planFeedback"].toString();
@@ -1266,7 +1340,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
         bool analyzed = false;
         for (const auto &entry : j["analysis"].toArray()) {
             const auto record = entry.toObject();
-            const auto evidence = db.get("analysisData", record["ref"].toString());
+            const auto evidence = db.get(SourceAnalysis::dataSpace, record["ref"].toString());
             if (evidence["source"].toString().contains(" + ")) {
                 analyzed = true;
                 break;
@@ -1322,6 +1396,10 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
         next.append(c);
     }
     if (!newExports.isEmpty()) exportPlan = newExports;
+    planLog["effectiveCommandCount"] = qMax<qsizetype>(0, next.size() - index);
+    planLog["exportCommandCount"] = exportPlan.size();
+    planLog["clarification"] = clarification;
+    Diagnostics::record("plan.accepted", planLog);
     j["exportPlan"] = exportPlan;
     j["exportInstruction"] = exportInstruction;
     j["commands"] = next;
@@ -1923,7 +2001,7 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
     if (type == "search") {
         QString query = cmd["query"].toString();
         QStringList found;
-        for (auto v : db.list("facts")) {
+        for (auto v : db.list(SourceAnalysis::factsSpace)) {
             auto r = v.toObject();
             if ((r["text"].toString() + r["path"].toString()).contains(query, Qt::CaseInsensitive))
                 found << r["path"].toString();
@@ -2171,7 +2249,7 @@ void Studio::finishJob(QJsonObject j) {
             ? QStringLiteral("用原素材音色新增 %1 段配音。").arg(voice) : QStringLiteral("本轮新增配音 0 段。");
         int unavailable = 0;
         for (const auto &entry : j["analysis"].toArray())
-            if (db.get("analysisData", entry.toObject()["ref"].toString())["audio"].toObject()["status"] == "unavailable") ++unavailable;
+            if (db.get(SourceAnalysis::dataSpace, entry.toObject()["ref"].toString())["audio"].toObject()["status"] == "unavailable") ++unavailable;
         if (unavailable) outcome += QStringLiteral("%1 条原片的原声转录未完成。").arg(unavailable);
         j["reply"] = outcome;
         j["planSummary"] = outcome;

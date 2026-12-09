@@ -3,6 +3,7 @@
 #include "core/diagnostics.h"
 #include "core/edits.h"
 #include "core/managercontext.h"
+#include "editplan.h"
 #include <algorithm>
 
 namespace {
@@ -80,6 +81,8 @@ QString Studio::verifyEditStep(QJsonObject &job, const QJsonObject &command, con
                              {"clipCount", clips.size()}, {"durationMs", endOf(clips)}});
     if (steps.size() > 150) steps.removeFirst();
     job["verifiedSteps"] = steps;
+    if (changed && !skipped && EditPlan::timelineCommand(type))
+        job["savedTimelineEdit"] = true;
     Diagnostics::record("editor.step_checked", {{"jobId", Diagnostics::id(job["id"])}, {"command", type},
         {"index", job["index"]}, {"changed", changed}, {"skipped", skipped}, {"revision", revision}});
     return {};
@@ -99,15 +102,9 @@ bool Studio::repairEditStep(QJsonObject job, const QString &reason) {
     const auto command = queue.at(index).toObject();
     const auto marker = command["stepId"].toString();
     if (marker.isEmpty() || job["activityStepId"] != marker) return false;
-    static const QSet<QString> projectTools{
-        "addClip", "addLibraryAudio", "alignMusicBeats", "assembleVideo", "autoMixAudio", "cleanSpeech",
-        "closeVideoGaps", "createGraphic", "createMotionGraphic", "detachAudio", "framePicture",
-        "generateSound", "move", "narrate", "readClip", "remove", "removeClips", "separateVocals",
-        "setAdjustments", "setAudioEffects", "setAudioFade", "setClipEnabled", "setFade", "setLook",
-        "setSpeed", "setSticker", "setTrackEnabled", "setTransform", "setTransition", "setWorkRange",
-        "split", "splitAll", "subtitle", "trim", "trimLeft", "trimRight", "unifyPicture", "volume"
-    };
-    if (!projectTools.contains(command["type"].toString())) return false;
+    const auto tool = command["type"].toString();
+    if (!EditPlan::timelineCommand(tool) || tool == "addMarker" || tool == "addSticker" || tool == "resize")
+        return false;
     const auto revision = db.get("documents", job["projectId"].toString())["revision"].toInteger();
     const bool changed = revision != job["stepStartRevision"].toInteger(revision);
     if (changed && !db.applied(id + "/" + marker)) return false;
@@ -137,6 +134,17 @@ void Studio::acceptCompletionCheck(QJsonObject job, const QJsonObject &reply) {
     const auto summary = ManagerContext::safeText(check["summary"].toString(), 420);
     const auto commands = reply["commands"].toArray();
     const auto document = db.get("documents", job["projectId"].toString());
+    const auto verified = job["verifiedSteps"].toArray();
+    const bool savedEdit = job["savedTimelineEdit"].toBool() || std::any_of(verified.cbegin(), verified.cend(), [](const auto &entry) {
+        const auto step = entry.toObject();
+        return step["result"] == "saved" && EditPlan::timelineCommand(step["command"].toObject()["type"].toString());
+    });
+    const bool requiresEdit = job["requiresTimelineEdit"].toBool();
+    QJsonObject report{{"jobId", Diagnostics::id(id)}, {"projectId", Diagnostics::id(job["projectId"])},
+        {"steps", verified.size()}, {"revision", document["revision"]}, {"commandCount", commands.size()},
+        {"savedTimelineEdit", savedEdit}};
+    if (QStringList{"passed", "needsChanges", "informational", "blocked"}.contains(state))
+        report["replyStatus"] = state;
     const auto clips = document["clips"].toArray();
     QJsonArray missing;
     const auto ids = [](const QJsonArray &array) {
@@ -164,25 +172,26 @@ void Studio::acceptCompletionCheck(QJsonObject job, const QJsonObject &reply) {
         if (job["repairCount"].toInt() < repairLimit) {
             job["executionFeedback"] = QJsonObject{{"reason", "草稿仍缺少指定的段落配音或时间点字幕"}};
             job["repairCount"] = job["repairCount"].toInt() + 1;
-            Diagnostics::record("editor.completion_checked", {{"jobId", Diagnostics::id(id)},
-                {"result", "pending_paragraphs"}, {"missingCount", missing.size()}}, Diagnostics::Level::Warning);
+            report["result"] = "pending_paragraphs";
+            report["missingCount"] = missing.size();
+            Diagnostics::record("editor.completion_checked", report, Diagnostics::Level::Warning);
             acceptCommands(job, {{"reply", "继续写入缺少的配音或字幕"}, {"commands", missing}}, false);
         } else {
             failJob(id, QStringLiteral("仍有 %1 项指定配音或字幕没有达到要求，已保存通过核对的编辑").arg(missing.size()));
         }
         return;
     }
-    const auto verified = job["verifiedSteps"].toArray();
-    if (((state == "passed" && (!verified.isEmpty() || job["wantsExport"].toBool())) ||
+    if (((state == "passed" && (requiresEdit ? savedEdit : !verified.isEmpty() || job["wantsExport"].toBool())) ||
          (state == "informational" && verified.isEmpty() &&
-         !job["wantsExport"].toBool() && !job["sourceStudy"].toBool())) && commands.isEmpty() && !summary.isEmpty()) {
+         !requiresEdit && !job["wantsExport"].toBool() && !job["sourceStudy"].toBool())) &&
+        commands.isEmpty() && !summary.isEmpty()) {
         job["completionReport"] = summary;
         job["reply"] = state == "informational" ? reply["reply"] : QJsonValue(summary);
         job["verifiedRevision"] = document["revision"];
         job["stage"] = "execute";
         job.remove("checkingCompletion");
-        Diagnostics::record("editor.completion_checked", {{"jobId", Diagnostics::id(id)}, {"result", state},
-            {"steps", job["verifiedSteps"].toArray().size()}, {"revision", document["revision"]}});
+        report["result"] = state;
+        Diagnostics::record("editor.completion_checked", report);
         updateJob(job);
         queueAdvance(id);
         return;
@@ -192,13 +201,28 @@ void Studio::acceptCompletionCheck(QJsonObject job, const QJsonObject &reply) {
         job["completionRepairs"] = checkRepairs + 1;
         job["executionFeedback"] = QJsonObject{{"reason", summary}};
         job["repairCount"] = job["repairCount"].toInt() + 1;
-        Diagnostics::record("editor.completion_checked", {{"jobId", Diagnostics::id(id)}, {"result", "repair"},
-            {"steps", job["verifiedSteps"].toArray().size()}, {"attempt", job["repairCount"]}});
+        report["result"] = "repair";
+        report["attempt"] = job["completionRepairs"];
+        Diagnostics::record("editor.completion_checked", report);
         acceptCommands(job, reply, false);
         return;
     }
-    Diagnostics::record("editor.completion_checked", {{"jobId", Diagnostics::id(id)}, {"result", "unmet"}},
-        Diagnostics::Level::Warning);
-    failJob(id, summary.isEmpty() ? QStringLiteral("没有取得可核对的验收结果，草稿已保存") :
-            QStringLiteral("剪辑要求还未全部达到，草稿已保存 · ") + summary);
+    QString reason;
+    if (!reply["completionCheck"].isObject()) reason = "completion_check_missing";
+    else if (!report.contains("replyStatus")) reason = "completion_status_invalid";
+    else if (summary.isEmpty()) reason = "completion_summary_missing";
+    else if ((state == "needsChanges") == commands.isEmpty()) reason = "completion_commands_inconsistent";
+    else if (state == "blocked") reason = "completion_blocked";
+    else if (state == "needsChanges") reason = "completion_repair_limit";
+    else if (state == "passed") reason = "completion_no_saved_edit";
+    else reason = "completion_edit_marked_informational";
+    report["result"] = "unmet";
+    report["reason"] = reason;
+    Diagnostics::record("editor.completion_checked", report, Diagnostics::Level::Warning);
+    QString message = QStringLiteral("剪辑要求还未全部达到，草稿已保存 · ") + summary;
+    if (reason == "completion_no_saved_edit")
+        message = QStringLiteral("验收时未发现本轮已保存的时间线修改");
+    else if (summary.isEmpty())
+        message = QStringLiteral("没有取得可核对的验收结果，草稿已保存");
+    failJob(id, message);
 }

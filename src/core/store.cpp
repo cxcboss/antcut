@@ -72,6 +72,16 @@ class Query {
 constexpr char activeMessageFilter[] =
     "space GLOB 'chat/*' AND json_extract(CAST(body AS TEXT),'$.role')='user' "
     "AND json_extract(CAST(body AS TEXT),'$.status') IN ('pending','queued','running')";
+constexpr char projectJobFilter[] =
+    "space='jobHeads' AND NOT COALESCE(json_extract(CAST(body AS TEXT),'$.manager'),0) "
+    "AND NOT COALESCE(json_extract(CAST(body AS TEXT),'$.analysisOnly'),0) "
+    "AND NOT COALESCE(json_extract(CAST(body AS TEXT),'$.nameFromContent'),0) "
+    "AND COALESCE(json_extract(CAST(body AS TEXT),'$.scope'),'')!='export'";
+constexpr char projectJobPriority[] =
+    "CASE json_extract(CAST(body AS TEXT),'$.status') WHEN 'running' THEN 3 WHEN 'queued' THEN 2 "
+    "WHEN 'pending' THEN 2 WHEN 'paused' THEN 1 ELSE 0 END";
+constexpr char jobProjectId[] = "json_extract(CAST(body AS TEXT),'$.projectId')";
+constexpr char jobCreatedAt[] = "json_extract(CAST(body AS TEXT),'$.createdAt')";
 
 QJsonArray rows(Query &query) {
     QJsonArray result;
@@ -124,6 +134,8 @@ Store::Store(const QString &dir, Access access) {
         "CREATE INDEX IF NOT EXISTS jobs_message ON items(json_extract(CAST(body AS TEXT),'$.messageId')) "
         "WHERE space='jobHeads';");
     sql((QByteArray("CREATE INDEX IF NOT EXISTS chat_work_queue ON items(space) WHERE ") + activeMessageFilter).constData());
+    sql((QByteArray("CREATE INDEX IF NOT EXISTS job_heads_project_status ON items(") + jobProjectId + "," +
+         projectJobPriority + " DESC," + jobCreatedAt + " DESC) WHERE " + projectJobFilter).constData());
 }
 Store::~Store() {
     if (db)
@@ -161,6 +173,17 @@ QJsonArray Store::activeJobHeads() const {
     QJsonArray rows;
     while (q.next()) rows.append(q.data(0).object());
     return rows;
+}
+QVariantMap Store::projectJobStates() const {
+    // Each project card needs one badge, even if the project has thousands of completed jobs.
+    const auto statement = QByteArray("SELECT project.id, job.body FROM items AS project JOIN items AS job "
+                                      "ON job.rowid=(SELECT rowid FROM items WHERE ") + projectJobFilter +
+                           " AND " + jobProjectId + "=project.id ORDER BY " + projectJobPriority + " DESC," +
+                           jobCreatedAt + " DESC,rowid LIMIT 1) WHERE project.space='projects'";
+    Query q(db, statement.constData());
+    QVariantMap states;
+    while (q.next()) states.insert(q.str(0), q.data(1).object().toVariantMap());
+    return states;
 }
 QJsonArray Store::list(const QString &space) const {
     Query q(db, "SELECT body FROM items WHERE space=? ORDER BY rowid");

@@ -1116,7 +1116,9 @@ void MediaEngine::setPreviewLimit(int longEdge) {
     if (!d->playing && d->timeline.duration) decodeHover();
 }
 
-void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame) {
+void MediaEngine::cancelTimelinePreparation() {}
+
+void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame, bool) {
     QJsonArray sources;
     for (const auto &entry : doc["assets"].toArray()) {
         const auto asset = entry.toObject();

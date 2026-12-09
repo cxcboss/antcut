@@ -386,7 +386,7 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
     if (search) {
         for (const auto &value : db.list("sources")) roots << value.toObject()["path"].toString();
     }
-    const auto facts = search ? db.list("facts") : QJsonArray{};
+    const auto facts = search ? db.list(SourceAnalysis::factsSpace) : QJsonArray{};
     QStringList exportedPaths;
     if (!sources.isEmpty()) {
         for (const auto &value : db.list("jobHeads")) {
@@ -1155,7 +1155,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             const auto asset = entry.toObject();
             if (asset["id"] == aid && asset["path"] == record["path"] && record["signature"].isString() &&
                 record["signature"] == analysisFileSignature(asset["path"].toString()) &&
-                !db.get("analysisData", record["ref"].toString()).isEmpty())
+                !db.get(SourceAnalysis::dataSpace, record["ref"].toString()).isEmpty())
                 records.append(record);
         }
     }
@@ -1174,7 +1174,22 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     has = true;
             if (has)
                 continue;
+            QJsonArray loggedRanges;
+            for (const auto &entry : ranges) {
+                const auto range = entry.toObject();
+                loggedRanges.append(QJsonObject{{"startMs", range["startMs"].toInteger()},
+                                               {"endMs", range["endMs"].toInteger()}});
+                if (loggedRanges.size() == 12) break;
+            }
+            const QJsonObject logScope{{"jobId", Diagnostics::id(id)}, {"projectId", Diagnostics::id(pid)},
+                {"assetId", Diagnostics::id(aid)}, {"knowledgeVersion", SourceAnalysis::knowledgeVersion},
+                {"sourceDurationMs", a["durationMs"].toInteger()}, {"ranges", ranges.size()}, {"sourceRanges", loggedRanges}};
             QFileInfo original(a["path"].toString());
+            if (!original.isFile()) {
+                auto fields = logScope;
+                fields["reason"] = "source_unavailable";
+                Diagnostics::record("analysis.identity_failed", fields, Diagnostics::Level::Warning);
+            }
             require(original.isFile(), "原素材已移动，请重新关联后继续");
             const auto signature = analysisFileSignature(original.filePath());
             const auto path = original.filePath();
@@ -1182,21 +1197,27 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 auto *watch = new QFutureWatcher<QJsonObject>(this);
                 j["phase"] = QStringLiteral("核对原片内容 · ") + a["name"].toString();
                 updateJob(j);
-                connect(watch, &QFutureWatcherBase::finished, this, [this, watch, id, epoch = epochs.value(id)] {
+                connect(watch, &QFutureWatcherBase::finished, this, [this, watch, id, logScope, epoch = epochs.value(id)] {
                     watch->deleteLater();
                     if (!activeJobs.contains(id) || epochs.value(id) != epoch) return;
                     try {
                         const auto result = watch->result();
-                        require(!result["digest"].toString().isEmpty(), "无法核对原片内容，文件可能已移动或正在修改");
-                        require(!result.contains("error"), "无法读取素材识别索引");
+                        if (result["digest"].toString().isEmpty()) {
+                            auto fields = logScope;
+                            fields["reason"] = "source_fingerprint_unavailable";
+                            Diagnostics::record("analysis.identity_failed", fields, Diagnostics::Level::Warning);
+                            failJob(id, QStringLiteral("无法核对原片内容，文件可能已移动或正在修改"));
+                            return;
+                        }
                         beginAnalysis(db.get("jobs", id), result);
                     } catch (const std::exception &error) {
-                        Diagnostics::record("analysis.identity_failed", {{"jobId", Diagnostics::id(id)},
-                            {"reason", "source_or_index_unavailable"}}, Diagnostics::Level::Warning);
+                        auto fields = logScope;
+                        fields["reason"] = Diagnostics::errorCode(QString::fromUtf8(error.what()));
+                        Diagnostics::record("analysis.setup_failed", fields, Diagnostics::Level::Warning);
                         failJob(id, QString::fromUtf8(error.what()));
                     }
                 });
-                watch->setFuture(QtConcurrent::run(SourceAnalysis::identify, directory, path, signature, ranges));
+                watch->setFuture(QtConcurrent::run(SourceAnalysis::identify, path, signature, ranges));
                 return;
             }
             const auto digest = identified["digest"].toString();
@@ -1212,11 +1233,10 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 sourceStudy |= reusable["audio"].isObject();
                 reusable = {};
             }
-            const bool legacy = !refresh && reusable.isEmpty() && identified["legacy"].isObject();
-            if (legacy) reusable = identified["legacy"].toObject();
             const bool titleScan = j["nameFromContent"].toBool() || j["autoName"].toBool();
             auto sampling = analysisSampling(ranges, qMax(a["width"].toInt(), a["height"].toInt()),
                 QThread::idealThreadCount(), physicalMemoryBytes(), libraryOnly, titleScan, sourceStudy && a["kind"] == "video");
+            const auto sampleCount = sampling["samples"].toArray().size();
             QJsonArray previousFrames;
             if (!refresh && reusable.isEmpty()) {
                 auto missing = sampling["samples"].toArray();
@@ -1229,6 +1249,15 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     sampling["samples"] = missing;
                 }
             }
+            const auto reuseCount = reusable.isEmpty() ? previousFrames.size() : reusable["segments"].toArray().size();
+            QJsonObject analysisLog = logScope;
+            analysisLog["cacheResult"] = refresh ? "refresh" : !reusable.isEmpty() ? "hit" : reuseCount > 0 ? "partial" : "miss";
+            analysisLog["sampleCount"] = sampleCount;
+            analysisLog["requestedFrames"] = reusable.isEmpty() ? sampling["samples"].toArray().size() : 0;
+            analysisLog["reusedFrames"] = reuseCount;
+            analysisLog["sourceStudy"] = sourceStudy;
+            analysisLog["libraryOnly"] = libraryOnly;
+            Diagnostics::record("analysis.cache_checked", analysisLog);
             auto connection = reusable.isEmpty() ? connectionConfig(j["connectionId"].toString())
                 : db.get("connections", j["connectionId"].toString());
             if (j.contains("requestedModel"))
@@ -1275,7 +1304,11 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                        : fallbackVariant);
             const auto scopeKey = QString::fromUtf8(QJsonDocument(ranges).toJson(QJsonDocument::Compact));
             const auto identity = original.canonicalFilePath() + "|" + variant + "|" + scopeKey;
-            auto useResult = [this, id, epoch = epochs.value(id), a, aid, pid, identity, signature, digest, legacy, refresh, previousFrames, ranges, automaticVision, libraryOnly, sourceStudy,
+            analysisLog["visionRoute"] = !vision ? "builtin" : connection["kind"] == "local" ? "local_model" : "remote_model";
+            QElapsedTimer analysisTimer;
+            analysisTimer.start();
+            auto useResult = [this, id, epoch = epochs.value(id), a, aid, pid, identity, signature, digest, refresh, previousFrames, ranges, automaticVision, libraryOnly, sourceStudy,
+                              analysisLog, analysisTimer,
                               routeId=vision ? connection["id"].toString() : QStringLiteral("local"),
                               routeName=vision ? connection["name"].toString() : db.get("connections", "local")["name"].toString(),
                               routeModel=vision ? model : fallbackModel](QJsonObject result, QString err) {
@@ -1292,8 +1325,9 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     return;
                 releaseSourceAnalysis(id);
                 if (analysisFileSignature(a["path"].toString()) != signature) {
-                    Diagnostics::record("analysis.identity_failed", {{"jobId", Diagnostics::id(id)}, {"reason", "source_changed"}},
-                                        Diagnostics::Level::Warning);
+                    auto fields = analysisLog;
+                    fields["reason"] = "source_changed";
+                    Diagnostics::record("analysis.identity_failed", fields, Diagnostics::Level::Warning);
                     failJob(id, "识别期间原素材已改变，请重新识别");
                     return;
                 }
@@ -1305,7 +1339,15 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     updateJob(job);
                     queueAdvance(id);
                 };
+                auto fields = analysisLog;
+                fields["elapsedMs"] = analysisTimer.elapsed();
+                fields["framesReported"] = job["analysisFrameCount"].toInt();
                 if (!err.isEmpty()) {
+                    fields["reason"] = Diagnostics::errorCode(err);
+                    fields["stage"] = job["analysisStep"];
+                    fields["action"] = automaticVision ? "retry_without_local_model"
+                        : libraryOnly && !sourceStudy ? "skip_library_asset" : "fail_job";
+                    Diagnostics::record("analysis.content_failed", fields, Diagnostics::Level::Warning);
                     if (sourceStudy)
                         Diagnostics::record("source_study.failed", {{"jobId", Diagnostics::id(id)}, {"assetId", Diagnostics::id(aid)},
                             {"reason", "analysis_failed"}, {"retryLocal", automaticVision}}, Diagnostics::Level::Warning);
@@ -1353,6 +1395,12 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                             !segment["ocr"].toArray().isEmpty());
                     });
                     if (!observed) {
+                        fields["reason"] = "missing_observations";
+                        fields["stage"] = "check_coverage";
+                        fields["frames"] = segments.size();
+                        fields["missingRange"] = QJsonObject{{"startMs", first}, {"endMs", end}};
+                        fields["action"] = libraryOnly && !sourceStudy ? "skip_library_asset" : "fail_job";
+                        Diagnostics::record("analysis.content_failed", fields, Diagnostics::Level::Warning);
                         if (libraryOnly && !sourceStudy) {
                             skipUnreadable();
                             return;
@@ -1365,11 +1413,23 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 if (data["title"].toString() == QFileInfo(data["fileName"].toString()).completeBaseName())
                     data["title"] = QFileInfo(a["path"].toString()).completeBaseName();
                 data["fileName"] = QFileInfo(a["path"].toString()).fileName();
-                const bool publish = !result["reused"].toBool() || legacy || result["updatedAudio"].toBool();
-                const auto reference = SourceAnalysis::save(db, digest, ranges, data, identity, signature, publish, refresh);
-                Diagnostics::record("analysis.content_resolved", {{"jobId", Diagnostics::id(id)}, {"assetId", Diagnostics::id(aid)},
-                    {"result", !result["reused"].toBool() ? "recognized" : legacy ? "legacy_reused" : "reused"},
-                    {"ranges", ranges.size()}, {"frames", segments.size()}});
+                const bool reused = result["reused"].toBool();
+                const bool publish = !reused || result["updatedAudio"].toBool();
+                QString reference;
+                try {
+                    reference = SourceAnalysis::save(db, digest, ranges, data, identity, signature, publish, refresh);
+                } catch (const std::exception &) {
+                    fields["reason"] = "index_write_failed";
+                    fields["stage"] = "save_knowledge";
+                    Diagnostics::record("analysis.content_failed", fields, Diagnostics::Level::Warning);
+                    failJob(id, QStringLiteral("无法保存素材识别结果，请检查资料库写入权限"));
+                    return;
+                }
+                fields["result"] = reused ? "reused" : "recognized";
+                fields["frames"] = segments.size();
+                fields["workerCacheHit"] = !reused && result["cached"].toBool();
+                fields["published"] = publish;
+                Diagnostics::record("analysis.content_resolved", fields);
                 QStringList highlights;
                 QSet<QString> seen;
                 if (sourceStudy) {
@@ -1399,18 +1459,20 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                                        {"activityDetail", highlights.join('\n')}});
                 job["analysis"] = rec;
                 job.remove("analysisFrameCount");
+                job.remove("analysisStep");
                 QString text = data["title"].toString();
                 for (auto seg : data["segments"].toArray())
                     text += " " + seg.toObject()["description"].toString();
                 if (ranges.size() == 1 && ranges.first().toObject()["startMs"].toInteger() == 0 &&
                     ranges.first().toObject()["endMs"].toInteger() >= a["durationMs"].toInteger())
-                    db.put("facts", a["path"].toString(), {{"path", a["path"]}, {"text", text.left(8000)}});
+                    db.put(SourceAnalysis::factsSpace, a["path"].toString(), {{"path", a["path"]}, {"text", text.left(8000)}});
                 updateJob(job);
                 queueAdvance(id);
             };
             j["stage"] = "analyze";
             j["analysisAssetId"] = aid;
             j["analysisFrameCount"] = 0;
+            j["analysisStep"] = sourceStudy ? "prepare_audio_and_frames" : "prepare_frames";
             j["phase"] = (sourceStudy ? QStringLiteral("分析原声和画面 · ") : QStringLiteral("分析画面 · ")) + a["name"].toString();
             j["progress"] = 0.10 + 0.22 * records.size() / qMax(1, required.size());
             updateJob(j);
@@ -1423,17 +1485,21 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                                 {"sourceKey", QString::fromLatin1(QCryptographicHash::hash((digest + "|" + variant + "|" + scopeKey + (refresh ? id : QString{})).toUtf8(),
                                                                                          QCryptographicHash::Sha256).toHex())},
                                 {"sampling", sampling},
-                                {"cacheDir", directory + "/analysis"},
+                                {"cacheDir", SourceAnalysis::cacheDirectory(directory)},
                                 {"progressToken", newId()},
                                 {"connection", connection}};
             const auto onStage = [this, id, aid, libraryOnly, epoch = epochs.value(id),
                                   lastFrame = QElapsedTimer{}](const QString &event) mutable {
                 if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
                 int count = 0, total = 0;
-                QString phase;
-                if (event == "analysis-reading") phase = libraryOnly ? "读取素材库原片" : "读取时间线选中的画面";
-                else if (event == "analysis-observing") phase = "已抽取画面，正在识别物体和动作";
-                else if (event.startsWith("frames:")) {
+                QString phase, step;
+                if (event == "analysis-reading") {
+                    phase = libraryOnly ? "读取素材库原片" : "读取时间线选中的画面";
+                    step = "decode_frames";
+                } else if (event == "analysis-observing") {
+                    phase = "已抽取画面，正在识别物体和动作";
+                    step = "recognize_frames";
+                } else if (event.startsWith("frames:")) {
                     const auto parts = event.split(':');
                     if (parts.size() != 3) return;
                     count = parts[1].toInt();
@@ -1441,6 +1507,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     if (count < 1 || count > total ||
                         (count < total && lastFrame.isValid() && lastFrame.elapsed() < 80)) return;
                     phase = QStringLiteral("已分析 %1/%2 帧画面").arg(count).arg(total);
+                    step = "recognize_frames";
                 } else {
                     return;
                 }
@@ -1452,6 +1519,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     lastFrame.start();
                 }
                 job["phase"] = phase;
+                job["analysisStep"] = step;
                 updateJob(job);
             };
             const auto epoch = epochs.value(id);
@@ -1505,6 +1573,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
     j["stage"] = "plan";
     j.remove("analysisAssetId");
     j.remove("analysisFrameCount");
+    j.remove("analysisStep");
     j["analysisRanges"] = required;
     updateJob(j);
     queueAdvance(id);

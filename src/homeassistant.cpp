@@ -4,6 +4,7 @@
 #include "core/exportselection.h"
 #include "core/managercontext.h"
 #include "core/projectnaming.h"
+#include "core/sourceanalysis.h"
 #include "studio.h"
 #include <QFutureWatcher>
 #include <QSettings>
@@ -415,7 +416,7 @@ void Studio::planHomeJob(QJsonObject job) {
                               {"styles", namedRecords(db.list("styles"))},
                               {"connections", namedRecords(db.list("connections"))},
                               {"exports", outputs},
-                              {"savedAnalyses", db.count("analysisData")}, {"settings", settings}};
+                              {"savedAnalyses", db.count(SourceAnalysis::dataSpace)}, {"settings", settings}};
     auto accept = [this, id, epoch = epochs.value(id), connection, readOnly,
                    renameDeclined = dialogue.renameDeclined](QJsonObject answer, QString error) {
         if (epochs.value(id) != epoch || !activeJobs.contains(id))

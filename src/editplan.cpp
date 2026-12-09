@@ -516,6 +516,18 @@ bool continuous(const QString &intent) {
         "紧接", "连续短片", "连续成片", "接起来", "接在一起", "收拢空白", "去掉空白", "修复黑屏"}));
 }
 
+bool timelineCommand(const QString &type) {
+    static const QSet<QString> tools{
+        "addClip", "addLibraryAudio", "addMarker", "addSticker", "alignMusicBeats", "assembleVideo",
+        "autoMixAudio", "cleanSpeech", "closeVideoGaps", "createGraphic", "createMotionGraphic", "detachAudio",
+        "framePicture", "generateSound", "move", "narrate", "readClip", "remove", "removeClips", "resize",
+        "separateVocals", "setAdjustments", "setAudioEffects", "setAudioFade", "setClipEnabled", "setFade",
+        "setLook", "setSpeed", "setSticker", "setTrackEnabled", "setTransform", "setTransition", "setWorkRange",
+        "split", "splitAll", "subtitle", "trim", "trimLeft", "trimRight", "unifyPicture", "volume"
+    };
+    return tools.contains(type);
+}
+
 bool pictureCommand(const QJsonObject &command, const QJsonArray &clips) {
     const auto type = command["type"].toString();
     if (type == "assembleVideo" || type == "closeVideoGaps" || type == "splitAll") return true;

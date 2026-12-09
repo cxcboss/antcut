@@ -157,6 +157,29 @@ QString errorCode(const QString &message) {
     if (reason.startsWith(u"未取得已核对的原片单人参考音色")) return "source_voice_unavailable";
     if (reason.startsWith(u"修剪范围超出素材时长") || reason.startsWith(u"返修修剪入点超出可用区间")) return "trim_out_of_bounds";
     if (reason.startsWith(u"连续剪辑超出启用的原片区间")) return "enabled_source_out_of_bounds";
+    if (reason.startsWith(u"模型未返回可执行的时间线剪辑指令")) return "empty_timeline_plan";
+    if (reason.startsWith(u"模型回复缺少可读取的 JSON 对象")) return "plan_reply_not_json";
+    if (reason.startsWith(u"每次最多向项目助手查询两项记录")) return "plan_lookup_limit";
+    if (reason.startsWith(u"模型返回的剪辑指令 commands")) return "plan_commands_invalid";
+    if (reason.startsWith(u"每条剪辑指令须为对象")) return "plan_command_type_missing";
+    if (reason.startsWith(u"模型返回的剪辑指令须包含 reply")) return "plan_reply_missing";
+    if (reason.startsWith(u"验收回复须直接核对已保存草稿")) return "completion_lookup_not_allowed";
+    if (reason.startsWith(u"验收回复须提供 completionCheck")) return "completion_check_missing";
+    if (reason.startsWith(u"completionCheck.status 须为")) return "completion_status_invalid";
+    if (reason.startsWith(u"completionCheck.summary 须说明")) return "completion_summary_missing";
+    if (reason.startsWith(u"completionCheck.status 为 needsChanges")) return "completion_commands_inconsistent";
+    if (reason.startsWith(u"没有取得可核对的验收结果") || reason.startsWith(u"验收回复须包含 completionCheck"))
+        return "completion_result_invalid";
+    if (reason.startsWith(u"验收时未发现本轮已保存的时间线修改")) return "completion_no_saved_edit";
+    if (reason.startsWith(u"剪辑要求还未全部达到，草稿已保存")) return "completion_unmet";
+    if (reason.startsWith(u"未知编辑操作") || reason.startsWith(u"收到未知编辑操作")) return "unknown_edit_operation";
+    if (reason.startsWith(u"模型指定了不存在的片段") || reason.startsWith(u"方案引用了已移除或不存在的片段"))
+        return "invalid_clip_reference";
+    if (reason.startsWith(u"没有可核对的素材画面")) return "missing_visual_evidence";
+    if (reason.startsWith(u"这次要求剪出一条片子") || reason.startsWith(u"本轮要求剪选镜头")) return "missing_picture_edit";
+    if (reason.startsWith(u"重剪任务只能编辑当前草稿")) return "unrelated_rebuild_command";
+    if (reason.startsWith(u"连贯旁白需要提供分行字幕") || reason.startsWith(u"需要提交整段 narrate"))
+        return "invalid_narration_plan";
     if (reason.startsWith(u"镜头太短，无法添加此转场")) return "transition_clips_too_short";
     if (reason.startsWith(u"转场需要两个相邻、启用的主轨画面") || reason.startsWith(u"切点已改变"))
         return "transition_cut_unavailable";
@@ -167,6 +190,18 @@ QString errorCode(const QString &message) {
     if (reason.startsWith(u"无法创建日志目录")) return "log_directory_unavailable";
     if (reason.startsWith(u"无法打开日志目录")) return "log_directory_open_failed";
     if (reason.startsWith(u"AI 助手没有返回可读结果")) return "worker_reply_invalid";
+    if (reason.startsWith(u"未能抽取当前片段内的画面") || reason.startsWith(u"无法读取视频、图片或音频"))
+        return "source_decode_failed";
+    if (reason.startsWith(u"无法编码画面")) return "frame_encode_failed";
+    if (reason.startsWith(u"缺少本机画面识别组件")) return "local_vision_unavailable";
+    if (reason.startsWith(u"视觉模型返回的描述与抽帧数量不符") ||
+        reason.startsWith(u"视觉模型未描述全部抽帧") ||
+        reason.startsWith(u"视觉模型未按抽帧顺序返回有效描述") ||
+        reason.startsWith(u"画面识别重试后仍未返回对应的描述"))
+        return "vision_observation_invalid";
+    if (reason.startsWith(u"本机模型没有返回可用的画面观察") || reason.startsWith(u"本机模型缺少单帧描述") ||
+        reason.startsWith(u"本机画面模型没能生成可用的描述"))
+        return "local_vision_no_observation";
     if (reason.contains(u"需要有效的非负整数")) return "invalid_numeric_argument";
     static const QRegularExpression http(R"(^模型服务(?:返回|请求失败 ·) HTTP ([45]\d\d)(?:$| · [a-z_]+$))");
     const auto status = http.matchView(reason);
