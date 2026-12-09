@@ -11,6 +11,13 @@ ColumnLayout {
     property bool animatedOnly: false
     spacing: 7
 
+    function resetProjectView() {
+        category = "全部"
+        animatedOnly = false
+        search.clear()
+        grid.positionViewAtBeginning()
+    }
+
     readonly property var matches: {
         const words = search.text.toLowerCase().trim().split(/\s+/).filter(Boolean)
         return StickerCatalog.templates.filter(art => {

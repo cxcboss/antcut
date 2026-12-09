@@ -20,18 +20,23 @@ RowLayout {
     readonly property bool canReorder: showProjects && !trash
     readonly property string sortMode: studio.projectSortMode
     property var catalog: ({projects: [], folders: [], byId: new Map(), folderCounts: new Map(), folderNames: new Map()})
+    property var projectJobStates: ({})
     property bool ready: false
     readonly property bool browsingProjects: ready && visible && showProjects
     Component.onCompleted: ready = true
-    onBrowsingProjectsChanged: if (browsingProjects) refreshCatalog()
+    onBrowsingProjectsChanged: if (browsingProjects) {
+        refreshCatalog()
+        refreshProjectJobs()
+    }
+    onTrashChanged: if (browsingProjects) refreshProjectJobs()
     Connections {
         target: studio
         enabled: root.browsingProjects
         function onLibraryChanged() { root.refreshCatalog() }
+        function onJobsChanged() { root.refreshProjectJobs() }
     }
     function refreshCatalog() {
-        const projects = studio.projects.slice()
-        const folders = studio.folders.slice()
+        const {projects, folders} = studio.projectLibraryState()
         const byId = new Map()
         const counts = new Map()
         const names = new Map()
@@ -43,7 +48,9 @@ RowLayout {
         for (const folder of folders) names.set(folder.id, folder.name)
         catalog = {projects, folders, byId, folderCounts: counts, folderNames: names}
     }
-    readonly property var projectJobStates: browsingProjects && !trash ? studio.projectJobStates : ({})
+    function refreshProjectJobs() {
+        projectJobStates = trash ? ({}) : studio.projectJobStates()
+    }
     readonly property var projectRows: {
         const query = search.text.toLowerCase()
         const rows = catalog.projects.filter(p => (!!p.trashedAt === trash)

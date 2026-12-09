@@ -70,17 +70,11 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     connect(&jobProgressTimer, &QTimer::timeout, this, &Studio::jobsChanged);
     connect(this, &Studio::jobsChanged, this, [this] {
         jobProgressTimer.stop();
-        projectJobStateView.reset();
         const auto value = busy();
         if (value != lastBusy) {
             lastBusy = value;
             emit busyChanged();
         }
-    });
-    connect(this, &Studio::libraryChanged, this, [this] {
-        projectHeadsView.reset();
-        folderView.reset();
-        projectJobStateView.reset();
     });
     draftWriteTimer.setSingleShot(true);
     draftWriteTimer.setInterval(350);
@@ -181,12 +175,13 @@ QString Studio::scope() const {
     return current["id"].toString("home");
 }
 QVariantList Studio::projects() const {
-    if (!projectHeadsView) projectHeadsView = newest(db.list("projects"), "updatedAt");
-    return *projectHeadsView;
+    return newest(db.list("projects"), "updatedAt");
 }
 QVariantList Studio::folders() const {
-    if (!folderView) folderView = db.list("folders").toVariantList();
-    return *folderView;
+    return db.list("folders").toVariantList();
+}
+QVariantMap Studio::projectLibraryState() const {
+    return {{"projects", projects()}, {"folders", folders()}};
 }
 QString Studio::projectSortMode() const {
     return projectOrdering["mode"].toString("modified");
@@ -255,10 +250,6 @@ QVariantMap Studio::jobSummaryById(const QString &id) const {
 }
 QVariantList Studio::jobs() const {
     return newest(db.list("jobHeads"), "createdAt");
-}
-QVariantMap Studio::projectJobStates() const {
-    if (!projectJobStateView) projectJobStateView = db.projectJobStates();
-    return *projectJobStateView;
 }
 QVariantList Studio::styles() const {
     return db.list("styles").toVariantList();

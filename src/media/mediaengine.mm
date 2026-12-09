@@ -1279,7 +1279,7 @@ struct MediaEngine::Impl {
         if (nativeFrame)
             CVPixelBufferRelease(nativeFrame);
     }
-    QByteArray fingerprint;
+    QJsonObject timelineSignature, timelineContent;
     QJsonObject timelineSources;
     QString timelineProject;
     QJsonArray audioSettings;
@@ -1371,8 +1371,10 @@ void MediaEngine::setPreviewLimit(int longEdge) {
 
 void MediaEngine::setPreparingTimeline(bool value) {
     if (timelinePreparing == value) return;
+    const bool hadPreview = hasPreviewFrame();
     timelinePreparing = value;
     emit preparingTimelineChanged();
+    if (hadPreview != hasPreviewFrame()) emit frameChanged();
 }
 
 void MediaEngine::cancelTimelinePreparation() {
@@ -1425,18 +1427,20 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame,
     const QSize canvas(std::clamp(doc["width"].toInt(1920), 2, 8192) & ~1,
                        std::clamp(doc["height"].toInt(1080), 2, 8192) & ~1);
     const bool captionsChanged = d->captions.setClips(std::move(captions), canvas);
-    QJsonObject sources;
+    QJsonObject sources, originals;
     for (const auto value : doc["assets"].toArray()) {
         const auto asset = value.toObject();
         QString id = asset["id"].toString();
         if (!needed.contains(id))
             continue;
         QJsonObject entry;
-        for (const auto key : {"kind", "path", "proxyPath"})
+        for (const auto key : {"kind", "path"})
             entry.insert(key, asset.value(key));
         QFileInfo source(asset["path"].toString());
         entry["modified"] = source.lastModified().toMSecsSinceEpoch();
         entry["size"] = source.size();
+        originals[id] = entry;
+        entry["proxyPath"] = asset["proxyPath"];
         QString proxy = asset["proxyPath"].toString();
         if (!proxy.isEmpty())
             if (const QFileInfo file(proxy); file.isFile()) {
@@ -1446,9 +1450,12 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame,
             }
         sources[id] = entry;
     }
+    auto content = relevant;
+    content["assets"] = originals;
+    content["revision"] = doc["revision"];
     relevant["assets"] = sources;
-    QByteArray fingerprint = QJsonDocument(relevant).toJson(QJsonDocument::Compact);
-    if (fingerprint == d->fingerprint) {
+    if (relevant == d->timelineSignature) {
+        d->timelineContent = content;
         if (captionsChanged) {
             d->refreshCaption();
             emit frameChanged();
@@ -1475,11 +1482,14 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame,
     };
     const auto project = doc["id"].toString();
     if (!prepareInBackground || !fullDuration) {
-        installTimeline(prepare(nullptr), project, sources, audioSettings, fingerprint, captionsChanged, preservePreviewFrame);
+        installTimeline(prepare(nullptr), relevant, content, audioSettings, captionsChanged, preservePreviewFrame);
         return;
     }
     const auto cancel = std::make_shared<std::atomic_bool>(false);
     if (d->playing) playPause();
+    // New proxies can change the composition's inputs while the saved timeline and originals match.
+    const bool retainPreview = !d->failed && !captionsChanged && content == d->timelineContent && hasPreviewFrame();
+    retainedTimelineFrame = retainPreview;
     d->previewBuildCancel = cancel;
     setPreparingTimeline(true);
     QElapsedTimer elapsed;
@@ -1499,19 +1509,20 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame,
             result.playback.error = QStringLiteral("无法准备时间线预览");
         }
         d->previewBuildCancel.reset();
-        installTimeline(result, project, sources, audioSettings, fingerprint, captionsChanged, preservePreviewFrame);
+        installTimeline(result, relevant, content, audioSettings, captionsChanged, retainPreview);
         setPreparingTimeline(false);
         const auto &error = result.playback.error;
         const auto reason = error.isEmpty() ? QStringLiteral("ready") :
             error.startsWith(u"找不到素材文件") ? QStringLiteral("source_missing") : Diagnostics::errorCode(error);
         Diagnostics::record("project.preview_prepared", {{"projectId", Diagnostics::id(project)}, {"elapsedMs", elapsed.elapsed()},
-                            {"reason", reason}}, error.isEmpty() ? Diagnostics::Level::Info : Diagnostics::Level::Warning);
+                            {"retainedFrame", retainPreview}, {"reason", reason}},
+                            error.isEmpty() ? Diagnostics::Level::Info : Diagnostics::Level::Warning);
     });
     watcher->setFuture(QtConcurrent::run(&d->previewBuildPool, [prepare, cancel] { return prepare(cancel.get()); }));
 }
 
-void MediaEngine::installTimeline(const PreparedTimeline &prepared, const QString &project, const QJsonObject &sources,
-                                  const QJsonArray &audioSettings, const QByteArray &fingerprint, bool captionsChanged,
+void MediaEngine::installTimeline(const PreparedTimeline &prepared, const QJsonObject &signature, const QJsonObject &content,
+                                  const QJsonArray &audioSettings, bool captionsChanged,
                                   bool preservePreviewFrame) {
     clearHoverPreview();
     d->recentHoverFrames.clear();
@@ -1524,9 +1535,12 @@ void MediaEngine::installTimeline(const PreparedTimeline &prepared, const QStrin
     const auto &t = prepared.playback;
     if (!t.error.isEmpty())
         emit mediaError(t.error);
-    d->fingerprint = t.error.isEmpty() ? fingerprint : QByteArray{};
+    d->timelineSignature = t.error.isEmpty() ? signature : QJsonObject{};
+    d->timelineContent = t.error.isEmpty() ? content : QJsonObject{};
     bool resume = d->playing;
     AVPlayerItem *previous = d->player.currentItem;
+    const auto project = signature["id"].toString();
+    const auto sources = signature["assets"].toObject();
     const bool reusePlayer = !d->seeking && !d->failed && previous.status == AVPlayerItemStatusReadyToPlay &&
         t.error.isEmpty() && d->duration == t.duration && d->timelineProject == project && d->timelineSources == sources &&
         sameMediaTracks((AVComposition *)previous.asset, t.composition);

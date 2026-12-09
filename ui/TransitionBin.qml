@@ -36,6 +36,12 @@ ColumnLayout {
     property int durationOverride: 0
     spacing: 7
 
+    function resetProjectView() {
+        chosenCut = ""
+        durationOverride = 0
+        grid.positionViewAtBeginning()
+    }
+
     function setTransition(id, duration) {
         if (!cut.rightClipId || !canEdit) return
         chosenCut = cut.rightClipId

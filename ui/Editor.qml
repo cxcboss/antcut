@@ -15,6 +15,7 @@ Item {
     property var snapshots: null
     property int observedRevision: -1
     readonly property bool followingAssistant: studio.busy
+    property bool ready: false
     property string observedProject: ""
     property string highlightedAsset: ""
     property var binSelection: []
@@ -271,6 +272,7 @@ Item {
     }
     onFollowingAssistantChanged: followEdits()
     Component.onCompleted: {
+        ready = true
         followEdits()
         initialLayout.start()
     }
@@ -281,12 +283,22 @@ Item {
     }
     Connections {
         target: studio
+        enabled: root.ready
         function onProjectChanged() {
             if (root.observedProject !== studio.projectId) {
                 root.clearSourcePreview()
                 root.clearBinSelection()
                 root.readingSources.clear()
                 root.clearEditResult()
+                if (assetDrag.Drag.active) assetDrag.Drag.cancel()
+                timeline.resetProjectView()
+                inspector.tab = ""
+                term.clear()
+                bin.positionViewAtBeginning()
+                audioLibrary.resetProjectView()
+                stickerLibrary.resetProjectView()
+                transitions.resetProjectView()
+                if (root.workspaceLayout !== "default") initialLayout.start()
                 if (root.playerFocused) root.togglePlayerFocus()
                 if (douyinPreview.visible) douyinPreview.close()
                 if (canvasDialog.visible) canvasDialog.close()
@@ -657,6 +669,7 @@ Item {
                 canInsert: !root.interactionLocked && !studio.busy
             }
             StickerBin {
+                id: stickerLibrary
                 objectName: "stickerLibrary"
                 visible: studio.panel === "贴纸"
                 enabled: !root.interactionLocked && !studio.busy
@@ -666,6 +679,7 @@ Item {
                 onInsert: templateId => root.insertSticker(templateId, media.positionMs)
             }
             TransitionBin {
+                id: transitions
                 visible: root.transitionBin
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -1174,7 +1188,8 @@ Item {
                 PreviewSurface {
                     anchors.fill: parent
                     engine: visible ? media : null
-                    visible: !root.showSource && !media.preparingTimeline && media.durationMs > 0 && !douyinPreview.visible
+                    visible: !root.showSource && (!media.preparingTimeline || media.hasPreviewFrame)
+                             && media.durationMs > 0 && !douyinPreview.visible
                 }
                 Image {
                     anchors.fill: parent
@@ -1215,7 +1230,7 @@ Item {
                 }
                 LabelText {
                     anchors.centerIn: parent
-                    visible: !root.showSource && (media.preparingTimeline || !media.durationMs)
+                    visible: !root.showSource && (!media.durationMs || (media.preparingTimeline && !media.hasPreviewFrame))
                     text: media.preparingTimeline ? "正在准备预览…" : "暂无预览"
                     color: Theme.secondary
                 }

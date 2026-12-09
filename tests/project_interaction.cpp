@@ -55,7 +55,7 @@ static NavigationTiming navigate(QQuickWindow *window, MediaEngine &media,
     QElapsedTimer timer;
     double acknowledgement = -1, presented = -1, decoded = -1;
     const auto markPreview = [&] {
-        if (decoded < 0 && !media.property("preparingTimeline").toBool() && media.hasPreviewFrame())
+        if (decoded < 0 && media.hasPreviewFrame())
             decoded = timer.nsecsElapsed() / 1e6;
     };
     const auto frame = QObject::connect(window, &QQuickWindow::frameSwapped, window, [&] {
@@ -84,7 +84,8 @@ static bool logged(const QString &directory, const QString &name, const QString 
         if (!file.open(QIODevice::ReadOnly)) continue;
         while (!file.atEnd()) {
             const auto entry = QJsonDocument::fromJson(file.readLine()).object();
-            if (entry["event"] == name && entry["projectId"] == projectId && entry["reason"] == reason) return true;
+            const auto data = entry["data"].toObject();
+            if (entry["event"] == name && data["projectId"] == projectId && data["reason"] == reason) return true;
         }
     }
     return false;
@@ -154,6 +155,10 @@ int main(int argc, char **argv) {
                 seed.put("jobs", id, row);
                 seed.put("jobHeads", id, row);
             }
+            const QJsonObject manager{{"id", "manager-job"}, {"status", "paused"}, {"manager", true}, {"projectId", id},
+                                      {"scope", "home"}, {"createdAt", "2026-01-02T00:00:00Z"}};
+            seed.put("jobs", "manager-job", manager);
+            seed.put("jobHeads", "manager-job", manager);
         });
         MediaEngine media;
         Studio studio(sandbox.path(), &media);
@@ -165,6 +170,8 @@ int main(int argc, char **argv) {
         auto window = qobject_cast<QQuickWindow *>(qml.rootObjects().first());
         if (!window || !QTest::qWaitForWindowExposed(window)) return 1;
         present(window);
+        const auto badge = itemNamed(window->contentItem(), "libraryProjectStatus-" + id);
+        check(badge && badge->property("text").toString() == "已完成", "project badge included a manager job");
         QTest::qWait(qEnvironmentVariableIntValue("ANT_BENCH_IDLE_MS"));
         const auto clickControl = [&](const QString &name) {
             QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, itemCenter(window, name), 0);

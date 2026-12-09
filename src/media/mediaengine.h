@@ -28,7 +28,7 @@ class MediaEngine final : public QObject {
     bool scrubbing() const { return scrubActive; }
     qint64 durationMs() const;
     bool preparingTimeline() const { return timelinePreparing; }
-    bool hasPreviewFrame() const { return !previewSize().isEmpty(); }
+    bool hasPreviewFrame() const { return (!timelinePreparing || retainedTimelineFrame) && !previewSize().isEmpty(); }
     bool exporting() const;
     double exportProgress() const;
     Q_INVOKABLE void seek(qint64);
@@ -80,12 +80,13 @@ class MediaEngine final : public QObject {
     std::unique_ptr<Impl> d;
 #ifdef Q_OS_MACOS
     struct PreparedTimeline;
-    void installTimeline(const PreparedTimeline &, const QString &project, const QJsonObject &sources,
-                         const QJsonArray &audioSettings, const QByteArray &fingerprint, bool captionsChanged,
+    void installTimeline(const PreparedTimeline &, const QJsonObject &signature, const QJsonObject &content,
+                         const QJsonArray &audioSettings, bool captionsChanged,
                          bool preservePreviewFrame);
     void setPreparingTimeline(bool value);
 #endif
     bool timelinePreparing = false;
+    bool retainedTimelineFrame = false;
     void tick();
     void decodeHover();
     void updateScrubPosition(qint64 position);

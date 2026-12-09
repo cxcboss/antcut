@@ -17,6 +17,13 @@ ColumnLayout {
     required property bool canInsert
     spacing: 7
 
+    function resetProjectView() {
+        mode = "music"
+        submitted = ""
+        loadedKind = ""
+        search.clear()
+    }
+
     function submit(more = false) {
         if (!online) return
         if (!more) submitted = search.text.trim()

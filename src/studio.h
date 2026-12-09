@@ -51,7 +51,6 @@ class Studio : public QObject {
     Q_PROPERTY(QVariantList activeAssistantMessages READ activeAssistantMessages NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList attachments READ attachments NOTIFY conversationChanged)
     Q_PROPERTY(QVariantList jobs READ jobs NOTIFY jobsChanged)
-    Q_PROPERTY(QVariantMap projectJobStates READ projectJobStates NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList activeJobsView READ activeJobsView NOTIFY jobsChanged)
     Q_PROPERTY(QVariantList timelineClips READ timelineClips NOTIFY timelineClipsChanged)
     Q_PROPERTY(QVariantList exportTasks READ exportTasks NOTIFY exportsChanged)
@@ -102,6 +101,7 @@ class Studio : public QObject {
     ~Studio() override;
     QVariantList projects() const;
     QVariantList folders() const;
+    Q_INVOKABLE QVariantMap projectLibraryState() const;
     QString projectSortMode() const;
     QStringList manualProjectOrder() const;
     QVariantMap project() const;
@@ -137,7 +137,7 @@ class Studio : public QObject {
     QVariantList activeAssistantMessages() const;
     QVariantList attachments() const;
     QVariantList jobs() const;
-    QVariantMap projectJobStates() const;
+    Q_INVOKABLE QVariantMap projectJobStates() const { return db.projectJobStates(); }
     QVariantList activeJobsView() const;
     Q_INVOKABLE QVariantMap jobSummaryById(const QString &id) const;
     QVariantList timelineClips() const;
@@ -398,8 +398,6 @@ class Studio : public QObject {
     void executeLibraryAudio(const QJsonObject &job, const QJsonObject &command, const QString &step,
                              const std::function<void()> &done);
     QJsonObject current, prefs, projectOrdering;
-    mutable std::optional<QVariantList> projectHeadsView, folderView;
-    mutable std::optional<QVariantMap> projectJobStateView;
     QJsonArray savedAssetRows;
     QString binCategory = QStringLiteral("all");
     mutable std::optional<QVariantMap> projectView;

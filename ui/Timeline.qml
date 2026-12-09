@@ -128,6 +128,20 @@ Panel {
     }
     Component.onDestruction: if (ownsHoverFrame && media) media.clearHoverPreview()
 
+    function resetProjectView() {
+        zoom = 1
+        blade = false
+        selectionAnchor = ""
+        focusedCut = null
+        rangeFrom = -1
+        rangeTo = -1
+        trackScroll.cancelFlick()
+        trackScroll.contentX = 0
+        trackScroll.contentY = 0
+        if (rangeMenu.visible) rangeMenu.close()
+        if (clipMenu.visible) clipMenu.close()
+    }
+
     function timeAt(viewportX) {
         return Math.max(0, Math.round((viewportX + trackScroll.contentX) / scale))
     }
