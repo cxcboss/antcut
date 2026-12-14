@@ -5,6 +5,10 @@
 #include "core/diagnostics.h"
 #include "core/managercontext.h"
 #include "editplan.h"
+#include "derivedaudioauthority.h"
+#include "creativeauthority.h"
+#include "providerwholescope.h"
+#include "selectedstylecomposition.h"
 #include "core/transitions.h"
 
 #include <algorithm>
@@ -54,6 +58,20 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
     const auto pid = job["projectId"].toString();
     if (pid.isEmpty() || job["analysisOnly"].toBool() || job["manager"].toBool()) return;
     const auto document = db.get("documents", pid);
+    if(SelectedStyleComposition::requested(job)){
+        // Limited main-picture trimming is a deterministic native review,
+        // not consent for whole-project visual/audio review or derived edits.
+        // Do not inherit generic repair flags from a prior/cold job.
+        job["editReview"]=QJsonObject{{"selectedStyle",true},{"preflightIndex",-1},{"done",false}};
+        return;
+    }
+    if(ProviderWholeScope::guardedVisual(db,job)){
+        // No autonomous cleanup, trim-tail, mixing or derived review writes.
+        // Final review is actual native geometry and authorized visual-only
+        // evidence. A new repair must pass the original explicit scope.
+        job["editReview"]=QJsonObject{{"wholeSelectedStyle",true},{"preflightIndex",-1},{"expert",true},{"done",false}};
+        return;
+    }
     const auto clips = document["clips"].toArray();
     int afterPicture = 0;
     bool writesVoiceOrCaption = false, producesMaterial = false;
@@ -69,8 +87,26 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
     }
     const auto previous = job["editReview"].toObject();
     const auto intent = editIntent(job);
-    const auto [minDuration, maxDuration] = EditPlan::durationGoal(intent);
-    const auto namedMusic = EditPlan::namedMusic(intent, audioCatalog->cached());
+    const auto wholeProof=ProviderWholeScope::pending(job)?ProviderWholeScope::current(db,job,document):QJsonObject{};
+    const auto wholeSpec=wholeProof.value("constraints").toObject();
+    const auto total=wholeSpec.value("totalDuration").toObject();
+    const auto [minDuration,maxDuration]=wholeSpec.isEmpty()?EditPlan::durationGoal(intent):
+        QPair<qint64,qint64>{total.value("minMs").toInteger(),total.value("maxMs").toInteger()};
+    // Final technical/quality review must honor the same immutable owner
+    // prohibitions as native plan preparation. Do not turn "no music" or
+    // "no transition" into a missing requirement and ask the model to add it.
+    auto frozen = job.contains("creativeIntentKey")
+        ? creativeBasis(job) : CreativeAuthority::protection(intent,document);
+    for(const auto&entry:job["creativeGuideProtections"].toArray()){
+        const auto p=entry.toObject()["protection"].toObject();
+        for(auto key:{"forbidNewMusic","forbidNewTransition"})
+            if(p[key].toBool())frozen[key]=true;
+    }
+    const auto wholeFlags=WholePurpose::flags(wholeSpec);
+    for(auto it=wholeFlags.constBegin();it!=wholeFlags.constEnd();++it)if(it.value().toBool())frozen[it.key()]=true;
+    const bool musicRequired=DerivedAudioAuthority::ownerAuthority(job["prompt"].toString(),intent).music&&!frozen["forbidNewMusic"].toBool();
+    const bool transitionRequired=EditPlan::requestsTransition(intent)&&!frozen["forbidNewTransition"].toBool();
+    const auto namedMusic = musicRequired?EditPlan::namedMusic(job["prompt"].toString(), audioCatalog->cached()):QJsonObject{};
     bool overlayRequested = false, insertRequested = false;
     for (const auto &clause : intent.split(QRegularExpression(QStringLiteral("[。；;，,！？\\n]")),Qt::SkipEmptyParts)) {
         if (containsAny(clause,{"不要","不用","删除","去掉","保留","怎么","如何","有哪些","查看"})) continue;
@@ -86,13 +122,17 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
     const bool continuous = !preserve && (EditPlan::continuous(intent) ||
         job["timelineRebuild"].toBool() || (minDuration > 0 && containsAny(intent, {"剪出", "剪成", "剪一下", "精剪", "成片", "版本"})));
     const bool whole = continuous && (afterPicture > 0 || previous["continuous"].toBool());
-    const bool creative = overlayRequested || insertRequested || EditPlan::montage(intent) || std::any_of(commands.begin(), commands.end(), [](const auto &value) {
+    // Schedule existing expert review only for an actually admitted
+    // picture plan with a current ordinary whole-source certificate. The
+    // remote review itself still requires the durable actual picture delta.
+    const bool certifiedWhole=afterPicture>0&&!wholeProof.isEmpty();
+    const bool creative = certifiedWhole || overlayRequested || insertRequested || EditPlan::montage(intent) || std::any_of(commands.begin(), commands.end(), [](const auto &value) {
         return value.toObject()["type"] == "createMotionGraphic";
     }) || afterPicture > 0 &&
         containsAny(intent, {"成片", "vlog", "探店", "教程", "短剧", "口播", "开箱", "按画面", "精彩", "风格", "剪好"});
     job["editReview"] = QJsonObject{{"continuous", whole}, {"preserve", preserve},
         {"expert", creative || previous["expert"].toBool()}, {"requested", previous["requested"].toBool()},
-        {"musicRequired", EditPlan::requestsMusic(intent)}, {"transitionRequired", EditPlan::requestsTransition(intent)},
+        {"musicRequired", musicRequired}, {"transitionRequired", transitionRequired},
         {"motionOverlayRequired",overlayRequested},{"motionInsertRequired",insertRequested},
         {"musicId", namedMusic["id"]}, {"musicTitle", namedMusic["title"]},
         {"preflightIndex", whole && afterPicture >= completed && afterPicture < commands.size() && writesVoiceOrCaption ? afterPicture : -1},
@@ -142,7 +182,54 @@ bool Studio::prepareRequestedEditReview(QJsonObject &job) {
     return true;
 }
 
+void Studio::reviewSelectedStyle(QJsonObject job) {
+    const auto id=job.value("id").toString(),pid=job.value("projectId").toString();
+    const auto document=db.get("documents",pid);
+    if(!activeJobs.contains(id)||job.value("status")!="running"||
+       !SelectedStyleComposition::reviewCurrent(db,job,document)){
+        job.remove("outcomeVerified");job["outcomeNotVerified"]=true;
+        job["outcomePartial"]=db.hasRoundEdits(pid,id);job["wantsExport"]=false;
+        updateJob(job);failJob(id,QStringLiteral("主画面复检未通过，已保留草稿。"));return;
+    }
+    // Actual saved scope/history replay, no new gaps, protected playback
+    // intervals intact. We did not view edited media or perform an aesthetic
+    // assessment. The independent scoped completion verify still follows.
+    const QString report=QStringLiteral("已核对主画面缩短、画面间隙及其他片段保留");
+    job["editReview"]=QJsonObject{{"selectedStyle",true},{"preflightIndex",-1},{"done",true},
+        {"report",report},{"warning",false},{"technicalIssue",false}};
+    job["expertReview"]=QJsonObject{{"status","local"},{"summary",report},{"visual",false}};
+    job.remove("reviewPass");job["stage"]="execute";job["phase"]="复检完成";
+    updateJob(job);queueAdvance(id);
+}
+
 void Studio::reviewEdit(QJsonObject job) {
+    if(SelectedStyleComposition::requested(job)){reviewSelectedStyle(job);return;}
+    if(ProviderWholeScope::guardedVisual(db,job)){
+        const auto id=job.value("id").toString(),pid=job.value("projectId").toString();
+        const auto document=db.get("documents",pid),proof=ProviderWholeScope::current(db,job,document);
+        auto spec=ProviderWholeScope::nativeConstraints(db,job,document);
+        QJsonObject initial;QString error;
+        try{
+            require(activeJobs.contains(id)&&job.value("status")=="running"&&job.value("reviewPass")=="final"&&
+                !proof.isEmpty()&&!spec.isEmpty()&&ProviderWholeScope::nativeRoundCurrent(db,job,document,proof,&initial)&&
+                db.hasRoundEdits(pid,id)&&job.value("savedTimelineEdit").toBool(),"主画面实际保存待核对。");
+            WholePurpose::verifyPicture(spec,initial,document);
+        }catch(const std::exception&e){error=QString::fromUtf8(e.what());}
+        if(!error.isEmpty()){
+            job["outcomeNotVerified"]=true;job["outcomePartial"]=db.hasRoundEdits(pid,id);job["wantsExport"]=false;
+            updateJob(job);failJob(id,error);return;
+        }
+        // Only facts derived from certified primary picture. No full-doc
+        // report, audio count, source name, voice script or hidden peers.
+        const auto primary=WholePurpose::actualPrimaryRows(document);
+        const auto ranges=Edit::videoTimelineRanges(ProviderWholeScope::primaryDocument(document));
+        const auto end=ranges.isEmpty()?0:ranges.last().second;
+        const bool continuous=ranges.size()==1&&ranges.first().first==0;
+        job["editReview"]=QJsonObject{{"wholeSelectedStyle",true},{"preflightIndex",-1},{"done",true},
+            {"warning",false},{"technicalIssue",false},{"durationMs",end},{"pictureContinuous",continuous},{"videoCount",primary.size()}};
+        job.remove("reviewPass");job["stage"]="expertReview";job["phase"]="正在审片";
+        updateJob(job);queueAdvance(id);return;
+    }
     auto review = job["editReview"].toObject();
     const auto id = job["id"].toString(), pid = job["projectId"].toString();
     const auto pass = job["reviewPass"].toString();

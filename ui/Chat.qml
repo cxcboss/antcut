@@ -6,16 +6,105 @@ Panel {
     id: root
     required property var host
     signal stopRequested()
+    signal ordinaryRecognitionRequested()
+    signal normalRoleRecognitionRequested(string scope, string cycle)
+    property bool ordinaryAllScopeAvailable: true
+    property bool otherNormalRoleModalActive: false
+    property bool selectedPlanBlockedByEditor: false
+    NormalRolePopupScope { id: normalChatMenus; watchBatchChoice: root.projectChat }
+    readonly property bool normalRoleLocalOverlay: normalOrdinaryDraft.engaged || normalChatMenus.engaged
+    readonly property bool normalRoleCompetingOverlay: otherNormalRoleModalActive || normalRoleLocalOverlay || selectedPlanModalOpen
+    readonly property bool normalRoleReviewShortcutLock: normalReviewCycleActive || readOnlyIntentLoader.item?.transferringNormalRole === true
+    onNormalRoleCompetingOverlayChanged: {
+        if (studio.normalRoleUiEnabled === true && normalRoleCompetingOverlay) discardPendingNormalReview()
+    }
+    onVisibleChanged: if (studio.normalRoleUiEnabled === true && !visible) discardPendingNormalReview()
+    NormalRolePopupFence { id: normalOrdinaryDraft; target: ordinaryDraftLoader.item }
+    readonly property bool legacyDraftModalOpen: ordinaryDraftLoader.item?.visible === true || readOnlyIntentLoader.item?.visible === true
+    readonly property bool ordinaryDraftModalOpen: legacyDraftModalOpen || selectedPlanModalOpen
+    readonly property bool selectedPlanModalOpen: selectedPlanLoader.item?.cycleActive === true || batchChoice.ticket !== null
+    readonly property bool selectedPlanEntryVisible: projectChat && activeScope && studio.selectedPlanAvailable === true
+    readonly property bool selectedPlanOwnerAvailable: projectChat && visible && activeScope && scopeReady && host.active === true &&
+        !selectedPlanBlockedByEditor && !legacyDraftModalOpen && !normalReviewCycleActive &&
+        !normalRoleLocalOverlay && !studio.attachments.length
+    readonly property bool planChoiceReady: selectedPlanEntryVisible && selectedPlanOwnerAvailable &&
+        !submitting && !studio.busy && !pausedJob.id && !hasQueuedMessages &&
+        !queuePaused && !studio.attachments.length && !draft.inputMethodComposing && !!draft.text.trim()
+    readonly property bool canOpenSelectedPlan: planChoiceReady && !selectedPlanModalOpen
+    readonly property bool canSuggestBatch: planChoiceReady && ordinaryAllScopeAvailable &&
+        !pendingNormalReviewJob && !normalRoleReviewShortcutLock && !normalChatMenus.engaged && !styleSuggestions.visible
+    readonly property bool normalReviewCycleActive: readOnlyIntentLoader.item?.cycleActive === true
+    readonly property bool readOnlyIntentEntryVisible: projectChat && activeScope &&
+        studio.readOnlyIntentProposalUiEnabled === true && studio.hasVisualAsset &&
+        (studio.project.clips || []).length === 0
+    readonly property bool ordinaryDraftEntryVisible: projectChat && activeScope &&
+        studio.ordinaryWholeSubmissionUiEnabled === true && studio.hasVisualAsset &&
+        (studio.project.clips || []).length === 0
+
+    // Stable list outside individual chat-message delegates: survives a cold
+    // reopen and history paging without requiring an old assistant message.
+    property var proposalBackend: studio
+    signal proposalPreviewRequested(string proposalId, var sourceControl)
+    property int proposalRevisionTick: 0
+    readonly property var proposals: {
+        // Proposal state is derived from current document revision as well as
+        // the job. A same-project manual write may not emit jobsChanged.
+        const revision = proposalRevisionTick
+        return activeScope && projectChat && typeof proposalBackend.pendingProposals !== "undefined"
+            ? proposalBackend.pendingProposals.filter(p => p.projectId === scopeKey) : []
+    }
+    ListModel { id: proposalRows }
+    // jobsChanged can include progress for another project. Reuse a card by
+    // id and only rewrite changed payloads, preserving focus and scroll.
+    function syncProposalRows() {
+        if (!proposalRows) return
+        const ids = new Set(proposals.map(p => p.id))
+        for (let i = proposalRows.count - 1; i >= 0; --i)
+            if (!ids.has(proposalRows.get(i).proposalId)) proposalRows.remove(i)
+        for (let i = 0; i < proposals.length; ++i) {
+            const p = proposals[i], payload = JSON.stringify(p)
+            if (i >= proposalRows.count || proposalRows.get(i).proposalId !== p.id) {
+                let found = i
+                while (found < proposalRows.count && proposalRows.get(found).proposalId !== p.id) ++found
+                if (found === proposalRows.count) {
+                    proposalRows.insert(i, {proposalId: p.id, payload: payload})
+                    continue
+                }
+                proposalRows.move(found, i, 1)
+            }
+            if (proposalRows.get(i).payload !== payload) proposalRows.setProperty(i, "payload", payload)
+        }
+    }
+    onProposalsChanged: syncProposalRows()
+    function requestProposalApply(id) {
+        if (!activeScope || !projectChat || proposalBackend.busy) return
+        const p = proposals.find(p => p.id === id && p.state === "pending")
+        if (p) proposalBackend.applyPendingProposal(id)
+    }
+    function requestProposalDiscard(id) {
+        if (!activeScope || !projectChat) return
+        const p = proposals.find(p => p.id === id && ["pending", "verifying", "stale"].includes(p.state))
+        if (p) proposalBackend.discardPendingProposal(id)
+    }
     readonly property alias resultAnchor: assistantIcon
     property bool projectChat: host.editing
     readonly property bool activeScope: projectChat === host.editing
     property var pausedJob: studio.activeJobsView.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
-    property string scopeKey: studio.project.id || "home"
+    property string scopeKey: studio.projectId || "home"
+    // Restore the small draft synchronously for the new scope. History can
+    // still coalesce to the next event-loop turn without exposing A's old
+    // draft, messages, or actions as part of B.
+    property bool scopeInitialized: false
+    property string draftScope: ""
+    property string displayedScope: ""
+    readonly property bool scopeReady: activeScope && draftScope === scopeKey
+    readonly property bool historyReady: activeScope && displayedScope === scopeKey
     property var expandedMessages: ({})
     property double currentClock: Date.now()
     property int historyCount: 0
     property bool hasEarlier: false
     property bool hasQueuedMessages: false
+    property bool queuePaused: false
     property bool submitting: false
     readonly property int historyPageSize: 30
     property int historyLimit: historyPageSize
@@ -44,6 +133,9 @@ Panel {
     ListModel { id: messageRows }
     Connections {
         target: studio
+        function onProjectChanged() {
+            if (root.projectChat) root.proposalRevisionTick++
+        }
         function onConversationChanged() {
             if (!root.activeScope) return
             root.historyDirty = true
@@ -69,6 +161,7 @@ Panel {
             historyCount = entries.length
             hasEarlier = !!page.hasEarlier
             hasQueuedMessages = !!page.hasQueued
+            queuePaused = !!page.queuePaused
             firstRow = 0
         }
         if (readLive)
@@ -99,12 +192,41 @@ Panel {
             if (saved.progressValue !== progress) messageRows.setProperty(row, "progressValue", progress)
         }
     }
-    onScopeKeyChanged: scopeReset.restart()
-    Component.onCompleted: scopeReset.start()
+    function resetDraftScope() {
+        if (!scopeInitialized) return
+        if (activeScope && draftScope === scopeKey) return
+        draftScope = ""
+        restoringDraft = true
+        if (draft.inputMethodComposing) {
+            Qt.inputMethod.reset()
+            draft.focus = false
+        }
+        draft.text = activeScope ? studio.draft() : ""
+        restoringDraft = false
+        draftScope = activeScope ? scopeKey : ""
+    }
+    function scheduleScopeRefresh() {
+        if (!scopeInitialized) return
+        displayedScope = ""
+        resetDraftScope()
+        queuePaused = false
+        historyDirty = true
+        liveDirty = true
+        scopeReset.restart()
+    }
+    onScopeKeyChanged: { discardPendingNormalReview(); scheduleScopeRefresh() }
+    onActiveScopeChanged: { if (!activeScope) discardPendingNormalReview(); scheduleScopeRefresh() }
+    onScopeReadyChanged: if (!scopeReady) discardPendingNormalReview()
+    Component.onCompleted: {
+        scopeInitialized = true
+        syncProposalRows()
+        scheduleScopeRefresh()
+    }
     Timer {
         id: scopeReset
         interval: 0
         onTriggered: {
+            root.displayedScope = ""
             refreshThread.stop()
             messageRows.clear()
             root.expandedMessages = ({})
@@ -113,9 +235,7 @@ Panel {
             root.liveDirty = true
             root.refreshMessages()
             conversation.showLatest()
-            root.restoringDraft = true
-            draft.text = root.activeScope ? studio.draft() : ""
-            root.restoringDraft = false
+            root.displayedScope = root.activeScope ? root.scopeKey : ""
         }
     }
     function setExpanded(id, expanded) {
@@ -147,11 +267,26 @@ Panel {
         draft.forceActiveFocus()
     }
     function submitMessage(text, fromDraft) {
-        if (submitting || !activeScope || !text.trim()) return
+        if (submitting || !scopeReady || selectedPlanModalOpen || !text.trim()) return
         submitting = true
+        const submittedScope = scopeKey
         try {
             if (!studio.send(text)) return
-            if (fromDraft) {
+            if (scopeKey !== submittedScope) {
+                // Native routing accepted a different workspace. Its
+                // separate composer already belongs to that project.
+                refreshMessages()
+                return
+            }
+            // Generic Chat's local ordinary scope clarification does not
+            // create permission. Preserve the exact input so the user can
+            // deliberately choose Create Draft without retyping.
+            const needsOrdinaryScope = root.projectChat && studio.takeOrdinaryWholeChatScopeClarification()
+            const normalScope = root.projectChat ? studio.takeNormalDraftIntentScopePrompt() : ({})
+            const needsNormalScope = normalScope.state === "consent_required"
+            if (needsNormalScope && readOnlyIntentLoader.item)
+                readOnlyIntentLoader.item.openFor(scopeKey, text.trim(), normalScope)
+            if (fromDraft && !needsOrdinaryScope && !needsNormalScope) {
                 restoringDraft = true
                 draft.clear()
                 restoringDraft = false
@@ -164,8 +299,253 @@ Panel {
             submitting = false
         }
     }
-    function sendDraft() { submitMessage(draft.text, true) }
+    function requestSelectedPlan() {
+        if (canOpenSelectedPlan) selectedPlanLoader.item?.present(scopeKey, draft.text)
+    }
+    Loader {
+        id: selectedPlanLoader
+        active: root.projectChat
+        sourceComponent: SelectedPicturePlan {
+            currentProject: root.scopeKey
+            currentGoal: draft.text
+            ownerWindow: root.host
+            ownerAvailable: root.selectedPlanOwnerAvailable
+            onFinishedPlan: (project, goal, applied) => {
+                if (!root.scopeReady || root.scopeKey !== project || draft.text !== goal) return
+                if (applied) {
+                    // Native clears matching durable draft on acceptance. Leave a
+                    // different or newer compose buffer untouched.
+                    root.restoringDraft = true
+                    draft.clear()
+                    root.restoringDraft = false
+                    root.refreshMessages()
+                    conversation.showLatest()
+                }
+                if (!root.selectedPlanOwnerAvailable || root.host.active !== true) return
+                const planner = selectedPlanLoader.item
+                const closedEpoch = planner?.epoch
+                const focusAtClose = root.host.activeFocusItem
+                Qt.callLater(() => {
+                    if (root.host.active === true && root.selectedPlanOwnerAvailable && !root.ordinaryDraftModalOpen &&
+                            planner && selectedPlanLoader.item === planner && planner.epoch === closedEpoch &&
+                            root.scopeKey === project && root.host.activeFocusItem === focusAtClose)
+                        draft.forceActiveFocus(Qt.PopupFocusReason)
+                })
+            }
+        }
+    }
+    function requestOrdinaryDraft() {
+        if (selectedPlanModalOpen || !ordinaryDraftEntryVisible || !scopeReady || submitting || studio.busy ||
+            !ordinaryAllScopeAvailable || !!pausedJob.id || hasQueuedMessages || studio.attachments.length || draft.inputMethodComposing || !draft.text.trim()) return
+        if (ordinaryDraftLoader.item) ordinaryDraftLoader.item.openFor(scopeKey, draft.text)
+    }
+    // The default-off workflow adds no hidden dialog or controls at
+    // startup; only the project composer can load this explicit consent.
+    Loader {
+        id: ordinaryDraftLoader
+        active: root.projectChat && studio.ordinaryWholeSubmissionUiEnabled === true
+        sourceComponent: OrdinaryWholeDraftDialog {
+            currentScope: root.scopeKey
+            currentGoal: draft.text
+            scopeReady: root.scopeReady
+            allScopeAvailable: root.ordinaryAllScopeAvailable
+            onSubmitted: (scope, goal) => {
+                // Native submit clears only this project's accepted draft.
+                // A newly switched/changed composer is never wiped.
+                if (!root.scopeReady || root.scopeKey !== scope || draft.text !== goal) return
+                root.restoringDraft = true
+                draft.clear()
+                root.restoringDraft = false
+                root.refreshMessages()
+                conversation.showLatest()
+            }
+            onDismissed: scope => {
+                if (root.scopeReady && root.scopeKey === scope) draft.forceActiveFocus(Qt.PopupFocusReason)
+            }
+            onRecognitionRequested: root.ordinaryRecognitionRequested()
+        }
+    }
+    property string pendingNormalReviewJob: ""
+    property string pendingNormalReviewScope: ""
+    function discardPendingNormalReview() {
+        const job = pendingNormalReviewJob
+        pendingNormalReviewJob = ""
+        pendingNormalReviewScope = ""
+        if (job) studio.discardNormalDraftIntentReview(job)
+    }
+    function openPendingNormalReview() {
+        if (!pendingNormalReviewJob) return
+        if (root.selectedPlanModalOpen || !root.scopeReady || !root.activeScope ||
+            root.scopeKey !== pendingNormalReviewScope || !readOnlyIntentLoader.item ||
+            (studio.normalRoleUiEnabled === true && (!root.visible || normalRoleCompetingOverlay))) {
+            discardPendingNormalReview()
+            return
+        }
+        if (readOnlyIntentLoader.item.cycleActive) return
+        const job = pendingNormalReviewJob
+        pendingNormalReviewJob = ""
+        pendingNormalReviewScope = ""
+        if (ordinaryDraftLoader.item?.visible === true || !readOnlyIntentLoader.item.openReview(root.scopeKey, job))
+            studio.discardNormalDraftIntentReview(job)
+    }
+    function requestReadOnlyIntent() {
+        if (selectedPlanModalOpen || !readOnlyIntentEntryVisible || !scopeReady || submitting || studio.busy ||
+            !!pausedJob.id || hasQueuedMessages || studio.attachments.length || draft.inputMethodComposing || !draft.text.trim()) return
+        if (readOnlyIntentLoader.item) readOnlyIntentLoader.item.openFor(scopeKey, draft.text)
+    }
+    Loader {
+        id: readOnlyIntentLoader
+        active: root.projectChat && (studio.readOnlyIntentProposalUiEnabled === true || studio.normalDraftIntentEnabled === true)
+        sourceComponent: ReadOnlyIntentProposalDialog {
+            currentScope: root.scopeKey
+            currentGoal: draft.text
+            scopeReady: root.scopeReady && (studio.normalRoleUiEnabled !== true || root.visible)
+            normalOverlayAvailable: studio.normalRoleUiEnabled !== true || !root.normalRoleCompetingOverlay
+            onRecognitionAfterReviewClosed: (scope, cycle) => {
+                if (root.visible && root.scopeReady && root.activeScope && root.scopeKey === scope && !root.normalRoleCompetingOverlay)
+                    root.normalRoleRecognitionRequested(scope, cycle)
+                else studio.discardNormalRoleUi(cycle)
+            }
+            onSubmitted: (scope, goal) => {
+                if (!root.scopeReady || root.scopeKey !== scope || (readOnlyIntentLoader.item.disclosure.normal === true ?
+                    draft.text.trim() : draft.text) !== goal) return
+                root.restoringDraft = true
+                draft.clear()
+                root.restoringDraft = false
+                root.refreshMessages()
+                conversation.showLatest()
+            }
+            onDismissed: scope => {
+                if (!root.pendingNormalReviewJob && root.scopeReady && root.scopeKey === scope &&
+                    (studio.normalRoleUiEnabled !== true || !root.normalRoleCompetingOverlay)) draft.forceActiveFocus(Qt.PopupFocusReason)
+            }
+            onSettled: Qt.callLater(root.openPendingNormalReview)
+        }
+    }
+    Connections {
+        target: studio
+        enabled: root.projectChat && root.activeScope && studio.normalDraftIntentEnabled
+        function onNormalDraftIntentReviewReady(job) {
+            if (root.selectedPlanModalOpen || !root.scopeReady || !root.activeScope || !readOnlyIntentLoader.item ||
+                    (studio.normalRoleUiEnabled === true && (!root.visible || root.normalRoleCompetingOverlay)) ||
+                    (root.pendingNormalReviewJob && root.pendingNormalReviewJob !== job)) {
+                studio.discardNormalDraftIntentReview(job)
+                return
+            }
+            root.pendingNormalReviewJob = job
+            root.pendingNormalReviewScope = root.scopeKey
+            root.openPendingNormalReview()
+        }
+    }
+    function sendDraft() {
+        if (draft.inputMethodComposing || selectedPlanModalOpen || submitting || !scopeReady) return
+        if (projectChat && (normalChatMenus.engaged || pendingNormalReviewJob)) return
+        if (canOpenSelectedPlan && canSuggestBatch && typeof studio.selectedPlanDraftHint === "function") {
+            const key = studio.selectedPlanDraftHint(scopeKey, draft.text)
+            if (key) {
+                batchChoice.present(scopeKey, draft.text, key)
+                return
+            }
+        }
+        submitMessage(draft.text, true)
+    }
+
+    // Pressing Return on an eligible empty project cannot silently send
+    // evidence, schedule a job or choose the older planner. Always retain
+    // the ordinary explicit Send path. Dismissal does nothing to the draft.
+    AntDialog {
+        id: batchChoice
+        objectName: "selectedPlanSendChoice"
+        anchors.centerIn: Overlay.overlay
+        title: "使用已识别的这批素材？"
+        modal: true
+        closePolicy: Popup.CloseOnEscape
+        standardButtons: Dialog.NoButton
+        width: Math.max(0, Math.min(Theme.consentDialogMaximumWidth, Overlay.overlay.width - 32))
+        height: Math.max(0, Math.min(Theme.consentDialogCompactHeight, Overlay.overlay.height - 32))
+        property var ticket: null
+        property string route: ""
+        readonly property bool current: ticket !== null && root.canSuggestBatch &&
+            ticket.project === root.scopeKey && ticket.goal === draft.text &&
+            ticket.project === studio.projectId && ticket.revision === studio.project.revision
+        function present(project, goal, key) {
+            if (ticket || visible || !root.canOpenSelectedPlan || !root.canSuggestBatch || !key ||
+                    project !== root.scopeKey || goal !== draft.text) return
+            route = ""
+            ticket = { project, goal, key, revision: studio.project.revision }
+            if (!current) { ticket = null; return }
+            open()
+        }
+        function revoke() {
+            route = ""
+            if (visible) reject()
+        }
+        function choose(value) {
+            if (!opened || route || !current) return
+            // A close without this deliberate action never picks a path.
+            route = value
+            close()
+        }
+        onOpened: cancelChoice.forceActiveFocus(Qt.PopupFocusReason)
+        onCurrentChanged: if (!current && ticket) revoke()
+        onRejected: route = ""
+        onClosed: {
+            const context = ticket
+            const choice = current ? route : ""
+            route = ""
+            ticket = null
+            if (!context || !root.canOpenSelectedPlan || !root.canSuggestBatch || root.scopeKey !== context.project ||
+                    draft.text !== context.goal) return
+            if (choice && studio.selectedPlanDraftHint(context.project, context.goal) === context.key) {
+                if (choice === "review") root.requestSelectedPlan()
+                if (choice === "ordinary") root.submitMessage(context.goal, true)
+            } else if (root.selectedPlanOwnerAvailable) {
+                draft.forceActiveFocus(Qt.PopupFocusReason)
+            }
+        }
+        Connections {
+            target: studio
+            ignoreUnknownSignals: true
+            function onProjectChanged() { if (batchChoice.ticket) batchChoice.revoke() }
+            function onSettingsChanged() { if (batchChoice.ticket) batchChoice.revoke() }
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8
+            AntReadOnlyText {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.fillHeight: true
+                Layout.minimumHeight: 0
+                text: batchChoice.ticket?.goal || ""
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                ActionButton {
+                    id: cancelChoice
+                    text: "取消"
+                    onClicked: batchChoice.reject()
+                }
+                Item { Layout.fillWidth: true; Layout.minimumWidth: 0 }
+                ActionButton {
+                    objectName: "selectedPlanNormalSend"
+                    text: "普通发送"
+                    enabled: batchChoice.current && batchChoice.opened && !batchChoice.route
+                    onClicked: batchChoice.choose("ordinary")
+                }
+                ActionButton {
+                    objectName: "selectedPlanReviewBatch"
+                    text: "核对本批"
+                    primary: true
+                    enabled: batchChoice.current && batchChoice.opened && !batchChoice.route
+                    onClicked: batchChoice.choose("review")
+                }
+            }
+        }
+    }
     function receive(drop) {
+        if (selectedPlanModalOpen) return
         if (drop.hasUrls)
             studio.attachUrls(drop.urls)
         else if (!root.projectChat && drop.source?.referenceItems?.length)
@@ -188,7 +568,7 @@ Panel {
         readonly property var titleSuggestion: message.titleSuggestion || ({})
         readonly property bool hasExecution: !fromUser && (execution.steps || []).length > 0
         readonly property bool live: progressValue >= 0
-        readonly property bool expanded: root.expandedMessages[message.id] ?? row.live
+        readonly property bool expanded: root.expandedMessages[message.id] ?? (row.live && (execution.steps || []).length <= 6)
         readonly property int elapsed: message.planning && message.createdAt ? Math.max(0,
             Math.floor((root.currentClock - Date.parse(message.createdAt)) / 1000)) : 0
         readonly property string styleName: root.projectChat && fromUser && message.text === root.styleStarterPrompt
@@ -238,12 +618,18 @@ Panel {
                     width: parent.width
                     readOnly: true
                     selectByMouse: true
+                    font.features: Theme.numericFontFeatures
                     text: row.styleName ? row.message.text + "\n风格 · " + row.styleName : (row.message.text || "")
                     wrapMode: TextEdit.Wrap
                     font.pixelSize: 14
                     color: Theme.text
                     textFormat: TextEdit.PlainText
-                    TextActions { target: body; pointerArea: bubble; copyWhole: true }
+                    TextActions {
+                        target: body
+                        pointerArea: bubble
+                        copyWhole: true
+                        popupOwner: root.projectChat ? normalChatMenus : null
+                    }
                 }
                 Flow {
                     id: attachmentChips
@@ -325,7 +711,7 @@ Panel {
                     visible: row.hasExecution
                     width: Math.min(parent.width, implicitWidth)
                     implicitWidth: 108
-                    implicitHeight: 26
+                    implicitHeight: Theme.controlSm
                     plain: true
                     checkable: true
                     checked: row.expanded
@@ -422,7 +808,12 @@ Panel {
             x: 3
             spacing: 5
             visible: row.statusText.length > 0
-            LabelText { text: row.statusText; color: Theme.secondary; font.pixelSize: 11 }
+            LabelText {
+                objectName: "chatMessageStatus-" + row.message.id
+                text: row.statusText
+                color: row.message.status === "error" ? Theme.danger : Theme.secondary
+                font.pixelSize: 11
+            }
             ActionButton {
                 visible: root.projectChat && row.message.status === "queued"
                 text: "立即引导"
@@ -564,6 +955,8 @@ Panel {
         ListView {
             id: conversation
             objectName: root.activeScope ? "assistantConversation" : ""
+            opacity: root.historyReady ? 1 : 0
+            enabled: root.historyReady
             Layout.fillWidth: true
             Layout.fillHeight: true
             boundsBehavior: Flickable.DragAndOvershootBounds
@@ -657,7 +1050,26 @@ Panel {
                     progressValue: messageItem.progressValue
                 }
             }
-            footer: Item { width: conversation.width; height: messageRows.count ? 46 : 0 }
+            footer: Column {
+                width: conversation.width
+                spacing: 8
+                topPadding: root.proposals.length ? 8 : 0
+                bottomPadding: messageRows.count && !root.proposals.length ? 46 : 8
+                Repeater {
+                    model: proposalRows
+                    PendingProposalCard {
+                        required property string payload
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: root.columnWidth
+                        proposal: JSON.parse(payload)
+                        currentProject: root.activeScope && root.projectChat && proposal.projectId === root.scopeKey
+                        canRequestApply: !root.proposalBackend.busy
+                        onPreviewRequested: (id, sourceControl) => root.proposalPreviewRequested(id, sourceControl)
+                        onApplyRequested: id => root.requestProposalApply(id)
+                        onDiscardRequested: id => root.requestProposalDiscard(id)
+                    }
+                }
+            }
         }
         Flickable {
             visible: studio.attachments.length > 0
@@ -673,11 +1085,15 @@ Panel {
                     ActionButton {
                         id: chip
                         required property var modelData
+                        required property int index
+                        objectName: root.projectChat && studio.normalRoleUiEnabled === true ? "assistantAttachmentRole-" + index : ""
                         text: root.attachmentLabel(modelData)
                         hint: "选择附件用途或移除"
                         onClicked: roleMenu.popup()
                         AntMenu {
                             id: roleMenu
+                            objectName: root.projectChat && studio.normalRoleUiEnabled === true ? "assistantAttachmentRoleMenu-" + chip.index : ""
+                            normalRolePopupOwner: normalChatMenus
                             Repeater {
                                 model: root.attachmentRoles
                                 AntMenuItem {
@@ -707,39 +1123,32 @@ Panel {
             border.color: draft.activeFocus ? Theme.focus : Theme.strongLine
             ColumnLayout {
                 id: composer
+                enabled: !root.selectedPlanModalOpen
                 anchors.fill: parent
                 anchors.margins: 7
                 spacing: 4
-                ScrollView {
+                AntTextScroll {
                     id: draftScroll
                     objectName: root.activeScope ? "assistantDraftScroll" : ""
-                    readonly property real contentY: contentItem.contentY
+                    editor: draft
+                    minimumEditorHeight: 38
+                    maximumEditorHeight: Math.max(64, Math.min(root.compact ? Theme.draftCompactMaximum : Theme.draftMaximum,
+                            root.height * (root.compact ? .27 : .30)))
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Math.min(Math.max(38, draft.contentHeight + draft.topPadding + draft.bottomPadding),
-                        Math.max(64, Math.min(220, root.height * .32)))
-                    contentWidth: availableWidth
-                    clip: true
-                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                    ScrollBar.vertical.policy: ScrollBar.AsNeeded
-                    function revealCaret() {
-                        if (!draft.activeFocus || !contentItem) return
-                        const caret = draft.cursorRectangle
-                        const minY = Math.max(0, caret.y + caret.height + draft.bottomPadding - availableHeight)
-                        const maxY = Math.max(0, caret.y - draft.topPadding)
-                        const endY = Math.max(0, contentHeight - availableHeight)
-                        contentItem.contentY = Math.min(endY, Math.max(minY, Math.min(maxY, contentItem.contentY)))
-                    }
-                    onHeightChanged: Qt.callLater(revealCaret)
+                    Layout.preferredHeight: implicitHeight
                     AntTextArea {
                         id: draft
+                        popupOwner: root.projectChat ? normalChatMenus : null
                         objectName: root.activeScope ? "assistantDraft" : ""
+                        opacity: root.scopeReady ? 1 : 0
+                        // Disable interaction during the scope swap without
+                        // rebuilding TextActions' native editable menu entries.
+                        enabled: root.scopeReady
                         onTextChanged: {
                             root.mentionDismissed = false
                             styleSuggestions.choice = 0
-                            if (root.activeScope && !root.restoringDraft) studio.setDraft(text)
+                            if (root.scopeReady && !root.restoringDraft) studio.setDraft(text)
                         }
-                        onCursorRectangleChanged: Qt.callLater(draftScroll.revealCaret)
-                        onActiveFocusChanged: if (activeFocus) Qt.callLater(draftScroll.revealCaret)
                         rightPadding: 15
                         wrapMode: TextEdit.Wrap
                         verticalAlignment: TextEdit.AlignTop
@@ -751,7 +1160,10 @@ Panel {
                         selectByMouse: true
                         function submit(event) {
                             if (inputMethodComposing) {
-                                event.accepted = false
+                                // The native IME receives its keyboard event first. If
+                                // a composing key still reaches the editor, do not
+                                // submit or insert an accidental draft newline.
+                                event.accepted = true
                                 return
                             }
                             if (!(event.modifiers & Qt.ShiftModifier)) {
@@ -765,6 +1177,10 @@ Panel {
                         Keys.onReturnPressed: event => submit(event)
                         Keys.onEnterPressed: event => submit(event)
                         Keys.onPressed: event => {
+                            if (inputMethodComposing) {
+                                if (event.key === Qt.Key_Escape) event.accepted = true
+                                return
+                            }
                             if (!styleSuggestions.visible) return
                             if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
                                 const count = root.matchingStyles.length
@@ -779,6 +1195,10 @@ Panel {
                         }
                         Popup {
                             id: styleSuggestions
+                            NormalRolePopupFence {
+                                target: styleSuggestions
+                                popupScope: normalChatMenus
+                            }
                             objectName: root.activeScope ? "assistantStyleMentions" : ""
                             parent: draftScroll
                             y: -height - 4
@@ -805,7 +1225,13 @@ Panel {
                         }
                     }
                 }
-                ChatModels { id: chatModels; Layout.fillWidth: true; host: root.host; management: !root.projectChat }
+                ChatModels {
+                    id: chatModels
+                    Layout.fillWidth: true
+                    host: root.host
+                    management: !root.projectChat
+                    normalRolePopupOwner: normalChatMenus
+                }
                 LabelText {
                     visible: !!chatModels.selected.catalogError
                     text: "模型目录不可用，可填写模型 ID"
@@ -817,7 +1243,48 @@ Panel {
                     HoverHandler { id: catalogHint }
                 }
                 RowLayout {
-                    visible: studio.busy || !!root.pausedJob.id || root.hasQueuedMessages
+                    visible: root.ordinaryDraftEntryVisible
+                    Layout.fillWidth: true
+                    spacing: 4
+                    LabelText {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: root.ordinaryAllScopeAvailable ? "全部已导入视频" : ""
+                        color: Theme.secondary
+                        font.pixelSize: 12
+                    }
+                    ActionButton {
+                        objectName: root.activeScope ? "ordinaryWholeDraftOpen" : ""
+                        text: root.ordinaryAllScopeAvailable ? "生成草稿" : "取消素材选择后生成"
+                        enabled: root.scopeReady && root.ordinaryAllScopeAvailable && !root.submitting && !studio.busy &&
+                            !root.pausedJob.id && !root.hasQueuedMessages && !studio.attachments.length &&
+                            !draft.inputMethodComposing && draft.text.trim().length > 0
+                        onClicked: root.requestOrdinaryDraft()
+                    }
+                }
+                RowLayout {
+                    visible: root.readOnlyIntentEntryVisible
+                    Layout.fillWidth: true
+                    Item { Layout.fillWidth: true }
+                    ActionButton {
+                        objectName: root.activeScope ? "readOnlyIntentProposalOpen" : ""
+                        text: "规划素材"
+                        enabled: root.scopeReady && !root.submitting && !studio.busy &&
+                            !root.pausedJob.id && !root.hasQueuedMessages && !studio.attachments.length &&
+                            !draft.inputMethodComposing && draft.text.trim().length > 0
+                        onClicked: root.requestReadOnlyIntent()
+                    }
+                }
+                ActionButton {
+                    objectName: "selectedPlanOpen"
+                    visible: root.selectedPlanEntryVisible || root.selectedPlanModalOpen
+                    enabled: root.canOpenSelectedPlan
+                    Layout.alignment: Qt.AlignRight
+                    text: "编排本批"
+                    onClicked: root.requestSelectedPlan()
+                }
+                RowLayout {
+                    visible: studio.busy || !!root.pausedJob.id || root.hasQueuedMessages || root.queuePaused
                     Layout.fillWidth: true
                     spacing: 4
                     Item { Layout.fillWidth: true }
@@ -825,7 +1292,7 @@ Panel {
                         objectName: root.activeScope ? "chatInterrupt" : ""
                         visible: studio.busy
                         text: root.projectChat ? "中断" : "停止"
-                        implicitHeight: 24
+                        implicitHeight: Theme.controlSm
                         onClicked: {
                             const editing = root.projectChat && studio.activeJobsView.some(job =>
                                 job.projectId === root.scopeKey && job.status === "running")
@@ -836,14 +1303,15 @@ Panel {
                     ActionButton {
                         visible: !studio.busy && !!root.pausedJob.id
                         text: "恢复任务"
-                        implicitHeight: 24
+                        implicitHeight: Theme.controlSm
                         onClicked: studio.retryJob(root.pausedJob.id)
                     }
                     ActionButton {
-                        visible: !studio.busy && root.hasQueuedMessages
+                        visible: !studio.busy && (root.hasQueuedMessages || root.queuePaused)
+                        enabled: root.historyReady
                         text: "继续队列"
-                        implicitHeight: 24
-                        onClicked: studio.resumeQueue()
+                        implicitHeight: Theme.controlSm
+                        onClicked: { if (root.historyReady) studio.resumeQueue() }
                     }
                 }
                 RowLayout {
@@ -851,12 +1319,15 @@ Panel {
                     spacing: 4
                     ActionButton {
                         glyph: "editPlus1"
+                        objectName: root.projectChat && studio.normalRoleUiEnabled === true ? "assistantAttach" : ""
                         plain: true
-                        implicitHeight: 24
+                        implicitHeight: Theme.controlSm
                         hint: "添加附件"
                         onClicked: attachMenu.popup()
                         AntMenu {
                             id: attachMenu
+                            objectName: root.projectChat && studio.normalRoleUiEnabled === true ? "assistantAttachMenu" : ""
+                            normalRolePopupOwner: normalChatMenus
                             AntMenuItem {
                                 text: "添加本地文件"
                                 onTriggered: root.host.pick(true)
@@ -877,11 +1348,12 @@ Panel {
                         text: root.compact ? "风格"
                             : studio.activeStyleId === "none" ? "不选择风格" : (root.activeStyle.name || "风格").slice(0, 10)
                         plain: true
-                        implicitHeight: 24
+                        implicitHeight: Theme.controlSm
                         hint: studio.activeStyleId === "none" ? "不选择风格" : "剪辑风格 · " + (root.activeStyle.name || "")
                         onClicked: styleMenu.popup()
                         AntMenu {
                             id: styleMenu
+                            normalRolePopupOwner: normalChatMenus
                             AntMenuItem {
                                 objectName: "editorStyleNone"
                                 text: "不选择风格"
@@ -916,11 +1388,12 @@ Panel {
                         visible: root.projectChat
                         text: "技能"
                         plain: true
-                        implicitHeight: 24
+                        implicitHeight: Theme.controlSm
                         hint: "剪辑技能 · " + (studio.editorSkills.find(s => s.id === studio.activeSkillId)?.name || "自动匹配")
                         onClicked: skillMenu.popup()
                         AntMenu {
                             id: skillMenu
+                            normalRolePopupOwner: normalChatMenus
                             AntMenuItem {
                                 text: "自动匹配技能"
                                 checkable: true
@@ -950,8 +1423,8 @@ Panel {
                         hint: studio.busy ? "发送并排入队列" : "发送消息"
                         text: root.projectChat ? (studio.busy ? "排队" : "") : "发送"
                         primary: true
-                        implicitHeight: 24
-                        enabled: !root.submitting && draft.text.trim().length > 0
+                        implicitHeight: Theme.controlSm
+                        enabled: root.scopeReady && !root.submitting && !draft.inputMethodComposing && draft.text.trim().length > 0
                         onClicked: root.sendDraft()
                     }
                 }

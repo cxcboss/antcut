@@ -262,41 +262,78 @@ Item {
             }
         }
 
+        function test_styleStarterRequiresSoleImportedAndStyle() {
+            const previousStyle=studio.activeStyleId
+            const style=studio.styles.find(entry=>entry.id!=="none")
+            verify(!!style)
+            const prompt="按照选择的风格剪辑视频"
+            try {
+                for(const noStyle of [true,false]) {
+                    studio.newProject("风格范围负控")
+                    const pid=studio.project.id
+                    studio.activeStyleId=noStyle?"none":style.id
+                    studio.importBinUrls(noStyle?[fixtureFiles[0]]:[fixtureFiles[0],fixtureFiles[1]])
+                    tryVerify(()=>studio.project.assets.length===(noStyle?1:2)&&!studio.busy,20000,"实际素材导入完成")
+                    compare(studio.project.clips.length,0)
+                    const before=inspectorFixture.strictSavedSnapshot(pid)
+                    studio.send(prompt)
+                    tryVerify(()=>!studio.busy&&studio.jobs.some(job=>job.projectId===pid&&job.status==="awaiting_input"),15000)
+                    compare(inspectorFixture.strictSavedSnapshot(pid).raw,before.raw)
+                    compare(studio.project.clips.length,0)
+                    studio.goHome()
+                }
+            } finally {studio.activeStyleId=previousStyle;studio.goHome()}
+        }
+
         function test_styleStarterInEmptyProject() {
             const previousStyle = studio.activeStyleId
             const style = studio.styles.find(entry => entry.id !== previousStyle)
             verify(!!style)
-            studio.newProject("风格快捷剪辑验收")
-            const projectId = studio.project.id
-            studio.activeStyleId = style.id
+            try {
+                studio.newProject("风格快捷剪辑验收")
+                const projectId = studio.project.id
+                studio.activeStyleId = style.id
 
-            const starter = item("assistantStyleStarter")
-            tryCompare(starter, "visible", true)
-            compare(starter.enabled, false)
-            studio.importBinUrls([fixtureFiles[0]])
-            tryCompare(starter, "enabled", true, 12000)
-            compare(studio.project.clips.length, 0)
-            const draft = item("assistantDraft")
-            draft.text = "还没发送的剪辑备注"
-            waitForPolish(app.contentItem)
-            mouseClick(starter)
+                const starter = item("assistantStyleStarter")
+                tryCompare(starter, "visible", true)
+                compare(starter.enabled, false)
+                studio.importBinUrls([fixtureFiles[0]])
+                tryCompare(starter, "enabled", true, 12000)
+                compare(studio.project.clips.length, 0)
+                const draft = item("assistantDraft")
+                draft.text = "还没发送的剪辑备注"
+                waitForPolish(app.contentItem)
+                mouseClick(starter)
 
-            tryCompare(starter, "visible", false)
-            const message = studio.messages.find(entry => entry.role === "user")
-            verify(!!message)
-            compare(message.text, "按照选择的风格剪辑视频")
-            compare(message.styleId, style.id)
-            compare(studio.draft(), "还没发送的剪辑备注")
-            const body = findChild(item("chatBubble-" + message.id), "chatMessageText")
-            verify(!!body && body.text.includes(style.name))
-            tryVerify(() => studio.jobs.some(job => job.messageId === message.id && job.projectId === projectId), 10000)
-            tryVerify(() => !studio.busy && studio.project.clips.some(clip => clip.track === "video"), 15000)
+                tryCompare(starter, "visible", false)
+                const message = studio.messages.find(entry => entry.role === "user")
+                verify(!!message)
+                compare(message.text, "按照选择的风格剪辑视频")
+                compare(message.styleId, style.id)
+                compare(studio.draft(), "还没发送的剪辑备注")
+                const body = findChild(item("chatBubble-" + message.id), "chatMessageText")
+                verify(!!body && body.text.includes(style.name))
+                tryVerify(() => studio.jobs.some(job => job.messageId === message.id && job.projectId === projectId), 10000)
+                tryVerify(() => !studio.busy && studio.project.clips.some(clip => clip.track === "video"), 15000)
+                // Strengthen the old real starter oracle: the native public
+                // result contains one authorized source and no added peers.
+                compare(studio.project.assets.length,1)
+                compare(studio.project.clips.length,1)
+                compare(studio.project.clips[0].assetId,studio.project.assets[0].id)
+                const job=studio.jobs.find(job=>job.messageId===message.id)
+                compare(job.status,"completed")
+                verify(job.savedTimelineEdit)
+                verify(inspectorFixture.starterReceipt(projectId,job.id),"actual native atomic write receipt and source digest")
+                const saved=JSON.stringify(inspectorFixture.journeySavedProject(projectId).clips)
 
-            studio.goHome()
-            studio.openProject(projectId)
-            tryCompare(item("assistantStyleStarter"), "visible", false)
-            studio.activeStyleId = previousStyle
-            studio.goHome()
+                studio.goHome()
+                studio.openProject(projectId)
+                tryCompare(item("assistantStyleStarter"), "visible", false)
+                compare(JSON.stringify(inspectorFixture.journeySavedProject(projectId).clips),saved)
+            } finally {
+                studio.activeStyleId = previousStyle
+                studio.goHome()
+            }
         }
     }
 }

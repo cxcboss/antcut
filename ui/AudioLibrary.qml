@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: root
+    property var normalRolePopupOwner: null
     property string mode: "music"
     property string submitted: ""
     property string loadedKind: ""
@@ -57,7 +58,7 @@ ColumnLayout {
                 objectName: "audioLibraryTab-" + modelData[0]
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                implicitHeight: 27
+                implicitHeight: Theme.controlSm
                 text: modelData[1]
                 active: root.mode === modelData[0]
                 plain: !active
@@ -75,14 +76,14 @@ ColumnLayout {
             glyph: "homeSearch"
             placeholderText: root.mode === "music" ? "搜索曲名、情绪、曲风"
                               : root.mode === "effect" ? "搜索脚步、转场、环境音" : "搜索已缓存音频"
-            implicitHeight: 30
+            implicitHeight: Theme.controlSm
             selectByMouse: true
             onAccepted: root.submit()
         }
         ActionButton {
             visible: root.online
             text: "搜索"
-            implicitHeight: 30
+            implicitHeight: Theme.controlSm
             enabled: !studio.libraryAudioSearching || search.text.trim() !== root.submitted
             onClicked: root.submit()
         }
@@ -100,7 +101,7 @@ ColumnLayout {
                 plain: !active
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                implicitHeight: 25
+                implicitHeight: Theme.controlSm
                 onClicked: {
                     search.text = modelData
                     root.submit()
@@ -140,7 +141,7 @@ ColumnLayout {
                     hint: card.audition ? (card.cached ? "停止试听" : "正在下载试听") : "试听"
                     active: card.audition
                     plain: true
-                    implicitHeight: 30
+                    implicitHeight: Theme.controlSm
                     onClicked: studio.previewLibraryAudio(card.modelData.id)
                 }
                 ColumnLayout {
@@ -171,17 +172,18 @@ ColumnLayout {
                     hint: "添加到播放头"
                     enabled: root.canInsert && !studio.libraryAudioAdding.includes(card.modelData.id)
                     plain: true
-                    implicitHeight: 30
+                    implicitHeight: Theme.controlSm
                     onClicked: studio.addLibraryAudio(card.modelData.id, media.positionMs)
                 }
                 ActionButton {
                     text: "···"
                     hint: "来源和授权"
                     plain: true
-                    implicitHeight: 30
+                    implicitHeight: Theme.controlSm
                     onClicked: trackMenu.open()
                     AntMenu {
                         id: trackMenu
+                        normalRolePopupOwner: root.normalRolePopupOwner
                         AntMenuItem {
                             text: [card.modelData.creator, card.modelData.license,
                                    card.modelData.source === "freesound" ? "Freesound MP3" : "Jamendo"]

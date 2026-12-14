@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 Panel {
     id: root
+    property var normalRolePopupOwner: null
     required property var host
     required property var clip
     property var selectedCut: null
@@ -20,6 +21,10 @@ Panel {
         return (studio.project.clips || []).filter(c => chosen.has(c.id))
     }
     readonly property bool multiple: items.length > 1
+    // The dB control bottoms out at -60 dB, which is not linear zero.
+    readonly property bool originalAudioMuted: !!clipId && !multiple && !selectedCut &&
+        clip.track === "video" && !clip.disabled && !clip.audioDetached &&
+        asset.kind === "video" && asset.hasAudio === true && !asset.motion && !asset.missing && clip.volume === 0
     readonly property var selectionInfo: {
         const main = describe(clip, asset)
         if (!multiple) return main
@@ -46,6 +51,7 @@ Panel {
     readonly property bool still: kind === "image"
     readonly property string activeTab: tabs.includes(tab) ? tab : (tabs[0] || "")
     readonly property alias audioPresets: effectPicker
+    readonly property bool nativeColorDialogOpen: captionEditor.colorDialogOpen || stickerEditor.colorDialogOpen
     function showPropertyPage(command, key) {
         const page = ({setTransform:"画面", setAdjustments:"调节", setLook:"调节", setFade:"转场", subtitle:"文本",
                        volume:"音频", setAudioFade:"音频", setAudioEffects:"音频", setSpeed:"变速"})[command]
@@ -251,7 +257,7 @@ Panel {
             visible: parent.canReset
             text: "重置"
             plain: true
-            implicitHeight: 24
+            implicitHeight: Theme.controlSm
             hint: "重置" + parent.title
             onClicked: parent.resetRequested()
         }
@@ -276,8 +282,9 @@ Panel {
                     objectName: "inspectorTab-" + modelData
                     text: modelData
                     Layout.fillWidth: true
-                    Layout.preferredWidth: 30
-                    implicitHeight: 27
+                    Layout.preferredWidth: Theme.controlSm
+                    Layout.minimumWidth: Theme.controlSm
+                    implicitHeight: Theme.controlSm
                     plain: true
                     active: root.activeTab === modelData
                     onClicked: {
@@ -291,12 +298,13 @@ Panel {
                 visible: !root.selectedCut
                 text: "⋯"
                 plain: true
-                implicitWidth: 25
-                implicitHeight: 26
+                implicitWidth: Theme.controlSm
+                implicitHeight: Theme.controlSm
                 hint: "片段与项目操作"
                 onClicked: options.popup()
                 AntMenu {
                     id: options
+                    normalRolePopupOwner: root.normalRolePopupOwner
                     AntMenuItem { visible: !root.multiple && root.picture; height: visible ? implicitHeight : 0; text: "片段前移"; onTriggered: root.apply("move", {direction: "left"}) }
                     AntMenuItem { visible: !root.multiple && root.picture; height: visible ? implicitHeight : 0; text: "片段后移"; onTriggered: root.apply("move", {direction: "right"}) }
                     AntMenuItem { visible: !root.multiple && !!root.clipId; height: visible ? implicitHeight : 0; text: "移动到播放头"; onTriggered: root.apply("move", {startMs: media.positionMs}) }
@@ -333,7 +341,7 @@ Panel {
                 visible: root.activeTab === "音频" && root.kind === "voice" && !!root.pairedClip.id
                 text: "定位字幕"
                 plain: true
-                implicitHeight: 24
+                implicitHeight: Theme.controlSm
                 onClicked: root.selectPairedClip()
             }
             ActionButton {
@@ -341,14 +349,14 @@ Panel {
                 text: "匹配全片色调"
                 enabled: !studio.busy
                 plain: true
-                implicitHeight: 24
+                implicitHeight: Theme.controlSm
                 onClicked: studio.technicalEdit("unifyPicture")
             }
             ActionButton {
                 visible: root.activeTab === "调节"
                 text: "重置调节"
                 plain: true
-                implicitHeight: 24
+                implicitHeight: Theme.controlSm
                 onClicked: root.resetGrade()
             }
         }
@@ -491,7 +499,7 @@ Panel {
                             checked: root.proportional
                             padding: 0
                             implicitWidth: 34
-                            implicitHeight: 23
+                            implicitHeight: Theme.controlSm
                             onToggled: root.proportional = checked
                             indicator: Rectangle {
                                 width: 34; height: 18; radius: 9
@@ -509,15 +517,16 @@ Panel {
                     GridLayout {
                         id: positionFields
                         Layout.fillWidth: true
-                        readonly property bool compact: width < 245
-                        columns: compact ? 2 : 3
+                        readonly property bool narrow: width < Theme.numericFieldMinimum * 2 + 32
+                        readonly property bool compact: width < Theme.numericFieldMinimum * 2 + 76
+                        columns: narrow ? 1 : compact ? 2 : 3
                         columnSpacing: 4
                         rowSpacing: 4
                         LabelText {
                             text: "位置"
                             font.pixelSize: 11
                             Layout.preferredWidth: 35
-                            Layout.columnSpan: positionFields.compact ? 2 : 1
+                            Layout.columnSpan: positionFields.compact ? positionFields.columns : 1
                         }
                         Repeater {
                             model: ["X","Y"]
@@ -530,8 +539,8 @@ Panel {
                                     objectName: "position" + parent.modelData
                                     mixed: root.mixedField("position" + parent.modelData, 0)
                                     Layout.fillWidth: true
-                                    Layout.preferredWidth: 102
-                                    Layout.minimumWidth: 86
+                                    Layout.preferredWidth: Theme.numericFieldMinimum
+                                    Layout.minimumWidth: Theme.numericFieldMinimum
                                     minimum: -32768; maximum: 32768
                                     label: "位置 " + parent.modelData
                                     amount: root.clip["position"+parent.modelData] || 0
@@ -545,7 +554,8 @@ Panel {
                         LabelText { text: "旋转"; font.pixelSize: 11; Layout.preferredWidth: 42 }
                         InspectorNumber {
                             objectName: "rotation"
-                        mixed: root.mixedField("rotation", 0)
+                            Layout.preferredWidth: Theme.numericFieldMinimum
+                            mixed: root.mixedField("rotation", 0)
                             label: "旋转"; minimum:-360; maximum:360; decimals:2; suffix:"°"
                             amount: root.clip.rotation || 0
                             onEdited: n => root.change("setTransform","rotation",n)
@@ -556,7 +566,7 @@ Panel {
                             readonly property bool mixed: root.mixedField("flipX", false)
                             text: mixed ? "水平镜像 · 混合" : "水平镜像"
                             active: !mixed && !!root.clip.flipX
-                            implicitHeight: 26
+                            implicitHeight: Theme.controlSm
                             onClicked: root.change("setTransform","flipX",!active)
                         }
                     }
@@ -572,9 +582,10 @@ Panel {
                                 text: modelData[0]
                                 hint: modelData[3]
                                 Accessible.name: modelData[3]
-                                Layout.preferredWidth: 20
+                                Layout.preferredWidth: Theme.controlSm
+                                Layout.minimumWidth: Theme.controlSm
                                 Layout.fillWidth: true
-                                implicitHeight: 25
+                                implicitHeight: Theme.controlSm
                                 contentItem: Item {
                                     Item {
                                         width: 14; height: 14
@@ -628,7 +639,7 @@ Panel {
                                 plain: true
                                 active: root.audioPage === modelData
                                 Layout.fillWidth: true
-                                implicitHeight: 28
+                                implicitHeight: Theme.controlSm
                                 onClicked: root.audioPage = modelData
                             }
                         }
@@ -651,6 +662,7 @@ Panel {
                             onClicked: stemMenu.popup()
                             AntMenu {
                                 id: stemMenu
+                                normalRolePopupOwner: root.normalRolePopupOwner
                                 AntMenuItem { text: "仅保留人声"; onTriggered: root.separateStems("vocals") }
                                 AntMenuItem { text: "仅保留背景声"; onTriggered: root.separateStems("backing") }
                                 AntMenuItem { text: "分离为人声和背景声两轨"; onTriggered: root.separateStems("both") }
@@ -692,10 +704,49 @@ Panel {
                             color: Theme.secondary
                         }
                     }
+                    RowLayout {
+                        // Preserve the existing edit-feedback anchor in either state.
+                        objectName: root.originalAudioMuted ? "volumeDb" : "originalAudioMuteRow"
+                        visible: root.audioPage === "基础" && root.originalAudioMuted
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: 8
+                        LabelText { text: "音量"; font.pixelSize: 11 }
+                        LabelText {
+                            objectName: "originalAudioMuteValue"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: "0（静音）"
+                            color: Theme.secondary
+                        }
+                        ActionButton {
+                            id: restoreOriginalAudio
+                            objectName: "restoreOriginalAudio"
+                            text: "设为 0 dB"
+                            enabled: !studio.busy
+                            onClicked: {
+                                if (!root.visible || !root.originalAudioMuted || !root.host.editing ||
+                                        root.host.editorObscured || studio.busy || studio.selectedClipId !== root.clipId ||
+                                        root.activeTab !== "音频" || root.audioPage !== "基础") return
+                                const project = studio.projectId, clipId = root.clipId
+                                const hadFocus = activeFocus
+                                root.change("volume", "volume", 1)
+                                if (!hadFocus) return
+                                const focusAtCommit = root.host.activeFocusItem
+                                Qt.callLater(() => {
+                                    if (studio.projectId !== project || root.clipId !== clipId ||
+                                            root.clip.volume !== 1 || root.host.editorObscured ||
+                                            root.host.activeFocusItem !== focusAtCommit) return
+                                    const field = root.visibleControl("volumeDbNumber")
+                                    if (field) field.forceActiveFocus(Qt.TabFocusReason)
+                                })
+                            }
+                        }
+                    }
                     InspectorSlider {
-                        objectName:"volumeDb"
+                        objectName: root.originalAudioMuted ? "originalAudioInactiveDb" : "volumeDb"
                         mixed: root.mixedField("volume", 1)
-                        visible: root.audioPage === "基础"
+                        visible: root.audioPage === "基础" && !root.originalAudioMuted
                         Layout.fillWidth:true
                         label:"音量"; minimum:-60; maximum:12; increment:.1; decimals:1; suffix:"dB"
                         amount: Math.max(-60,20 * Math.log10(Math.max(.001,root.clip.volume ?? 1)))
@@ -724,6 +775,7 @@ Panel {
                     visible: active
                     Layout.fillWidth: true
                     sourceComponent: MotionInspector {
+                        normalRolePopupOwner: root.normalRolePopupOwner
                         designs: studio.selectedClipIds.map(id => {
                             const clip = (studio.project.clips || []).find(item => item.id === id)
                             return root.host.assetFor(clip?.assetId).motion || ({})
@@ -762,11 +814,12 @@ Panel {
                         }
                     }
                     ActionButton {
-                        text:"重置变速"; plain:true; implicitHeight:25
+                        text:"重置变速"; plain:true; implicitHeight: Theme.controlSm
                         onClicked:root.change("setSpeed","speed",1)
                     }
                 }
                 CutInspector {
+                    normalRolePopupOwner: root.normalRolePopupOwner
                     pinnedCut: root.selectedCut
                     visible: (!!pinnedCut || root.activeTab === "转场") && hasCuts
                     Layout.fillWidth: true
@@ -812,6 +865,7 @@ Panel {
                     onReadingRequested: (clipId, source) => root.readingRequested(clipId, source)
                 }
                 CaptionInspector {
+                    normalRolePopupOwner: root.normalRolePopupOwner
                     id: captionEditor
                     visible: root.activeTab === "文本"
                     Layout.fillWidth: true
@@ -821,6 +875,8 @@ Panel {
                     onGoToVoice: root.selectPairedClip()
                 }
                 StickerInspector {
+                    id: stickerEditor
+                    normalRolePopupOwner: root.normalRolePopupOwner
                     objectName: "stickerInspector"
                     visible: root.activeTab === "贴纸"
                     Layout.fillWidth: true

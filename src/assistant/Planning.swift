@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 let editorTools: [String: [String]] = [
   "rename": ["name"], "subtitle": [],
@@ -48,10 +49,17 @@ func plan(_ r: Obj) throws -> Obj {
   let conn = r["connection"] as? Obj ?? [:]
   let kind = str(conn, "kind")
   if !kind.isEmpty && kind != "local" { return try remotePlan(r, conn) }
+  if let contract=r["dialogueContract"] as? Obj, num(contract,"version")==1 && str(contract,"mode")=="answer_or_clarify" {
+    return ["reply":"本地助手无法可靠回答这项咨询，请指定要核对的字段。","commands":[Obj](),
+      "readOnlyDisposition":"clarify","dialogueRawVerified":true,"usage":["provider":"local","remoteRequests":0]]
+  }
   if let revised = revisedQueue(r) { return revised }
   let p = str(r, "prompt")
   let project = r["project"] as? Obj ?? [:]
   var clips = project["clips"] as? [Obj] ?? []
+  #if ANTCUT_TARGET_PILOT
+  if let decision = targetedLocalPlan(p, r, clips) {return decision}
+  #endif
   var commands = workspaceCommands(p, r)
   if let segments = r["localLibraryCut"] as? [Obj], !segments.isEmpty,
     !commands.contains(where: { str($0, "type") == "addClip" }) {
@@ -92,9 +100,10 @@ func plan(_ r: Obj) throws -> Obj {
   let styleName = str(r["style"] as? Obj ?? [:], "name")
   let makeFilm = p.range(of: "剪辑成片|剪成短片|剪成片|智能剪辑|按.{0,20}风格.{0,8}剪", options: .regularExpression) != nil
     || (!styleName.isEmpty && p.contains(styleName) && p.range(of: "剪一|来剪|剪这|剪辑这|剪成", options: .regularExpression) != nil)
-  let narration = p.range(of: "旁白|解说|配音|讲解", options: .regularExpression) != nil || makeFilm
+  let narration = r["suppressDerivedNarration"] as? Bool != true &&
+    (p.range(of: "旁白|解说|配音|讲解", options: .regularExpression) != nil || makeFilm)
   let voice = narration && p.range(of: "只.{0,4}字幕|仅.{0,4}字幕|(?:不要|不加|不做|无需).{0,4}(?:旁白|配音|解说)", options: .regularExpression) == nil
-  let captions = (p.contains("字幕") || narration) &&
+  let captions = r["suppressDerivedNarration"] as? Bool != true && (p.contains("字幕") || narration) &&
     p.range(of: "纯配音|只.{0,4}配音|(?:不要|不加|无需).{0,4}字幕", options: .regularExpression) == nil
   if voice || captions {
     commands += narrationCommands(r, clips, voice: voice, caption: captions)
@@ -136,12 +145,186 @@ func oversizedSceneNarration(_ reply: Obj, _ r: Obj) -> Bool {
       $0["captionLines"] == nil && (num($0, "durationMs") > 12000 || str($0, "text").filter { !$0.isWhitespace }.count > 55)
   }
 }
-func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
+// Verification is a strict protocol, not an opportunity to reinterpret
+// contradictory model output into a successful edit. Only bounded enum/count
+// facts about a rejected response can be fed back; never its free-form content.
+struct CompletionProtocolFailure: LocalizedError {
+  let reason: String
+  let field: String
+  let message: String
+  let previousStatus: String
+  let rawCommandCount: Int?
+  var errorDescription: String? { message }
+  var diagnostic: Obj {
+    var value: Obj = ["reason":reason,"field":field,"completionStatus":previousStatus]
+    if let count = rawCommandCount { value["rawCommandCount"] = count }
+    return value
+  }
+  var repairContext: Obj {
+    var value: Obj = ["reason":reason,"field":field,"previousStatus":previousStatus]
+    if let count = rawCommandCount { value["previousCommandCount"] = count }
+    return value
+  }
+}
+func verifyCompletionEnvelope(_ reply: Obj) throws {
+  let completion = reply["completionCheck"] as? Obj ?? [:]
+  let status = str(completion, "status")
+  let statuses = ["passed","informational","needsChanges","blocked"]
+  let previous = statuses.contains(status) ? status : completion["status"] == nil ? "missing" : "invalid"
+  let raw = reply["commands"] as? [Any]
+  func reject(_ reason: String, _ field: String, _ message: String) throws {
+    throw CompletionProtocolFailure(reason:reason,field:field,message:message,previousStatus:previous,rawCommandCount:raw?.count)
+  }
+  if let lookups=reply["managerLookups"], !(lookups as? [Any] ?? [NSNull()]).isEmpty {
+    try reject("completion_lookup_not_allowed","managerLookups","验收回复须直接核对已保存草稿，提供 completionCheck，不使用 managerLookups")
+  }
+  // Legacy verification responses may omit commands entirely (empty); null,
+  // non-array, oversized, or an empty needsChanges repair remain invalid.
+  guard (reply["commands"] == nil || raw != nil), (raw?.count ?? 0) <= 250 else {
+    try reject("plan_commands_invalid","commands","模型返回的剪辑指令 commands 须为最多 250 项的数组")
+    return
+  }
+  for entry in raw ?? [] {
+    if str(entry as? Obj ?? [:],"type").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+      try reject("plan_command_type_missing","commands.type","每条剪辑指令须为对象并填写 type")
+    }
+  }
+  guard reply["completionCheck"] is Obj else {
+    try reject("completion_check_missing","completionCheck","验收回复须提供 completionCheck 对象");return
+  }
+  guard statuses.contains(status) else {
+    try reject("completion_status_invalid","completionCheck.status","completionCheck.status 须为 passed、informational、needsChanges 或 blocked");return
+  }
+  guard !str(completion,"summary").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+    try reject("completion_summary_missing","completionCheck.summary","completionCheck.summary 须说明实际核对结果");return
+  }
+  guard (status == "needsChanges") == !(raw?.isEmpty ?? true) else {
+    try reject("completion_commands_inconsistent","commands","completionCheck.status 为 needsChanges 时须提供修复命令，其他状态的 commands 须留空");return
+  }
+}
+// The sealed owner geometry target is not model authority. Validate its
+// shape before sending; validate the actual raw response before generic
+// editorTools cleaning can discard unknown or contradictory operations.
+private func exactGeometryInt(_ value: Any?) -> Int? {
+  guard let n=value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+    n.doubleValue.isFinite, n.doubleValue == Double(n.intValue) else { return nil }
+  return n.intValue
+}
+private func exactGeometryBool(_ value: Any?) -> Bool? {
+  guard let n=value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+  return n.boolValue
+}
+func geometryPlanOnly(_ payload:Obj, _ raw:Obj) throws -> Bool {
+  let targets=payload["editingTargets"] as? Obj ?? [:]
+  let rawTargets=raw["editingTargets"] as? Obj ?? [:]
+  guard targets["outputGeometry"] != nil || rawTargets["outputGeometry"] != nil else {return false}
+  guard let geometry=targets["outputGeometry"] as? Obj,
+    Set(geometry.keys)==Set(geometry["fps"] == nil ? ["width","height","fit"] : ["width","height","fit","fps"]),
+    let w=exactGeometryInt(geometry["width"]), let h=exactGeometryInt(geometry["height"]),
+    (2...8192).contains(w), (2...8192).contains(h), w%2==0,h%2==0,
+    exactGeometryBool(geometry["fit"])==true,
+    geometry["fps"] == nil || exactGeometryInt(geometry["fps"]).map({ (1...120).contains($0) })==true,
+    exactGeometryBool(targets["draftOnly"])==true,
+    exactGeometryBool(payload["requiresTimelineEdit"])==true, exactGeometryBool(payload["sourceStudy"])==false,
+    str(payload,"executionMode")=="plan", str(raw,"executionMode")=="plan",
+    let project=payload["project"] as? Obj, let clips=project["clips"] as? [Any], clips.isEmpty,
+    payload["typedIntentContract"]==nil, raw["typedIntentContract"]==nil,
+    payload["creativeAuthority"]==nil,raw["creativeAuthority"] as? Bool != true,
+    payload["dialogueContract"]==nil,raw["dialogueContract"]==nil,
+    rawTargets["outputGeometry"]==nil || (rawTargets["outputGeometry"] as? NSDictionary)?.isEqual(to: geometry)==true
+  else {throw Failure("本轮画布方案资料不完整，请重新发起。")}
+  return true
+}
+func checkRawGeometryPlan(_ reply:Obj) throws {
+  let allowed:Set<String>=["reply","commands","planSummary"]
+  guard Set(reply.keys).isSubset(of:allowed), reply["reply"] is String,
+    reply["planSummary"]==nil || reply["planSummary"] is String,
+    let commands=reply["commands"] as? [Obj],commands.count==1,
+    let command=commands.first,Set(command.keys)==Set(["type","segments"]),str(command,"type")=="assembleVideo",
+    let segments=command["segments"] as? [Obj],(1...120).contains(segments.count)
+  else {throw Failure("画布由宿主处理，只返回一次主画面编排。")}
+  for row in segments {
+    guard Set(row.keys)==Set(["assetId","inMs","durationMs"]), let id=row["assetId"] as? String,!id.isEmpty,
+      let a=exactGeometryInt(row["inMs"]),let n=exactGeometryInt(row["durationMs"]),
+      a>=0,n>0,n<=Int(Int32.max),a<=Int(Int32.max)-n
+    else {throw Failure("主画面编排仅允许原片编号和精确时间。")}
+  }
+}
+func checkedPlan(_ reply: Obj, _ r: Obj, geometryOnly:Bool=false) throws -> Obj {
+  if r["opaqueWholePlan"] as? Bool == true {
+    try checkRawGeometryPlan(reply)
+    let commands=reply["commands"] as! [Obj]
+    let assets=(r["project"] as? Obj)?["assets"] as? [Obj] ?? []
+    let ids=Set(assets.map { str($0,"id") })
+    guard !ids.isEmpty, ids.count==assets.count,
+      let segments=commands.first?["segments"] as? [Obj],
+      segments.allSatisfy({ids.contains(str($0,"assetId"))})
+    else {throw Failure("主画面方案超出授权素材")}
+    var result:Obj=["commands":commands,"reply":"","opaqueWholeRawVerified":true]
+    if geometryOnly {result["geometryRawVerified"]=true}
+    return result
+  }
+  if r["opaqueFinitePlan"] as? Bool == true {
+    // Return the raw structural candidate to the host before any helper
+    // normalization. Never accept a model-supplied verification marker.
+    let allowed:Set<String> = ["reply","commands","planSummary"]
+    guard Set(reply.keys).isSubset(of:allowed), reply["reply"] is String,
+      reply["planSummary"] == nil || reply["planSummary"] is String,
+      let commands=reply["commands"] as? [Obj], commands.count == 1,
+      let project=r["project"] as? Obj, let rows=project["clips"] as? [Obj],rows.count == 1,
+      let candidate=commands.first,str(candidate,"clipId")==str(rows[0],"id"),
+      ["trim","split","volume","setFade","subtitle","remove"].contains(str(candidate,"type"))
+    else { throw Failure("当前精确方案无法核对") }
+    return ["commands":commands,"reply":"","opaqueFiniteRawVerified":true]
+  }
+  if geometryOnly {try checkRawGeometryPlan(reply)}
+  if let contract=r["dialogueContract"] as? Obj, num(contract,"version")==1 && str(contract,"mode")=="answer_or_clarify" {
+    let allowed:Set<String>=["reply","commands","readOnlyDisposition","planSummary"]
+    let raw=reply["commands"] as? [Any]
+    let disposition=reply["readOnlyDisposition"] as? String ?? "answer"
+    let valid=raw != nil && raw!.isEmpty && reply["reply"] is String &&
+      Set(reply.keys).isSubset(of:allowed) && ["answer","clarify"].contains(disposition) &&
+      (reply["readOnlyDisposition"] == nil || reply["readOnlyDisposition"] is String)
+    return ["reply":str(reply,"reply"),"commands":[Obj](),"readOnlyDisposition":disposition,"dialogueRawVerified":valid]
+  }
+  if r["creativeStudyOnly"] as? Bool == true, r["readEvidence"] as? Obj != nil {
+    // This operation is observation selection, never a general edit or
+    // project lookup. Do not let a malicious/sanitized-away command or
+    // managerLookups enter the ordinary planner or incur a repair POST.
+    let advisory = str(r["readEvidence"] as? Obj ?? [:],"contract") == "editorial_advice_selection_v1"
+    var allowed: Set<String> = ["reply", "commands", "readOnlyDisposition", "readEvidenceSelections", "planSummary"]
+    if advisory { allowed.insert("editorialSuggestion") }
+    let raw = reply["commands"] as? [Any] ?? []
+    let disposition = reply["readOnlyDisposition"] as? String ?? "answer"
+    var valid = reply["commands"] is [Any] && raw.isEmpty && reply["reply"] is String &&
+      Set(reply.keys).isSubset(of: allowed) && ["answer","clarify"].contains(disposition) &&
+      (reply["readOnlyDisposition"] == nil || reply["readOnlyDisposition"] is String)
+    if advisory {
+      let rows=reply["readEvidenceSelections"] as? [Obj] ?? []
+      let suggestion=reply["editorialSuggestion"] as? Obj ?? [:]
+      let ids=suggestion["observations"] as? [String] ?? []
+      let rowIds=rows.map{str($0,"id")}
+      if disposition == "answer" {
+        valid = valid && Set(suggestion.keys) == Set(["version","kind","observations"]) && num(suggestion,"version")==1 &&
+          ["palette_consistency_trial","palette_contrast_trial","palette_preserve_trial","visual_continuity_review"].contains(str(suggestion,"kind")) &&
+          !ids.isEmpty && ids.count<=2 && Set(ids).count==ids.count && Set(rowIds)==Set(ids) && rowIds.count==ids.count
+      } else { valid = valid && reply["editorialSuggestion"] == nil && rows.isEmpty }
+    }
+    // The host only needs proof that an actual raw command was present;
+    // do not persist arbitrary rejected model payloads in the dialogue.
+    let commandProof: [Obj] = raw.isEmpty ? [] : [["type":"rejected_read_operation"]]
+    var result: Obj = ["reply": str(reply,"reply"), "commands": [Obj](), "creativeReadRawCommands": commandProof,
+      "readOnlyDisposition": disposition, "readEvidenceRejected": !valid]
+    if let rows=reply["readEvidenceSelections"] as? [Obj] { result["readEvidenceSelections"]=rows }
+    if advisory && valid, let suggestion=reply["editorialSuggestion"] as? Obj { result["editorialSuggestion"]=suggestion }
+    return result
+  }
   if str(r, "executionMode") != "verify", let lookups = reply["managerLookups"] as? [Obj], !lookups.isEmpty {
     guard lookups.count <= 2 else { throw Failure("每次最多向项目助手查询两项记录") }
     return ["reply": str(reply, "reply"), "commands": [Obj](), "managerLookups": lookups]
   }
   let verifying = str(r, "executionMode") == "verify"
+  if verifying { try verifyCompletionEnvelope(reply) }
   let completion = reply["completionCheck"] as? Obj ?? [:]
   let message = reply["reply"] as? String ?? (verifying ? str(completion, "summary") : "")
   let proposedCommands = reply["commands"] as? [Obj] ?? (verifying && reply["commands"] == nil ? [Obj]() : nil)
@@ -432,6 +615,32 @@ func checkedPlan(_ reply: Obj, _ r: Obj) throws -> Obj {
     commands.append(cleaned)
   }
   var result: Obj = ["reply": message, "commands": commands]
+  if geometryOnly {result["geometryRawVerified"]=true}
+  if r["creativeStudyOnly"] as? Bool == true {
+    // The host checks actual parsed commands. Never accept a model's own
+    // declaration that a proposal had no commands before sanitization.
+    result["creativeReadRawCommands"] = raw
+    if let disposition = reply["readOnlyDisposition"] as? String {
+      guard ["answer", "clarify", "proposal"].contains(disposition)
+      else { throw Failure("只读答复类型不正确") }
+      result["readOnlyDisposition"] = disposition
+    }
+  }
+  if let contract = r["typedIntentContract"] as? Obj {
+    if str(contract, "mode") == "propose" {
+      let allowed: Set<String> = ["reply", "commands", "intentSpec", "intentEvidence"]
+      guard Set(reply.keys) == allowed, raw.isEmpty, let evidence = reply["intentEvidence"] as? [Obj]
+      else { throw Failure("结构化提案含有额外操作或无效字段") }
+      result["intentEvidence"] = evidence
+    }
+    // Derive from the actually parsed provider response, never a model's
+    // self-reported envelope. Preserve unknown fields for the host's exact check.
+    result["typedRawCommands"] = raw
+    if reply["intentSpec"] != nil {
+      guard let typed = reply["intentSpec"] as? Obj else { throw Failure("有类型方案格式无效") }
+      result["intentSpec"] = typed
+    }
+  }
   if verifying {
     guard ["passed", "needsChanges", "blocked", "informational"].contains(str(completion, "status")),
           !str(completion, "summary").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

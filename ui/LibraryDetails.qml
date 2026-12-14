@@ -44,9 +44,10 @@ Panel {
             ColumnLayout {
                 width: parent.width
                 spacing: 12
-                LabelText {
+                AntReadOnlyText {
                     Layout.fillWidth: true
-                    wrapMode: Text.Wrap
+                    Layout.minimumWidth: 0
+                    maximumHeight: 132
                     font.weight: Font.DemiBold
                     text: root.selection.id ? (root.sharedBatch ? root.jobs.length + " 个任务" : root.batch ? root.job.name || "剪辑任务" : root.selection.text || "") : "暂无详情"
                 }
@@ -54,7 +55,7 @@ Panel {
                     model: !root.selection.id ? [] : root.batch ? [["剪辑要求", root.job.prompt || root.job.instruction || root.job.request || ""], ["写法与节奏", (root.job.style || {}).name], ["配音风格", (root.job.style || {}).voice], ["来源文件夹", root.directory(root.job.sourcePath)], ["导出位置", root.directory(root.job.outputPath) || studio.outputDirectory], ["创建时间", root.job.createdAt ? Qt.formatDateTime(new Date(root.job.createdAt), "yyyy-MM-dd hh:mm") : ""]] : [["适用范围", root.selection.scope === "global" ? "所有项目" : (studio.projects.find(p => p.id === root.selection.scope) || {}).name || "项目"], ["来源", root.selection.source], ["最近更新", root.selection.updatedAt ? Qt.formatDateTime(new Date(root.selection.updatedAt), "yyyy-MM-dd hh:mm") : ""]]
                     ColumnLayout {
                         required property var modelData
-                        visible: !!modelData[1]
+                        visible: modelData[1] !== undefined && modelData[1] !== null && String(modelData[1]).length > 0
                         Layout.fillWidth: true
                         spacing: 3
                         LabelText {
@@ -62,11 +63,10 @@ Panel {
                             font.pixelSize: 11
                             color: Theme.secondary
                         }
-                        LabelText {
-                            text: String(modelData[1] || "")
+                        AntReadOnlyText {
+                            text: String(modelData[1] ?? "")
                             Layout.fillWidth: true
-                            wrapMode: Text.Wrap
-                            font.pixelSize: 12
+                            Layout.minimumWidth: 0
                         }
                     }
                 }
@@ -81,10 +81,10 @@ Panel {
                             font.pixelSize: 11
                             color: Theme.secondary
                         }
-                        LabelText {
-                            text: modelData.text
+                        AntReadOnlyText {
+                            text: modelData.text || ""
                             Layout.fillWidth: true
-                            wrapMode: Text.Wrap
+                            Layout.minimumWidth: 0
                         }
                     }
                 }

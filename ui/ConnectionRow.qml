@@ -22,8 +22,9 @@ Rectangle {
             Layout.fillWidth: true
             spacing: 4
             LabelText {
+                objectName: "connectionRowName"
                 Layout.fillWidth: true
-                text: row.modelData.name
+                text: String(row.modelData?.name || row.modelData?.id || "")
                 font.weight: Font.DemiBold
                 font.pixelSize: 14
             }

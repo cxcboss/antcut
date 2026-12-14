@@ -2,7 +2,16 @@
 #include "media/mediaengine.h"
 #include "media/motiongraphics.h"
 #include "studio.h"
+// Only C++ fixture implementations need these pure host proof headers.
+// Qt moc's lexical parser cannot consume their raw-regex declarations.
+#ifndef Q_MOC_RUN
+#include "legacyscoped.h"
+#include "sourcescopecertificate.h"
+#include "core/sourceanalysis.h"
+#endif
 #include "../reference_model_fixture.h"
+#include "../journey_model_fixture.h"
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -12,6 +21,7 @@
 #include <QInputMethodEvent>
 #include <QJsonDocument>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QNativeGestureEvent>
 #include <QPointingDevice>
 #include <QProcess>
@@ -30,11 +40,16 @@
 class InspectorTest final : public QObject {
     Q_OBJECT
     QTemporaryDir sandbox;
+    QString pendingFixtureRoot,pendingFixtureProject,pendingFixtureId;
+    QString dialogueFixtureRoot,dialogueFixtureProject,dialogueQuestionJob,dialogueQueryJob;
     std::unique_ptr<MediaEngine> media;
     std::unique_ptr<Studio> studio;
     std::unique_ptr<SampleEndpoint> styleCloud;
+    std::unique_ptr<JourneyEndpoint> journeyCloud;
     std::unique_ptr<Diagnostics::Session> logSession;
     QUrl openedLogFolder;
+    bool bumpedTargetRevision = false;
+    bool injectedProjectBoundary = false;
 
     void ffmpeg(QStringList arguments) {
         arguments.prepend("-y");
@@ -81,6 +96,265 @@ class InspectorTest final : public QObject {
     }
 
   public:
+    Q_INVOKABLE QString configureJourneyEndpoint() {
+        return configureJourneyEndpointImpl(false);
+    }
+    Q_INVOKABLE QString configureStrictJourneyEndpoint() {
+        return configureJourneyEndpointImpl(true);
+    }
+    QString configureJourneyEndpointImpl(bool capture) {
+        journeyCloud=std::make_unique<JourneyEndpoint>(capture);
+        const QString id="journey-loopback";
+        const auto endpoint=QString("http://127.0.0.1:%1/v1").arg(journeyCloud->server.serverPort());
+        if(!studio->saveConnection({{"id",id},{"name","隔离测试模型"},{"kind","api"},{"model","mimo-journey"},
+                                   {"visionAuto",false},{"endpoint",endpoint}}))
+            qFatal("Could not configure offline journey fixture");
+        return id;
+    }
+    Q_INVOKABLE int journeyPendingTicket() const {
+        if(!journeyCloud || journeyCloud->requests.isEmpty()) return 0;
+        int best=0;
+        for(auto it=journeyCloud->requests.cbegin();it!=journeyCloud->requests.cend();++it)
+            if(it.value() && it.value()->state()==QAbstractSocket::ConnectedState) best=qMax(best,it.key());
+        return best;
+    }
+    Q_INVOKABLE QVariantMap journeyRequest(int ticket) const {
+        return !journeyCloud||ticket<=0||ticket>journeyCloud->plans.size()?QVariantMap{}:journeyCloud->plans.at(ticket-1).toVariantMap();
+    }
+    Q_INVOKABLE int strictJourneyPostCount() const {
+        return journeyCloud?journeyCloud->rawPosts.size():0;
+    }
+    Q_INVOKABLE QString strictJourneyRawPost(int index) const {
+        return !journeyCloud||index<0||index>=journeyCloud->rawPosts.size()?QString{}:
+            QString::fromUtf8(journeyCloud->rawPosts.at(index));
+    }
+    Q_INVOKABLE bool journeyReply(int ticket,const QVariantList &changes,bool fail=false) {
+        return journeyCloud && journeyCloud->reply(ticket,QJsonArray::fromVariantList(changes),fail);
+    }
+    Q_INVOKABLE QString journeyStandardTextKey(QQuickItem *input, bool redo) {
+        input->forceActiveFocus();
+        const QKeySequence sequence(redo ? QKeySequence::Redo : QKeySequence::Undo);
+        // Validate the text control's actual standard-key handling independently
+        // of QTest's offscreen window activation and native-menu focus.
+        const auto stroke = sequence[0];
+        QKeyEvent press(QEvent::KeyPress, stroke.key(), stroke.keyboardModifiers());
+        QGuiApplication::sendEvent(input, &press);
+        QKeyEvent release(QEvent::KeyRelease, stroke.key(), stroke.keyboardModifiers());
+        QGuiApplication::sendEvent(input, &release);
+        return sequence.toString(QKeySequence::PortableText);
+    }
+    Q_INVOKABLE void journeyPreedit(QQuickItem *input, const QString &text) {
+        input->forceActiveFocus();
+        QInputMethodEvent e(text, {});
+        QGuiApplication::sendEvent(input, &e);
+    }
+    Q_INVOKABLE QVariantMap journeySavedProject(const QString &id) {
+        Store store(pendingFixtureRoot.isEmpty()?sandbox.path():pendingFixtureRoot);return store.get("documents",id).toVariantMap();
+    }
+    // Read-only test fixture evidence. Every value below comes from the
+    // isolated native Store, not the assistant message or QML view model.
+    Q_INVOKABLE QVariantMap strictSavedSnapshot(const QString &id) {
+        Store store(sandbox.path());
+        const auto doc=store.get("documents",id);
+        return {{"document",doc.toVariantMap()},{"hash",ScopeEvidence::snapshotHash(doc)},
+            {"raw",QString::fromUtf8(QJsonDocument(doc).toJson(QJsonDocument::Compact))}};
+    }
+    Q_INVOKABLE bool starterReceipt(const QString &pid,const QString &jid) {
+        Store store(sandbox.path());
+        const auto doc=store.get("documents",pid),job=store.get("jobs",jid);
+        const auto commands=job.value("commands").toArray(),assets=doc.value("assets").toArray();
+        if(job.value("status")!="completed"||commands.size()!=1||assets.size()!=1)return false;
+        const auto command=commands.first().toObject(),asset=assets.first().toObject();
+        const auto verified=job.value("verifiedSteps").toArray();
+        if(verified.size()!=1||verified.first().toObject().value("result")!="saved"||
+           verified.first().toObject().value("command").toObject().value("type")!="assembleVideo")return false;
+        if(command.value("type")!="assembleVideo"||command.value("stepId").toString().isEmpty())return false;
+        const auto step=jid+"/"+command.value("stepId").toString();
+        const auto receipt=store.get("wholeStyleWriteReceipts",step),marker=store.get("wholeStyleRounds",jid);
+        const auto hash=ScopeEvidence::snapshotHash(job.value("providerWholeScopeAtSend").toObject());
+        if(receipt.value("version")!=1||receipt.value("projectId")!=pid||receipt.value("jobId")!=jid||
+           marker.value("version")!=1||marker.value("proofHash")!=hash||receipt.value("proofHash")!=hash||
+           receipt.value("afterRevision")!=doc.value("revision")||
+           !store.applied("delta/"+pid+"/"+step)||!store.applied(step)||!store.hasRoundEdits(pid,jid))return false;
+        const auto path=QFileInfo(asset.value("path").toString()).canonicalFilePath();
+        if(!path.startsWith(QFileInfo(sandbox.path()).canonicalFilePath()+"/"))return false;
+        QFile f(path);QCryptographicHash h(QCryptographicHash::Sha256);
+        return f.open(QIODevice::ReadOnly)&&h.addData(&f)&&QString::fromLatin1(h.result().toHex())==asset.value("contentId")&&
+            receipt.value("afterHash")==ScopeEvidence::snapshotHash(doc);
+    }
+    Q_INVOKABLE QVariantList strictJobIds(const QString &pid) {
+        Store store(sandbox.path());QVariantList ids;
+        for(const auto &v:store.list("jobs")){
+            const auto job=v.toObject();
+            if(job.value("projectId")==pid)ids.append(job.value("id").toString());
+        }
+        return ids;
+    }
+    Q_INVOKABLE QVariantMap strictTurnEvidence(const QString &pid,const QString &prompt,
+            const QVariantList &priorIds,const QVariantMap &beforeSnapshot) {
+        Store store(sandbox.path());QJsonObject job;int count=0;
+        for(const auto &v:store.list("jobs")){
+            const auto j=v.toObject();
+            if(j.value("projectId")!=pid || j.value("prompt")!=prompt ||
+               priorIds.contains(j.value("id").toString()))continue;
+            job=j;++count;
+        }
+        const auto doc=store.get("documents",pid);
+        const auto before=QJsonDocument::fromJson(beforeSnapshot.value("raw").toString().toUtf8()).object();
+        const auto steps=job.value("scopeBoundSteps").toArray();
+        const auto step=steps.size()==1?steps.first().toObject():QJsonObject{};
+        const auto jid=job.value("id").toString(),sid=step.value("stepId").toString();
+        const auto key=jid+"/"+sid;
+        const auto receipt=jid.isEmpty()||sid.isEmpty()?QJsonObject{}:store.get("scopedWriteReceipts",key);
+        const auto afterHash=ScopeEvidence::snapshotHash(doc);
+        const auto beforeHash=beforeSnapshot.value("hash").toString();
+        bool exactParity=false;
+        if(step.value("exactLegacy").toBool() && !before.isEmpty() && !receipt.isEmpty())
+            exactParity=ScopeEvidence::snapshotHash(before)==beforeHash &&
+                LegacyScoped::resultHash(before,doc,step.value("command").toObject())==step.value("exactResultHash").toString() &&
+                receipt.value("exactResultHash")==step.value("exactResultHash");
+        // Independently examine the current persisted native source record.
+        // No fixture-supplied observation or candidate values are accepted.
+        const auto refs=job.value("analysis").toArray();
+        const auto cert=job.value("sourceScopeCertificate").toObject();
+        const auto turn=job.value("turnExecutionContract").toObject();
+        bool directionalProof=false;
+        if(refs.size()==1&&count==1&&!before.isEmpty()){
+            const auto ref=refs.first().toObject();
+            const auto native=store.get(SourceAnalysis::dataSpace,ref.value("ref").toString());
+            const auto owner=store.get("chat/"+pid,job.value("messageId").toString());
+            // Independently hash this authored fixture's selected source,
+            // restricted to the isolated synthetic temporary directory.
+            const auto target=ScopeEvidence::referenceRow(before,cert.value("rowId").toString());
+            QString sourcePath;
+            for(const auto &v:before.value("assets").toArray()){
+                const auto asset=v.toObject();
+                if(asset.value("id")==target.value("assetId"))sourcePath=asset.value("path").toString();
+            }
+            const auto path=QFileInfo(sourcePath).canonicalFilePath();
+            const auto root=QFileInfo(sandbox.path()).canonicalFilePath();
+            QFile source(path);QCryptographicHash hash(QCryptographicHash::Sha256);
+            const bool contentMatches=!root.isEmpty()&&path.startsWith(root+QDir::separator()) &&
+                source.open(QIODevice::ReadOnly)&&hash.addData(&source)&&
+                QString::fromLatin1(hash.result().toHex())==ref.value("contentId").toString();
+            directionalProof=contentMatches&&ScopeEvidence::snapshotHash(before)==beforeHash &&
+                TurnExecutionContract::directional(turn)&&SourceScope::finiteCurrent(cert,turn,job,owner,before)&&
+                job.value("analysisRanges")==cert.value("ranges")&&
+                SourceScope::directionalRecordCurrent(cert,before,ref,native);
+        }
+        bool exactRowsVerified=false;
+        if(step.value("exactLegacy").toBool()&&!receipt.isEmpty()){
+            const auto rows=receipt.value("exactResultRows").toArray();
+            exactRowsVerified=rows.size()==1;
+            for(const auto &v:rows){
+                const auto saved=v.toObject(),actual=ScopeEvidence::referenceRow(doc,saved.value("id").toString());
+                exactRowsVerified=exactRowsVerified&&!actual.isEmpty()&&saved.value("rowHash")==ScopeEvidence::snapshotHash(actual);
+            }
+        }
+        return {{"count",count},{"jobId",jid},{"status",job.value("status").toString()},
+            {"saved",job.value("savedTimelineEdit").toBool()},{"round",!jid.isEmpty()&&store.hasRoundEdits(pid,jid)},
+            {"stepCount",steps.size()},{"step",step.toVariantMap()},{"receipt",receipt.toVariantMap()},
+            {"stepApplied",!jid.isEmpty()&&!sid.isEmpty()&&store.applied(key)},
+            {"deltaApplied",!jid.isEmpty()&&!sid.isEmpty()&&store.applied("delta/"+pid+"/"+key)},
+            {"beforeHash",beforeHash},{"afterHash",afterHash},{"exactParity",exactParity},
+            {"beforeRevision",before.value("revision").toInteger(-1)},{"afterRevision",doc.value("revision").toInteger(-1)},
+            {"analysis",refs.toVariantList()},{"analysisRanges",job.value("analysisRanges").toObject().toVariantMap()},
+            {"directionalProof",directionalProof},{"exactRowsVerified",exactRowsVerified},
+            {"stage",job.value("stage").toString()},{"scopeReferenceAnchor",job.value("scopeReferenceAnchor").toObject().toVariantMap()},
+            {"outcomePartial",job.value("outcomePartial").toBool()}};
+    }
+    Q_INVOKABLE QVariantList journeyMoreVideos(int count) {
+        QVariantList urls;
+        const auto source=sandbox.filePath("有声.mp4");
+        for(int i=0;i<qBound(0,count,32);++i){
+            const auto target=sandbox.filePath(QString("更多素材-%1.mp4").arg(i));
+            if(!QFileInfo::exists(target) && !QFile::copy(source,target)) qFatal("Could not copy synthetic fixture");
+            urls<<QUrl::fromLocalFile(target);
+        }
+        return urls;
+    }
+    Q_INVOKABLE QVariantMap journeyProbeOutput() {
+        QProcess p;
+        p.start("ffprobe",{"-v","error","-show_format","-show_streams","-of","json",sandbox.filePath("工作流导出.mp4")});
+        if(!p.waitForFinished(15000)||p.exitCode()!=0)return {};
+        return QJsonDocument::fromJson(p.readAllStandardOutput()).object().toVariantMap();
+    }
+    Q_INVOKABLE QUrl journeyOutput() { return QUrl::fromLocalFile(sandbox.filePath("工作流导出.mp4")); }
+    // Test-only observation of the fixture export. No caller-supplied path.
+    Q_INVOKABLE QVariantMap journeyOutputFingerprint() const {
+        QFile f(sandbox.filePath("工作流导出.mp4"));
+        if (!f.open(QIODevice::ReadOnly) || f.size() <= 0) return {};
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!hash.addData(&f)) return {};
+        return {{"sha256",QString::fromLatin1(hash.result().toHex())},
+                {"bytes",f.size()},{"mtimeMs",QFileInfo(f).lastModified().toMSecsSinceEpoch()}};
+    }
+    // Isolated test library only. Simulate a second writer before validation or just before commit.
+    // Synthetic projects in this fixture's QTemporaryDir only. Inject the precise
+    // durable-step boundary, not a prepared "success" reply or a production bypass.
+    Q_INVOKABLE void armProjectBoundary(const QString &pid,const QString &mode) {
+        injectedProjectBoundary=false;
+        auto tick=new QTimer(this);
+        auto turns=std::make_shared<int>(0);
+        connect(tick,&QTimer::timeout,this,[this,pid,mode,tick,turns] {
+            if (++*turns>5000) {tick->stop();tick->deleteLater();return;}
+            Store isolated(sandbox.path());
+            for (const auto &entry:isolated.list("jobs")) {
+                auto job=entry.toObject();const auto list=job.value("commands").toArray();
+                if (job.value("projectId")!=pid || job.value("stage")!="execute" || job.value("status")!="running" ||
+                    list.size()!=1 || job.value("localProjectCommand").toObject().value("type")!="trashProject") continue;
+                // This test inspects the stored job *before* the finalization receipt, not only the transcript.
+                if (!job.value("reply").toString().isEmpty()) continue;
+                const auto id=job.value("id").toString(),step=id+"/"+list.first().toObject().value("stepId").toString();
+                if (mode=="oldAck" && job.value("index").toInt()==0 && !isolated.applied(step)) {
+                    isolated.markApplied(step);
+                } else if (job.value("index").toInt()==1 && isolated.applied("delta/"+pid+"/"+step)) {
+                    if (mode=="rewindIndex") {job["index"]=0;isolated.put("jobs",id,job);}
+                    else if (mode=="cancel") studio->cancelJob(id);
+                    else if (mode=="laterRestore") {
+                        auto doc=isolated.get("documents",pid);doc.remove("trashedAt");
+                        doc["revision"]=doc.value("revision").toInteger()+1;isolated.saveDocument(doc);
+                    } else continue;
+                } else continue;
+                injectedProjectBoundary=true;tick->stop();tick->deleteLater();return;
+            }
+        });
+        tick->start(2);
+    }
+    Q_INVOKABLE bool didInjectProjectBoundary() const {return injectedProjectBoundary;}
+    Q_INVOKABLE void changeTargetRevisionOn(const QString &pid, const QString &stage) {
+        bumpedTargetRevision = false;
+        auto timer = new QTimer(this);
+        auto turn = std::make_shared<int>(0);
+        const auto existing = [&] {
+            QSet<QString> ids; Store store(sandbox.path());
+            for (const auto &v : store.list("jobs")) ids.insert(v.toObject()["id"].toString());
+            return ids;
+        }();
+        connect(timer, &QTimer::timeout, this, [this,timer,turn,pid,stage,existing] {
+            if (++*turn>5000) {timer->stop();timer->deleteLater();return;}
+            Store store(sandbox.path());
+            for(const auto &v: store.list("jobs")) {
+                const auto j=v.toObject();
+                if (existing.contains(j["id"].toString()) || j["projectId"]!=pid || j["status"]!="running" ||
+                    j["stage"]!=stage || !j["targetPilotEligible"].toBool()) continue;
+                auto doc=store.get("documents",pid);
+                qInfo() << "RACE_INJECT" << stage << "index" << j.value("index").toInt() << "count" << j.value("commands").toArray().size()
+                        << "snapshot" << j.value("targetSnapshotRevision") << "commit" << j.value("singleTargetRevision")
+                        << "doc" << doc.value("revision") << "code" << j.value("singleTargetOutcome");
+                doc["revision"]=doc.value("revision").toInteger()+1;
+                store.put("documents",pid,doc);
+                bumpedTargetRevision=true;timer->stop();timer->deleteLater();return;
+            }
+        });
+        timer->start(2);
+    }
+    Q_INVOKABLE bool didChangeTargetRevision() const { return bumpedTargetRevision; }
+    Q_INVOKABLE int targetRacePersistedVideoCount(const QString &pid) {
+        Store store(sandbox.path());int n=0;
+        for (const auto &v:store.get("documents",pid)["clips"].toArray()) if(v.toObject()["track"]=="video")++n;
+        return n;
+    }
     Q_INVOKABLE void startLogFolderCheck() {
         openedLogFolder = QUrl{};
         logSession = std::make_unique<Diagnostics::Session>(Diagnostics::logDirectory(sandbox.path()));
@@ -309,9 +583,70 @@ class InspectorTest final : public QObject {
         for (const auto &file : {video, silent, still, audio})
             urls << QUrl::fromLocalFile(file);
 
+        // Explicit isolated native pending-proposal fixture, generated by
+        // pending_proposal_flow --fixture. Never open a real user library.
+        const auto fixtureJSON=qEnvironmentVariable("ANTCUT_PENDING_FIXTURE_JSON");
+        if(!fixtureJSON.isEmpty()){
+            QFile f(fixtureJSON);
+            if(!QFileInfo(f).isAbsolute()||!f.open(QIODevice::ReadOnly)||f.size()>16384)qFatal("Pending fixture metadata unavailable");
+            const auto m=QJsonDocument::fromJson(f.readAll()).object();
+            const auto root=QFileInfo(m["root"].toString()).canonicalFilePath();
+            const auto temp=QFileInfo(QDir::tempPath()).canonicalFilePath();
+            const auto parent=QFileInfo(QDir(root).absolutePath());const auto scratchRoot=QFileInfo(parent.absolutePath()).canonicalFilePath();
+            if(m["marker"]!="antcut-pending-fixture-v1"||root.isEmpty()||temp.isEmpty()||
+                !root.startsWith(temp+"/")||QFileInfo(root).fileName()!="studio"||
+                !QFileInfo(scratchRoot).fileName().startsWith("pending_proposal_flow-")||
+                !QFileInfo(QDir(root).filePath("library.sqlite3")).isFile())qFatal("Invalid isolated pending fixture root");
+            Store check(root,Store::Access::ReadOnly);
+            const auto pid=m["projectId"].toString(),proposal=m["proposalId"].toString();
+            const auto doc=check.get("documents",pid),r=check.get("typedProposalPreviews",proposal);
+            if(doc["name"]!="explicit preview confirmation"||doc["clips"].toArray().size()!=4||doc["assets"].toArray().size()!=4||
+                r["state"]!="pending"||r["projectId"]!=pid||r["jobId"]!=m["jobId"])qFatal("Pending fixture not synthetic");
+            for(auto v:doc["assets"].toArray()){
+                const auto path=QFileInfo(v.toObject()["path"].toString()).canonicalFilePath();
+                if(!path.startsWith(scratchRoot+"/media/")||!QStringList{"red.mp4","blue.mp4","green.mp4","yellow.mp4"}.contains(QFileInfo(path).fileName()))
+                    qFatal("Unexpected pending fixture media");
+            }
+            pendingFixtureRoot=root;pendingFixtureProject=pid;pendingFixtureId=proposal;
+        }
+        const auto dialogueJSON=qEnvironmentVariable("ANTCUT_DIALOGUE_FIXTURE_JSON");
+        if(!dialogueJSON.isEmpty()){
+            if(!pendingFixtureRoot.isEmpty())qFatal("Do not mix isolated fixture kinds");
+            QFile f(dialogueJSON);
+            if(!QFileInfo(f).isAbsolute()||!f.open(QIODevice::ReadOnly)||f.size()>16384)qFatal("Dialogue fixture metadata unavailable");
+            const auto m=QJsonDocument::fromJson(f.readAll()).object();
+            const auto root=QFileInfo(m["root"].toString()).canonicalFilePath();
+            const auto temp=QFileInfo(QDir::tempPath()).canonicalFilePath();
+            const auto scratch=QFileInfo(QFileInfo(root).absolutePath()).canonicalFilePath();
+            if(m["marker"]!="antcut-dialogue-fixture-v1"||root.isEmpty()||temp.isEmpty()||
+                !root.startsWith(temp+"/")||QFileInfo(root).fileName()!="studio"||
+                !QFileInfo(scratch).fileName().startsWith("creative_authority_flow-")||
+                !QFileInfo(QDir(root).filePath("library.sqlite3")).isFile())qFatal("Invalid isolated dialogue fixture root");
+            Store check(root,Store::Access::ReadOnly);
+            const auto pid=m["projectId"].toString(),query=m["queryJobId"].toString(),question=m["questionJobId"].toString();
+            const auto doc=check.get("documents",pid),q=check.get("jobs",query),a=check.get("jobs",question);
+            if(doc["name"]!="real current-state read only"||doc["clips"].toArray().size()!=4||doc["assets"].toArray().size()!=4||
+                q["projectId"]!=pid||a["projectId"]!=pid||q["status"]!="completed"||!q["typedReadOnlyAnswer"].toBool()||
+                a["status"]!="awaiting_input"||a["needsInputQuestion"].toString().isEmpty()||
+                !check.applied("dialogue-terminal/"+query)||!check.applied("dialogue-terminal/"+question))qFatal("Dialogue fixture not synthetic");
+            for(auto v:doc["assets"].toArray()){
+                const auto path=QFileInfo(v.toObject()["path"].toString()).canonicalFilePath();
+                if(!path.startsWith(scratch+"/media/")||!QStringList{"observed-red.mp4","observed-blue.mp4","observed-green.mp4","observed-yellow.mp4"}.contains(QFileInfo(path).fileName()))
+                    qFatal("Unexpected dialogue fixture media");
+            }
+            dialogueFixtureRoot=root;dialogueFixtureProject=pid;dialogueQuestionJob=question;dialogueQueryJob=query;
+        }
         media = std::make_unique<MediaEngine>();
-        studio = std::make_unique<Studio>(sandbox.path(), media.get());
+        const auto fixtureRoot=!dialogueFixtureRoot.isEmpty()?dialogueFixtureRoot:pendingFixtureRoot;
+        const auto fixtureProject=!dialogueFixtureProject.isEmpty()?dialogueFixtureProject:pendingFixtureProject;
+        studio = std::make_unique<Studio>(fixtureRoot.isEmpty()?sandbox.path():fixtureRoot,media.get());
+        if(!fixtureProject.isEmpty())studio->openProject(fixtureProject);
+        if(!dialogueFixtureProject.isEmpty())studio->resumeAfterOpen();
         auto context = engine->rootContext();
+        context->setContextProperty("testFixtureProjectId",fixtureProject);
+        context->setContextProperty("testFixtureProposalId",pendingFixtureId);
+        context->setContextProperty("testFixtureQuestionJobId",dialogueQuestionJob);
+        context->setContextProperty("testFixtureQueryJobId",dialogueQueryJob);
         context->setContextProperty("media", media.get());
         context->setContextProperty("studio", studio.get());
         context->setContextProperty("nativePlaybackAvailable", QGuiApplication::platformName() == "cocoa");

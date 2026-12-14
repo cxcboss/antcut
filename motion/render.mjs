@@ -31,8 +31,9 @@ try {
   const frames=(await readdir(output)).filter(name=>/^frame_\d{6}\.png$/.test(name));
   if (frames.length!==input.frames) throw new Error('帧数不符 · '+frames.length+'/'+input.frames);
   const overlay=input.spec.mode==='overlay';
+  const h264=process.platform==='darwin'?'h264_videotoolbox':process.platform==='win32'?'libopenh264':'libx264';
   const codec=overlay?['-c:v','prores_ks','-profile:v','4','-pix_fmt','yuva444p10le','-threads','2']
-    :['-c:v',process.platform==='win32'?'libopenh264':'libx264','-b:v','5M','-pix_fmt','yuv420p','-movflags','+faststart'];
+    :['-c:v',h264,'-b:v','5M','-pix_fmt','yuv420p','-movflags','+faststart'];
   const result=spawnSync(input.ffmpeg,['-nostdin','-v','error','-y','-framerate',String(input.fps),'-start_number','1','-i',
     join(output,'frame_%06d.png'),'-an',...codec,destination],{encoding:'utf8',timeout:60000,windowsHide:true});
   if (result.error || result.status!==0) throw new Error(result.stderr || result.error?.message || '编码失败');

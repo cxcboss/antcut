@@ -1,0 +1,1035 @@
+--- a/src/assistant/Providers.swift
++++ b/src/assistant/Providers.swift
+@@ -2063,25 +2063,35 @@
+     return ["model":model, "batchType":role.rawValue, "batchCount":rows.count,
+             "imageCount":rows.reduce(0) { $0 + $1.images }, "requests":rows.map(\.summary)]
+   }
+ 
++  static func messageText(_ message: Obj, permitSingleTextPart: Bool = false) -> String? {
++    if let text = message["content"] as? String { return text }
++    guard permitSingleTextPart, let parts = message["content"] as? [Obj], parts.count == 1,
++          let part = parts.first, suPlanKeys(part, ["type","text"]), str(part,"type") == "text"
++    else { return nil }
++    return part["text"] as? String
++  }
++
+   // No nested content or diagnostic from the remote response enters the
+   // receipt. Hash only a bounded service-generated ID, not media/body/key.
+-  static func reply(_ bytes: Data, role: Role, images: Int) throws -> (Obj, Receipt) {
++  static func reply(_ bytes: Data, role: Role, images: Int, verifyPicture: Bool = false,
++                    onNonStop: (() -> Void)? = nil) throws -> (Obj, Receipt) {
+     guard let response = suPlanObject(bytes, maximum: 2 * 1024 * 1024, integralOnly: true, envelopeCounts: true),
+           response["error"] == nil, response["code"] == nil,
+           response["status"] == nil || str(response,"status") == "completed",
+           response["incomplete_details"] == nil || response["incomplete_details"] is NSNull,
+           response["object"] == nil || str(response,"object") == "chat.completion",
+           str(response,"model") == model,
+           let choices = response["choices"] as? [Obj], choices.count == 1, let choice = choices.first,
+-          choice["index"] == nil || suPlanInt(choice["index"],0) == 0,
+-          str(choice,"finish_reason") == "stop",
+-          let message = choice["message"] as? Obj, str(message,"role") == "assistant",
++          choice["index"] == nil || suPlanInt(choice["index"],0) == 0
++    else { throw responseFailure() }
++    guard str(choice,"finish_reason") == "stop" else { onNonStop?(); throw responseFailure() }
++    guard let message = choice["message"] as? Obj, str(message,"role") == "assistant",
+           message["refusal"] == nil || message["refusal"] is NSNull,
+           message["tool_calls"] == nil || message["tool_calls"] is NSNull || (message["tool_calls"] as? [Any])?.isEmpty == true,
+           message["function_call"] == nil || message["function_call"] is NSNull,
+-          let content = message["content"] as? String,
++          let content = messageText(message, permitSingleTextPart: verifyPicture && role == .visual && images == 1),
+           !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let usage = response["usage"] as? Obj,
+           let input = suPlanInt(usage["prompt_tokens"],131072), input > 0,
+           let output = suPlanInt(usage["completion_tokens"],32768), output > 0,
+@@ -2117,8 +2127,111 @@
+   static func body(_ answer: String, for role: Role) throws -> Obj {
+     guard let parsed = suPlanObject(Data(answer.utf8), maximum: role == .visual ? 64 * 1024 : 512 * 1024, integralOnly: role == .plan),
+           parsed[receiptKey] == nil, parsed[marker] == nil else { throw responseFailure() }
+     return parsed
++  }
++}
++
++// Dedicated no-project visual challenge. Native must still own the explicit
++// request, same-bundle helper and same locked connection at both ends.
++enum FlashVisionVerification {
++  static let operation = "verifyFlashVision"
++  static let marker = "verifyFlashVisionV1"
++
++  enum Status: Int, Error {
++    case rejectedInput = 1, imageUnavailable = 2, transportUnconfirmed = 3, timeout = 4
++    case unauthorized = 5, forbidden = 6, rateLimited = 7, accountRate = 8, busy = 9
++    case quota = 10, modelUnavailable = 11, httpStatus = 12, envelope = 13, incomplete = 14, mismatch = 15
++  }
++
++  static func reserved(_ r: Obj) -> Bool { r[marker] != nil || str(r,"op") == operation }
++
++  static func result(_ bytes: Data) -> Obj {
++    switch verify(bytes) {
++    case .success(let proof):
++      var row: Obj = ["version":1,"status":0,"requestIdDigest":proof.requestDigest,
++                      "input":proof.input,"output":proof.output,"total":proof.total,"imageCount":proof.images]
++      if let cached = proof.cached { row["cached"] = cached }
++      return row
++    case .failure(let status):
++      return ["version":1,"status":status.rawValue]
++    }
++  }
++
++  private static func challenge() -> (jpeg: Data, answer: String)? {
++    guard let canvas = CGContext(data:nil, width:288, height:112, bitsPerComponent:8, bytesPerRow:0,
++      space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
++    canvas.setFillColor(red:1, green:1, blue:1, alpha:1)
++    canvas.fill(CGRect(x:0,y:0,width:288,height:112))
++    canvas.setFillColor(red:0.08, green:0.08, blue:0.08, alpha:1)
++    // Seven bars, clockwise from the top, then the middle bar. The uniformly
++    // random four digits are present in pixels only, not in prompt/metadata.
++    let masks: [UInt8] = [63,6,91,79,102,109,125,7,127,111]
++    let bars = [CGRect(x:8,y:66,width:28,height:7), CGRect(x:36,y:41,width:7,height:25),
++      CGRect(x:36,y:9,width:7,height:25), CGRect(x:8,y:2,width:28,height:7),
++      CGRect(x:1,y:9,width:7,height:25), CGRect(x:1,y:41,width:7,height:25),
++      CGRect(x:8,y:34,width:28,height:7)]
++    var rng = SystemRandomNumberGenerator()
++    let digits = (0..<4).map { _ in Int.random(in:0...9, using:&rng) }
++    for (slot, digit) in digits.enumerated() {
++      for (bit, bar) in bars.enumerated() where masks[digit] & (UInt8(1) << bit) != 0 {
++        canvas.fill(bar.offsetBy(dx:CGFloat(27 + slot * 64),dy:18))
++      }
++    }
++    let out = NSMutableData()
++    guard let image = canvas.makeImage(),
++      let encoder = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
++    CGImageDestinationAddImage(encoder, image, nil)
++    guard CGImageDestinationFinalize(encoder) else { return nil }
++    let jpeg = out as Data
++    guard jpeg.count > 4, jpeg.count <= 2 * 1024 * 1024, jpeg.starts(with:[0xff,0xd8]),
++          jpeg.suffix(2).elementsEqual([0xff,0xd9]) else { return nil }
++    return (jpeg, digits.map { String($0) }.joined())
++  }
++
++  private static func verify(_ bytes: Data) -> Result<OrdinaryZhipuFlash.Receipt, Status> {
++    guard let r = suPlanObject(bytes, maximum:16 * 1024, integralOnly:true),
++          suPlanKeys(r, ["op",marker,"connection"]), str(r,"op") == operation, suPlanBool(r[marker]) == true,
++          let c = r["connection"] as? Obj,
++          suPlanKeys(c, ["kind","provider","endpoint","model","visionModel","singleVisionModel","vision","visionAuto","apiKey"]),
++          str(c,"provider") == "generic", suPlanBool(c["singleVisionModel"]) == true,
++          suPlanBool(c["visionAuto"]) == false, str(c,"visionModel") == OrdinaryZhipuFlash.model,
++          let endpoint = URL(string:OrdinaryZhipuFlash.destination) else { return .failure(.rejectedInput) }
++    do { try OrdinaryZhipuFlash.connection(c, for:.visual) } catch { return .failure(.rejectedInput) }
++    guard let challenge = Self.challenge() else { return .failure(.imageUnavailable) }
++    // No project context, endpoint discovery, retry, tools or alternate model.
++    let content: [Obj] = [
++      ["type":"text","text":"读取图片上从左到右的四个数字。四位数字连写，保留前导零，不加空格、标点或说明。"],
++      ["type":"image_url","image_url":["url":challenge.jpeg.base64EncodedString()]]
++    ]
++    let message: Obj = ["role":"user","content":content]
++    let packet: Obj = ["model":OrdinaryZhipuFlash.model,"stream":false,"messages":[message],
++                       "thinking":["type":"disabled"],"max_tokens":1024]
++    guard let body = try? data(packet) else { return .failure(.imageUnavailable) }
++    var request = URLRequest(url:endpoint)
++    request.httpMethod = "POST"
++    request.httpShouldHandleCookies = false
++    request.timeoutInterval = 30
++    request.setValue("application/json", forHTTPHeaderField:"Content-Type")
++    request.setValue("Bearer " + str(c,"apiKey"), forHTTPHeaderField:"Authorization")
++    request.httpBody = body
++    let response: Data
++    var status = Status.rejectedInput
++    do {
++      response = try httpData(request, totalTimeout:30, zhipuFlash:true,
++                              flashDiagnostic:{ status = $0 })
++    } catch { return .failure(status) }
++    status = .envelope
++    do {
++      let (outer, proof) = try OrdinaryZhipuFlash.reply(response, role:.visual, images:1,
++        verifyPicture:true, onNonStop:{ status = .incomplete })
++      guard proof.role == .visual, proof.images == 1, proof.requestDigest.utf8.count == 64,
++            let choices = outer["choices"] as? [Obj], let message = choices.first?["message"] as? Obj,
++            let text = OrdinaryZhipuFlash.messageText(message, permitSingleTextPart:true)
++      else { return .failure(.envelope) }
++      guard text.trimmingCharacters(in:.whitespacesAndNewlines) == challenge.answer else { return .failure(.mismatch) }
++      return .success(proof)
++    } catch { return .failure(status) }
+   }
+ }
+ 
+ func apiText(_ system: String, _ user: String, _ c: Obj, images: [Data] = [], audio: [Data] = [],
+@@ -2507,9 +2620,10 @@
+   }
+ }
+ 
+ func httpData(_ req: URLRequest, totalTimeout: TimeInterval? = nil, loopbackOnly:Bool=false,
+-              visionSeal: OrdinaryVisionPin.Seal? = nil, zhipuFlash: Bool = false) throws -> Data {
++              visionSeal: OrdinaryVisionPin.Seal? = nil, zhipuFlash: Bool = false,
++              flashDiagnostic: ((FlashVisionVerification.Status) -> Void)? = nil) throws -> Data {
+   guard !OrdinaryPlannerPin.marked else { throw Failure("编排授权已变化") }
+   let sem = DispatchSemaphore(value: 0)
+   let config=URLSessionConfiguration.ephemeral
+   let pinned = ProcessInfo.processInfo.environment["ANTCUT_INTERNAL_NORMAL_ROLE_URL"]
+@@ -2571,38 +2685,46 @@
+   task.resume()
+   let deadline = totalTimeout.map { DispatchTime.now() + $0 } ?? .distantFuture
+   guard sem.wait(timeout: deadline) == .success else {
+     session.invalidateAndCancel()
+-    if zhipuFlash { throw Failure("在线首剪超时，未重试") }
++    if zhipuFlash { flashDiagnostic?(.timeout); throw Failure("在线首剪超时，未重试") }
+     throw URLError(.timedOut)
+   }
+   session.finishTasksAndInvalidate()
+   if let e = box.error {
+-    if zhipuFlash { throw Failure("在线首剪传输未确认，未重试") }
++    if zhipuFlash {
++      flashDiagnostic?((e as? URLError)?.code == .timedOut ? .timeout : .transportUnconfirmed)
++      throw Failure("在线首剪传输未确认，未重试")
++    }
+     throw e
+   }
+   if let ordinary, box.destination != ordinary.destination { throw Failure("素材模型授权已变化") }
+-  if zhipuFlash && box.destination != OrdinaryZhipuFlash.destination { throw OrdinaryZhipuFlash.responseFailure() }
++  if zhipuFlash && box.destination != OrdinaryZhipuFlash.destination {
++    flashDiagnostic?(.transportUnconfirmed); throw OrdinaryZhipuFlash.responseFailure()
++  }
+   guard (zhipuFlash ? box.status == 200 : (200..<300).contains(box.status)), let d = box.data else {
+     if zhipuFlash {
+       switch box.status {
+-      case 401, 403: throw Failure("模型服务未授权，未重试")
++      case 401, 403: flashDiagnostic?(box.status == 401 ? .unauthorized : .forbidden); throw Failure("模型服务未授权，未重试")
+       case 429:
+         // Never forward the provider's freeform error or repeat a request.
+         if let bytes = box.data,
+            let payload = suPlanObject(bytes, maximum: 65536, integralOnly: true),
+            let error = payload["error"] as? Obj {
+           let code = (error["code"] as? String) ?? String(suPlanInt(error["code"], 9999) ?? 0)
+           switch code {
+-          case "1302": throw Failure("账号速率受限，未重试")
+-          case "1305": throw Failure("模型服务繁忙，未重试")
+-          case "1308", "1310": throw Failure("账号额度受限，未重试")
+-          case "1311": throw Failure("账号未开放此模型，未重试")
++          case "1302": flashDiagnostic?(.accountRate); throw Failure("账号速率受限，未重试")
++          case "1305": flashDiagnostic?(.busy); throw Failure("模型服务繁忙，未重试")
++          case "1308", "1310": flashDiagnostic?(.quota); throw Failure("账号额度受限，未重试")
++          case "1311": flashDiagnostic?(.modelUnavailable); throw Failure("账号未开放此模型，未重试")
+           default: break
+           }
+         }
+-        throw Failure("模型服务限流，未重试")
+-      default: throw Failure("模型服务未确认，未重试")
++        flashDiagnostic?(.rateLimited); throw Failure("模型服务限流，未重试")
++      default:
++        if box.status == 200 { flashDiagnostic?(.envelope) }
++        else { flashDiagnostic?((100...599).contains(box.status) ? .httpStatus : .transportUnconfirmed) }
++        throw Failure("模型服务未确认，未重试")
+       }
+     }
+     let response = box.data.flatMap { try? object($0) } ?? [:]
+     throw Failure(providerError(response, "模型服务返回 HTTP " + String(box.status)))
+--- a/src/assistant/main.swift
++++ b/src/assistant/main.swift
+@@ -365,8 +365,9 @@
+   // bounded raw parsing precedes any generic operation dispatch.
+   if OrdinaryPlannerPin.marked { return try OrdinaryPlannerPin.run(FileHandle.standardInput) }
+   let bytes=FileHandle.standardInput.readDataToEndOfFile()
+   let r = try object(bytes)
++  if FlashVisionVerification.reserved(r) { return FlashVisionVerification.result(bytes) }
+   if ["recognizedCreativePlan","recognizedCreativeReview"].contains(str(r,"op")) && recognizedCreativeInput(bytes)==nil {
+     throw Failure("语义素材方案资料无效")
+   }
+   if str(r,"op")=="roleCompositionSemanticCandidate" && roleSemanticInput(bytes)==nil {
+--- a/src/settings.cpp
++++ b/src/settings.cpp
+@@ -81,8 +81,96 @@
+     return joined.isEmpty() ? QString{} :
+         QString::fromLatin1(QCryptographicHash::hash(joined,QCryptographicHash::Sha256).toHex());
+ }
+ } // namespace FlashEvidence
++
++#ifdef Q_OS_MACOS
++namespace FlashVisionCheck {
++constexpr int idle = -3, running = -2, cancelled = -1;
++constexpr int invalid = 1, transport = 3, timeout = 4, envelope = 13;
++constexpr qint64 approvalMs = 45000, workerMs = 45000;
++
++QJsonObject savedRoute(const QJsonObject &row, const QString &id) {
++    if (id.isEmpty() || row.value("id") != id || row.value("hasKey") != true ||
++        !row.value("authMode").isUndefined() ||
++        lockedVisionId(row) != FlashEvidence::model || row.value("endpoint") != FlashEvidence::base)
++        return {};
++    QJsonObject route;
++    for (const auto *key : {"kind", "provider", "endpoint", "model", "visionModel",
++                            "singleVisionModel", "vision", "visionAuto"})
++        route.insert(key, row.value(key));
++    return route;
++}
++
++QString bundledHelper() {
++    const auto bin = QDir(QCoreApplication::applicationDirPath()).canonicalPath();
++    if (bin.isEmpty()) return {};
++    const auto path = QDir::cleanPath(bin + "/../Helpers/AntAssistant");
++    return FlashEvidence::sameBundleHelper(path) ? path : QString{};
++}
++
++bool validKey(const QString &key) {
++    return !key.isEmpty() && key.size() <= 4096 && std::all_of(key.cbegin(), key.cend(), [](QChar ch) {
++        return ch.unicode() >= 33 && ch.unicode() <= 126;
++    });
++}
++QByteArray keyWitness(const QString &approval, const QString &key) {
++    return QCryptographicHash::hash(approval.toUtf8() + '\0' + key.toUtf8(), QCryptographicHash::Sha256);
++}
++
++// Evidence on this single local worker connection, not an HTTP assertion.
++enum EvidenceSource { hostSource = 0, swiftSource = 1, invalidIpcSource = 2 };
++struct WireStatus {
++    int status = envelope;
++    EvidenceSource source = invalidIpcSource;
++    QJsonObject verifiedMetrics;
++};
++
++WireStatus readStatus(const QByteArray &bytes) {
++    if (bytes.isEmpty() || bytes.size() > 512) return {};
++    QJsonParseError error;
++    const auto value = QJsonDocument::fromJson(bytes, &error);
++    if (error.error != QJsonParseError::NoError || !value.isObject()) return {};
++    auto row = value.object();
++
++    // The bundled helper emits just a flat object. Before interpreting it,
++    // disallow duplicate/escaped keys and coerced or fractional numbers.
++    static const QRegularExpression member(
++        QStringLiteral(R"rx(\A[ \t\r\n]*"([A-Za-z]+)"[ \t\r\n]*:[ \t\r\n]*(?:0|[1-9][0-9]{0,8}|"[0-9a-f]{64}")[ \t\r\n]*\z)rx"));
++    const auto flat = bytes.trimmed();
++    if (flat.size() < 2 || flat.at(0) != '{' || flat.at(flat.size() - 1) != '}') return {};
++    const auto fields = QString::fromUtf8(flat.mid(1, flat.size() - 2)).split(QLatin1Char(','));
++    QSet<QString> seen;
++    for (const auto &field : fields) {
++        const auto match = member.match(field);
++        const auto key = match.captured(1);
++        if (!match.hasMatch() || seen.contains(key) || !row.contains(key)) return {};
++        seen.insert(key);
++    }
++    const auto status = row.value("status").toInteger(-1);
++    if (seen.size() != row.size() || row.value("version").toInteger(-1) != 1 || status < 0 || status > 15)
++        return {};
++    if (status != 0) return row.size() == 2 ? WireStatus{int(status), swiftSource, {}} : WireStatus{};
++
++    const auto completeReceipt = row;
++    row.remove("version");
++    row.remove("status");
++    // Same structural and bounded arithmetic checks as a single verified visual batch.
++    if (!FlashEvidence::validReceipt(QJsonObject{{"model", FlashEvidence::model}, {"batchType", 1}, {"batchCount", 1},
++                                                 {"imageCount", 1}, {"requests", QJsonArray{row}}}, 1)) return {};
++    QJsonObject metrics;
++    for (const auto *key : {"input", "output", "total", "imageCount", "cached"}) {
++        const auto value = completeReceipt.value(key);
++        if (!value.isUndefined()) metrics.insert(key, value);
++    }
++    // Hash the complete validated V1 receipt, not the challenge, key or a raw
++    // service response. Never export even the receipt's individual ID digest.
++    const auto canonical = QJsonDocument(completeReceipt).toJson(QJsonDocument::Compact);
++    metrics.insert("receiptSha256", QString::fromLatin1(QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex()));
++    return {0, swiftSource, metrics};
++}
++} // namespace FlashVisionCheck
++#endif
+ 
+ bool voiceOnly(const QVariantList &dimensions) {
+     return dimensions.size() == 1 && dimensions.first().toString() == "voice";
+ }
+@@ -808,8 +896,254 @@
+                              failure(error);
+                      });
+         emit modelCatalogChanged();
+     });
++}
++
++bool Studio::canVerifyFlashVision(const QString &id) const {
++#ifdef Q_OS_MACOS
++    try {
++        return !shuttingDown && !id.isEmpty() && !FlashVisionCheck::savedRoute(db.get("connections", id), id).isEmpty() &&
++               !FlashVisionCheck::bundledHelper().isEmpty();
++    } catch (...) {}
++#else
++    Q_UNUSED(id);
++#endif
++    return false;
++}
++
++void Studio::setFlashVisionVerificationStatus(int status) {
++    if (shuttingDown || flashVisionVerificationState == status) return;
++    flashVisionVerificationState = status;
++    emit flashVisionVerificationStatusChanged();
++}
++
++#ifdef Q_OS_MACOS
++bool Studio::flashVisionVerificationCurrent(const std::shared_ptr<FlashVisionVerification> &r) const {
++    try {
++        return flashVisionVerification == r && !r->ended && !shuttingDown &&
++               !changingHistorySession && selectedHistorySession == r->session &&
++               flashOriginSendGeneration == r->sendGeneration && projectId() == r->project &&
++               workers.isEmpty() && cliWorkers.isEmpty() && activeJobs.isEmpty() && dispatching.isEmpty() &&
++               activeConnectionId() == r->editor && managerConnectionId() == r->manager &&
++               FlashVisionCheck::savedRoute(db.get("connections", r->connectionId), r->connectionId) == r->route;
++    } catch (...) { return false; }
++}
++
++void Studio::endFlashVisionVerification(const std::shared_ptr<FlashVisionVerification> &r, int status) {
++    if (flashVisionVerification != r || r->ended) return;
++    r->ended = true;
++    r->ending = true; // hold the single-flight slot through terminal observation
++    r->keyProof.clear();
++    if (auto *watch = r->watch.data()) {
++        watch->stop();
++        watch->deleteLater();
++        r->watch.clear();
++    }
++    if (auto *p = r->child.data()) {
++        if (r->launched) p->kill(); // keep the single-flight slot until this child is reaped
++        else {
++            r->child.clear();
++            p->deleteLater();
++        }
++    }
++    if (r->admitted) {
++        // Best effort, single-owner observation only. No diagnostics result
++        // becomes authorization, and no in-flight authorization is persisted.
++        try {
++            const bool verified = status == 0 && r->resultSource == FlashVisionCheck::swiftSource;
++            QJsonObject fields{{"version", 1}, {"status", status}, {"source", r->resultSource},
++                               {"processStarted", r->processStarted}, {"stdinComplete", r->pipeComplete},
++                               {"verified", verified}};
++            if (verified) {
++                for (const auto *key : {"input", "output", "total", "imageCount", "cached", "receiptSha256"}) {
++                    const auto value = r->verifiedMetrics.value(key);
++                    if (!value.isUndefined()) fields.insert(key, value);
++                }
++            }
++            Diagnostics::record("flash_vision_check.finished", fields);
++        } catch (...) {}
++        r->verifiedMetrics = {};
++    }
++    r->ending = false;
++    if (!r->child) flashVisionVerification.reset();
++    setFlashVisionVerificationStatus(status);
++}
++#endif
++
++QString Studio::prepareFlashVisionVerification(const QString &id) {
++#ifdef Q_OS_MACOS
++    using namespace FlashVisionCheck;
++    if (flashVisionVerification || !canVerifyFlashVision(id)) return {};
++    auto r = std::make_shared<FlashVisionVerification>();
++    try {
++        r->approval = newId();
++        r->connectionId = id;
++        r->project = projectId();
++        r->session = selectedHistorySession;
++        r->sendGeneration = flashOriginSendGeneration;
++        r->editor = activeConnectionId();
++        r->manager = managerConnectionId();
++        r->route = savedRoute(db.get("connections", id), id);
++    } catch (...) { return {}; }
++    if (r->approval.isEmpty() || r->route.isEmpty()) return {};
++    flashVisionVerification = r;
++    if (!flashVisionVerificationCurrent(r)) {
++        flashVisionVerification.reset();
++        return {};
++    }
++
++    auto *watch = new QTimer(this);
++    r->watch = watch;
++    r->age.start();
++    watch->setInterval(150);
++    // Settings/workspace/quit use synchronous notification; the clock also
++    // bounds a pending native callback and catches transitions without one.
++    const auto guard = [this, r] {
++        if (flashVisionVerification != r || r->ended) return;
++        if (!flashVisionVerificationCurrent(r)) endFlashVisionVerification(r, cancelled);
++        else if (r->age.elapsed() >= (r->launched ? workerMs : approvalMs))
++            endFlashVisionVerification(r, r->launched ? timeout : cancelled);
++    };
++    connect(watch, &QTimer::timeout, this, guard);
++    // Retire on any settings publication rather than permit a reentrant
++    // A -> B -> A callback to re-authorize an older confirmation.
++    connect(this, &Studio::settingsChanged, watch, [this, r] {
++        endFlashVisionVerification(r, cancelled);
++    });
++    connect(this, &Studio::projectChanged, watch, guard);
++    connect(this, &Studio::jobsChanged, watch, guard);
++    connect(this, &Studio::busyChanged, watch, guard);
++    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, watch,
++            [this, r] { endFlashVisionVerification(r, cancelled); });
++    watch->start();
++    setFlashVisionVerificationStatus(idle);
++    return flashVisionVerification == r && !r->ended ? r->approval : QString{};
++#else
++    Q_UNUSED(id);
++    return {};
++#endif
++}
++
++bool Studio::verifyFlashVision(const QString &approval) {
++#ifdef Q_OS_MACOS
++    using namespace FlashVisionCheck;
++    const auto r = flashVisionVerification;
++    if (!r || r->ended || r->consumed || approval.isEmpty() || approval != r->approval) return false;
++    r->consumed = true;
++    if (!flashVisionVerificationCurrent(r) || r->age.elapsed() >= approvalMs) {
++        endFlashVisionVerification(r, cancelled);
++        return false;
++    }
++    const auto exe = bundledHelper();
++    QString key;
++    try { if (!exe.isEmpty()) key = ConnectionKeys::read(directory, r->connectionId); }
++    catch (...) {}
++    if (!validKey(key)) {
++        endFlashVisionVerification(r, invalid);
++        return false;
++    }
++    r->keyProof = keyWitness(r->approval, key);
++    auto connection = r->route;
++    connection.insert("apiKey", key);
++    const auto bytes = QJsonDocument(QJsonObject{{"op", "verifyFlashVision"}, {"verifyFlashVisionV1", true},
++                                                  {"connection", connection}}).toJson(QJsonDocument::Compact);
++    auto *p = new AssistantProcess(this);
++    p->setProperty("nativeRemoteAnalysis", true); // synchronize existing Studio shutdown's native child sweep
++    r->child = p;
++    connect(p, &AssistantProcess::readyReadStandardError, this, [p] { p->readAllStandardError(); });
++    connect(p, &AssistantProcess::requestPipeClosed, this, [this, r](bool complete) {
++        if (flashVisionVerification != r || r->ended) return;
++        r->processStarted = true; // this signal is only emitted after a successful spawn
++        r->pipeComplete = complete;
++        if (!complete) endFlashVisionVerification(r, transport);
++    });
++    connect(p, &AssistantProcess::failedToStart, this, [this, r, p] {
++        r->child.clear();
++        p->deleteLater();
++        endFlashVisionVerification(r, transport);
++    });
++    connect(p, &AssistantProcess::finished, this, [this, r, p](int code, QProcess::ExitStatus status) {
++        r->child.clear();
++        p->deleteLater();
++        if (flashVisionVerification != r) return;
++        if (r->ended) {
++            if (!r->ending) flashVisionVerification.reset();
++            return;
++        }
++        if (!flashVisionVerificationCurrent(r)) {
++            endFlashVisionVerification(r, cancelled);
++            return;
++        }
++        if (r->age.elapsed() >= workerMs) {
++            endFlashVisionVerification(r, timeout);
++            return;
++        }
++        // A replacement of the managed key cannot inherit an earlier success.
++        bool sameKey = false;
++        try {
++            sameKey = keyWitness(r->approval, ConnectionKeys::read(directory, r->connectionId)) == r->keyProof;
++        } catch (...) {}
++        if (!sameKey) {
++            endFlashVisionVerification(r, cancelled);
++            return;
++        }
++        const auto result = status == QProcess::NormalExit && code == 0 && r->pipeComplete
++                                ? readStatus(p->readAllStandardOutput()) : WireStatus{transport, hostSource, {}};
++        r->resultSource = result.source;
++        r->verifiedMetrics = result.verifiedMetrics;
++        endFlashVisionVerification(r, result.status);
++    });
++
++    // Running notifications may synchronously close the confirmation or move
++    // to a different binding. Do not hand stdin or spawn after such a change.
++    setFlashVisionVerificationStatus(running);
++    if (!flashVisionVerificationCurrent(r) || r->age.elapsed() >= approvalMs || bundledHelper() != exe) {
++        endFlashVisionVerification(r, cancelled);
++        return false;
++    }
++    r->admitted = true;
++    try {
++        Diagnostics::record("flash_vision_check.admitted",
++                            {{"version", 1}, {"approvalConsumed", true}, {"processStarted", false},
++                             {"stdinComplete", false}});
++    } catch (...) {}
++    // Logging is best effort and grants nothing. Recheck after it before
++    // handing anything to the child, even if a log sink reentered the UI.
++    if (!flashVisionVerificationCurrent(r) || r->age.elapsed() >= approvalMs || bundledHelper() != exe) {
++        endFlashVisionVerification(r, cancelled);
++        return false;
++    }
++    try {
++        if (keyWitness(r->approval, ConnectionKeys::read(directory, r->connectionId)) != r->keyProof) {
++            endFlashVisionVerification(r, cancelled);
++            return false;
++        }
++    } catch (...) {
++        endFlashVisionVerification(r, cancelled);
++        return false;
++    }
++    r->launched = true;
++    r->age.restart();
++    p->start(exe, QProcessEnvironment{}, bytes); // one bundled child; exact stdin only, no inherited environment
++    // AssistantProcess reports start failure synchronously. If the pipe
++    // closed early, its callback already accounted for the spawned child.
++    if (!r->ended) r->processStarted = true;
++    return !r->ended;
++#else
++    Q_UNUSED(approval);
++    return false;
++#endif
++}
++
++void Studio::cancelFlashVisionVerification(const QString &approval) {
++#ifdef Q_OS_MACOS
++    const auto r = flashVisionVerification;
++    if (r && !approval.isEmpty() && r->approval == approval)
++        endFlashVisionVerification(r, FlashVisionCheck::cancelled);
++#else
++    Q_UNUSED(approval);
++#endif
+ }
+ void Studio::authorizeConnection(const QString &id) {
+     safe([&] {
+         auto c = db.get("connections", id);
+--- a/src/studio.h
++++ b/src/studio.h
+@@ -417,8 +417,16 @@
+     Q_INVOKABLE bool saveConnection(const QVariantMap &map);
+     Q_INVOKABLE QString connectionEndpointError(const QString &address) const;
+     Q_INVOKABLE void deleteConnection(const QString &id);
+     Q_INVOKABLE void testConnection(const QString &id);
++
++    // Process-local, one-use visual proof only. No project or settings writes.
++    Q_PROPERTY(int flashVisionVerificationStatus READ flashVisionVerificationStatus NOTIFY flashVisionVerificationStatusChanged)
++    int flashVisionVerificationStatus() const { return flashVisionVerificationState; }
++    Q_INVOKABLE bool canVerifyFlashVision(const QString &savedConnectionId) const;
++    Q_INVOKABLE QString prepareFlashVisionVerification(const QString &savedConnectionId);
++    Q_INVOKABLE bool verifyFlashVision(const QString &approval);
++    Q_INVOKABLE void cancelFlashVisionVerification(const QString &approval);
+     Q_INVOKABLE void authorizeConnection(const QString &id);
+     Q_INVOKABLE void saveStyle(const QVariantMap &map);
+     Q_INVOKABLE void learnStyle(const QString &id, const QUrl &url, const QVariantList &dimensions);
+     Q_INVOKABLE QString learnNewStyle(const QString &name, const QUrl &url, const QVariantList &dimensions);
+@@ -492,8 +500,9 @@
+     void exportsChanged();
+     void selectedPlanChanged();
+     void conversationChanged();
+     void settingsChanged();
++    void flashVisionVerificationStatusChanged();
+     void usageChanged();
+     void usageReportReady(int requestId, QVariantMap report);
+     void modelCatalogChanged();
+     void appearanceRequested(QString mode);
+@@ -675,8 +684,29 @@
+     QList<std::function<void()>> selectedVoiceGainContinuations;
+     QString statusText = QStringLiteral("已保存"), errorText, activePanel = QStringLiteral("素材");
+     bool persisted = true;
+     QHash<QString, QPointer<AssistantProcess>> workers;
++
++    int flashVisionVerificationState = -3;
++    void setFlashVisionVerificationStatus(int status);
++#ifdef Q_OS_MACOS
++    struct FlashVisionVerification {
++        QString approval, connectionId, project, editor, manager;
++        quint64 session = 0, sendGeneration = 0;
++        QJsonObject route; // eight fixed non-credential fields only
++        QElapsedTimer age;
++        QPointer<QTimer> watch;
++        QPointer<AssistantProcess> child;
++        QByteArray keyProof; // process-local, salted by this one-use ticket
++        bool ended = false, consumed = false, launched = false, pipeComplete = false;
++        bool admitted = false, processStarted = false, ending = false;
++        int resultSource = 0; // Qt-local until an exact child result is read
++        QJsonObject verifiedMetrics; // validated numbers and whole-receipt digest only
++    };
++    std::shared_ptr<FlashVisionVerification> flashVisionVerification;
++    bool flashVisionVerificationCurrent(const std::shared_ptr<FlashVisionVerification> &) const;
++    void endFlashVisionVerification(const std::shared_ptr<FlashVisionVerification> &, int status);
++#endif
+     QHash<QString, QPointer<QProcess>> cliWorkers;
+     QSet<QString> activeJobs, imports;
+     QHash<QString, QString> dispatching;
+     QHash<QString, quint64> epochs;
+--- a/ui/ConnectionDialog.qml
++++ b/ui/ConnectionDialog.qml
+@@ -1,7 +1,8 @@
+ import QtQuick
+ import QtQuick.Controls.Basic
+ import QtQuick.Layouts
++import QtQuick.Window
+ 
+ AntDialog {
+     id: sheet
+     objectName: "connectionEditor"
+@@ -15,8 +16,13 @@
+     signal deleteRequested(var record)
+     property string savedId: ""
+     readonly property var savedRecord: studio.connections.find(c => c.id === record.id) || ({})
+     readonly property bool testing: studio.testingConnections.includes(record.id)
++    readonly property string savedFlashVisionId: savedRecord.id || ""
++    readonly property bool flashVisionEligible: Qt.platform.os === "osx"
++                                                && storedSingleVision && savedRecord.singleVisionModel === true
++                                                && savedFlashVisionId.length > 0
++                                                && studio.canVerifyFlashVision(savedFlashVisionId)
+     readonly property var providers: [
+         {id:"generic", kind:"api", name:"通用 API · Chat Completions"},
+         {id:"mimo", kind:"api", name:"小米 MiMo · 按量 API", endpoint:"https://api.xiaomimimo.com/v1", model:"mimo-v2.6-pro"},
+         {id:"mimo-token", kind:"api", name:"小米 MiMo · Token 套餐", endpoint:"https://token-plan-cn.xiaomimimo.com/v1", model:"mimo-v2.6-flash"},
+@@ -88,10 +94,180 @@
+         function onConnectionSaved(id) {
+             if (sheet.visible) sheet.savedId = id
+         }
+     }
++    onAboutToHide: flashVisionConsent.invalidate()
+     onClosed: secret.clear()
+-    onOpened: if (!record.id) nameInput.forceActiveFocus()
++    onOpened: {
++        if (!record.id)
++            nameInput.forceActiveFocus()
++        else if (flashVisionEligible && flashVisionEntry.enabled)
++            flashVisionEntry.forceActiveFocus(Qt.TabFocusReason)
++    }
++    onSavedFlashVisionIdChanged: {
++        if (flashVisionConsent && flashVisionConsent.approval && flashVisionConsent.savedConnectionId !== savedFlashVisionId)
++            flashVisionConsent.invalidate()
++    }
++    onFlashVisionEligibleChanged: {
++        if (!flashVisionEligible && flashVisionConsent && flashVisionConsent.approval)
++            flashVisionConsent.invalidate()
++    }
++
++    AntDialog {
++        id: flashVisionConsent
++        objectName: "flashVisionConsent"
++        parent: Overlay.overlay
++        anchors.centerIn: parent
++        z: sheet.z + 1
++        width: Math.min(424, parent ? parent.width - 36 : 424)
++        modal: true
++        title: "验证看图"
++        standardButtons: Dialog.NoButton
++        closePolicy: Popup.CloseOnEscape
++
++        readonly property var ownerWindow: sheet.parent ? sheet.parent.Window.window : null
++        readonly property bool ownerWindowActive: !!ownerWindow && ownerWindow.active
++        readonly property int verificationStatus: studio.flashVisionVerificationStatus
++        readonly property bool running: admitted && verificationStatus === -2
++        readonly property bool mayConfirm: visible && ownerWindowActive && sheet.visible && sheet.flashVisionEligible
++                                           && savedConnectionId === sheet.savedFlashVisionId
++                                           && approval.length > 0 && !attempted && verificationStatus === -3
++        property string savedConnectionId: ""
++        property string approval: ""
++        property bool attempted: false
++        property bool admitted: false
++
++        function ask() {
++            if (visible || approval || !ownerWindowActive || !sheet.visible || !sheet.flashVisionEligible)
++                return
++            const id = sheet.savedFlashVisionId
++            const ticket = studio.prepareFlashVisionVerification(id)
++            if (!ticket)
++                return
++            approval = ticket
++            savedConnectionId = id
++            attempted = false
++            admitted = false
++            if (!ownerWindowActive || !sheet.visible || !sheet.flashVisionEligible || id !== sheet.savedFlashVisionId) {
++                invalidate()
++                return
++            }
++            open()
++        }
++
++        function releaseApproval() {
++            if (!approval)
++                return
++            const ticket = approval
++            approval = ""
++            savedConnectionId = ""
++            studio.cancelFlashVisionVerification(ticket)
++        }
++
++        function invalidate() {
++            releaseApproval()
++            if (visible)
++                close()
++        }
++
++        function statusText() {
++            if (!attempted)
++                return verificationStatus === -1 ? "确认已失效，未发送" : ""
++            switch (verificationStatus) {
++            case -3: return "验证未发出"
++            case -2: return "正在验证看图…"
++            case -1: return "验证已取消"
++            case 0: return "已确认能识别测试图"
++            case 1: return "当前连接不符合验证条件"
++            case 2: return "未能生成测试图"
++            case 3: return "连接中断，结果未确认"
++            case 4: return "请求超时，结果未确认"
++            case 5: return "身份认证未通过"
++            case 6: return "当前账号没有请求权限"
++            case 7:
++            case 8: return "调用频率受限"
++            case 9: return "智谱服务繁忙"
++            case 10: return "调用额度不足"
++            case 11: return "模型未获准或不可用"
++            case 12: return "智谱返回请求错误"
++            case 13: return "回复格式或身份未核实"
++            case 14: return "回复不完整"
++            case 15: return "测试图答案未核实"
++            default: return "未能验证看图"
++            }
++        }
++
++        onOwnerWindowActiveChanged: if (!ownerWindowActive && approval) invalidate()
++        onOpened: flashVisionDismiss.forceActiveFocus(Qt.TabFocusReason)
++        onAboutToHide: releaseApproval()
++        onClosed: if (sheet.visible && ownerWindowActive && flashVisionEntry.enabled)
++                      flashVisionEntry.forceActiveFocus(Qt.PopupFocusReason)
++
++        contentItem: ColumnLayout {
++            spacing: 12
++            LabelText {
++                Layout.fillWidth: true
++                text: "仅向智谱 glm-4.6v-flash 发送一张剪辑蚁自制的测试图。不发送项目、文件或声音，不剪辑，只尝试一次。"
++                wrapMode: Text.Wrap
++                Accessible.role: Accessible.StaticText
++                Accessible.name: text
++            }
++            LabelText {
++                objectName: "flashVisionVerificationResult"
++                Layout.fillWidth: true
++                visible: text.length > 0
++                text: flashVisionConsent.statusText()
++                wrapMode: Text.Wrap
++                Accessible.role: Accessible.StaticText
++                Accessible.name: text
++            }
++        }
++        footer: RowLayout {
++            spacing: 8
++            Item { Layout.fillWidth: true }
++            ActionButton {
++                id: flashVisionDismiss
++                objectName: "flashVisionConsentDismiss"
++                text: flashVisionConsent.running ? "取消验证"
++                     : flashVisionConsent.attempted || flashVisionConsent.verificationStatus === -1 ? "关闭" : "取消"
++                Layout.bottomMargin: 16
++                activeFocusOnTab: true
++                KeyNavigation.priority: KeyNavigation.BeforeItem
++                KeyNavigation.tab: flashVisionSend.enabled ? flashVisionSend : null
++                KeyNavigation.backtab: KeyNavigation.tab
++                onClicked: flashVisionConsent.close()
++            }
++            ActionButton {
++                id: flashVisionSend
++                objectName: "flashVisionConsentSend"
++                text: "发送测试图"
++                Layout.bottomMargin: 16
++                Layout.rightMargin: 20
++                activeFocusOnTab: true
++                autoRepeat: false
++                enabled: flashVisionConsent.mayConfirm
++                KeyNavigation.priority: KeyNavigation.BeforeItem
++                KeyNavigation.tab: flashVisionDismiss
++                KeyNavigation.backtab: flashVisionDismiss
++                // A return key must never turn the disclosure into a send.
++                Keys.onPressed: event => {
++                    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
++                        event.accepted = true
++                }
++                Keys.onReleased: event => {
++                    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
++                        event.accepted = true
++                }
++                onClicked: {
++                    if (!flashVisionConsent.mayConfirm)
++                        return
++                    flashVisionConsent.attempted = true
++                    flashVisionConsent.admitted = studio.verifyFlashVision(flashVisionConsent.approval)
++                    flashVisionDismiss.forceActiveFocus(Qt.TabFocusReason)
++                }
++            }
++        }
++    }
+ 
+     component Caption: LabelText {
+         color: Theme.secondary
+         font.pixelSize: 12
+@@ -226,8 +402,17 @@
+                     visible: !sheet.voiceService && !sheet.storedSingleVision
+                     text: "管理模型"
+                     onClicked: if (sheet.commit(false)) sheet.modelsRequested(sheet.record.id)
+                 }
++                ActionButton {
++                    id: flashVisionEntry
++                    objectName: "flashVisionVerify"
++                    visible: sheet.flashVisionEligible
++                    enabled: visible && !flashVisionConsent.visible && flashVisionConsent.ownerWindowActive
++                    activeFocusOnTab: true
++                    text: "验证看图"
++                    onClicked: flashVisionConsent.ask()
++                }
+                 Item { Layout.fillWidth: true }
+                 ActionButton {
+                     visible: !sheet.record.builtIn
+                     text: "删除连接"
+--- a/ui/EditorKeys.qml
++++ b/ui/EditorKeys.qml
+@@ -57,17 +57,23 @@
+         ["基础","导入到素材库",["Ctrl+Shift+I"],"importBin"],
+         ["基础","导出",["Ctrl+E"],"export"], ["基础","新建草稿",["Ctrl+N"],"new"],
+         ["基础","切换素材面板",["Alt+1"],"material"], ["基础","返回草稿页",["Ctrl+Alt+Q"],"home"],
+         ["基础","全屏",["Ctrl+F"],"full"], ["基础","取消选择 / 退出预览或全屏",["Escape"],"escape"]
+-    ]
++    ].concat(Qt.platform.os === "osx"
++        ? [["基础","查看视觉连接",["Ctrl+Shift+M"],"viewFlashVisionConnection"]] : [])
+     function enabledFor(action) {
+         if (blocked || sheet.visible || editor?.modalOpen || typing || editor?.normalRoleShortcutBlocked ||
+                 host.normalRoleOverlayBlocked === true) return false
+         // Navigation and creation do not write the current protected timeline.
+         // Studio.busy is scoped by the current project (including dispatch), not all jobs.
+         if (action === "export" && Qt.platform.os === "osx" && media.exporting) return false
+         if (action === "home") return host.editing
+         if (action === "new") return true
++        if (action === "viewFlashVisionConnection")
++            return Qt.platform.os === "osx" && host.active && !!host.savedFlashVisionDetailsId
++                && !binImportPopupOpen
++                && (!host.editing || (!!editor && !editor.interactionLocked && !studio.busy
++                                      && !editor.playerFocused && !editor.nativeInspectorDialogOpen))
+         if (host.editing && (editor?.interactionLocked || studio.busy)) {
+             return !!editor?.readOnlyPreview && ["play","prevFrame","nextFrame","start","end"].includes(action)
+         }
+         if (editor?.playerFocused && !["play","prevFrame","nextFrame","playerFull","escape"].includes(action)) return false
+@@ -84,8 +90,11 @@
+     function run(key) {
+         const t = timeline, at = media.positionMs
+         switch (key) {
+         case "new": host.newProject(); break
++        case "viewFlashVisionConnection":
++            if (enabledFor(key)) host.viewSavedFlashVisionConnection()
++            break
+         case "detachAudio": studio.perform("detachAudio", {clipId: clip.id}); break
+         case "undo": studio.undo(); break
+         case "redo": studio.redo(); break
+         case "import": host.pick(false); break
+--- a/ui/Main.qml
++++ b/ui/Main.qml
+@@ -76,8 +76,11 @@
+     NormalRolePopupFence { id: normalFolderOutput; target: folderOutput; nativeDialog: true }
+     NormalRolePopupFence { id: normalRelink; target: replacementFile; nativeDialog: true }
+     property string management: ""
+     property bool loadManagerPanel: false
++    property string pendingFlashVisionDetailsId: ""
++    readonly property string savedFlashVisionDetailsId: uniqueSavedFlashVisionDetailsId()
++    onActiveChanged: if (!active) pendingFlashVisionDetailsId = ""
+     readonly property var managerPanel: managerLoader.item
+     property bool attaching: false
+     property bool importIntoBin: false
+     property double binImportWorkspaceGeneration: 0
+@@ -217,8 +220,39 @@
+         }
+         management = name
+         if (name !== "用量统计") loadManagerPanel = true
+         managementDialog.open()
++    }
++    function uniqueSavedFlashVisionDetailsId() {
++        if (Qt.platform.os !== "osx")
++            return ""
++        const eligible = studio.connections.filter(c => c.singleVisionModel === true
++            && typeof c.id === "string" && c.id.length > 0 && studio.canVerifyFlashVision(c.id))
++        return eligible.length === 1 ? eligible[0].id : ""
++    }
++    function viewSavedFlashVisionConnection() {
++        if (!active || managementDialog.visible || !editorKeys.enabledFor("viewFlashVisionConnection"))
++            return
++        const id = uniqueSavedFlashVisionDetailsId()
++        if (!id)
++            return
++        pendingFlashVisionDetailsId = id
++        showManager("模型连接")
++    }
++    function finishOpeningModelConnections() {
++        if (!managementDialog.opened || management !== "模型连接" || !managerLoader.item)
++            return
++        const id = pendingFlashVisionDetailsId
++        pendingFlashVisionDetailsId = ""
++        if (!active)
++            return
++        if (id) {
++            // A stale candidate stays in the list. Never substitute another row.
++            if (id === uniqueSavedFlashVisionDetailsId())
++                managerLoader.item.viewSavedFlashVisionConnection(id)
++            return
++        }
++        managerLoader.item.focusSavedFlashVisionAction()
+     }
+     function formatTime(ms) {
+         let s = Math.floor(Math.max(0, ms || 0) / 1000)
+         return Math.floor(s / 60).toString().padStart(2, "0") + ":" + (s % 60).toString().padStart(2, "0")
+@@ -538,16 +572,19 @@
+         height: Math.min(650, app.height - 64, app.management === "模型连接" ? 210 + studio.connections.length * 80 : 650)
+         objectName: "managementDialog"
+         title: app.management === "模型连接" ? "模型设置" : app.management
+         standardButtons: Dialog.Close
++        onOpened: app.finishOpeningModelConnections()
++        onAboutToHide: app.pendingFlashVisionDetailsId = ""
+         Item {
+             anchors.fill: parent
+             Loader {
+                 id: managerLoader
+                 active: app.loadManagerPanel
+                 visible: managementDialog.visible && app.management !== "用量统计"
+                 anchors.fill: parent
+                 sourceComponent: Component { Manager { section: app.management; host: app } }
++                onLoaded: app.finishOpeningModelConnections()
+             }
+             Loader {
+                 active: managementDialog.visible && app.management === "用量统计"
+                 anchors.fill: parent
+--- a/ui/Manager.qml
++++ b/ui/Manager.qml
+@@ -46,8 +46,26 @@
+     readonly property var connectionRows: {
+         const rows = studio.connections
+         return rows.filter(c => c.id === "codex-official").concat(rows.filter(c => c.id !== "codex-official"))
+     }
++    readonly property string savedFlashVisionDetailsId: section === "模型连接"
++        ? (host.savedFlashVisionDetailsId || "") : ""
++
++    function focusSavedFlashVisionAction() {
++        if (root.visible && root.host.active && savedFlashVisionAction.visible && savedFlashVisionAction.enabled)
++            savedFlashVisionAction.forceActiveFocus(Qt.TabFocusReason)
++    }
++
++    function viewSavedFlashVisionConnection(expectedId) {
++        if (!root.visible || !root.host.active || root.section !== "模型连接" || connectionEditor.visible
++                || !expectedId || expectedId !== root.savedFlashVisionDetailsId
++                || expectedId !== root.host.uniqueSavedFlashVisionDetailsId())
++            return
++        const rows = root.connectionRows.filter(row => row.id === expectedId)
++        if (rows.length === 1)
++            root.edit(rows[0])
++    }
++
+     property string jobFilter: "全部"
+     property string memoryFilter: "全部"
+     property string searchMemory: ""
+     function referenceAudio(style) {
+@@ -326,8 +344,18 @@
+             AntComboBox {
+                 visible: root.section === "本地记忆"
+                 model: ["全部", "全局", "项目"]
+                 onActivated: root.memoryFilter = currentText
++            }
++            ActionButton {
++                id: savedFlashVisionAction
++                objectName: "viewSavedFlashVisionConnection"
++                visible: !!root.savedFlashVisionDetailsId
++                enabled: visible && root.host.active && !connectionEditor.visible
++                activeFocusOnTab: true
++                text: "查看视觉连接"
++                hint: "查看视觉连接（⌘⇧M）"
++                onClicked: root.viewSavedFlashVisionConnection(root.savedFlashVisionDetailsId)
+             }
+             ActionButton {
+                 visible: root.section === "模型连接" && ["osx", "windows"].includes(Qt.platform.os)
+                 text: "本机画面模型"

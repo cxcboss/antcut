@@ -109,6 +109,7 @@ void AssistantProcess::start(const QString &program, const QProcessEnvironment &
 }
 
 void AssistantProcess::writeInput() {
+    if (input.fd < 0) return; // A late notifier cannot close a second time.
     while (inputOffset < pendingInput.size()) {
         const auto result = ::write(input.fd, pendingInput.constData() + inputOffset, pendingInput.size() - inputOffset);
         if (result > 0) {
@@ -119,8 +120,10 @@ void AssistantProcess::writeInput() {
         if (result < 0 && errno == EAGAIN) return;
         break;
     }
+    const bool complete = !pendingInput.isEmpty() && inputOffset == pendingInput.size();
     input.close();
     pendingInput.clear();
+    emit requestPipeClosed(complete);
 }
 
 void AssistantProcess::drain(Channel &channel, QByteArray &buffer) {
@@ -149,7 +152,12 @@ void AssistantProcess::checkExit() {
     if (child == 0 || (child < 0 && errno == EINTR)) return;
     pid = 0;
     exitTimer.stop();
+    // waitpid can retire the child before the next writable notification.
+    // Only a reaped child with a provably unfinished input is a short write.
+    const bool incomplete = child > 0 && input.fd >= 0 && !pendingInput.isEmpty() && inputOffset < pendingInput.size();
     input.close();
+    pendingInput.clear();
+    if (incomplete) emit requestPipeClosed(false);
     drain(output, stdoutData);
     drainError();
     output.close();

@@ -80,7 +80,8 @@ QJsonArray probeFiles(const QStringList &paths, const QString &cacheRoot, QStrin
         a["contentId"] = digest;
         a["contentSignature"] = signature;
         if (a["kind"] == "video" || a["kind"] == "image") {
-            auto cover = cacheRoot + "/covers/" + digest + ".png";
+            // Do not reuse a pre-policy image that may still contain source text tags.
+            auto cover = cacheRoot + "/covers/" + digest + "-v2.png";
             if (QFileInfo::exists(cover) || MediaEngine::thumbnail(p, cover))
                 a["thumbnail"] = QUrl::fromLocalFile(cover).toString();
         }

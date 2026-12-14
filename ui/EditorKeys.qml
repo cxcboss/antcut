@@ -7,12 +7,25 @@ Item {
     required property var host
     required property var editor
     required property bool blocked
+    readonly property bool normalRoleShortcutBlocked: normalShortcutFence.engaged
+    readonly property bool binImportPopupOpen: {
+        // Local Qt Quick overlay only, including non-opt-in popup owners.
+        const layer = Overlay.overlay
+        if (!layer) return true
+        for (let i = 0; i < layer.children.length; ++i)
+            if (layer.children[i].visible) return true
+        return false
+    }
+    NormalRolePopupFence { id: normalShortcutFence; target: sheet }
     readonly property var timeline: editor ? editor.timelineView : null
     readonly property var clip: timeline ? timeline.selected : ({})
     readonly property bool typing: {
         let item = host.activeFocusItem
         while (item) {
-            if (item.cursorPosition !== undefined && item.readOnly !== undefined && !item.readOnly)
+            // A selectable read-only chat message is also a text context.
+            // Cmd+A/C/Delete must not operate on the timeline while it owns focus.
+            if (item.cursorPosition !== undefined && item.readOnly !== undefined &&
+                    (!item.readOnly || item.selectByMouse))
                 return true
             item = item.parent
         }
@@ -41,15 +54,25 @@ Item {
         ["基础","复制属性",["Ctrl+Shift+C"],"copyAttrs"], ["基础","粘贴属性",["Ctrl+Shift+V"],"pasteAttrs"],
         ["基础","删除",["Backspace","Delete"],"delete"], ["基础","撤销",["Ctrl+Z"],"undo"],
         ["基础","重做",(Qt.platform.os === "windows" ? ["Ctrl+Shift+Z","Ctrl+Y"] : ["Ctrl+Shift+Z"]),"redo"], ["基础","导入媒体",["Ctrl+I"],"import"],
+        ["基础","导入到素材库",["Ctrl+Shift+I"],"importBin"],
         ["基础","导出",["Ctrl+E"],"export"], ["基础","新建草稿",["Ctrl+N"],"new"],
         ["基础","切换素材面板",["Alt+1"],"material"], ["基础","返回草稿页",["Ctrl+Alt+Q"],"home"],
         ["基础","全屏",["Ctrl+F"],"full"], ["基础","取消选择 / 退出预览或全屏",["Escape"],"escape"]
     ]
     function enabledFor(action) {
-        if (blocked || sheet.visible || editor?.modalOpen || typing || editor?.interactionLocked) return false
+        if (blocked || sheet.visible || editor?.modalOpen || typing || editor?.normalRoleShortcutBlocked ||
+                host.normalRoleOverlayBlocked === true) return false
+        // Navigation and creation do not write the current protected timeline.
+        // Studio.busy is scoped by the current project (including dispatch), not all jobs.
+        if (action === "export" && Qt.platform.os === "osx" && media.exporting) return false
+        if (action === "home") return host.editing
+        if (action === "new") return true
+        if (host.editing && (editor?.interactionLocked || studio.busy)) {
+            return !!editor?.readOnlyPreview && ["play","prevFrame","nextFrame","start","end"].includes(action)
+        }
         if (editor?.playerFocused && !["play","prevFrame","nextFrame","playerFull","escape"].includes(action)) return false
-        if (action === "new") return !studio.busy
-        if (!editor || !timeline || studio.busy) return false
+        if (!host.editing || !editor || !timeline) return false
+        if (action === "importBin") return !!host.activeFocusItem && host.canPickIntoBinByShortcut
         if (action === "delete") return !!timeline.selectedCut || timeline.selectedIds.length > 0 || editor.canDeleteBinSelection
         if (action === "cut" && timeline.selectedIds.length > 1) return false
         if (["copy","cut","copyAttrs","pasteAttrs","delete","leftTrim","rightTrim","clipRange","enable"].includes(action))
@@ -66,6 +89,9 @@ Item {
         case "undo": studio.undo(); break
         case "redo": studio.redo(); break
         case "import": host.pick(false); break
+        case "importBin":
+            if (enabledFor(key)) host.pick(false, true)
+            break
         case "export": if (media.durationMs > 0) host.exportFile(); break
         case "home": studio.goHome(); break
         case "play": editor.togglePreviewPlayback(); break
@@ -81,8 +107,8 @@ Item {
             else { t.selectOne(""); t.blade = false }
             break
         case "selectAll": t.selectAllClips(); break
-        case "material": studio.panel = "素材"; break
-        case "speed": editor.inspectorTab = "变速"; break
+        case "material": editor.showToolPane("media",true); studio.panel = "素材"; break
+        case "speed": editor.showToolPane("inspector",true); editor.inspectorTab = "变速"; break
         case "copy": case "cut": case "copyAttrs": studio.copyTimeline(key === "cut", key === "copyAttrs", t.magnetic); break
         case "paste": case "pasteAttrs": studio.pasteTimeline(key === "pasteAttrs"); break
         case "delete":
@@ -132,7 +158,7 @@ Item {
             context: Qt.WindowShortcut
             autoRepeat: ["prevFrame","nextFrame"].includes(modelData[3])
             enabled: root.enabledFor(modelData[3])
-            onActivated: root.run(modelData[3])
+            onActivated: if (studio.normalRoleUiEnabled !== true || root.enabledFor(modelData[3])) root.run(modelData[3])
         }
     }
     AntDialog {

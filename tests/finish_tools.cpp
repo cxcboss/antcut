@@ -123,9 +123,12 @@ int main(int argc, char **argv) {
                     protectedPortrait["protected"].toInt() == 1,
                 "已有竖屏画布或显式手调被覆盖");
         const auto record = newId();
+        const auto peer = Edit::newDocument("其它工程");
+        const auto peerId = peer.value("id").toString();
         {
             Store store(temp.path());
             store.saveDocument(doc);
+            store.saveDocument(peer);
             store.put("exports", record,
                       {{"id", record},
                        {"projectId", pid},
@@ -183,8 +186,63 @@ int main(int argc, char **argv) {
                 } else ++suspicious;
             }
             require(expected == 1 && suspicious > 0, "图片静帧与未知静帧未区分");
-            studio.scanFinishedVideo(output, {});
+            studio.openProject(peerId);
+            studio.scanFinishedVideo(d.filePath("wrong.mp4"), record);
+            require(!studio.finishToolsRunning() && studio.qualityReport().value("reason") == "record_changed",
+                    "旧接口接受了错误路径");
+            studio.scanFinishedVideo(output, record);
+            const auto request = studio.qualityReport().value("requestId").toString();
+            require(studio.finishToolsRunning() && !request.isEmpty() &&
+                        !studio.cancelFinishRequest(request, pid) && !studio.cancelFinishRequest("old", peerId),
+                    "错误工作区或请求可取消扫描");
+            wait(studio);
+            report = studio.qualityReport();
+            require(report.value("status") == "ready" && report.value("projectId") == pid &&
+                        report.value("recordPath") == output && report.value("requestId") == request,
+                    "旧接口无法在另一工程显式扫描精确记录");
+            if (report.value("canPreview").toBool()) {
+                require(studio.finishedReviewCurrent(request, peerId), "当前报告不能复看");
+                const auto held = d.filePath("previous.mp4");
+                const auto modified = QFileInfo(output).lastModified();
+                require(QFile::rename(output, held) && QFile::copy(held, output), "无法创建同字节的替换文件");
+                QFile replaced(output);
+                require(replaced.open(QIODevice::ReadWrite) &&
+                            replaced.setFileTime(modified, QFileDevice::FileModificationTime), "无法保留文件修改时间");
+                replaced.close();
+                require(!studio.finishedReviewCurrent(request, peerId), "复看误读了同路径的新文件对象");
+                require(QFile::remove(output) && QFile::rename(held, output), "无法恢复测试成片");
+            }
+            {
+                Store store(temp.path());
+                const auto duplicate = newId();
+                const QJsonObject head{{"id", duplicate}, {"projectId", peerId}, {"stage", "export"},
+                                       {"status", "completed"}, {"outputPath", output}};
+                store.put("jobs", duplicate, head);
+                store.put("jobHeads", duplicate, head);
+                require(!studio.finishedRecordMatches(output, record, pid), "允许了共用输出路径的记录");
+                studio.scanFinishedVideo(output, record);
+                require(!studio.finishToolsRunning() && studio.qualityReport().value("reason") == "record_changed",
+                        "共用路径仍启动了记录扫描");
+                store.erase("jobHeads", duplicate);
+                store.erase("jobs", duplicate);
+            }
+            studio.scanFinishedRecord(output, record, pid);
+            const auto released = studio.qualityReport().value("requestId").toString();
+            studio.releaseFinishRequest(released, peerId);
+            require(!released.isEmpty() && !studio.cancelFinishRequest(released, peerId), "已关闭工作台仍能取消");
             studio.cancelFinishAnalysis();
+            wait(studio);
+            require(studio.qualityReport().value("status") == "cancelled", "原生取消接口不可用");
+            studio.scanFinishedRecord(output, record, pid);
+            const auto moved = studio.qualityReport().value("requestId").toString();
+            studio.openProject(pid);
+            studio.openProject(peerId);
+            require(!moved.isEmpty() && !studio.cancelFinishRequest(moved, peerId), "切换工作区往返恢复了旧取消权限");
+            studio.cancelFinishAnalysis();
+            wait(studio);
+            studio.scanFinishedVideo(output, {});
+            require(studio.cancelFinishRequest(studio.qualityReport().value("requestId").toString(), peerId),
+                    "本轮工作区无法取消显式扫描");
             wait(studio);
             require(studio.qualityReport().value("status") == "cancelled", "无法取消成品扫描");
             studio.scanFinishedVideo(d.filePath("missing.mp4"), {});

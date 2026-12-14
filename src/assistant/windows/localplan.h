@@ -7,6 +7,10 @@
 #include <optional>
 #include <utility>
 
+#ifdef ANTCUT_TARGET_PILOT
+#include "targetbridge.h"
+#endif
+
 namespace WindowsLocalPlan {
 
 inline QString capture(const QString &text, const QString &pattern) {
@@ -132,10 +136,10 @@ inline QJsonObject inspectorEdit(const QString &text, const QJsonObject &clip, b
     return {};
 }
 
-inline QJsonObject clipEdit(const QString &text, const QJsonObject &request) {
+inline QJsonObject clipEdit(const QString &text, const QJsonObject &request, const QJsonObject *verified = nullptr) {
     if (text.contains(QRegularExpression("不要|不用|无需|不需要|先别|别(?:分|删|切|改|动|移)|如何|怎么|能否|可以吗|能不能|[？?]")))
         return {};
-    const auto clip = targetClip(text, request);
+    const auto clip = verified ? *verified : targetClip(text, request);
     const auto id = clip["id"].toString();
     if (id.isEmpty()) return {};
     const auto lane = clip["track"].toString();
@@ -225,6 +229,21 @@ inline QJsonObject clipEdit(const QString &text, const QJsonObject &request) {
 }
 
 inline QJsonArray clipCommands(const QString &prompt, const QJsonObject &request) {
+#ifdef ANTCUT_TARGET_PILOT
+    const auto resolved = resolveTarget(prompt, request);
+    if (resolved.tag != ANT_TARGET_NOT_APPLICABLE) {
+        if (resolved.tag != ANT_TARGET_RESOLVED) return {};
+        const auto clips = request["project"].toObject()["clips"].toArray();
+        if (resolved.index < 0 || resolved.index >= clips.size()) return {};
+        const auto verified = clips.at(resolved.index).toObject();
+        auto actionText = prompt.trimmed();
+        actionText.replace(QRegularExpression("最后一[个段条]|末镜头|末段|(?:开头|结尾|末尾)(?:的)?(?=视频|镜头|画面)"), "选中");
+        if(prompt.contains("删除")||prompt.contains("移除"))actionText="删除选中片段";
+        const auto cmd = clipEdit(actionText, request, &verified);
+        if (!cmd.isEmpty() && cmd["clipId"] == verified["id"]) return {cmd};
+        return {};
+    }
+#endif
     // Script text and names are data. A quoted line can itself contain an edit verb.
     if (prompt.contains(QRegularExpression("字幕内容|字幕写|旁白内容|配音内容|旁白文案|记住|记一下|重命名|命名为|改名")))
         return {};

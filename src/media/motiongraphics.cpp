@@ -2,6 +2,7 @@
 #include "audiotiming.h"
 #include "common.h"
 #include "mediaengine.h"
+#include <QElapsedTimer>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QProcess>

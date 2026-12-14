@@ -20,6 +20,7 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QtEndian>
+#include <climits>
 #include <cmath>
 #include <stdexcept>
 
@@ -47,6 +48,463 @@ void waitFor(const QString &label, const std::function<bool()> &ready, int timeo
         QThread::msleep(8);
     }
     check(ready(), "等待超时：" + label);
+}
+
+// Decode in presentation order without seeking, frame-rate conversion or a
+// near-tail fallback. Check timestamps separately: rawvideo carries no PTS.
+constexpr int clockWidth = 160, clockHeight = 96, clockStride = clockWidth * clockHeight * 3;
+QByteArray clockFrames(const QString &path, int fps, int count, bool source = false) {
+    const auto info = QJsonDocument::fromJson(run("ffprobe", {"-v", "error", "-select_streams", "v:0",
+        "-show_frames", "-show_entries", "stream=time_base,width,height:frame=pts", "-of", "json", path})).object();
+    const auto streams = info["streams"].toArray(), frames = info["frames"].toArray();
+    check(streams.size() == 1 && frames.size() == count, "帧数错误：" + path);
+    const auto stream = streams.first().toObject();
+    const auto tb = stream["time_base"].toString().split('/');
+    check(stream["width"] == clockWidth && stream["height"] == clockHeight &&
+          tb.size() == 2 && tb[0].toInt() > 0 && tb[1].toInt() > 0, "输出画幅或时基错误");
+    if (source) check(stream["time_base"] == "1/1000", "测试源必须使用毫秒时基");
+    for (int n = 0; n < count; ++n) {
+        const auto pts = frames.at(n).toObject()["pts"].toInteger(-1);
+        const auto correct = source ? pts == (1000 * n + 12) / 24 + (n ? 7 : 0)
+                                    : pts * tb[0].toInt() * fps == qint64(n) * tb[1].toInt();
+        check(correct, QString("时间戳错误：%1 n=%2 pts=%3").arg(path).arg(n).arg(pts));
+    }
+    auto rgb = run("ffmpeg", {"-nostdin", "-v", "error", "-xerror", "-i", path, "-map", "0:v:0",
+        "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"});
+    check(rgb.size() == count * clockStride, "逐帧解码长度错误：" + path);
+    return rgb;
+}
+
+QImage clockFrame(const QByteArray &rgb, int n) {
+    return QImage(reinterpret_cast<const uchar *>(rgb.constData() + n * clockStride),
+                  clockWidth, clockHeight, clockWidth * 3, QImage::Format_RGB888);
+}
+
+void checkClockPicture(const QImage &image, int n, int expected) {
+    const auto corner = image.pixelColor(8, 8);
+    const auto label = QString("n=%1 预期源帧=%2").arg(n).arg(expected);
+    if (expected < 0) {
+        check(corner.red() > 200 && corner.blue() < 40 && corner.green() < 40, "底图错误：" + label);
+        return;
+    }
+    check(corner.blue() > 200 && corner.red() < 40 && corner.green() < 40, "插片错误：" + label);
+    int actual = 0;
+    for (int bit = 0; bit < 7; ++bit) {
+        const auto g = image.pixelColor(24 + bit * 16, 8).green();
+        check(g < 40 || g > 200, "源帧编码不清：" + label);
+        if (g > 200) actual |= 1 << bit;
+    }
+    check(actual == expected, label + QString(" 实际源帧=%1").arg(actual));
+}
+
+void checkClockCaption(const QImage &image, int n) {
+    int green = 0, yellow = 0;
+    for (int y = clockHeight / 2; y < clockHeight; ++y) {
+        for (int x = 0; x < clockWidth; ++x) {
+            const auto pixel = image.pixelColor(x, y);
+            if (pixel.green() > 200 && pixel.blue() < 60) {
+                green += pixel.red() < 60;
+                yellow += pixel.red() > 200;
+            }
+        }
+    }
+    const bool left = n >= 225 && n < 264, right = n >= 264 && n < 303;
+    check((left ? green > 10 : green == 0) && (right ? yellow > 10 : yellow == 0),
+          QString("字幕错帧：n=%1 绿=%2 黄=%3").arg(n).arg(green).arg(yellow));
+}
+
+void exportClock(const QJsonObject &doc, const QString &path, const QString &expectedError = {}) {
+    bool done = false;
+    QString output, error;
+    MediaEngine media;
+    QObject::connect(&media, &MediaEngine::exportFinished, &media, [&](const QString &file, const QString &reason) {
+        output = file;
+        error = reason;
+        done = true;
+    });
+    media.exportProject(doc, path);
+    waitFor("导出帧时钟样本", [&] { return done; });
+    check(error == expectedError, "帧时钟导出结果错误：" + error);
+    if (expectedError.isEmpty())
+        check(output == QFileInfo(path).absoluteFilePath() && QFileInfo(path).isFile(), "导出结果缺失");
+    else
+        check(output.isEmpty() && !QFileInfo::exists(path), "无效时间范围写入了成片");
+}
+
+void verifyClockSelection(const QString &directory, QJsonObject doc) {
+    const auto wav = directory + "/clock.wav";
+    run("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "aevalsrc=0.2*sin(2*PI*997*t)+0.2*sin(2*PI*1733*t)+0.15*sin(2*PI*3137*t):s=48000:d=13",
+        "-c:a", "pcm_s16le", wav});
+    auto assets = doc["assets"].toArray(), clips = doc["clips"].toArray();
+    assets.append(QJsonObject{{"id","tone"},{"kind","audio"},{"path",wav},{"hasAudio",true}});
+    clips.append(QJsonObject{{"id","sound"},{"track","audio"},{"assetId","tone"},{"durationMs",13000}});
+    doc["assets"] = assets;
+    doc["clips"] = clips;
+    doc["exportRange"] = QJsonObject{{"inMs",9345},{"outMs",12595}};
+    const auto path = directory + "/clock-selection.mp4";
+    exportClock(doc, path);
+    const auto rgb = clockFrames(path, 24, 78);
+    for (int n = 0; n < 78; ++n) {
+        const auto image = clockFrame(rgb, n);
+        checkClockPicture(image, n + 225, n + 36);
+        checkClockCaption(image, n + 225);
+    }
+    // The first video sample is at 9375ms. Moving the audio cut there would
+    // lose 1440 requested samples. Check the actual AAC timeline and phase.
+    constexpr int first = 9345 * 48, samples = 3250 * 48;
+    const auto streams = QJsonDocument::fromJson(run("ffprobe", {"-v","error","-select_streams","a:0",
+        "-show_entries","stream=codec_name,time_base,start_pts,duration_ts","-of","json",path}))
+                             .object()["streams"].toArray();
+    check(streams.size() == 1, "选区音轨缺失");
+    const auto audio = streams.first().toObject();
+    check(audio["codec_name"] == "aac" && audio["time_base"] == "1/48000" &&
+          audio["start_pts"].toInteger(-1) == 0 && audio["duration_ts"].toInteger() == samples,
+          "选区音频时间戳错误");
+    const auto pcm = [](const QString &file) {
+        return run("ffmpeg", {"-nostdin","-v","error","-xerror","-i",file,"-map","0:a:0",
+                              "-ac","1","-f","s16le","pipe:1"});
+    };
+    const auto reference = pcm(wav), decoded = pcm(path);
+    check(reference.size() == 13000 * 48 * 2 && decoded.size() >= samples * 2 &&
+          decoded.size() < (samples + 1024) * 2, "选区音频长度错误");
+    for (const int offset : {2048, samples - 2048 - 4096}) {
+        double xy = 0, xx = 0, yy = 0;
+        for (int i = offset; i < offset + 4096; ++i) {
+            const double x = qFromLittleEndian<qint16>(reference.constData() + 2 * (first + i));
+            const double y = qFromLittleEndian<qint16>(decoded.constData() + 2 * i);
+            xy += x * y;
+            xx += x * x;
+            yy += y * y;
+        }
+        check(xx > 0 && yy > 0 && xy / std::sqrt(xx * yy) > .995, "选区音频起止相位错误");
+    }
+    doc["exportRange"] = QJsonObject{{"inMs",9376},{"outMs",9377}};
+    exportClock(doc, directory + "/clock-empty.mp4", "选区内没有画面采样点");
+    qInfo("Verified range n225..302, independent 9345ms/12595ms AAC cut and empty-grid rejection.");
+}
+
+void verifyExportFrameClock(const QString &directory) {
+    const auto red = directory + "/clock-red.png", blue = directory + "/clock-blue.mkv";
+    QImage base(clockWidth, clockHeight, QImage::Format_RGB32);
+    base.fill(Qt::red);
+    check(base.save(red), "无法生成帧时钟底图");
+    // Seven white/blue blocks encode each actual source frame. Keep frame 0
+    // at zero so input timestamp normalization cannot erase the +7ms phase.
+    QStringList filters;
+    for (int bit = 0; bit < 7; ++bit)
+        filters << QString("drawbox=x=%1:y=0:w=16:h=16:color=white:t=fill:enable='bitand(n,%2)'")
+                       .arg(16 + 16 * bit).arg(1 << bit);
+    filters << "settb=expr=1/1000" << "setpts='PTS+7*gt(N,0)'";
+    run("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=160x96:r=24:d=5",
+        "-vf", filters.join(','), "-fps_mode", "passthrough", "-enc_time_base:v", "1:1000",
+        "-c:v", "mpeg4", "-bf", "0", "-q:v", "2", blue});
+    const auto source = clockFrames(blue, 24, 120, true);
+    for (int n = 0; n < 120; ++n) checkClockPicture(clockFrame(source, n), n, n);
+    const QJsonObject a{{"id","a"},{"kind","image"},{"path",red}};
+    const QJsonObject b{{"id","b"},{"kind","video"},{"path",blue},{"hasAudio",false}};
+    const QJsonObject background{{"id","base"},{"track","video"},{"assetId","a"},{"durationMs",13000}};
+    const auto insert = [](const QString &id, int start, int length, int in) {
+        return QJsonObject{{"id",id},{"track","video"},{"assetId","b"},{"videoLane","B"},{"videoLaneOrder",1},
+                           {"startMs",start},{"durationMs",length},{"inMs",in}};
+    };
+    const QJsonObject empty{{"id","empty"},{"track","video"},{"assetId","a"},{"videoLane","C"},
+                            {"videoLaneOrder",2},{"startMs",9376},{"durationMs",1}};
+    const QJsonArray clips{background, insert("left",95,250,500), insert("right",345,250,1000),
+                           insert("B",9345,3250,1500), empty};
+    QJsonObject doc{{"width",clockWidth},{"height",clockHeight},{"fps",24},
+                    {"assets",QJsonArray{a,b}},{"clips",clips}};
+    const auto whole = directory + "/clock-full.mp4";
+    exportClock(doc, whole);
+    const auto frames = clockFrames(whole, 24, 312);
+    for (int n = 0; n < 312; ++n) {
+        // Independent integer oracle: adjacent [3,9), [9,15); B36..113
+        // at [225,303), including n264=B75, n301=B112 and n302=B113.
+        const int expected = n >= 3 && n < 9 ? 12 + n - 3 : n >= 9 && n < 15 ? 24 + n - 9 :
+                             n >= 225 && n < 303 ? 36 + n - 225 : -1;
+        checkClockPicture(clockFrame(frames, n), n, expected);
+    }
+    // Leave the bare video oracle above independent of the subtitle path.
+    auto withCaptions = doc;
+    auto layers = clips;
+    const auto caption = [](const QString &id, int at, int length, const QString &color) {
+        return QJsonObject{{"id",id},{"track","subtitle"},{"text","MM"},{"fontSize",24},{"backplate",false},
+                           {"color",color},{"startMs",at},{"durationMs",length}};
+    };
+    layers.append(caption("tiny",9292,1,"#00ff00")); // No project sample.
+    layers.append(caption("green",9345,1655,"#00ff00"));
+    layers.append(caption("yellow",11000,1595,"#ffff00"));
+    withCaptions["clips"] = layers;
+    const auto captioned = directory + "/clock-captioned.mp4";
+    exportClock(withCaptions, captioned);
+    const auto burned = clockFrames(captioned, 24, 312);
+    for (int n = 0; n < 312; ++n) {
+        const auto image = clockFrame(burned, n);
+        if (n >= 224) checkClockPicture(image, n, n >= 225 && n < 303 ? 36 + n - 225 : -1);
+        checkClockCaption(image, n);
+    }
+    qInfo("Verified caption and picture ownership at 224/225, 263/264 and 301/302/303.");
+    verifyClockSelection(directory, withCaptions);
+    for (int fps : {30, 60, 120}) {
+        // n=111 lies exactly on the millisecond boundary, even if n*(1/fps)
+        // is slightly below 3.7, 1.85 or 0.925 in floating point.
+        auto clip = background;
+        clip["startMs"] = 111000 / fps;
+        clip["durationMs"] = 100;
+        doc["fps"] = fps;
+        doc["clips"] = QJsonArray{clip};
+        const auto path = directory + QString("/clock-%1.mp4").arg(fps);
+        exportClock(doc, path);
+        const auto rgb = clockFrames(path, fps, 111 + fps / 10);
+        for (int n = 0; n < 111 + fps / 10; ++n) {
+            const auto corner = clockFrame(rgb, n).pixelColor(8, 8);
+            check(n < 111 ? corner.red() < 40 : corner.red() > 200,
+                  QString("精确入点错误：%1fps n=%2").arg(fps).arg(n));
+        }
+    }
+    // Only stills and the pre-existing transition freeze path intentionally
+    // hold a frame. Each 85ms span below owns three project samples, not two.
+    auto still = background, single = background, tail = background;
+    still["durationMs"] = 85;
+    single["id"] = "single";
+    single["startMs"] = 375;
+    single["durationMs"] = 1;
+    tail["id"] = "tail";
+    tail["startMs"] = 500;
+    tail["durationMs"] = 250;
+    auto hold = insert("hold",125,85,500);
+    hold["transitionHold"] = true;
+    hold["sourceDurationMs"] = 76; // Only B12 and B13 are in the retained interval.
+    hold["audioDetached"] = true;
+    doc["fps"] = 24;
+    doc["clips"] = QJsonArray{still,hold,single,tail};
+    const auto holds = directory + "/clock-holds.mp4";
+    exportClock(doc, holds);
+    const auto held = clockFrames(holds, 24, 18);
+    for (int n = 0; n < 18; ++n) {
+        const auto image = clockFrame(held, n);
+        if (n < 3 || n == 9 || n >= 12) checkClockPicture(image, n, -1);
+        else if (n >= 3 && n < 6) checkClockPicture(image, n, n == 3 ? 12 : 13);
+        else check(qGray(image.pixel(8, 8)) < 16, QString("定格超界：n=%1").arg(n));
+    }
+    qInfo("Verified short stills, a one-sample still and the existing transition freeze path.");
+    auto invalid = background;
+    invalid["startMs"] = qint64(LLONG_MAX);
+    doc["clips"] = QJsonArray{invalid};
+    exportClock(doc, directory + "/clock-overflow.mp4", "片段时间超出范围");
+    qInfo("Verified 312 presentation frames, source IDs, adjacency and exact n=111 at 30/60/120 fps.");
+}
+
+void verifyPausedFrameIdentity(const QString &directory) {
+    const auto layer = [&](const QString &id, Qt::GlobalColor fill) {
+        QImage image(320, 180, QImage::Format_RGB32);
+        image.fill(fill);
+        const auto path = directory + "/" + id + ".png";
+        check(image.save(path), "无法生成暂停预览素材");
+        return QJsonObject{{"id", id}, {"kind", "image"}, {"path", path}};
+    };
+    const auto base = layer("base", Qt::red);
+    auto insert = layer("insert", Qt::blue);
+    const QJsonObject a{{"id","a"},{"track","video"},{"assetId","base"},{"durationMs",15000}};
+    const QJsonObject b{{"id","b"},{"track","video"},{"assetId","insert"},{"videoLane","B"},
+                        {"videoLaneOrder",1},{"startMs",9345},{"durationMs",3250}};
+    QJsonObject caption{{"id","s"},{"track","subtitle"},{"text","TEST"},{"fontSize",32},
+                        {"color","#00ff00"},{"backplate",false},{"startMs",9345},{"durationMs",3250}};
+    QJsonObject doc{{"id","paused"},{"width",320},{"height",180},{"fps",25},
+                    {"assets",QJsonArray{base,insert}},{"clips",QJsonArray{a,b,caption}}};
+    QList<qint64> arrivals;
+    MediaEngine media;
+    const auto pixels = [&](bool upper, bool text) {
+        const auto &frame = media.previewFrame();
+        if (frame.size() != QSize(320,180) || frame.pixelColor(8,8) != QColor(upper ? Qt::blue : Qt::red))
+            return false;
+        for (int y = 0; y < frame.height(); ++y)
+            for (int x = 0; x < frame.width(); ++x)
+                if (qGreen(frame.pixel(x,y)) > 200) return text;
+        return !text;
+    };
+    // No event turn between the final move and release: do not promote the previous hover.
+    media.setTimeline(doc);
+    media.seek(14000);
+    waitFor("红底停靠", [&] {
+        const auto value = media.property("pausedFramePositionMs");
+        return (!value.isValid() || value.toLongLong() == 14000) && pixels(false,false);
+    });
+    media.beginScrub();
+    media.scrubTo(10640);
+    waitFor("蓝色插片及字幕", [&] { return media.hoverPositionMs() == 10640 && pixels(true,true); });
+    media.scrubTo(13938);
+    media.endScrub();
+    check(media.positionMs() == 13938 && media.hoverPositionMs() < 0 && pixels(false,false),
+          "旧插片悬停帧被错误提交为新的停靠画面");
+    const auto shown = [&] {
+        const auto value = media.property("pausedFramePositionMs");
+        return value.isValid() ? value.toLongLong() : qint64(-1);
+    };
+    check(shown() == 14000 || shown() == 13938, "保留帧丢失时间身份");
+    waitFor("精确提交", [&] { return shown() == 13938; });
+    const auto seek = [&](qint64 at) {
+        media.seek(at);
+        check(media.positionMs() == at, "播放头没有立即定位");
+        waitFor("暂停合成时间", [&] { return shown() == qMin(at,media.durationMs()-1); });
+        const bool upper = at >= 9345 && at < 12595;
+        check(pixels(upper,upper), "时间戳、画层或字幕不匹配");
+    };
+    // A direct seek must not count the retained red buffer as arrival at blue.
+    seek(14000);
+    media.seek(10644);
+    check(media.positionMs() == 10644 && shown() == 14000 && pixels(false,false),
+          "新游标把上一张红底图冒充为蓝片已经到位");
+    waitFor("停靠蓝色插片及字幕", [&] { return shown() == 10644 && pixels(true,true); });
+    seek(14000);
+    media.beginScrub();
+    media.scrubTo(13938);
+    media.scrubTo(10644);
+    media.endScrub();
+    check(media.positionMs() == 10644 && media.hoverPositionMs() < 0 &&
+              shown() == 14000 && pixels(false,false),
+          "快速往返后松手没有保留正确的过渡画面");
+    waitFor("松手保留最终蓝色及字幕", [&] { return shown() == 10644 && pixels(true,true); });
+    for (int at : {13938,9344,9345,12594,12595,15000}) seek(at);
+    QObject::connect(&media, &MediaEngine::hoverFrameReady, &media, [&](qint64 at) { arrivals << at; });
+    media.hoverPreview(10640);
+    media.clearHoverPreview();
+    media.hoverPreview(13920);
+    waitFor("退出后重新悬停", [&] { return media.hoverPositionMs() == 13920; });
+    check(arrivals == QList<qint64>{13920} && pixels(false,false), "旧悬停任务越过退出边界");
+    seek(9345);
+    arrivals.clear();
+    media.hoverPreview(9345); // ruler release: 9320 would be the wrong side of this cut
+    media.hoverPreview(10640);
+    waitFor("精确悬停", [&] { return shown() == 10640 && pixels(true,true); });
+    check(arrivals == QList<qint64>{10640}, "松手后悬停回退到剪点前");
+    const auto key = media.previewFrame().cacheKey();
+    media.beginScrub();
+    media.scrubTo(10640);
+    media.endScrub();
+    check(shown() == 10640 && media.hoverPositionMs() < 0 && media.previewFrame().cacheKey() == key,
+          "同时间、同代际、同质量的悬停帧未复用");
+    media.setPreviewLimit(0);
+    seek(14000);
+    media.hoverPreview(10640);
+    waitFor("原画质下的代理悬停", [&] { return shown() == 10640 && pixels(true,true); });
+    const auto proxyKey = media.previewFrame().cacheKey();
+    media.seek(10640);
+    check(media.previewFrame().cacheKey() != proxyKey, "代理策略不同仍复用了悬停帧");
+    waitFor("原画质精确提交", [&] { return shown() == 10640 && pixels(true,true); });
+    caption["disabled"] = true;
+    doc["clips"] = QJsonArray{a,b,caption};
+    media.setTimeline(doc, true);
+    check(shown() == -1 || pixels(true,false), "旧字幕冒充新一代停靠画面");
+    waitFor("同时间刷新字幕", [&] { return shown() == 10640 && pixels(true,false); });
+    insert["path"] = directory + "/missing-layer.png";
+    doc["assets"] = QJsonArray{base,insert};
+    media.setTimeline(doc, true);
+    waitFor("缺失上层保留可解码底层", [&] { return pixels(false,false); });
+    check(shown() == -1, "缺层预览冒充完整画面");
+}
+
+void verifyPlaybackObserverHandoff(const QString &directory) {
+    const auto make = [&](const QString &color, int hz) {
+        const auto path = directory + "/sequence-" + color + ".mp4";
+        run("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "color=" + color + ":s=320x180:r=25:d=3", "-f", "lavfi", "-i",
+            QString("sine=f=%1:sample_rate=48000:duration=3").arg(hz),
+            "-c:v", "mpeg4", "-c:a", "aac", "-shortest", path});
+        return path;
+    };
+    const auto red = make("red", 440), blue = make("blue", 660);
+    const QJsonObject a{{"id","red"},{"kind","video"},{"path",red},{"hasAudio",true},{"durationMs",3000}};
+    const QJsonObject b{{"id","blue"},{"kind","video"},{"path",blue},{"hasAudio",true},{"durationMs",3000}};
+    const QJsonObject x{{"id","x"},{"track","video"},{"assetId","red"},{"durationMs",1200}};
+    const QJsonObject y{{"id","y"},{"track","video"},{"assetId","blue"},{"startMs",1200},{"durationMs",2400}};
+    const QJsonObject cap{{"id","s"},{"track","subtitle"},{"text","BLUE"},{"fontSize",32},
+                          {"color","#00ff00"},{"backplate",false},{"startMs",1200},{"durationMs",2400}};
+    const QJsonObject doc{{"id","observer-handoff"},{"width",320},{"height",180},{"fps",25},
+                          {"assets",QJsonArray{a,b}},{"clips",QJsonArray{x,y,cap}}};
+    MediaEngine media;
+    const auto shown = [&] { return media.property("pausedFramePositionMs").toLongLong(); };
+    const auto pixels = [&](bool upper) {
+        const auto &frame = media.previewFrame();
+        if (frame.size() != QSize(320,180)) return false;
+        const auto corner = frame.pixelColor(8,8);
+        if (upper ? corner.blue() < 200 || corner.red() > 40 : corner.red() < 200 || corner.blue() > 40)
+            return false;
+        for (int row = 0; row < frame.height(); ++row)
+            for (int col = 0; col < frame.width(); ++col)
+                if (qGreen(frame.pixel(col,row)) > 200) return upper;
+        return !upper;
+    };
+    media.setTimeline(doc);
+    media.seek(800);
+    waitFor("跨剪点前红片到位", [&] { return shown() == 800 && pixels(false); });
+    qint64 pauseAt = -1;
+    const auto pause = QObject::connect(&media, &MediaEngine::positionChanged, &media, [&] {
+        if (media.playing() && pauseAt < 0 && media.positionMs() >= 1280) {
+            pauseAt = media.positionMs();
+            media.playPause();
+        }
+    });
+    media.playPause();
+    waitFor("跨剪点同步暂停", [&] { return pauseAt >= 0 && !media.playing(); });
+    check(pauseAt < media.durationMs() && media.positionMs() == pauseAt &&
+          media.findChildren<QMediaPlayer *>().isEmpty(), "中段停后旧 tick 仍创建音频播放器");
+    waitFor("跨剪点暂停后蓝片和字幕", [&] { return shown() == pauseAt && pixels(true); });
+    QObject::disconnect(pause);
+
+    media.beginScrub();
+    for (const int position : {200, 1700, 480, 1520}) {
+        media.scrubTo(position);
+        check(media.positionMs() == position, "连续拖动没有即时跟随");
+    }
+    media.endScrub();
+    check(media.positionMs() == 1520 && media.hoverPositionMs() < 0 && !media.playing(),
+          "连续拖动最终位置/模式不正确");
+    waitFor("快速拖动松手蓝片和字幕", [&] { return shown() == 1520 && pixels(true); });
+
+    // Synchronous position observer issues a new, playing seek across the cut.
+    // Existing parented audio players expose deterministic last-tick state
+    // without waiting for a backend's asynchronous seek completion.
+    media.seek(1600);
+    waitFor("同步跳转前蓝片", [&] { return shown() == 1600 && pixels(true); });
+    bool redirected = false;
+    const auto seek = QObject::connect(&media, &MediaEngine::positionChanged, &media, [&] {
+        if (media.playing() && !redirected && media.positionMs() >= 1640) {
+            redirected = true;
+            media.seek(200);
+        }
+    });
+    media.playPause();
+    waitFor("跨剪点同步跳转", [&] { return redirected; });
+    const auto players = media.findChildren<QMediaPlayer *>();
+    check(media.playing() && media.positionMs() >= 200 && media.positionMs() < 1200 &&
+              players.size() == 1 && players.first()->source().toLocalFile() == red,
+          "重新定位后旧 tick 覆盖了新音频源");
+    QObject::disconnect(seek);
+    media.playPause();
+    const auto parked = media.positionMs();
+    waitFor("同步跳转暂停有正确红片", [&] { return shown() == parked && pixels(false); });
+
+    bool observedEnd = false;
+    int startsAtEnd = 0;
+    const auto playCount = QObject::connect(&media, &MediaEngine::playingChanged, &media, [&] {
+        if (media.playing()) ++startsAtEnd;
+    });
+    const auto end = QObject::connect(&media, &MediaEngine::positionChanged, &media, [&] {
+        if (media.playing() && !observedEnd && media.positionMs() == media.durationMs()) {
+            observedEnd = true;
+            media.playPause(); // same synchronous pattern as FinishTools
+        }
+    });
+    media.seek(media.durationMs() - 90);
+    media.playPause();
+    waitFor("片尾同步暂停", [&] { return observedEnd; });
+    check(!media.playing() && media.positionMs() == media.durationMs() && startsAtEnd == 1 &&
+          media.findChildren<QMediaPlayer *>().isEmpty(), "片尾暂停后外层 tick 又从头播放");
+    QObject::disconnect(end);
+    QObject::disconnect(playCount);
+    // At the exclusive timeline end the existing FFmpeg -ss pipeline may use
+    // its near-tail fallback. Do not turn that sample into proof of exact PTS.
 }
 
 void verifyDetailAdjustments(const QString &directory) {
@@ -355,6 +813,10 @@ int main(int argc, char **argv) {
             return 0;
         }
 #endif
+        verifyExportFrameClock(directory);
+        if (app.arguments().size() == 2 && app.arguments()[1] == "--frame-clock") return 0;
+        verifyPausedFrameIdentity(directory);
+        verifyPlaybackObserverHandoff(directory);
         verifyStickerFrames(directory + "/贴纸输出.mp4", check,
                             [](const auto &ready) { waitFor("贴纸预览或导出", ready); },
                             [](const auto &path, double position) {
@@ -382,7 +844,9 @@ int main(int argc, char **argv) {
             check(studio.error().isEmpty(), studio.error());
             check(studio.addCaption("Sample caption", 200), "无法添加字幕");
             media.seek(550);
-            waitFor("生成时间线预览", [&] { return !media.previewFrame().isNull() && media.positionMs() == 550; });
+            waitFor("生成时间线预览", [&] {
+                return media.positionMs() == 550 && media.property("pausedFramePositionMs").toLongLong() == 550;
+            });
             const auto frame = media.previewFrame().copy();
             check(frame.size() == QSize(320, 180) && frame.pixelColor(90, 60) != QColor(Qt::black),
                   "预览缺少原始视频画面");
@@ -404,6 +868,9 @@ int main(int argc, char **argv) {
             media.endScrub();
             check(media.positionMs() == 1120 && media.hoverPositionMs() < 0 && !media.playing(),
                   "松开拖动未提交最终播放位置");
+            waitFor("松开后新合成画面到位", [&] {
+                return media.property("pausedFramePositionMs").toLongLong() == 1120;
+            });
             qInfo("Scrubbed and committed the playhead");
 
             bool complete = false;

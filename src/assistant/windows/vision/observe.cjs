@@ -1,6 +1,7 @@
 // The packaged worker only reads local files. One OCR/model session serves the entire frame batch.
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const jpeg = require('jpeg-js');
 const {createWorker, PSM} = require('tesseract.js');
 const ort = require('onnxruntime-web/wasm');
@@ -116,9 +117,29 @@ function captionInk(image, box) {
             outlineWidthRatio: best.metric.thickness / Math.min(image.width, image.height)};
 }
 
+function rawLines(data) {
+    return (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines)).filter(l => l.text.trim());
+}
 function recognizedLines(data) {
-    return (data.blocks || []).flatMap(b => b.paragraphs.flatMap(p => p.lines))
-        .filter(l => l.confidence >= 50 && l.text.trim());
+    return rawLines(data).filter(l => l.confidence >= 50);
+}
+// Real decoded pixels, plus a coarse grid to collapse visually held frames.
+function textFrameIdentities(image) {
+    const {width:w,height:h,data}=image;
+    const exact=crypto.createHash('sha256').update(String(w)+'x'+String(h)+'|').update(Buffer.from(data)).digest('hex');
+    const coarse=[];
+    for(let y=0;y<8;++y)for(let x=0;x<8;++x){
+        const left=Math.floor(x*w/8),right=Math.min(w,Math.max(left+1,Math.floor((x+1)*w/8)));
+        const top=Math.floor(y*h/8),bottom=Math.min(h,Math.max(top+1,Math.floor((y+1)*h/8)));
+        const sums=[0,0,0];let count=0;
+        for(let row=top;row<bottom;++row)for(let col=left;col<right;++col){
+            const p=(row*w+col)*4;++count;
+            for(let c=0;c<3;++c)sums[c]+=data[p+c];
+        }
+        if(!count)return {};
+        for(let c=0;c<3;++c)coarse.push(Math.floor(sums[c]/count)>>5);
+    }
+    return {observedFrameSha256:exact,observedFrameCoarseSha256:crypto.createHash('sha256').update(Buffer.from(coarse)).digest('hex')};
 }
 
 // Text outlines can merge with their colored fill in the full-frame OCR pass. Find rows
@@ -200,7 +221,9 @@ async function readMissedLines(ocr, image, known) {
 async function main() {
     const request = JSON.parse(fs.readFileSync(0, 'utf8'));
     const captionsOnly = request.op === 'captions';
-    const classify = captionsOnly ? null : await classifier();
+    const candidateOnly = request.op === 'ocrCandidates';
+    const includeLow = request.visualTextStudy === true && !captionsOnly;
+    const classify = captionsOnly || candidateOnly ? null : await classifier();
     const ocr = await createWorker(['chi_sim', 'eng'], 1, {langPath: __dirname, gzip: false, cacheMethod: 'none'});
     try {
         const segments = [], captions = [];
@@ -210,7 +233,10 @@ async function main() {
             await ocr.setParameters({tessedit_pageseg_mode: PSM.SPARSE_TEXT});
             const {data} = await ocr.recognize(bytes, {}, {blocks: true});
             const lines = recognizedLines(data);
-            await readMissedLines(ocr, image, lines);
+            const uncertain = includeLow ? rawLines(data).filter(l => Number.isFinite(l.confidence) &&
+                l.confidence >= 20 && l.confidence < 50).slice(0,5)
+                .map(l=>({text:l.text.trim().slice(0,72),confidence:l.confidence/100,lowConfidence:true})) : [];
+            if(!candidateOnly)await readMissedLines(ocr, image, lines);
             if (captionsOnly) for (const line of lines) {
                 const {x0, y0, x1, y1} = line.bbox;
                 captions.push({frame: segments.length, text: line.text.trim(), lineCount: 1,
@@ -226,8 +252,10 @@ async function main() {
             const high = Math.max(...rgb);
             const color = high < 65 ? '暗色' : Math.min(...rgb) > 195 ? '浅色' :
                 high - Math.min(...rgb) < 28 ? '灰色' : ['暖红色', '绿色', '蓝色'][rgb.indexOf(high)];
-            segments.push({description: ['画面整体偏' + color, label && '图像分类候选为 ' + label,
-                words.length && '可读文字为“' + words.join('、') + '”'].filter(Boolean).join('，'), ocr: words});
+            const segment={description: ['画面整体偏' + color, label && '图像分类候选为 ' + label,
+                words.length && '可读文字为“' + words.join('、') + '”'].filter(Boolean).join('，'), ocr: words};
+            if(uncertain.length){Object.assign(segment,textFrameIdentities(image));segment.ocrCandidates=uncertain}
+            segments.push(segment);
         }
         process.stdout.write(JSON.stringify({segments, captions}));
     } finally { await ocr.terminate(); }

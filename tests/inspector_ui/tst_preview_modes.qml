@@ -196,6 +196,15 @@ Item {
             }
             const railX = rail.mapToItem(phone, rail.width / 2, 0).x / phone.width
             verify(railX > .88 && railX < .95)
+            const backgroundId = app.showNotice("后台错误待查看", "error", 3300)
+            verify(!app.notification.visible)
+            const follow = item("douyinFollow")
+            mouseClick(follow)
+            compare(follow.checked, true)
+            compare(follow.text, "已关注")
+            mouseClick(follow)
+            compare(follow.checked, false)
+            compare(follow.text, "关注")
             const rating = item("douyinLike")
             mouseClick(rating)
             compare(rating.active, true)
@@ -207,16 +216,36 @@ Item {
             mouseClick(item("douyinShare"))
             tryCompare(app.notification, "visible", true)
             compare(app.notification.message, "转发预览")
+            compare(app.notification.objectName, "douyinActionNotification")
+            compare(app.workspaceNotification.message,"后台错误待查看")
+            compare(app.workspaceNotification.visible,false)
+            const feedback = app.notification
+            const close = item("douyinClose")
+            const closeX = close.mapToItem(null,0,0).x
+            verify(feedback.mapToItem(null,0,0).x+feedback.width <= closeX)
+            capture("抖音-局部分享反馈")
             tryCompare(app.notification, "visible", false, 2200)
+            // The paused workspace error has not been overwritten or shown.
+            compare(app.notification.message,"后台错误待查看")
             mouseClick(item("douyinShare"))
             tryCompare(app.notification, "visible", true)
             mouseClick(findChild(app.notification.contentItem, "dismissNotification"))
             tryCompare(app.notification, "visible", false)
             verify(phone.visible)
+            mouseClick(item("douyinComment"))
+            tryCompare(app.notification,"visible",true)
+            compare(app.notification.message,"评论预览")
+            mouseClick(findChild(app.notification.contentItem,"dismissNotification"))
+            tryCompare(app.notification,"visible",false)
+            compare(app.notification.message,"后台错误待查看")
             mouseClick(item("douyinSafeAreaToggle"))
             tryCompare(item("douyinSafeArea"), "visible", true)
             capture("抖音预览-横屏素材")
             mouseClick(item("douyinClose"))
+            tryCompare(app.notification,"visible",true)
+            compare(app.notification.message,"后台错误待查看")
+            app.dismissNotice(backgroundId)
+            tryCompare(app.notification,"visible",false)
             studio.newProject("预览回归 · 竖屏")
             studio.importUrls([portraitPreviewFixture])
             tryCompare(studio.project, "width", 144, 8000)
@@ -227,6 +256,39 @@ Item {
             capture("抖音预览-竖屏素材")
             mouseClick(item("douyinClose"))
             compare(media.positionMs, 400)
+        }
+        function test_previewLocalFeedbackNarrow() {
+            const oldW=app.width,oldH=app.height
+            let backgroundId=0
+            try {
+                app.width=950;app.height=640
+                tryCompare(app,"width",950)
+                waitForPolish(app.contentItem);wait(50)
+                mouseClick(item("douyinPreviewAction"))
+                const phone=item("douyinPhone")
+                tryCompare(phone,"visible",true)
+                backgroundId=app.showNotice("窄窗后台错误","error",3300)
+                compare(app.workspaceNotification.visible,false)
+                const share=item("douyinShare")
+                tryVerify(()=>share.visible&&share.y>0)
+                mouseClick(share)
+                tryCompare(app.notification,"visible",true)
+                compare(app.notification.message,"转发预览")
+                verify(app.notification.width>160)
+                const local=app.notification
+                const close=item("douyinClose")
+                verify(local.mapToItem(null,0,0).x+local.width <= close.mapToItem(null,0,0).x)
+                compare(app.workspaceNotification.message,"窄窗后台错误")
+                compare(app.workspaceNotification.visible,false)
+                capture("抖音-窄窗局部反馈")
+                mouseClick(close)
+                tryCompare(app.workspaceNotification,"visible",true)
+                compare(app.workspaceNotification.message,"窄窗后台错误")
+                app.dismissNotice(backgroundId)
+            } finally {
+                if(backgroundId)app.dismissNotice(backgroundId)
+                app.width=oldW;app.height=oldH;waitForPolish(app.contentItem)
+            }
         }
     }
 }

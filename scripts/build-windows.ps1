@@ -3,7 +3,10 @@ param(
     [string]$QtRoot = $env:QT_ROOT_DIR,
     [string]$VcpkgRoot = $env:VCPKG_INSTALLATION_ROOT,
     [switch]$Package,
-    [switch]$Test
+    [switch]$Test,
+    [switch]$RustTimeline,
+    [switch]$RustTarget,
+    [switch]$CandidateGate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +16,13 @@ $build = Join-Path $repo 'build-windows'
 $output = Join-Path $repo 'dist'
 $qtDeploy = Join-Path $QtRoot 'bin\windeployqt.exe'
 $toolchain = Join-Path $VcpkgRoot 'scripts\buildsystems\vcpkg.cmake'
+if ($CandidateGate) {
+    if (!$Test -or !$Package -or !$RustTimeline -or !$RustTarget -or !$env:ANTCUT_GATE_STATE) {
+        throw 'Candidate gate requires tests, packaging, both Rust modules and an isolated state directory'
+    }
+    if (Test-Path $build) { throw 'Candidate gate must start with a clean build directory' }
+    if (Test-Path $output) { throw 'Candidate gate must start with a clean dist directory' }
+}
 if ($Test) { $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot 'Fonts' }
 
 function Invoke-Checked([string]$Program, [string[]]$Arguments) {
@@ -138,6 +148,10 @@ function Add-SpeechRuntime([string]$Stage) {
 function Test-Package([string]$Archive, [string]$Work) {
     Expand-Archive -LiteralPath $Archive -DestinationPath "$Work\剪辑 工作区"
     $packageRoot = Join-Path $Work '剪辑 工作区\AntCut'
+    if ($CandidateGate) {
+        # Before adding any test-only executables or SDK search paths.
+        Invoke-Checked python @("$PSScriptRoot/windows-candidate/proof.py", 'verify-package', $Archive, $packageRoot)
+    }
     $fixture = Join-Path $Work '试剪 素材.mp4'
     $library = Join-Path $Work '试剪 资料库'
     Invoke-Checked "$packageRoot\Helpers\ffmpeg.exe" @(
@@ -267,6 +281,27 @@ function Test-Package([string]$Archive, [string]$Work) {
                 throw "Inspector interaction suite failed: $suite ($code)"
             }
         }
+        if ($RustTarget) {
+            $report = "$Work/inspector-local-target.txt"
+            Invoke-Checked "$packageRoot/inspector_ui.exe" @('-input', "$repo/tests/ux_target/tst_local_target.qml", '-o', "$report,txt")
+            $result = Get-Content -LiteralPath $report -Raw -Encoding utf8
+            Write-Output $result
+            if ($result -notmatch '0 failed, 0 skipped' -or $result -notmatch 'STALE_SNAPSHOT_NO_WRITE') {
+                throw 'Packaged target/race UI gate failed.'
+            }
+        }
+        if ($CandidateGate) {
+            # QuickTest is a test-only SDK dependency. Unlike the separate clean-PATH AntCut smoke,
+            # these exercise the actual Studio/Qt application code via a test executable.
+            Copy-Item "$build/Release/candidate_project_restart.exe" "$packageRoot/candidate_project_restart.exe"
+            Invoke-Checked python @("$PSScriptRoot/windows-candidate/proof.py", "cold-project", "$packageRoot/candidate_project_restart.exe")
+            $env:ANTCUT_PACKAGED_ROOT = $packageRoot
+            $env:ANTCUT_GATE_FAULT_HELPER = "$build/Release/candidate_malformed_manager.exe"
+            try {
+                Invoke-Checked ctest @('--test-dir',$build,'-C','Release','-L','^candidate-package$','--no-tests=error',
+                    '--output-on-failure','--output-junit',"$env:ANTCUT_GATE_STATE/evidence/packaged-junit.xml")
+            } finally { Remove-Item Env:ANTCUT_PACKAGED_ROOT,Env:ANTCUT_GATE_FAULT_HELPER -ErrorAction SilentlyContinue }
+        }
         # Local vision model files and Node ship alongside the editor in the ZIP.
         Copy-Item "$build/Release/shot_search.exe" "$packageRoot/shot_search.exe"
         Invoke-Checked "$packageRoot/shot_search.exe" @()
@@ -284,6 +319,15 @@ function Test-Package([string]$Archive, [string]$Work) {
             $failures += $script
             Write-Warning "$script failed: $_"
         }
+    }
+    if ($RustTarget) {
+        foreach ($script in @('contract.py', 'extended_contract.py', 'blind_phase1.py', 'extended.py')) {
+            Invoke-Checked python @("$repo/rust/antcut-target/qa/$script", $assistant)
+        }
+    }
+    if ($CandidateGate) {
+        Invoke-Checked python @("$repo/rust/antcut-target/qa/project_manager.py", $assistant)
+        Invoke-Checked python @("$repo/scripts/windows-candidate/manager-contract.py", $assistant)
     }
     if ($failures.Count) { throw ("Packaged assistant checks failed: " + ($failures -join ', ')) }
 
@@ -354,13 +398,23 @@ if (!(Test-Path $toolchain)) { throw 'Set VCPKG_INSTALLATION_ROOT to the vcpkg i
 
 $version = [regex]::Match((Get-Content "$repo\CMakeLists.txt" -Raw), 'project\(AntCut\s+VERSION\s+([\d.]+)').Groups[1].Value
 if (!$version) { throw 'Could not read the AntCut version from CMakeLists.txt.' }
+$rustTimelineOption = if ($RustTimeline) { 'ON' } else { 'OFF' }
+$rustTargetOption = if ($RustTarget) { 'ON' } else { 'OFF' }
 $testOption = if ($Test) { 'ON' } else { 'OFF' }
 Invoke-Checked "$VcpkgRoot\vcpkg.exe" @('install', 'sqlite3:x64-windows-static-md', '--classic')
-Invoke-Checked cmake @(
+$configuration = @(
     '-S', $repo, '-B', $build, '-A', 'x64',
     "-DCMAKE_PREFIX_PATH=$QtRoot", "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
-    '-DVCPKG_TARGET_TRIPLET=x64-windows-static-md', "-DBUILD_TESTING=$testOption"
+    '-DVCPKG_TARGET_TRIPLET=x64-windows-static-md', "-DBUILD_TESTING=$testOption",
+    "-DANTCUT_RUST_TIMELINE=$rustTimelineOption", "-DANTCUT_TARGET_PILOT=$rustTargetOption"
 )
+if ($CandidateGate) { $configuration += "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=$repo/cmake/WindowsCandidateEvidence.cmake" }
+Invoke-Checked cmake $configuration
+$cache = Get-Content -LiteralPath "$build/CMakeCache.txt"
+foreach ($expectedFlag in @("ANTCUT_RUST_TIMELINE:BOOL=$rustTimelineOption", "ANTCUT_TARGET_PILOT:BOOL=$rustTargetOption")) {
+    if ($cache -notcontains $expectedFlag) { throw "Unexpected Rust build flag: $expectedFlag" }
+    Write-Output $expectedFlag
+}
 Invoke-Checked cmake @('--build', $build, '--config', 'Release', '--parallel')
 if (!$Test -and !$Package) { return }
 
@@ -376,19 +430,78 @@ if (!(Test-Path "$ffmpeg\bin\ffmpeg.exe")) {
     Expand-Archive -LiteralPath $ffmpegArchive -DestinationPath $build -Force
 }
 
-if ($Test) {
+function Test-CompiledNative([string]$RuntimeRoot = "") {
     $originalPath = $env:PATH
-    $env:PATH = "$QtRoot\bin;$ffmpeg\bin;$originalPath"
+    $speechEnvironment = @{}
+    foreach ($name in @('ANT_WHISPER_CLI','ANT_SOURCE_WHISPER_MODEL','ANT_WHISPER_MODEL')) {
+        $speechEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    $visionDestination = Join-Path $build "Release/LocalVision"
+    $installedVisionForTest = $false
     try {
+        if ($RuntimeRoot) {
+            # These are the actual production Node + WASM/OCR + pinned model files,
+            # already staged by Add-LocalVisionRuntime, not a simulated provider.
+            $sourceVision = Join-Path $RuntimeRoot "LocalVision"
+            $node = Join-Path $RuntimeRoot "Helpers/node.exe"
+            if (!(Test-Path -LiteralPath $node -PathType Leaf) -or !(Test-Path -LiteralPath "$sourceVision/observe.cjs" -PathType Leaf)) {
+                throw "Missing real staged LocalVision runtime"
+            }
+            if (Test-Path -LiteralPath $visionDestination) {
+                throw "Native candidate test directory already contains LocalVision; use a clean build"
+            }
+            $installedVisionForTest = $true # destination was proved absent; also clean a partial copy on failure
+            Copy-Item -LiteralPath $sourceVision -Destination $visionDestination -Recurse -ErrorAction Stop
+            foreach ($file in @("observe.cjs","squeezenet.onnx","eng.traineddata","chi_sim.traineddata","imagenet_classes.txt","package-lock.json")) {
+                $originalHash = (Get-FileHash -LiteralPath "$sourceVision/$file").Hash
+                $testHash = (Get-FileHash -LiteralPath "$visionDestination/$file").Hash
+                if ($originalHash -ne $testHash) { throw "Native test visual runtime hash differs: $file" }
+                Write-Output "CTEST_REAL_LOCALVISION $file $testHash"
+            }
+            # Native ASR must use the real staged production files. Do not
+            # accidentally pick an unrelated dev-installed model/CLI through PATH.
+            $whisperCli = Join-Path $RuntimeRoot 'Helpers/whisper-cli.exe'
+            $smallModel = Join-Path $RuntimeRoot 'models/ggml-small-q5_1.bin'
+            $tinyModel = Join-Path $RuntimeRoot 'models/ggml-tiny.bin'
+            $speechFiles = @(
+                @($whisperCli, ''),
+                @($smallModel, 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb'),
+                @($tinyModel, 'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21')
+            )
+            foreach ($item in $speechFiles) {
+                if (!(Test-Path -LiteralPath $item[0] -PathType Leaf) -or (Get-Item -LiteralPath $item[0]).Length -le 0) {
+                    throw "Missing real staged speech runtime: $(Split-Path $item[0] -Leaf)"
+                }
+                $hash = (Get-FileHash -LiteralPath $item[0] -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($item[1] -and $hash -ne $item[1]) {
+                    throw "Staged speech runtime hash differs: $(Split-Path $item[0] -Leaf)"
+                }
+                Write-Output "CTEST_REAL_SPEECH $(Split-Path $item[0] -Leaf) $hash"
+            }
+            $env:ANT_WHISPER_CLI = $whisperCli
+            $env:ANT_SOURCE_WHISPER_MODEL = $smallModel
+            $env:ANT_WHISPER_MODEL = $tinyModel
+            $env:PATH = "$QtRoot/bin;$RuntimeRoot/Helpers;$ffmpeg/bin;$originalPath"
+        } else {
+            $env:PATH = "$QtRoot/bin;$ffmpeg/bin;$originalPath"
+        }
+
         $env:QT_QPA_PLATFORM = 'offscreen'
         $env:QT_QUICK_BACKEND = 'software'
         # shot_search exercises the shipped visual model and runs inside Test-Package.
-        Invoke-Checked ctest @('--test-dir', $build, '-C', 'Release', '--output-on-failure', '-E', '^shot_search$')
+        $ctestArgs = @('--test-dir', $build, '-C', 'Release', '--output-on-failure', '-E', '^shot_search$')
+        if ($CandidateGate) { $ctestArgs += @('--no-tests=error','-LE','^candidate-package$','--output-junit', "$env:ANTCUT_GATE_STATE/evidence/ctest.xml") }
+        Invoke-Checked ctest $ctestArgs
     } finally {
         $env:PATH = $originalPath
+        foreach ($name in $speechEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $speechEnvironment[$name], 'Process')
+        }
         Remove-Item Env:QT_QPA_PLATFORM, Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue
+        if ($installedVisionForTest -and (Test-Path -LiteralPath $visionDestination)) { Remove-Item -LiteralPath $visionDestination -Recurse -Force }
     }
 }
+if ($Test -and !$Package) { Test-CompiledNative }
 if (!$Package) { return }
 
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('AntCut-' + [guid]::NewGuid().ToString('N'))
@@ -409,6 +522,9 @@ try {
     Add-SpeechRuntime $stage
     . "$PSScriptRoot/windows-local-vision.ps1"
     Add-LocalVisionRuntime $stage
+    # Content-dependent native tests must run against the same real local vision
+    # runtime that will ship. Do not run them against a bare helper beforehand.
+    if ($Test) { Test-CompiledNative $stage }
     Copy-Item "$repo\mac\ThirdParty\Qt\*.txt" -Destination "$stage\ThirdParty\Qt"
     @"
 Qt 6.9.3

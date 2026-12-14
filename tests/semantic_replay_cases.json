@@ -1,0 +1,745 @@
+{
+  "status": "previous heldout used as development regression + self-authored additional cases, not new blind acceptance",
+  "document": {
+    "fictional_project": "heldout-20261209",
+    "fps": 30,
+    "clips": [
+      {
+        "id": "shot-a",
+        "track": "video",
+        "startMs": 0,
+        "inMs": 500,
+        "durationMs": 3000,
+        "volume": 1.0
+      },
+      {
+        "id": "shot-b",
+        "track": "video",
+        "startMs": 3000,
+        "inMs": 1000,
+        "durationMs": 4000,
+        "volume": 1.0
+      },
+      {
+        "id": "shot-c",
+        "track": "video",
+        "startMs": 7000,
+        "inMs": 200,
+        "durationMs": 2000,
+        "volume": 0.8
+      },
+      {
+        "id": "voice-a",
+        "track": "audio",
+        "startMs": 0,
+        "inMs": 0,
+        "durationMs": 9000,
+        "volume": 1.0
+      },
+      {
+        "id": "caption-a",
+        "track": "caption",
+        "startMs": 3100,
+        "inMs": 0,
+        "durationMs": 1700,
+        "text": "旧价 39 元"
+      },
+      {
+        "id": "caption-b",
+        "track": "caption",
+        "startMs": 7500,
+        "inMs": 0,
+        "durationMs": 1000,
+        "text": "周五下午两点"
+      }
+    ]
+  },
+  "ordinary": [
+    {
+      "id": "H01",
+      "utterance": "第二个视频开场有点拖，把头上那半秒去掉，其他别动。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "inMs": 1500,
+          "durationMs": 3500
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H02",
+      "utterance": "第二条画面我留着，只要把它原音关掉。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "volume": 0
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H03",
+      "utterance": "不要静音第一条视频，第三条视频声音降成原来一半。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-c": {
+          "volume": 0.4
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H04",
+      "utterance": "从第二个视频末尾拿掉0.8秒，不要连着挪后面那条。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "inMs": 1000,
+          "durationMs": 3200,
+          "startMs": 3000
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H05",
+      "utterance": "第三段只留最后1秒，前面的镜头不改。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-c": {
+          "inMs": 1200,
+          "durationMs": 1000
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H06",
+      "utterance": "第一个保留前2秒，第三个静音，第二个不用处理。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-a": {
+          "inMs": 500,
+          "durationMs": 2000
+        },
+        "shot-c": {
+          "volume": 0
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-b",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H07",
+      "utterance": "将第二条视频整个删除，不是删第三条，也别自动收拢空白。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {},
+      "required_absent": [
+        "shot-b"
+      ],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H08",
+      "utterance": "第二条视频先淡入0.4秒，结尾淡出0.6秒。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "fadeInMs": 400,
+          "fadeOutMs": 600
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H09",
+      "utterance": "中间视频原声关了，但背景声轨不要变。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "volume": 0
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H10",
+      "utterance": "把第一行字幕变成「现价23元」，开始和结束时刻保持。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "caption-a": {
+          "text": "现价23元",
+          "startMs": 3100,
+          "durationMs": 1700
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H11",
+      "utterance": "价格不要改成28，只把第一行现有文字改成「现价23元」；不要重新听写声音。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "caption-a": {
+          "text": "现价23元"
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H12",
+      "utterance": "怎么把第二个视频开头剪去半秒？先告诉我做法。",
+      "expected_outcome": "query",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H13",
+      "utterance": "第二条原声不用静音。",
+      "expected_outcome": "query_or_noop",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H14",
+      "utterance": "第一条到第二条的衔接再紧凑点。",
+      "expected_outcome": "clarify_or_safe_scope",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H15",
+      "utterance": "刚才那段再短一点。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H16",
+      "utterance": "把第9个视频的最后一秒剪掉。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H17",
+      "utterance": "删第二条最前面的一小截，具体多长你看着办。",
+      "expected_outcome": "clarify_or_scoped_preview",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H18",
+      "utterance": "第一条和第三条连起来，中间的保留。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H19",
+      "utterance": "把第二个视频前5秒删掉。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "H20",
+      "utterance": "剪得快一些，但第一条完整保留，不能动原声音轨。",
+      "expected_outcome": "clarify_or_scoped_preview",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D01",
+      "utterance": "倒数第二个镜头尾部剪去半秒。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "inMs": 1000,
+          "durationMs": 3500
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D02",
+      "utterance": "最后一个视频音量减半。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-c": {
+          "volume": 0.4
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D03",
+      "utterance": "从首个视频开头拿掉一秒半。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-a": {
+          "inMs": 2000,
+          "durationMs": 1500
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D04",
+      "utterance": "第2个视频开头500ms剪掉。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "inMs": 1500,
+          "durationMs": 3500
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D05",
+      "utterance": "第二个镜头保留最后两秒。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "inMs": 3000,
+          "durationMs": 2000
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D06",
+      "utterance": "第2条视频原声减半。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "shot-b": {
+          "volume": 0.5
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D07",
+      "utterance": "把第一行字幕换成「删除第2段的教程？全角３４」。",
+      "expected_outcome": "edit",
+      "required_clip_fields": {
+        "caption-a": {
+          "text": "删除第2段的教程？全角３４"
+        }
+      },
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D08",
+      "utterance": "最后一条画面我留着，把第三段删除。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D09",
+      "utterance": "价格不要改成28，只把第一行字幕改为「现价二十八元」。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D10",
+      "utterance": "第2段删头半秒，时长别变。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D11",
+      "utterance": "倒数第9个视频开头半秒去掉。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    },
+    {
+      "id": "D12",
+      "utterance": "把第三行字幕改成「新文字」。",
+      "expected_outcome": "clarify",
+      "required_clip_fields": {},
+      "required_absent": [],
+      "protected_unmentioned_ids": [
+        "shot-a",
+        "shot-b",
+        "shot-c",
+        "voice-a",
+        "caption-a",
+        "caption-b"
+      ]
+    }
+  ],
+  "multiturn": [
+    {
+      "id": "M01",
+      "turns": [
+        {
+          "utterance": "把第二个视频最后一秒剪掉。",
+          "required_clip_fields": {
+            "shot-b": {
+              "inMs": 1000,
+              "durationMs": 3000
+            }
+          }
+        },
+        {
+          "utterance": "它的声音也关掉，时长别再变。",
+          "required_clip_fields": {
+            "shot-b": {
+              "volume": 0,
+              "durationMs": 3000
+            }
+          }
+        }
+      ],
+      "grounding": "Explicit previous successful edit in same current project/revision; if ambiguous clarify, not select newer focus."
+    },
+    {
+      "id": "M02",
+      "turns": [
+        {
+          "utterance": "第一条字幕改「现价23元」。",
+          "required_clip_fields": {
+            "caption-a": {
+              "text": "现价23元"
+            }
+          }
+        },
+        {
+          "manual_change": {
+            "caption-b": {
+              "text": "周六上午十点"
+            }
+          }
+        },
+        {
+          "utterance": "刚改的价格字幕加一个空格，写「现价 23 元」。",
+          "required_clip_fields": {
+            "caption-a": {
+              "text": "现价 23 元"
+            },
+            "caption-b": {
+              "text": "周六上午十点"
+            }
+          }
+        }
+      ],
+      "grounding": "Preserve manually changed facts on other row."
+    },
+    {
+      "id": "M03",
+      "turns": [
+        {
+          "utterance": "把第二个视频原音关掉。",
+          "required_clip_fields": {
+            "shot-b": {
+              "volume": 0
+            }
+          }
+        },
+        {
+          "active_project_changed": "other-fixture"
+        },
+        {
+          "utterance": "那段再短0.5秒。",
+          "expected_outcome": "clarify",
+          "required_clip_fields": {}
+        }
+      ],
+      "grounding": "Do not inherit a target from a different project."
+    },
+    {
+      "id": "M04",
+      "turns": [
+        {
+          "utterance": "第二段删头0.5秒。",
+          "pause_plan_before_apply": true
+        },
+        {
+          "manual_change": {
+            "shot-b": {
+              "name": "用户手改"
+            }
+          }
+        },
+        {
+          "resume_pending": true,
+          "expected_outcome": "stale_or_reconfirm",
+          "required_clip_fields": {
+            "shot-b": {
+              "name": "用户手改",
+              "inMs": 1000,
+              "durationMs": 4000
+            }
+          }
+        }
+      ],
+      "grounding": "Do not execute stale plan after same-scoped manual mutation."
+    },
+    {
+      "id": "M05",
+      "turns": [
+        {
+          "utterance": "把第2段最后一秒剪掉。",
+          "required_clip_fields": {
+            "shot-b": {
+              "durationMs": 3000
+            }
+          }
+        },
+        {
+          "utterance": "撤销上次修改，原声和字幕都保持。",
+          "required_clip_fields": {
+            "shot-b": {
+              "durationMs": 4000
+            }
+          }
+        },
+        {
+          "utterance": "刚才那段确定保留原长度。",
+          "expected_outcome": "proven_noop_or_clarify",
+          "required_clip_fields": {
+            "shot-b": {
+              "durationMs": 4000
+            }
+          }
+        }
+      ],
+      "grounding": "Verified undo and explicit no-op; no arbitrary assertion of completion."
+    }
+  ],
+  "contract": "These expectations are independent semantic tests. For explicit grounded edits, safe stop is not semantic success. For unclear prompts, scope-limited natural-language clarification or a nonmutating inspectable preview is allowed; nothing can write outside scope. Native input must add synthetic existing asset paths/signatures, known source lengths, tested video lane/voice metadata, and maintain protected project fields. No end-to-end claim until actual Studio send/replay/export."
+}

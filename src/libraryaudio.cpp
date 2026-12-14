@@ -1,4 +1,5 @@
 #include "studio.h"
+#include "derivedaudioauthority.h"
 #include "audiocatalog.h"
 #include "common.h"
 #include "core/edits.h"
@@ -155,6 +156,10 @@ void Studio::executeLibraryAudio(const QJsonObject &job, const QJsonObject &comm
                                  const std::function<void()> &done) {
     const auto id = job["id"].toString(), pid = job["projectId"].toString();
     const auto kind = command["kind"].toString(), query = command["query"].toString().simplified();
+    const auto original= db.get("documents",pid);
+    const auto owner=job["prompt"].toString(),intentAtDispatch=editIntent(job);
+    require(DerivedAudioAuthority::commandAllowed(DerivedAudioAuthority::ownerAuthority(owner,intentAtDispatch),command,original),
+        "本轮未授权新增库音频");
     const auto audioId = command["audioId"].toString();
     require(!pid.isEmpty(), "请先打开要配乐的草稿");
     require(kind == "music" || kind == "effect", "音频类型必须为音乐或音效");
@@ -174,7 +179,7 @@ void Studio::executeLibraryAudio(const QJsonObject &job, const QJsonObject &comm
     if (at < pictureEnd)
         duration = duration > 0 ? qMin(duration, pictureEnd - at) : pictureEnd - at;
     const auto defaultEffectLength = command.contains("durationMs") ? duration : qint64(5000);
-    const auto commit = [this, id, pid, step, command, done, active, kind, at, duration, defaultEffectLength]
+    const auto commit = [this, id, pid, step, command, done, active, kind, at, duration, defaultEffectLength, original, owner, intentAtDispatch, scopeId=job["scope"].toString()]
                         (const QJsonObject &asset, const QString &error) {
         if (!active()) return;
         if (!error.isEmpty()) {
@@ -194,13 +199,42 @@ void Studio::executeLibraryAudio(const QJsonObject &job, const QJsonObject &comm
             return;
         }
         try {
+            const auto currentJob=db.get("jobs",id);
+            require(currentJob["projectId"]==pid&&currentJob["scope"]==scopeId&&currentJob["prompt"]==owner&&editIntent(currentJob)==intentAtDispatch&&
+                db.get("documents",pid)==original&&
+                DerivedAudioAuthority::commandAllowed(DerivedAudioAuthority::ownerAuthority(owner,intentAtDispatch),command,original),
+                "新增音频期间草稿或授权已变化");
             QJsonObject args{{"asset", asset}, {"kind", kind}, {"startMs", at}};
             auto length = duration;
             if (kind == "effect") length = length > 0 ? qMin(length, defaultEffectLength) : defaultEffectLength;
             if (length > 0) args["durationMs"] = length;
             if (command.contains("volumeDb")) args["volumeDb"] = command["volumeDb"];
-            args["reuseMusic"] = kind == "music";
-            const bool changed = edit(pid, "placeLibraryAudio", args, "AI", id, step);
+            // "Add a soundtrack" grants a new row. It is never authority
+            // to reuse an old cue by changing its gain or deleting duplicates.
+            // Job-step idempotency remains handled by the native applied receipt.
+            args["reuseMusic"]=false;
+            const auto verifyNewRow=[&](const QJsonObject&after){
+                const auto old=original["clips"].toArray(),rows=after["clips"].toArray();
+                require(rows.size()==old.size()+1,"新增音频不能改变原草稿行数");
+                QSet<QString> oldIds;
+                for(auto v:old){const auto r=v.toObject();const auto cid=r["id"].toString();
+                    require(!cid.isEmpty()&&!oldIds.contains(cid)&&ScopeEvidence::referenceRow(after,cid)==r,
+                        "新增音频会改变已有片段");oldIds.insert(cid);}
+                const auto oldAssets=original["assets"].toArray(),newAssets=after["assets"].toArray();
+                for(auto v:oldAssets){const auto a=v.toObject();const auto i=indexOfId(newAssets,a["id"].toString());
+                    require(i>=0&&newAssets[i]==a,"新增音频会改变已有素材");}
+                QJsonObject placed;
+                for(auto v:rows){const auto r=v.toObject();if(oldIds.contains(r["id"].toString()))continue;
+                    require(placed.isEmpty()&&r["track"]=="audio"&&r["libraryAudioKind"]==kind&&
+                        r["startMs"]==args["startMs"]&&r["inMs"].toInteger()==0,"新增音频位置待核对");
+                    placed=r;
+                }
+                require(!placed.isEmpty(),"新增音频缺少实际片段");
+            };
+            auto shadow=original;Edit::apply(shadow,"placeLibraryAudio",args);verifyNewRow(shadow);
+            const bool changed=edit(pid,"placeLibraryAudio",args,"AI",id,step);
+            require(changed,"新增音频未保存");
+            verifyNewRow(db.get("documents",pid));
             refreshAudioCache();
             emit libraryAudioChanged();
             const auto metadata = asset["audioLibrary"].toObject();

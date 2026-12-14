@@ -39,8 +39,8 @@ RowLayout {
         id: slider
         objectName: root.objectName + "Slider"
         Layout.fillWidth: true
-        Layout.minimumWidth: 24
-        implicitHeight: 26
+        Layout.minimumWidth: Theme.controlSm
+        implicitHeight: Theme.controlSm
         leftPadding: 5
         rightPadding: 5
         from: 0
@@ -66,7 +66,7 @@ RowLayout {
     }
     InspectorNumber {
         objectName: root.objectName + "Number"
-        Layout.preferredWidth: root.width < 235 ? 99 : 110
+        Layout.preferredWidth: root.width < 260 ? Theme.numericFieldMinimum : Theme.numericFieldWidth
         label: root.label
         amount: root.amount
         mixed: root.mixed

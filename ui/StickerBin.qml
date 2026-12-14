@@ -5,6 +5,7 @@ import Ant.Media 1.0
 
 ColumnLayout {
     id: root
+    property var normalRolePopupOwner: null
     required property Item dragProxy
     signal insert(string templateId)
     property string category: "全部"
@@ -38,6 +39,7 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         AntComboBox {
+            normalRolePopupOwner: root.normalRolePopupOwner
             id: categories
             objectName: "stickerCategory"
             Layout.fillWidth: true

@@ -1,0 +1,282 @@
+[
+  {
+    "prompt": "删除第2段视频时只剪掉后1秒",
+    "commands": [
+      {
+        "op": "trim",
+        "clip_id": "s2",
+        "in_ms": 0,
+        "duration_ms": 1000
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_fields",
+        "clip_id": "s2",
+        "fields": {
+          "inMs": 0,
+          "durationMs": 1000
+        }
+      }
+    ],
+    "targets": [
+      "s2"
+    ],
+    "ops": [
+      "trim"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "不要去掉视频的画面，只让第2段无声",
+    "commands": [
+      {
+        "op": "volume",
+        "clip_id": "s2",
+        "gain": 0
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_fields",
+        "clip_id": "s2",
+        "fields": {
+          "volume": 0
+        }
+      }
+    ],
+    "targets": [
+      "s2"
+    ],
+    "ops": [
+      "volume"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "把第2段视频前1秒移除",
+    "commands": [
+      {
+        "op": "trim",
+        "clip_id": "s2",
+        "in_ms": 1000,
+        "duration_ms": 1000
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_fields",
+        "clip_id": "s2",
+        "fields": {
+          "inMs": 1000,
+          "durationMs": 1000
+        }
+      }
+    ],
+    "targets": [
+      "s2"
+    ],
+    "ops": [
+      "trim"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "第3段裁成1.2秒，但第2段不动",
+    "commands": [
+      {
+        "op": "trim",
+        "clip_id": "s3",
+        "in_ms": 0,
+        "duration_ms": 1200
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_fields",
+        "clip_id": "s3",
+        "fields": {
+          "inMs": 0,
+          "durationMs": 1200
+        }
+      }
+    ],
+    "targets": [
+      "s3"
+    ],
+    "ops": [
+      "trim"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "第3段视频保留1.5秒，末尾不配乐",
+    "commands": [
+      {
+        "op": "trim",
+        "clip_id": "s3",
+        "in_ms": 0,
+        "duration_ms": 1500
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_fields",
+        "clip_id": "s3",
+        "fields": {
+          "inMs": 0,
+          "durationMs": 1500
+        }
+      }
+    ],
+    "targets": [
+      "s3"
+    ],
+    "ops": [
+      "trim"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "删除第2段视频 (不是第3段)",
+    "commands": [
+      {
+        "op": "remove",
+        "clip_id": "s2"
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_absent",
+        "clip_id": "s2"
+      }
+    ],
+    "targets": [
+      "s2"
+    ],
+    "ops": [
+      "remove"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "把第２个视频静音",
+    "commands": [
+      {
+        "op": "volume",
+        "clip_id": "s2",
+        "gain": 0
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_fields",
+        "clip_id": "s2",
+        "fields": {
+          "volume": 0
+        }
+      }
+    ],
+    "targets": [
+      "s2"
+    ],
+    "ops": [
+      "volume"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "把第2个视频音量调到50%，不是删除",
+    "commands": [
+      {
+        "op": "volume",
+        "clip_id": "s2",
+        "gain": 0.5
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_fields",
+        "clip_id": "s2",
+        "fields": {
+          "volume": 0.5
+        }
+      }
+    ],
+    "targets": [
+      "s2"
+    ],
+    "ops": [
+      "volume"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "删除第3段开头200毫秒",
+    "commands": [
+      {
+        "op": "trim",
+        "clip_id": "s3",
+        "in_ms": 200,
+        "duration_ms": 1800
+      }
+    ],
+    "required": [
+      {
+        "kind": "clip_fields",
+        "clip_id": "s3",
+        "fields": {
+          "inMs": 200,
+          "durationMs": 1800
+        }
+      }
+    ],
+    "targets": [
+      "s3"
+    ],
+    "ops": [
+      "trim"
+    ],
+    "result": "edit"
+  },
+  {
+    "prompt": "把第3段视频开始处静音0.5秒",
+    "commands": [],
+    "required": [],
+    "targets": [],
+    "ops": [],
+    "result": "clarify"
+  },
+  {
+    "prompt": "删除第1个视频的前2帧",
+    "commands": [],
+    "required": [],
+    "targets": [],
+    "ops": [],
+    "result": "clarify"
+  },
+  {
+    "prompt": "选中的第2段视频静音",
+    "commands": [],
+    "required": [],
+    "targets": [],
+    "ops": [],
+    "result": "clarify"
+  },
+  {
+    "prompt": "把第二段视频静音（两张视频轨道均有第二段）",
+    "commands": [],
+    "required": [],
+    "targets": [],
+    "ops": [],
+    "result": "clarify"
+  },
+  {
+    "prompt": "删除名为森林的镜头（两个素材同名）",
+    "commands": [],
+    "required": [],
+    "targets": [],
+    "ops": [],
+    "result": "clarify"
+  }
+]

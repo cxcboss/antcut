@@ -19,6 +19,10 @@ ApplicationWindow {
         target: studio
         function onAppearanceRequested(mode) { Theme.mode = mode }
         function onUpdateCheckRequested() { if (app.updateService) app.updateService.check() }
+        function onProjectViewPrepared(id) {
+            // Reopening this ID also retires the previous workspace.
+            if (id === app.visibleProjectId) ++app.binImportWorkspaceGeneration
+        }
         function onFeedbackPosted(message, error) {
             if (error) app.showNotice(message, "error", 6800)
             else if (message !== "已保存" && !message.startsWith("已保存 · ") &&
@@ -36,7 +40,10 @@ ApplicationWindow {
     readonly property bool hasUpdate: !!updateService && !!updateService.latestVersion
     readonly property bool editing: !!studio.projectId
     readonly property string visibleProjectId: workspaceLoader.visible ? studio.projectId : ""
-    onVisibleProjectIdChanged: if (visibleProjectId) studio.projectWorkspaceReady(visibleProjectId)
+    onVisibleProjectIdChanged: {
+        ++binImportWorkspaceGeneration
+        if (visibleProjectId) studio.projectWorkspaceReady(visibleProjectId)
+    }
     property bool keepWorkspace: false
     FrameAnimation {
         running: !app.keepWorkspace
@@ -44,11 +51,45 @@ ApplicationWindow {
     }
     readonly property var exportSegments: studio.project.exportSegments || []
     readonly property bool editorObscured: editorKeys.blocked
+    readonly property bool nativeVideoSheet: Qt.platform.os === "osx" && studio.manualVideoSheetOpen === true
+    NormalRolePopupScope { id: normalApplicationMenus }
+    // Opt-in presenter may never occupy a second app/global modal lane.
+    // Use closure latches as well as the existing keyboard ownership gate.
+    readonly property bool normalRoleOverlayBlocked: studio.normalRoleUiEnabled === true &&
+        (editorObscured || normalApplicationMenus.engaged || editorKeys.normalRoleShortcutBlocked || normalSettings.engaged || normalModels.engaged ||
+         normalManagement.engaged || normalName.engaged || normalExportSegments.engaged || normalBeat.engaged ||
+         normalSearch.engaged || normalSpeech.engaged || normalFinish.engaged || normalFiles.engaged || normalSample.engaged ||
+         normalOutput.engaged || normalFolderSource.engaged || normalFolderOutput.engaged || normalRelink.engaged)
+    NormalRolePopupFence { id: normalSettings; target: settingsDialog }
+    NormalRolePopupFence { id: normalModels; target: modelsDialog }
+    NormalRolePopupFence { id: normalManagement; target: managementDialog }
+    NormalRolePopupFence { id: normalName; target: nameDialog }
+    NormalRolePopupFence { id: normalExportSegments; target: exportSegmentsDialog }
+    NormalRolePopupFence { id: normalBeat; target: beatDialog.item }
+    NormalRolePopupFence { id: normalSearch; target: searchDialog.item }
+    NormalRolePopupFence { id: normalSpeech; target: speechDialog.item }
+    NormalRolePopupFence { id: normalFinish; target: finishDialog.item }
+    NormalRolePopupFence { id: normalFiles; target: files; nativeDialog: true }
+    NormalRolePopupFence { id: normalSample; target: sample; nativeDialog: true }
+    NormalRolePopupFence { id: normalOutput; target: output; nativeDialog: true }
+    NormalRolePopupFence { id: normalFolderSource; target: folderSource; nativeDialog: true }
+    NormalRolePopupFence { id: normalFolderOutput; target: folderOutput; nativeDialog: true }
+    NormalRolePopupFence { id: normalRelink; target: replacementFile; nativeDialog: true }
     property string management: ""
     property bool loadManagerPanel: false
     readonly property var managerPanel: managerLoader.item
     property bool attaching: false
     property bool importIntoBin: false
+    property double binImportWorkspaceGeneration: 0
+    property var binImportRequest: null
+    readonly property bool binImportProjectReady: visible && !!workspaceLoader.item && !!visibleProjectId &&
+        studio.projectId === visibleProjectId && studio.project.id === visibleProjectId
+    // These are keyboard admission rules only. A normal mouse import keeps
+    // its original Studio rules, including concurrent scans or export.
+    readonly property bool canPickIntoBinByShortcut: active && binImportProjectReady && !binImportRequest &&
+        !editorKeys.binImportPopupOpen && !workspaceLoader.item.nativeInspectorDialogOpen &&
+        !media.exporting && !studio.importActivity.some(row => row.projectId === visibleProjectId &&
+            (row.stage === "scan" || row.stage === "read"))
     property string promptTitle: ""
     property bool optionalPrompt: false
     property var applyPrompt
@@ -57,7 +98,11 @@ ApplicationWindow {
     property string learnName: ""
     property string learnConnectionId: ""
     property string learnModel: ""
-    readonly property alias notification: notice
+    // Expose the current visible notice without letting a preview action
+    // overwrite the independently queued workspace notification.
+    readonly property alias workspaceNotification: notice
+    readonly property var notification: workspaceLoader.item?.douyinActionNotice?.presented
+        ? workspaceLoader.item.douyinActionNotice : notice
     function showNotice(message, tone = "info", duration = 3300) {
         return notice.present(message, tone, duration)
     }
@@ -86,9 +131,10 @@ ApplicationWindow {
     Shortcut {
         sequences: [StandardKey.Preferences]
         context: Qt.ApplicationShortcut
-        enabled: !editorKeys.blocked && !workspaceLoader.item?.modalOpen && !nameDialog.visible && !managementDialog.visible && !files.visible && !sample.visible &&
+        enabled: !editorKeys.blocked && !workspaceLoader.item?.modalOpen && !workspaceLoader.item?.normalRoleShortcutBlocked &&
+                 !app.normalRoleOverlayBlocked && !nameDialog.visible && !managementDialog.visible && !files.visible && !sample.visible &&
                  !output.visible && !folderSource.visible && !folderOutput.visible && !replacementFile.visible
-        onActivated: app.showSettings()
+        onActivated: if (!workspaceLoader.item?.normalRoleShortcutBlocked && !app.normalRoleOverlayBlocked) app.showSettings()
     }
     function showShortcuts() { editorKeys.open() }
     function prompt(title, value, cb, optional = false) {
@@ -100,10 +146,25 @@ ApplicationWindow {
         promptField.forceActiveFocus()
         promptField.selectAll()
     }
+    function retireClosedBinImport(request) {
+        if (!request) return
+        // Accept/reject owns the current Qt signal turn. A bare close
+        // cannot leave a usable bin request or clear a newer one.
+        Qt.callLater(() => {
+            if (!files.visible && binImportRequest === request) binImportRequest = null
+        })
+    }
     function pick(attach, toBin = false) {
+        if (binImportRequest) return  // one owner for the shared chooser
+        if (toBin) {
+            if (attach || !binImportProjectReady || files.visible) return
+            binImportRequest = {projectId: visibleProjectId, workspace: workspaceLoader.item,
+                generation: binImportWorkspaceGeneration}
+        }
         attaching = attach
         importIntoBin = toBin
         files.open()
+        if (toBin && !files.visible) retireClosedBinImport(binImportRequest)
     }
     property string relinkId: ""
     function fileUrl(path) {
@@ -202,18 +263,28 @@ ApplicationWindow {
         prompt("新建项目", "", name => studio.newProject(name), true)
     }
     function exportFile() {
+        if (Qt.platform.os === "osx" && (nativeVideoSheet || output.visible ||
+                (typeof studio.requestManualVideoSave === "function" && studio.requestManualVideoSave()))) return
         output.currentFile = fileUrl(studio.suggestedExportFile())
         output.open()
     }
     FileDialog {
         id: files
+        objectName: "localMediaFilePicker"
         title: app.attaching ? "添加到对话" : "导入本地素材"
         fileMode: FileDialog.OpenFiles
         onAccepted: {
-            if (app.attaching) studio.attachUrls(selectedFiles)
-            else if (app.importIntoBin) studio.importBinUrls(selectedFiles)
+            if (app.importIntoBin) {
+                const request = app.binImportRequest
+                app.binImportRequest = null
+                if (request && app.binImportProjectReady && request.projectId === app.visibleProjectId &&
+                        request.workspace === workspaceLoader.item && request.generation === app.binImportWorkspaceGeneration)
+                    studio.importBinUrls(selectedFiles)
+            } else if (app.attaching) studio.attachUrls(selectedFiles)
             else studio.importUrls(selectedFiles)
         }
+        onRejected: app.binImportRequest = null
+        onVisibleChanged: if (!visible) app.retireClosedBinImport(app.binImportRequest)
     }
     FileDialog {
         id: sample
@@ -336,7 +407,7 @@ ApplicationWindow {
                                 hoverEnabled: true
                                 leftPadding: 10
                                 rightPadding: 10
-                                implicitHeight: 28
+                                implicitHeight: Theme.controlSm
                                 indicator: null
                                 contentItem: LabelText {
                                     text: choice.text
@@ -407,10 +478,12 @@ ApplicationWindow {
                     LabelText { text: "版本更新"; font.weight: Font.Medium; Layout.fillWidth: true }
                     LabelText { text: updatePane.updater ? "当前版本 " + updatePane.updater.version : ""; color: Theme.secondary }
                 }
-                LabelText {
+                AntReadOnlyText {
+                    objectName: "updateStatusDetail"
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     visible: !!text
-                    wrapMode: Text.Wrap
+                    maximumHeight: Theme.diagnosticMaximumHeight
                     color: updatePane.state === "error" ? Theme.danger : Theme.secondary
                     text: {
                         if (!updatePane.updater) return ""
@@ -553,6 +626,20 @@ ApplicationWindow {
                     onClicked: app.showManager("编辑历史")
                 }
                 ActionButton {
+                    id: assistantToggle
+                    objectName: "toggleAssistantDock"
+                    visible: app.editing
+                    glyph: "editAssist"
+                    plain: true
+                    active: workspaceLoader.item?.assistantVisible ?? false
+                    hint: active ? "收起剪辑助手" : "展开剪辑助手"
+                    Accessible.name: hint
+                    onClicked: {
+                        workspaceLoader.item?.toggleAssistant()
+                        if (!workspaceLoader.item?.assistantVisible) forceActiveFocus(Qt.ShortcutFocusReason)
+                    }
+                }
+                ActionButton {
                     id: editingToolsButton
                     objectName: "editingToolsButton"
                     visible: app.editing
@@ -561,12 +648,36 @@ ApplicationWindow {
                     onClicked: editingToolsMenu.popup(editingToolsButton, 0, editingToolsButton.height)
                     AntMenu {
                         id: editingToolsMenu
+                        normalRolePopupOwner: normalApplicationMenus
                         objectName: "editingToolsMenu"
                         popupType: Popup.Item
                         AntMenuItem { objectName: "beatDraftAction"; text: "卡点草稿"; onTriggered: app.toolDialog(beatDialog).open() }
                         AntMenuItem { objectName: "shotSearchAction"; text: "素材搜索"; onTriggered: app.toolDialog(searchDialog).open() }
                         AntMenuItem { objectName: "speechReviewAction"; text: "口播文稿"; onTriggered: app.toolDialog(speechDialog).open() }
                         AntMenuItem { objectName: "finishToolsAction"; text: "竖屏构图与质检"; onTriggered: app.toolDialog(finishDialog).open() }
+                    }
+                }
+                LabelText {
+                    objectName: "manualExportInspectionNote"
+                    text: Qt.platform.os === "osx" ? (studio.manualVideoNote || "") : ""
+                    visible: app.editing && text.length > 0
+                    height: Theme.controlSm
+                    color: Theme.secondary
+                }
+                ActionButton {
+                    objectName: "stopManualExportInspection"
+                    readonly property var operation: Qt.platform.os === "osx" ? studio.manualVideoStopAction : null
+                    property var pressedOperation: null
+                    visible: app.editing && !!operation
+                    enabled: visible
+                    plain: true
+                    text: "停止核验"
+                    onPressed: pressedOperation = operation
+                    onCanceled: pressedOperation = null
+                    onClicked: {
+                        const original = pressedOperation
+                        pressedOperation = null
+                        if (original && original === operation) original.trigger()
                     }
                 }
                 ActionButton {
@@ -587,6 +698,7 @@ ApplicationWindow {
                     }
                     AntMenu {
                         id: exportSegmentsMenu
+                        normalRolePopupOwner: normalApplicationMenus
                         objectName: "exportSegmentsMenu"
                         popupType: Popup.Item
                         AntMenuItem {
@@ -639,8 +751,13 @@ ApplicationWindow {
     NoticeCard {
         id: notice
         objectName: "appNotification"
-        parent: Overlay.overlay?.visible ? Overlay.overlay : app.contentItem
-        topOffset: 52 + (workspaceLoader.item?.assistantStatusHeight || 0)
+        parent: app.contentItem
+        suspended: app.editorObscured || !!workspaceLoader.item?.modalOpen || !!workspaceLoader.item?.playerFocused
+        topOffset: Theme.noticeTopClearance + (workspaceLoader.item?.assistantStatusHeight || 0)
+        // Do not overlay the pending proposal's review/apply controls. Preserve
+        // the normal notice position when the assistant dock is not visible.
+        x: Math.max(12, (parent?.width || 0) - width - 12 -
+                    (workspaceLoader.visible ? (workspaceLoader.item?.proposalNoticeInset || 0) : 0))
         onCloseRequested: (message, tone) => {
             if (tone === "error" && studio.error === message) studio.clearError()
         }
@@ -650,6 +767,6 @@ ApplicationWindow {
         host: app
         editor: workspaceLoader.visible ? workspaceLoader.item : null
         blocked: app.editingToolOpen || settingsDialog.visible || managementDialog.visible || modelsDialog.visible || nameDialog.visible || files.visible || sample.visible || exportSegmentsDialog.visible ||
-                 output.visible || folderSource.visible || folderOutput.visible || replacementFile.visible
+                 output.visible || app.nativeVideoSheet || folderSource.visible || folderOutput.visible || replacementFile.visible
     }
 }

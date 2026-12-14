@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: root
+    property var normalRolePopupOwner: null
     required property var host
     required property Item dragProxy
     required property bool canEdit
@@ -67,11 +68,12 @@ ColumnLayout {
 
     RowLayout {
         Layout.fillWidth: true
-        ComboBox {
+        AntComboBox {
+            normalRolePopupOwner: root.normalRolePopupOwner
             id: cutsCombo
             objectName: "transitionCutPicker"
             Layout.fillWidth: true
-            implicitHeight: 29
+            implicitHeight: Theme.controlSm
             enabled: root.cuts.length > 0
             textRole: "label"
             model: root.cuts.map(c => ({label: "切点 " + root.host.formatTimecode(c.atMs)}))
@@ -87,7 +89,7 @@ ColumnLayout {
             visible: !!root.cut.transitionId
             text: "移除"
             plain: true
-            implicitHeight: 29
+            implicitHeight: Theme.controlSm
             enabled: root.canEdit
             onClicked: studio.perform("setTransition", {rightClipId: root.cut.rightClipId, transitionId: "none"})
         }
@@ -96,9 +98,10 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: !!root.cut.rightClipId
         LabelText { text: "时长"; color: Theme.secondary; font.pixelSize: 11 }
-        ComboBox {
+        AntComboBox {
+            normalRolePopupOwner: root.normalRolePopupOwner
             implicitWidth: 103
-            implicitHeight: 25
+            implicitHeight: Theme.controlSm
             model: [{label: "随转场", ms: 0}, {label: "0.2 秒", ms: 200}, {label: "0.35 秒", ms: 350},
                     {label: "0.5 秒", ms: 500}, {label: "0.8 秒", ms: 800}]
             textRole: "label"
@@ -150,7 +153,7 @@ ColumnLayout {
             ToolTip.text: modelData.scene + "。拖到主轨切点可添加或替换转场。"
             property real phase: 0.35
             NumberAnimation on phase {
-                running: tile.hovered
+                running: tile.hovered && !Theme.reduceMotion
                 from: 0
                 to: 1
                 loops: Animation.Infinite
@@ -243,7 +246,7 @@ ColumnLayout {
     RowLayout {
         Layout.fillWidth: true
         visible: root.canFade
-        ActionButton { text: "片段淡入"; plain: true; implicitHeight: 25; enabled: root.canEdit; onClicked: root.clipFade("In") }
-        ActionButton { text: "片段淡出"; plain: true; implicitHeight: 25; enabled: root.canEdit; onClicked: root.clipFade("Out") }
+        ActionButton { text: "片段淡入"; plain: true; implicitHeight: Theme.controlSm; enabled: root.canEdit; onClicked: root.clipFade("In") }
+        ActionButton { text: "片段淡出"; plain: true; implicitHeight: Theme.controlSm; enabled: root.canEdit; onClicked: root.clipFade("Out") }
     }
 }

@@ -12,20 +12,30 @@ import tempfile
 import wave
 
 SRC = Path(__file__).resolve().parent
+sys.path.insert(0, str(SRC.parents[1] / "tests"))
+from provider_envelope_fixture import seal_fixture
 
 
 def check(folder, sample):
     folder = Path(folder)
     exe = folder / "AntAssistant"
-    subprocess.run(["swiftc", "-suppress-warnings", "-swift-version", "5", "-O",
-                    *sorted(SRC.glob("*.swift")), "-o", exe], check=True)
+    # Explicit prebuilt helper permits identical v0.8.8 / pilot behavioral checks.
+    # No flags or assertions are removed in prebuilt mode.
+    prebuilt = os.environ.get("ANT_TEST_BUILT_ASSISTANT")
+    if prebuilt:
+        shutil.copy2(prebuilt, exe)
+    else:
+        subprocess.run(["swiftc", "-suppress-warnings", "-swift-version", "5", "-O",
+                        *sorted(SRC.glob("*.swift")), "-o", exe], check=True)
 
     def run(op, **kwargs):
         if op=="speak":
             kwargs.setdefault("cacheDir", str(folder))
             kwargs.setdefault("style", {"voicePreset": "system"})
-        output = subprocess.check_output([exe], input=json.dumps(
-            {"op": op, **kwargs}, ensure_ascii=False).encode(), timeout=180)
+        request={"op":op, **kwargs}
+        if op=="plan" and kwargs.get("connection",{}).get("kind") not in (None,"","local"):
+            request=seal_fixture(request)
+        output = subprocess.check_output([exe], input=json.dumps(request, ensure_ascii=False).encode(), timeout=180)
         return json.loads(output)
 
     video = folder / "silent.mp4"
@@ -146,7 +156,7 @@ else:
     streamed=run("plan",connection=dict(cli_connection,model="stream-only"))
     assert streamed["reply"]=="规范回包" and streamed["usage"]["model"]=="stream-only"
     pending=subprocess.Popen([exe],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-    pending.stdin.write(json.dumps({"op":"plan","prompt":"wait-for-cancel","connection":{"kind":"codex","cliPath":str(cli)}}).encode())
+    pending.stdin.write(json.dumps(seal_fixture({"op":"plan","prompt":"wait-for-cancel","connection":{"kind":"codex","cliPath":str(cli)}})).encode())
     pending.stdin.close()
     child_id=cli.with_suffix(".pid")
     for _ in range(100):

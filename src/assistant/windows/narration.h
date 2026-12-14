@@ -29,6 +29,7 @@ inline QJsonArray shots(const QJsonObject &request) {
 }
 
 inline QJsonArray cues(const QJsonObject &request, const QString &prompt) {
+    if(request.value("suppressDerivedNarration").toBool()||request.value("dialogueContract").isObject())return {};
     const bool narrate = request["sceneNarration"].toBool() ||
         prompt.contains(QRegularExpression("旁白|解说|配音|讲解|剪辑成片|剪成短片|剪成片|智能剪辑|按.{0,20}风格.{0,8}剪"));
     const bool voice = narrate && !prompt.contains(QRegularExpression("只.{0,4}字幕|仅.{0,4}字幕|(?:不要|不加|不做|无需).{0,4}(?:旁白|配音|解说)"));

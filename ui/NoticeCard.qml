@@ -6,12 +6,18 @@ Rectangle {
     property string message: ""
     property string tone: "info"
     property int noticeId: 0
-    property int topOffset: 52
+    // Keep diagnostics pending while a modal owns interaction. Never place an
+    // interactive notification over necessary controls in a modal dialog.
+    property bool suspended: false
+    property bool presented: false
+    property int remainingMs: 0
+    property double expiryAt: 0
+    property int topOffset: Theme.noticeTopClearance
     readonly property alias contentItem: body
     signal closeRequested(string message, string tone)
 
-    visible: false
-    z: 80
+    visible: presented && !suspended
+    z: Theme.noticeLayer
     width: Math.min(338, Math.max(0, (parent?.width ?? 0) - 24))
     height: body.implicitHeight + 16
     x: (parent?.width ?? 0) - width - 12
@@ -20,20 +26,39 @@ Rectangle {
     color: Theme.raised
     border.color: Theme.strongLine
 
+    function resumeCountdown() {
+        if (!presented || suspended) return
+        expiry.interval = Math.max(1, remainingMs)
+        expiryAt = Date.now() + expiry.interval
+        expiry.restart()
+    }
+    onSuspendedChanged: {
+        if (!presented) return
+        if (suspended) {
+            if (expiry.running) remainingMs = Math.max(1, expiryAt - Date.now())
+            expiry.stop()
+        } else {
+            resumeCountdown()
+        }
+    }
     function present(text, kind, duration) {
         if (!text || !text.trim()) return 0
+        // Preserve a still-pending error until it can be read/copied.
+        if (suspended && presented && tone === "error" && kind !== "error")
+            return noticeId
+        expiry.stop()
         message = text
         tone = kind
         noticeId += 1
-        visible = true
-        expiry.interval = duration
-        expiry.restart()
+        remainingMs = duration
+        presented = true
+        resumeCountdown()
         return noticeId
     }
     function dismiss(id) {
         if (id && id !== noticeId) return
         expiry.stop()
-        visible = false
+        presented = false
         message = ""
     }
     Timer { id: expiry; onTriggered: root.dismiss() }
@@ -51,21 +76,22 @@ Rectangle {
             radius: 4
             color: root.tone === "error" ? Theme.danger : Theme.accent
         }
-        LabelText {
+        AntReadOnlyText {
+            objectName: "notificationText"
             Layout.fillWidth: true
-            Layout.topMargin: 3
-            Layout.bottomMargin: 3
+            Layout.minimumWidth: 0
+            Layout.topMargin: 4
+            Layout.bottomMargin: 4
             text: root.message
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            maximumLineCount: 6
+            maximumHeight: 72
+            minimumHeight: 18
             color: Theme.text
             font.pixelSize: 13
         }
         ActionButton {
             objectName: "dismissNotification"
-            Layout.preferredWidth: 26
-            Layout.preferredHeight: 26
+            Layout.preferredWidth: Theme.controlSm
+            Layout.preferredHeight: Theme.controlSm
             Layout.alignment: Qt.AlignTop
             plain: true
             focusPolicy: Qt.TabFocus

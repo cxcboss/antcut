@@ -5,10 +5,14 @@ import QtQuick.Dialogs as Dialogs
 
 ColumnLayout {
     id: root
+    property var normalRolePopupOwner: null
+    readonly property bool colorDialogOpen: colorPicker.visible || appearanceColor.visible
     required property var caption
     property var captions: caption.id ? [caption] : []
     readonly property var ids: captions.map(c => c.id)
     readonly property bool bulk: ids.length > 1
+    readonly property bool singleCaption: caption.track === "subtitle" && ids.length === 1 && ids[0] === caption.id
+    readonly property bool captionDisplayed: caption.disabled !== true
     readonly property string selectionKey: JSON.stringify([studio.project.id, ids])
     readonly property bool mixedText: differs(c => c.text || "")
     readonly property string shownText: mixedText ? "" : (caption.text || "")
@@ -86,7 +90,22 @@ ColumnLayout {
         else
             studio.perform("subtitle", Object.assign({clipId: caption.id}, changes))
     }
-    onSelectionKeyChanged: if (input) syncCaption()
+    readonly property bool canToggleCaption: singleCaption && !studio.busy && !dirty &&
+        editingProject !== "" && studio.project.id === editingProject && editingKey === selectionKey &&
+        studio.selectedClipIds.length === 1 && studio.selectedClipIds[0] === caption.id && studio.selectedClipId === caption.id &&
+        !!input && !input.inputMethodComposing
+    function toggleCaption(pressedKey, show) {
+        // Do not save, discard or flush editor text as part of visibility.
+        if (!visible || !canToggleCaption || pressedKey !== selectionKey) return
+        const clipId = caption.id
+        const row = (studio.project.clips || []).find(c => c.id === clipId && c.track === "subtitle")
+        if (row && (row.disabled === true) === show)
+            studio.perform("setClipEnabled", {projectId: editingProject, clipId: clipId, enabled: show})
+    }
+    onSelectionKeyChanged: {
+        if (captionVisibility) captionVisibility.pressedKey = ""
+        if (input) syncCaption()
+    }
     onShownTextChanged: if (input) syncCaption()
     Component.onCompleted: syncCaption()
     Component.onDestruction: if (dirty && input) CaptionWrites.enqueue(editingProject, editingIds, input.text)
@@ -95,25 +114,40 @@ ColumnLayout {
         interval: 600
         onTriggered: root.commitText()
     }
-    AntTextArea {
-        id: input
-        objectName: "captionInlineText"
+    AntTextScroll {
+        id: captionInputScroll
+        objectName: "captionInputScroll"
+        editor: input
         Layout.fillWidth: true
-        Layout.preferredHeight: Math.max(64, contentHeight + topPadding + bottomPadding)
-        padding: 8
-        Accessible.name: "字幕文字"
-        placeholderText: root.mixedText ? "多种字幕文字" : ""
-        onTextChanged: {
-            if (root.syncing || !root.editingIds.length) return
-            root.dirty = text !== root.shownText
-            if (root.dirty && !inputMethodComposing) debounce.restart()
+        Layout.minimumWidth: 0
+        Layout.preferredHeight: implicitHeight
+        background: Rectangle {
+            radius: Theme.controlRadius
+            color: Theme.inset
+            border.color: input.activeFocus ? Theme.focus : input.hovered ? Theme.strongLine : Theme.line
         }
-        onInputMethodComposingChanged: if (!inputMethodComposing && root.dirty) debounce.restart()
-        onActiveFocusChanged: if (!activeFocus && root.dirty) root.commitText()
-        Keys.onPressed: event => {
-            if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
-                root.commitText()
-                event.accepted = true
+        AntTextArea {
+            id: input
+            objectName: "captionInlineText"
+            padding: 8
+            rightPadding: 16
+            background: null
+            verticalAlignment: TextEdit.AlignTop
+            Accessible.name: "字幕文字"
+            placeholderText: root.mixedText ? "多种字幕文字" : ""
+            onTextChanged: {
+                if (root.syncing || !root.editingIds.length) return
+                root.dirty = text !== root.shownText
+                if (root.dirty && !inputMethodComposing) debounce.restart()
+            }
+            onInputMethodComposingChanged: if (!inputMethodComposing && root.dirty) debounce.restart()
+            onActiveFocusChanged: if (!activeFocus && root.dirty) root.commitText()
+            Keys.onPressed: event => {
+                if (inputMethodComposing) { event.accepted = false; return }
+                if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+                    root.commitText()
+                    event.accepted = true
+                }
             }
         }
     }
@@ -130,6 +164,7 @@ ColumnLayout {
         LabelText { text: "字号"; font.pixelSize: 11; Layout.fillWidth: true }
         InspectorNumber {
             objectName: "captionFontSize"
+            Layout.preferredWidth: root.width < 268 ? Theme.numericFieldMinimum : Theme.numericFieldWidth
             label: "字幕字号"
             minimum: 8; maximum: 512; suffix: "px"
             mixed: root.differs(c => root.sizeOf(c))
@@ -143,7 +178,7 @@ ColumnLayout {
             active: !mixed && (root.caption.bold ?? true)
             Accessible.checkable: true
             Accessible.checked: active
-            implicitHeight: 26
+            implicitHeight: Theme.controlSm
             onClicked: root.setField("bold", !active)
         }
         ActionButton {
@@ -153,7 +188,7 @@ ColumnLayout {
             active: !mixed && (root.caption.backplate ?? true)
             Accessible.checkable: true
             Accessible.checked: active
-            implicitHeight: 26
+            implicitHeight: Theme.controlSm
             onClicked: root.setField("backplate", !active)
         }
     }
@@ -170,8 +205,9 @@ ColumnLayout {
                 Accessible.name: "字幕" + modelData[0]
                 Accessible.checkable: true
                 Accessible.checked: !root.mixed("color", "#ffffff") && root.textColor === modelData[1]
-                Layout.preferredWidth: 24
-                implicitHeight: 26
+                Layout.preferredWidth: Theme.controlSm
+                Layout.minimumWidth: Theme.controlSm
+                implicitHeight: Theme.controlSm
                 background: Rectangle {
                     radius: 4
                     color: "transparent"
@@ -190,7 +226,7 @@ ColumnLayout {
             objectName: "captionCustomColor"
             Accessible.name: "自定义字幕颜色 " + root.textColor
             implicitWidth: 32
-            implicitHeight: 26
+            implicitHeight: Theme.controlSm
             background: Rectangle {
                 radius: 4
                 color: Theme.control
@@ -210,15 +246,25 @@ ColumnLayout {
             }
         }
     }
+    NormalRolePopupFence { target: colorPicker; nativeDialog: true; popupScope: root.normalRolePopupOwner }
     Dialogs.ColorDialog {
         id: colorPicker
         property string ownerKey
         title: "字幕颜色"
         onAccepted: if (ownerKey === root.selectionKey) root.setField("color", selectedColor.toString())
     }
-    RowLayout {
+    GridLayout {
+        readonly property bool compact: root.width < Theme.inspectorMinimumWidth && !!root.caption.outlineEnabled
+        columns: compact ? 3 : 4
+        rowSpacing: 4
+        columnSpacing: 4
         Layout.fillWidth: true
-        LabelText { text: "描边"; font.pixelSize: 11; Layout.fillWidth: true }
+        LabelText {
+            text: "描边"
+            font.pixelSize: 11
+            Layout.fillWidth: true
+            Layout.columnSpan: parent.compact ? 3 : 1
+        }
         ActionButton {
             objectName: "captionOutline"
             readonly property bool mixed: root.mixed("outlineEnabled", false)
@@ -250,10 +296,11 @@ ColumnLayout {
         Layout.fillWidth: true
         LabelText { text: "描边样式"; font.pixelSize: 11; Layout.fillWidth: true }
         AntComboBox {
+            normalRolePopupOwner: root.normalRolePopupOwner
             objectName: "captionOutlineJoin"
             Accessible.name: "字幕描边样式"
             implicitWidth: 100
-            implicitHeight: 26
+            implicitHeight: Theme.controlSm
             textRole: "label"
             model: [{id: "round", label: "圆角"}, {id: "miter", label: "尖角"}, {id: "bevel", label: "斜角"}]
             currentIndex: root.mixed("outlineJoin", "round") ? -1 : Math.max(0, model.findIndex(style => style.id === (root.caption.outlineJoin || "round")))
@@ -295,6 +342,7 @@ ColumnLayout {
             appearanceColor.open()
         }
     }
+    NormalRolePopupFence { target: appearanceColor; nativeDialog: true; popupScope: root.normalRolePopupOwner }
     Dialogs.ColorDialog {
         id: appearanceColor
         property string ownerKey
@@ -313,7 +361,7 @@ ColumnLayout {
                 text: modelData[0]
                 Accessible.name: "字幕位置：" + modelData[0]
                 active: root.captions.length > 0 && root.captions.every(c => c.captionY === undefined && (c.verticalAlign || "bottom") === modelData[1])
-                implicitHeight: 26
+                implicitHeight: Theme.controlSm
                 onClicked: root.setField("verticalAlign", modelData[1])
             }
         }
@@ -322,15 +370,16 @@ ColumnLayout {
         id: captionPositionFields
         visible: root.precisePosition || root.layoutOpen
         Layout.fillWidth: true
-        readonly property bool compact: width < 270
-        columns: compact ? 2 : 3
+        readonly property bool narrow: width < Theme.numericFieldMinimum * 2 + 4
+        readonly property bool compact: width < Theme.numericFieldMinimum * 2 + 64
+        columns: narrow ? 1 : compact ? 2 : 3
         columnSpacing: 4
         rowSpacing: 4
         LabelText {
             text: "精确位置"
             font.pixelSize: 11
             Layout.fillWidth: true
-            Layout.columnSpan: captionPositionFields.compact ? 2 : 1
+            Layout.columnSpan: captionPositionFields.compact ? captionPositionFields.columns : 1
         }
         InspectorNumber {
             objectName: "captionPositionX"
@@ -369,15 +418,49 @@ ColumnLayout {
             }
         }
     }
-    ActionButton {
-        objectName: "captionLayout"
-        text: "字体与排版"
-        glyph: "homeRight"
-        active: root.layoutOpen
-        plain: true
-        Accessible.checkable: true
-        Accessible.checked: active
-        onClicked: root.layoutOpen = !root.layoutOpen
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: 4
+        ActionButton {
+            objectName: "captionLayout"
+            text: "字体与排版"
+            glyph: "homeRight"
+            active: root.layoutOpen
+            plain: true
+            Accessible.checkable: true
+            Accessible.checked: active
+            onClicked: root.layoutOpen = !root.layoutOpen
+        }
+        Item { Layout.fillWidth: true; visible: captionVisibility.visible }
+        ActionButton {
+            id: captionVisibility
+            objectName: "captionVisibility"
+            property string pressedKey: ""
+            property bool showOnClick: false
+            visible: root.singleCaption
+            enabled: root.canToggleCaption
+            Layout.minimumWidth: Theme.controlSm
+            focusPolicy: Qt.TabFocus
+            text: root.captionDisplayed ? "隐藏本条字幕" : "显示本条字幕"
+            Accessible.role: Accessible.CheckBox
+            Accessible.name: "本条字幕可见"
+            Accessible.checkable: true
+            Accessible.checked: root.captionDisplayed
+            Accessible.onPressAction: if (visible && enabled) click()
+            Accessible.onToggleAction: if (visible && enabled) click()
+            onVisibleChanged: if (!visible) pressedKey = ""
+            onEnabledChanged: if (!enabled) pressedKey = ""
+            onPressed: {
+                pressedKey = root.selectionKey
+                showOnClick = !root.captionDisplayed
+            }
+            onCanceled: pressedKey = ""
+            onClicked: {
+                const targetKey = pressedKey
+                pressedKey = ""
+                if (visible && enabled) root.toggleCaption(targetKey, showOnClick)
+            }
+        }
     }
     ColumnLayout {
         visible: root.layoutOpen
@@ -387,6 +470,7 @@ ColumnLayout {
             Layout.fillWidth: true
             LabelText { text: "字体"; font.pixelSize: 11 }
             AntComboBox {
+                normalRolePopupOwner: root.normalRolePopupOwner
                 id: fontChoice
                 objectName: "captionFontFamily"
                 Layout.fillWidth: true
@@ -446,22 +530,36 @@ ColumnLayout {
             }
         }
     }
-    ActionButton {
-        objectName: "captionApplyAll"
-        visible: !root.bulk && (studio.project.clips || []).filter(clip => clip.track === "subtitle").length > 1
-        text: "样式应用到全部字幕"
-        plain: true
-        onClicked: {
-            root.commitText()
-            studio.perform("applyCaptionStyle", {clipId: root.caption.id})
+    RowLayout {
+        Layout.fillWidth: true
+        visible: applyAll.available || root.hasVoice
+        spacing: 4
+        ActionButton {
+            id: applyAll
+            objectName: "captionApplyAll"
+            // Both actions share one footer row. Keep 32px hit areas without
+            // pushing the associated voice action below the normal viewport.
+            readonly property bool available: !root.bulk && (studio.project.clips || []).filter(clip => clip.track === "subtitle").length > 1
+            visible: available
+            text: "样式应用到全部字幕"
+            plain: true
+            Layout.fillWidth: true
+            Layout.minimumWidth: Theme.controlSm
+            onClicked: {
+                root.commitText()
+                studio.perform("applyCaptionStyle", {clipId: root.caption.id})
+            }
         }
-    }
-    ActionButton {
-        visible: root.hasVoice
-        objectName: "captionToVoice"
-        text: "定位关联配音"
-        plain: true
-        implicitHeight: 25
-        onClicked: root.goToVoice()
+        ActionButton {
+            id: locateVoice
+            visible: root.hasVoice
+            objectName: "captionToVoice"
+            text: "定位关联配音"
+            plain: true
+            Layout.fillWidth: true
+            Layout.minimumWidth: Theme.controlSm
+            implicitHeight: Theme.controlSm
+            onClicked: root.goToVoice()
+        }
     }
 }

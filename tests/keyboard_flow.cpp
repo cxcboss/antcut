@@ -20,6 +20,8 @@
 #include <QTemporaryDir>
 #include <QtTest/QTest>
 #include <memory>
+#include <cmath>
+#include <functional>
 
 #ifdef ANT_TEST_FOCUS_EVENTS
 #include <qpa/qwindowsysteminterface.h>
@@ -137,10 +139,39 @@ int main(int argc, char **argv) {
             auto image = win->grabWindow();
             check(!image.isNull(), "capture appearance");
             if (page == "editor") {
-                auto *button = win->findChild<QObject *>("exportAction");
-                const QColor expected = mode == "light" ? QColor(Qt::white) : QColor("#102D24");
-                check(button && button->property("primaryTextColor").value<QColor>() == expected,
-                      "export label must use the active theme foreground");
+                auto *button = win->findChild<QQuickItem *>("exportAction");
+                // The user-approved brand changed from green to orange in UI Phase 2.
+                // Check the active singleton token *and* the actual label, rather
+                // than preserving an obsolete color snapshot as a test oracle.
+                QQmlExpression accentExpr(qmlContext(win), win, QStringLiteral("Theme.accent"));
+                QQmlExpression textExpr(qmlContext(win), win, QStringLiteral("Theme.accentText"));
+                const QColor bg = accentExpr.evaluate().value<QColor>();
+                const QColor fg = textExpr.evaluate().value<QColor>();
+                check(!accentExpr.hasError() && !textExpr.hasError() && bg.isValid() && fg.isValid(), "resolve active theme tokens");
+                if (mode == "light") check(bg == QColor("#E78815"), "light theme uses approved brand accent");
+                check(button && button->property("primary").toBool() &&
+                      button->property("primaryColor").value<QColor>() == bg &&
+                      button->property("primaryTextColor").value<QColor>() == fg,
+                      "export button must use the active brand tokens");
+                const auto labelText = button->property("text").toString();
+                std::function<QQuickItem *(QQuickItem *)> findLabel = [&](QQuickItem *item) -> QQuickItem * {
+                    if (item != button && item->property("text").toString() == labelText &&
+                        item->property("color").isValid()) return item;
+                    for (auto child : item->childItems()) if (auto *label = findLabel(child)) return label;
+                    return nullptr;
+                };
+                auto *label = findLabel(button);
+                check(label && label->isVisible() && label->width() > 0 &&
+                      label->property("color").value<QColor>() == fg,
+                      "rendered export label must use the active theme foreground");
+                const auto luminance = [](const QColor &c) {
+                    const auto linear = [](double x) { return x <= 0.04045 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4); };
+                    return .2126 * linear(c.redF()) + .7152 * linear(c.greenF()) + .0722 * linear(c.blueF());
+                };
+                const double a = luminance(bg), b = luminance(fg);
+                const double contrast = (std::max(a,b) + .05) / (std::min(a,b) + .05);
+                check(contrast >= 4.5, "export action normal text contrast must be at least 4.5:1");
+                qInfo().noquote() << "active export theme" << mode << bg.name() << fg.name() << contrast;
             }
             auto folder = qEnvironmentVariable("ANT_KEYBOARD_CAPTURE_DIR");
             if (!folder.isEmpty()) {
@@ -177,6 +208,27 @@ int main(int argc, char **argv) {
         QTest::mouseMove(win, hoverPoint + QPoint(1, 0));
         for (int i = 0; i < 50 && !hoverFrames; ++i)
             QTest::qWait(20);
+        // Diagnosis only. QTest events in an offscreen QPA are synthetic,
+        // and do not certify a physical WindowServer pointer. Retain the old
+        // one-second wait, native frame tolerance and parked-playhead oracle.
+        qInfo().noquote() << "POINTER_HOVER_EVIDENCE"
+            << "qpa" << QGuiApplication::platformName()
+            << "exposed" << win->isExposed() << "active" << win->isActive()
+            << "syntheticEvent" << true
+            << "targetScene" << hoverPoint
+            << "targetViewport" << tracks->mapFromScene(hoverPoint)
+            << "trackBounds" << tracks->mapRectToScene(tracks->boundingRect())
+            << "contentX" << tracks->property("contentX")
+            << "scale" << timeline->property("scale")
+            << "hoverTimeMs" << timeline->property("hoverTimeMs")
+            << "previewTimeMs" << timeline->property("previewTimeMs")
+            << "interactionLocked" << timeline->property("interactionLocked")
+            << "busy" << studio.busy() << "preparing" << media.preparingTimeline()
+            << "playing" << media.playing() << "scrubbing" << media.scrubbing()
+            << "durationMs" << media.durationMs()
+            << "parkedMs" << parkedAt << "positionMs" << media.positionMs()
+            << "frameReadyCount" << hoverFrames << "lastFrameMs" << hoverAt
+            << "engineHoverMs" << media.hoverPositionMs();
         check(hoverFrames > 0 && qAbs(hoverAt - 840) <= 80 && media.positionMs() == parkedAt,
               "real pointer hover");
         timeline->forceActiveFocus();

@@ -5,11 +5,11 @@ Slider {
     id: slider
     property bool darkOverlay: false
     property bool indeterminate: false
-    implicitHeight: 26
+    implicitHeight: Theme.controlSm
     implicitWidth: 90
     leftPadding: 5
     rightPadding: 5
-    hoverEnabled: true
+    hoverEnabled: enabled
     opacity: enabled ? 1 : .46
     background: Rectangle {
         x: slider.leftPadding

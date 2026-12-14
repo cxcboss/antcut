@@ -22,6 +22,8 @@ class AssistantProcess final : public QObject {
 
   signals:
     void failedToStart(const QString &error);
+    // Local socket only; no claim that the child read it or a server received it.
+    void requestPipeClosed(bool complete);
     void readyReadStandardError();
     void finished(int exitCode, QProcess::ExitStatus status);
 

@@ -1,4 +1,6 @@
 #include "mediaengine.h"
+#include "derivedimage.h"
+#include "manualsavedoutputmac.h"
 #include "audioeffects.h"
 #include "audiomix.h"
 #include "stickers.h"
@@ -17,9 +19,12 @@
 #include <QSet>
 #include <QUrl>
 #include <QElapsedTimer>
+#include <QTemporaryDir>
+#include <limits>
 #include <QScopeGuard>
 #include <QThread>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QJsonArray>
@@ -45,13 +50,16 @@
 #include <cmath>
 #include <vector>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
 
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -591,15 +599,105 @@ class PreviewCaptions {
     QCache<QByteArray, CaptionPanel> cache{12288}; // KiB of cropped caption panels.
 };
 
+// AVURLAsset can reopen its URL long after the writer finishes. Keep one private
+// directory for the lifetime of the cached asset. QTemporaryDir's recursive
+// auto-removal cannot distinguish a replaced directory or unexpected siblings.
+class ClockScratch {
+    QByteArray rootPath;
+    const QByteArray name = "antcut-clock-" + QUuid::createUuid().toByteArray(QUuid::WithoutBraces);
+    const QByteArray movie = "ant-clock-" + QUuid::createUuid().toByteArray(QUuid::WithoutBraces) + ".mp4";
+    int root = -1, directory = -1, output = -1;
+    bool abandoned = false;
+
+    static bool matches(int fd, int parent, const QByteArray &leaf, mode_t type) {
+        struct stat held{}, named{};
+        if (fd < 0 || ::fstat(fd, &held) || !held.st_ino || (held.st_mode & S_IFMT) != type ||
+            ::fstatat(parent, leaf.constData(), &named, AT_SYMLINK_NOFOLLOW) ||
+            held.st_dev != named.st_dev || held.st_ino != named.st_ino)
+            return false;
+        if (parent == AT_FDCWD)
+            return (held.st_uid == 0 || held.st_uid == ::geteuid()) &&
+                   (!(held.st_mode & 0022) || (held.st_mode & S_ISVTX));
+        return held.st_uid == ::geteuid() &&
+               (type == S_IFDIR ? (held.st_mode & 0777) == 0700 : held.st_nlink == 1);
+    }
+    bool currentDirectory() const {
+        return matches(root, AT_FDCWD, rootPath, S_IFDIR) && matches(directory, root, name, S_IFDIR);
+    }
+
+  public:
+    ClockScratch() = default;
+    ClockScratch(const ClockScratch &) = delete;
+    ClockScratch &operator=(const ClockScratch &) = delete;
+    void abandon() { abandoned = true; }
+    ~ClockScratch() {
+        // Never enumerate or follow a replacement. Unknown entries prevent rmdir.
+        if (!abandoned && current()) ::unlinkat(directory, movie.constData(), 0);
+        if (!abandoned && currentDirectory()) ::unlinkat(root, name.constData(), AT_REMOVEDIR);
+        for (int fd : {output, directory, root})
+            if (fd >= 0) ::close(fd);
+    }
+    NSURL *create() {
+        QString base = QDir::tempPath();
+        if (!base.startsWith('/')) return nil;
+        // Only the standard macOS aliases are allowed before the no-follow open.
+        if (base == "/tmp" || base.startsWith("/tmp/") || base == "/var" || base.startsWith("/var/")) {
+            const auto canonical = QFileInfo(base).canonicalFilePath();
+            if (canonical != "/private" + base) return nil;
+            base = canonical;
+        }
+        rootPath = QFile::encodeName(base);
+        constexpr int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY;
+        root = ::open(rootPath.constData(), flags);
+        if (!matches(root, AT_FDCWD, rootPath, S_IFDIR) || ::mkdirat(root, name.constData(), 0700)) return nil;
+        directory = ::openat(root, name.constData(), flags);
+        struct stat entry{};
+        if (!currentDirectory() || !::fstatat(directory, movie.constData(), &entry, AT_SYMLINK_NOFOLLOW) ||
+            errno != ENOENT) return nil;
+        return fileURL(QDir(base).filePath(QString::fromLatin1(name + "/" + movie)));
+    }
+    bool current() const {
+        return currentDirectory() && matches(output, directory, movie, S_IFREG);
+    }
+    bool pinOutput(bool starting) {
+        // Some writers materialize the URL only after startWriting. Once
+        // observed, the same open inode must survive through completion.
+        if (!currentDirectory()) return false;
+        if (output < 0) {
+            const int fd = ::openat(directory, movie.constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+            if (fd < 0) return starting && errno == ENOENT;
+            if (!matches(fd, directory, movie, S_IFREG)) {
+                ::close(fd);
+                return false;
+            }
+            output = fd;
+        }
+        return current();
+    }
+};
+
 // A one-frame native H.264 clock keeps AVFoundation rendering gaps, stills and audio-only projects.
 AVAsset *clockAsset(QString &error) {
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
+    // Static destruction also runs for hosts that never enter the Qt event loop.
+    static std::unique_ptr<ClockScratch> backing;
     static AVAsset *clock = nil;
-    if (clock)
-        return clock;
-    NSString *filename = [NSString stringWithFormat:@"ant-clock-%@.mp4", NSUUID.UUID.UUIDString];
-    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:filename]];
+    if (clock) {
+        if (backing->current()) return clock;
+        backing->abandon();
+        clock = nil;
+        backing.reset();
+        Diagnostics::record("media.clock_invalidated", {{"reason", "clock_storage_changed"}}, Diagnostics::Level::Warning);
+    }
+    const auto unavailable = [&](const QString &reason) -> AVAsset * {
+        error = QStringLiteral("无法准备视频时间基准");
+        Diagnostics::record("media.clock_failed", {{"reason", reason}}, Diagnostics::Level::Warning);
+        return nil;
+    };
+    auto scratch = std::make_unique<ClockScratch>();
+    NSURL *url = scratch->create();
+    if (!url) return unavailable("clock_directory_unavailable");
     NSError *failure = nil;
     AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:&failure];
     AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
@@ -620,12 +718,13 @@ AVAsset *clockAsset(QString &error) {
         error = errorText(writer.error);
         return nil;
     }
+    if (!scratch->pinOutput(true)) return unavailable("clock_output_unavailable");
     [writer startSessionAtSourceTime:kCMTimeZero];
     CVPixelBufferRef pixels = nullptr;
     CVReturn status = CVPixelBufferCreate(nullptr, 16, 16, kCVPixelFormatType_32BGRA, nullptr, &pixels);
     if (status != kCVReturnSuccess) {
         error = QStringLiteral("无法创建视频时间基准画面");
-        [writer cancelWriting];
+        if (scratch->current()) [writer cancelWriting];
         return nil;
     }
     CVPixelBufferLockBaseAddress(pixels, 0);
@@ -644,9 +743,12 @@ AVAsset *clockAsset(QString &error) {
         error = errorText(writer.error);
         return nil;
     }
-    clock = [AVURLAsset URLAssetWithURL:url options:nil];
-    QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp,
-                     [url] { [[NSFileManager defaultManager] removeItemAtURL:url error:nil]; });
+    if (!scratch->pinOutput(false)) return unavailable("clock_output_changed");
+    AVAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    if (!asset) return unavailable("clock_asset_unavailable");
+    clock = asset;
+    backing = std::move(scratch);
+    Diagnostics::record("media.clock_ready");
     return clock;
 }
 
@@ -1008,6 +1110,186 @@ Timeline build(const QJsonObject &doc, bool preview = false, bool embedCaptions 
     return timeline;
 }
 
+// AVAssetExportSession does not promise encoded PCM over empty composition
+// edits (especially a silent tail). Build only the missing intervals of the
+// selected export range from genuine zero PCM; keep every original audio
+// track, gain curve, source selection, preview and timeline placement intact.
+bool padSelectedExportAudio(Timeline &timeline, CMTimeRange selection,
+                            std::shared_ptr<QTemporaryDir> &scratch, qsizetype &gapCount) {
+    std::vector<CMTimeRange> present;
+    AVAssetTrack *formatTrack = nil, *anyAudioTrack = nil;
+    for (AVCompositionTrack *track in [timeline.composition tracksWithMediaType:AVMediaTypeAudio]) {
+        for (AVCompositionTrackSegment *segment in track.segments) {
+            if (segment.empty) continue;
+            const auto target = segment.timeMapping.target;
+            if (!CMTIMERANGE_IS_VALID(target) || CMTIMERANGE_IS_EMPTY(target) ||
+                !CMTIME_IS_NUMERIC(target.start) || !CMTIME_IS_NUMERIC(target.duration) ||
+                CMTimeCompare(target.duration, kCMTimeZero) <= 0) continue;
+            if (!anyAudioTrack) anyAudioTrack = track;
+            const auto range = CMTimeRangeGetIntersection(selection, target);
+            if (CMTIMERANGE_IS_VALID(range) && !CMTIMERANGE_IS_EMPTY(range) &&
+                CMTIME_IS_NUMERIC(range.start) && CMTIME_IS_NUMERIC(range.duration) &&
+                CMTimeCompare(range.duration, kCMTimeZero) > 0) {
+                if (!formatTrack) formatTrack = track;
+                present.push_back(range);
+            }
+        }
+    }
+    // A genuinely audio-free project must still export video only.
+    // When a project has real source audio but the selected range is
+    // entirely silent, AVFoundation otherwise writes a short phantom
+    // AAC tail. Keep the existing audio-stream product semantics and
+    // portable exporter parity by supplying the selected full silence.
+    if (!anyAudioTrack) return true;
+    if (!formatTrack) formatTrack = anyAudioTrack;
+    std::sort(present.begin(), present.end(), [](CMTimeRange a, CMTimeRange b) {
+        return CMTimeCompare(a.start, b.start) < 0;
+    });
+    std::vector<CMTimeRange> gaps;
+    auto cursor = selection.start;
+    for (const auto &range : present) {
+        if (CMTimeCompare(range.start, cursor) > 0)
+            gaps.push_back(CMTimeRangeFromTimeToTime(cursor, range.start));
+        const auto end = CMTimeRangeGetEnd(range);
+        if (CMTimeCompare(end, cursor) > 0) cursor = end;
+    }
+    const auto end = CMTimeRangeGetEnd(selection);
+    if (CMTimeCompare(cursor, end) < 0)
+        gaps.push_back(CMTimeRangeFromTimeToTime(cursor, end));
+    if (gaps.empty()) return true; // preserve the full-coverage fast path exactly
+    gapCount = qsizetype(gaps.size());
+
+    const auto invalid = [&](const QString &reason) {
+        timeline.error = reason;
+        return false;
+    };
+    const auto format = (__bridge CMAudioFormatDescriptionRef)formatTrack.formatDescriptions.firstObject;
+    const auto input = format ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : nullptr;
+    if (!input || !std::isfinite(input->mSampleRate) || input->mSampleRate < 8000 ||
+        input->mSampleRate > 384000 || std::round(input->mSampleRate) != input->mSampleRate ||
+        !input->mChannelsPerFrame || input->mChannelsPerFrame > 32)
+        return invalid(QStringLiteral("无法核对导出音频格式"));
+    const auto rate = CMTimeScale(input->mSampleRate);
+    const auto channels = input->mChannelsPerFrame;
+    size_t layoutSize = 0;
+    const auto layout = CMAudioFormatDescriptionGetChannelLayout(format, &layoutSize);
+    if ((channels > 2 && !layout) || layoutSize > std::numeric_limits<UInt32>::max())
+        return invalid(QStringLiteral("无法核对导出音频声道"));
+
+    // Reuse a bounded real PCM block for long gaps instead of writing a
+    // many-hour silent file or relying on a giant synthetic time stretch.
+    CMTime widest = kCMTimeZero;
+    for (const auto &gap : gaps)
+        if (CMTimeCompare(gap.duration, widest) > 0) widest = gap.duration;
+    const auto wanted = CMTimeConvertScale(widest, rate, kCMTimeRoundingMethod_RoundTowardPositiveInfinity);
+    const qint64 frameBytes = qint64(channels) * 2;
+    constexpr qint64 maximumBytes = 16LL * 1024 * 1024;
+    const qint64 frames = qMin<qint64>(qint64(wanted.value), qMin(qint64(rate) * 60, maximumBytes / frameBytes));
+    if (!CMTIME_IS_NUMERIC(wanted) || frames <= 0)
+        return invalid(QStringLiteral("无法建立导出音频时基"));
+    // Bound segment construction before creating or modifying anything.
+    constexpr qint64 maxSegments = 100000;
+    qint64 estimatedSegments = 0;
+    for (const auto &gap : gaps) {
+        const auto samples = CMTimeConvertScale(gap.duration, rate, kCMTimeRoundingMethod_RoundTowardPositiveInfinity);
+        if (!CMTIME_IS_NUMERIC(samples) || samples.value <= 0 ||
+            samples.value / frames >= maxSegments ||
+            (estimatedSegments += samples.value / frames + (samples.value % frames != 0)) > maxSegments)
+            return invalid(QStringLiteral("导出静音范围过大"));
+    }
+    scratch = std::make_shared<QTemporaryDir>(QDir::temp().filePath("antcut-export-silence-XXXXXX"));
+    if (!scratch->isValid()) return invalid(QStringLiteral("无法准备导出静音"));
+    const auto path = scratch->filePath("padding.caf");
+    AudioStreamBasicDescription pcm{};
+    pcm.mSampleRate = rate;
+    pcm.mFormatID = kAudioFormatLinearPCM;
+    pcm.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian;
+    pcm.mBytesPerPacket = UInt32(frameBytes);
+    pcm.mFramesPerPacket = 1;
+    pcm.mBytesPerFrame = UInt32(frameBytes);
+    pcm.mChannelsPerFrame = channels;
+    pcm.mBitsPerChannel = 16;
+    AudioFileID file = nullptr;
+    if (AudioFileCreateWithURL((__bridge CFURLRef)fileURL(path), kAudioFileCAFType, &pcm,
+                               kAudioFileFlags_EraseFile, &file) != noErr || !file)
+        return invalid(QStringLiteral("无法准备导出静音"));
+    auto close = qScopeGuard([&] { if (file) AudioFileClose(file); });
+    if (layout && layoutSize &&
+        AudioFileSetProperty(file, kAudioFilePropertyChannelLayout, UInt32(layoutSize), layout) != noErr)
+        return invalid(QStringLiteral("无法保持导出音频声道"));
+    const UInt32 blockFrames = UInt32(qMin<qint64>(frames, (256 * 1024) / frameBytes));
+    const QByteArray zeros(qsizetype(blockFrames) * frameBytes, '\0');
+    for (qint64 offset = 0; offset < frames;) {
+        const UInt32 count = UInt32(qMin<qint64>(blockFrames, frames - offset));
+        UInt32 written = count;
+        if (AudioFileWritePackets(file, false, UInt32(count * frameBytes), nullptr, offset,
+                                  &written, zeros.constData()) != noErr || written != count)
+            return invalid(QStringLiteral("无法写入导出静音"));
+        offset += count;
+    }
+    const auto closed = AudioFileClose(file);file = nullptr;
+    if (closed != noErr) return invalid(QStringLiteral("无法保存导出静音"));
+
+    AVURLAsset *silent = [AVURLAsset URLAssetWithURL:fileURL(path)
+        options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
+    AVAssetTrack *source = [silent tracksWithMediaType:AVMediaTypeAudio].firstObject;
+    if (!source || !CMTIME_IS_NUMERIC(source.timeRange.duration) ||
+        CMTimeCompare(source.timeRange.duration, kCMTimeZero) <= 0)
+        return invalid(QStringLiteral("无法读取导出静音"));
+    auto *padding = [timeline.composition addMutableTrackWithMediaType:AVMediaTypeAudio
+                                                       preferredTrackID:kCMPersistentTrackID_Invalid];
+    if (!padding) return invalid(QStringLiteral("无法建立导出音频轨"));
+    int inserted = 0;
+    for (const auto &gap : gaps) {
+        const auto limit = CMTimeRangeGetEnd(gap);
+        auto at = gap.start;
+        while (CMTimeCompare(at, limit) < 0) {
+            const auto slice = CMTimeMinimum(CMTimeSubtract(limit, at), source.timeRange.duration);
+            if (!CMTIME_IS_NUMERIC(slice) || CMTimeCompare(slice, kCMTimeZero) <= 0 || ++inserted > maxSegments)
+                return invalid(QStringLiteral("导出静音范围过大"));
+            NSError *error = nil;
+            if (![padding insertTimeRange:CMTimeRangeMake(source.timeRange.start, slice)
+                                   ofTrack:source atTime:at error:&error])
+                return invalid(error ? errorText(error) : QStringLiteral("无法插入导出静音"));
+            at = CMTimeAdd(at, slice);
+        }
+    }
+    // Actual zero samples at neutral gain; avoid muting an audible source
+    // and relying on mixer optimizations or changing original parameters.
+    auto *silenceMix = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:padding];
+    [silenceMix setVolume:1 atTime:kCMTimeZero];
+    auto *mix = [timeline.audio.inputParameters mutableCopy];
+    if (!mix) mix = [NSMutableArray array];
+    [mix addObject:silenceMix];
+    timeline.audio.inputParameters = mix;
+    return true;
+}
+
+// Independently reject a truncated *padded* native result before
+// publication. Container/track metadata is a fail-closed sanity check,
+// not a substitute for the actual decoded PCM regression oracle.
+bool paddedAudioCoverageCurrent(const QString &path, CMTime expected) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL(path)
+        options:@{AVURLAssetPreferPreciseDurationAndTimingKey : @YES}];
+    for (AVAssetTrack *track in [asset tracksWithMediaType:AVMediaTypeAudio]) {
+        const auto format = (__bridge CMAudioFormatDescriptionRef)track.formatDescriptions.firstObject;
+        const auto asbd = format ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : nullptr;
+        const auto range = track.timeRange;
+        if (!asbd || !std::isfinite(asbd->mSampleRate) || asbd->mSampleRate <= 0 ||
+            !CMTIMERANGE_IS_VALID(range) || !CMTIME_IS_NUMERIC(range.start) ||
+            !CMTIME_IS_NUMERIC(range.duration)) continue;
+        const double start = CMTimeGetSeconds(range.start), end = CMTimeGetSeconds(CMTimeRangeGetEnd(range));
+        const double requested = CMTimeGetSeconds(expected);
+        // AAC priming/padding and fractional sample endpoints can differ
+        // by at most one codec packet. A missing interval of real time
+        // (the observed 2s/4s or 0.139s/2s defect) must never be published.
+        const double packet = std::max(1u, asbd->mFramesPerPacket) / asbd->mSampleRate;
+        if (std::isfinite(start) && std::isfinite(end) && std::abs(start) <= packet &&
+            end >= requested - packet && end <= requested + packet) return true;
+    }
+    return false;
+}
+
 bool sameMediaTracks(AVComposition *before, AVComposition *after) {
     if (!before || !after || before.tracks.count != after.tracks.count) return false;
     auto sameRange = [](CMTimeRange a, CMTimeRange b) {
@@ -1229,7 +1511,50 @@ struct MediaEngine::PreparedTimeline {
     Timeline playback, proxy;
 };
 
+// Opt-in diagnostic-only trace of the native export state machine. It
+// contains no paths, media content, captions, arbitrary NSError text or
+// credentials. The immutable clock and correlation id are safe to read from
+// the AVFoundation completion queue as well as the GUI thread.
+namespace {
+struct NativeExportTrace {
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QElapsedTimer clock;
+    NativeExportTrace() { clock.start(); }
+    void phase(const QString &name, QJsonObject fields = {}) const {
+        fields.insert("traceId", id);
+        fields.insert("phase", name);
+        fields.insert("elapsedMs", clock.elapsed());
+        Diagnostics::record("export.native_phase", fields);
+    }
+};
+QJsonObject nativeExportState(AVAssetExportSession *session, const QString &staging) {
+    if (!session) return {};
+    const auto progress = double(session.progress);
+    const auto failure = session.error;
+    const QFileInfo file(staging);
+    QJsonObject fields{{"nativeStatus", int(session.status)},
+        {"stagingPresent", !staging.isEmpty() && file.isFile()},
+        {"stagingBytes", !staging.isEmpty() && file.isFile() ? file.size() : qint64(0)}};
+    if (std::isfinite(progress)) fields.insert("progress", progress);
+    if (failure) {
+        fields.insert("nativeErrorCode", qint64(failure.code));
+        fields.insert("nativeErrorDomain", [failure.domain isEqualToString:AVFoundationErrorDomain] ?
+            QStringLiteral("avfoundation") : [failure.domain isEqualToString:NSPOSIXErrorDomain] ?
+            QStringLiteral("posix") : [failure.domain isEqualToString:NSCocoaErrorDomain] ?
+            QStringLiteral("cocoa") : QStringLiteral("other"));
+    }
+    return fields;
+}
+} // namespace
+
 struct MediaEngine::Impl {
+    // AV image generation runs on a worker. Serialize target lifetime against
+    // posting the completion to the engine's Qt owner thread.
+    struct HoverDelivery {
+        std::mutex mutex;
+        MediaEngine *target = nullptr;
+    };
+    std::shared_ptr<HoverDelivery> hoverDelivery = std::make_shared<HoverDelivery>();
     int previewLimit = 1920;
     AVPlayer *player = [AVPlayer playerWithPlayerItem:nil];
     NSCache<NSString *, AVURLAsset *> *previewSources = [NSCache new];
@@ -1254,6 +1579,15 @@ struct MediaEngine::Impl {
     bool requestedStill = false;
     bool strictStartupSeek = false;
     AVAssetExportSession *session = nil;
+    enum class ManualExportDispatch { Inactive, Waiting, Cancelled };
+    ManualExportDispatch manualExportDispatch = ManualExportDispatch::Inactive;
+    // Studio request, not the AV session. Lives through durable settling
+    // and private readback. Only this QObject thread changes the weak slot.
+    std::weak_ptr<ManualSavedOutputMac::Capture> manualSavedOutputStop;
+    std::shared_ptr<const NativeExportTrace> exportTrace;
+    QString exportTraceStaging;
+    qint64 exportTraceLastTick = -1;
+    int exportTraceLastStatus = -1;
     QTimer timer;
     QImage frame;
     QImage compositedFrame;
@@ -1293,6 +1627,7 @@ struct MediaEngine::Impl {
 };
 
 MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<Impl>()) {
+    d->hoverDelivery->target = this;
     d->previewSources.countLimit = 48;
     d->previewBuildPool.setMaxThreadCount(1);
     d->hoverTimer.setSingleShot(true);
@@ -1305,6 +1640,12 @@ MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<
 }
 
 MediaEngine::~MediaEngine() {
+    if (const auto capture = d->manualSavedOutputStop.lock())
+        capture->revoke();
+    {
+        std::lock_guard lock(d->hoverDelivery->mutex);
+        d->hoverDelivery->target = nullptr;
+    }
     if (d->previewBuildCancel) d->previewBuildCancel->store(true);
     d->previewBuildPool.clear();
     d->previewBuildPool.waitForDone();
@@ -1698,6 +2039,7 @@ void MediaEngine::decodeHover() {
         return;
     d->hoverInFlight = true;
     d->lastHoverDecode.start();
+    const auto delivery = d->hoverDelivery;
     QPointer<MediaEngine> self(this);
     auto generation = d->hoverGeneration;
     auto at = CMTimeMake(frame, d->fps);
@@ -1707,7 +2049,14 @@ void MediaEngine::decodeHover() {
                                                  AVAssetImageGeneratorResult status, NSError *) {
                                auto result =
                                    status == AVAssetImageGeneratorSucceeded ? qtImage(image) : QImage{};
-                               dispatch_async(dispatch_get_main_queue(), ^{
+                               std::lock_guard lock(delivery->mutex);
+                               auto *target = delivery->target;
+                               if (!target)
+                                   return;
+                               // Qt offscreen dispatchers need not drain Apple's
+                               // main dispatch queue. The receiver context owns
+                               // the queued event and discards it on destruction.
+                               QMetaObject::invokeMethod(target, [self, generation, frame, at, result] {
                                  if (!self || self->d->hoverGeneration != generation)
                                      return;
                                  auto &state = *self->d;
@@ -1726,7 +2075,7 @@ void MediaEngine::decodeHover() {
                                  }
                                  if (state.hoverTarget != frame && state.hoverTarget != state.hoverDecoded)
                                      state.hoverTimer.start(self->scrubbing() ? 0 : qMax<qint64>(0, 24 - state.lastHoverDecode.elapsed()));
-                               });
+                               }, Qt::QueuedConnection);
                              }];
 }
 void MediaEngine::updateScrubPosition(qint64 position) {
@@ -1820,6 +2169,19 @@ void MediaEngine::stop() {
 void MediaEngine::tick() {
     @autoreleasepool {
         if (d->session) {
+            if (const auto trace = d->exportTrace) {
+                const qint64 now = trace->clock.elapsed();
+                const int status = int(d->session.status);
+                if (d->exportTraceLastTick < 0 || now - d->exportTraceLastTick >= 1000 ||
+                    status != d->exportTraceLastStatus) {
+                    auto fields = nativeExportState(d->session, d->exportTraceStaging);
+                    fields.insert("sincePreviousSampleMs", d->exportTraceLastTick < 0 ?
+                        qint64(0) : now - d->exportTraceLastTick);
+                    trace->phase("gui_sample", fields);
+                    d->exportTraceLastTick = now;
+                    d->exportTraceLastStatus = status;
+                }
+            }
             double progress = d->session.progress;
             if (progress != d->progress) {
                 d->progress = progress;
@@ -2061,8 +2423,9 @@ bool MediaEngine::thumbnail(const QString &path, const QString &destination) {
         QImageReader reader(path);
         reader.setAutoTransform(true);
         QImage still = reader.read();
-        return !still.isNull() &&
-               still.scaled(480, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(destination, "PNG");
+        if (still.isNull()) return false;
+        const auto scaled = still.scaled(480, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        return DerivedImage::previewPixels(scaled).save(destination, "PNG");
     }
 }
 namespace {
@@ -2211,6 +2574,9 @@ QString MediaEngine::makeProxy(const QString &path, const QString &cacheDir,
                                                                 AVVideoAllowFrameReorderingKey : @NO
                                                             }
                                                         }];
+        // No asset or track tag dictionary belongs in a decoded preview.
+        writer.metadata = @[];
+        input.metadata = @[];
         auto transform = video.preferredTransform;
         transform.tx *= scale;
         transform.ty *= scale;
@@ -2362,78 +2728,225 @@ QJsonObject MediaEngine::timelineArtwork(const QString &path, const QString &cac
 }
 
 void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
+    exportProjectImpl(doc, path, {});
+}
+
+void MediaEngine::exportProjectImpl(const QJsonObject &doc, const QString &path, ExportCompletion completion,
+                                    std::shared_ptr<ManualSavedOutputMac::Capture> capture) {
+    const std::shared_ptr<const NativeExportTrace> trace =
+        qEnvironmentVariableIntValue("ANTCUT_NATIVE_EXPORT_TRACE") == 1 ?
+        std::make_shared<NativeExportTrace>() : nullptr;
+    // Silence by default; opt-in runs use a private diagnostic sink.
+    if (trace) trace->phase("entered", {{"projectId", Diagnostics::id(doc.value("id"))},
+        {"clipCount", doc.value("clips").toArray().size()}, {"revision", doc.value("revision").toInteger()}});
     if (d->session) {
-        emit mediaError(QStringLiteral("已有视频正在导出"));
+        if (trace) trace->phase("rejected_busy");
+        const auto error = QStringLiteral("已有视频正在导出");
+        if (completion)
+            completion({}, error); // Do not send this refusal to the active run.
+        else
+            emit mediaError(error);
         return;
     }
+    const bool owned = bool(completion);
+    if (capture && (!owned || d->manualSavedOutputStop.lock() != capture ||
+                    capture->binding().destination != path || !capture->active())) {
+        capture->abandon();
+        capture.reset(); // Ordinary export still has exactly its original outcome.
+    }
+    const QPointer<MediaEngine> guard(this);
+    const auto complete = [guard, completion = std::move(completion)](const QString &output, const QString &error) {
+        if (!guard)
+            return;
+        if (completion)
+            completion(output, error);
+        if (guard)
+            emit guard->exportFinished(output, error);
+    };
     QFileInfo target(path);
     if (path.isEmpty() || target.exists() || !target.dir().exists()) {
-        emit exportFinished({}, QStringLiteral("请选择有效的空闲输出文件名"));
+        if (trace) trace->phase("rejected_destination");
+        complete({}, QStringLiteral("请选择有效的空闲输出文件名"));
         return;
     }
     auto bounded = doc;
     Edit::trimFilmTail(bounded);
+    if (trace) trace->phase("build_enter");
     Timeline t = build(bounded);
+    if (trace) trace->phase("build_return", {{"composition", t.composition != nil},
+        {"reason", t.error.isEmpty() ? QString{} : Diagnostics::errorCode(t.error)}});
     if (!t.error.isEmpty() || !t.composition) {
-        emit exportFinished({}, t.error.isEmpty() ? QStringLiteral("请先添加时间线片段") : t.error);
+        complete({}, t.error.isEmpty() ? QStringLiteral("请先添加时间线片段") : t.error);
         return;
     }
+    const auto exportRange = bounded["exportRange"].toObject();
+    const auto duration = Edit::filmEnd(bounded);
+    const auto start = qBound<qint64>(0, exportRange["inMs"].toInteger(), duration);
+    const auto end = qBound<qint64>(0, exportRange["outMs"].toInteger(duration), duration);
+    if (end <= start) {
+        if (trace) trace->phase("rejected_range");
+        complete({}, QStringLiteral("时间线选区为空，请调整入点或出点"));
+        return;
+    }
+    const auto selectedRange = CMTimeRangeMake(ms(start), ms(end - start));
+    std::shared_ptr<QTemporaryDir> audioPadding;
+    qsizetype audioGaps = 0;
+    QElapsedTimer paddingClock;
+    if (trace) paddingClock.start();
+    if (!padSelectedExportAudio(t, selectedRange, audioPadding, audioGaps)) {
+        if (trace) trace->phase("audio_padding_failed", {{"reason", Diagnostics::errorCode(t.error)}});
+        complete({}, t.error);
+        return;
+    }
+    if (trace) trace->phase("audio_padding_ready", {{"gapCount", audioGaps},
+        {"preparedMs", paddingClock.elapsed()}, {"scratchBytes", audioPadding ?
+            QFileInfo(audioPadding->filePath("padding.caf")).size() : qint64(0)}});
+    if (trace) trace->phase("session_create_enter");
     AVAssetExportSession *session =
         [[AVAssetExportSession alloc] initWithAsset:t.composition
                                          presetName:AVAssetExportPresetHighestQuality];
     if (!session || ![session.supportedFileTypes containsObject:AVFileTypeMPEG4]) {
-        emit exportFinished({}, QStringLiteral("系统无法创建 MP4 编码器"));
+        if (trace) trace->phase("session_unavailable");
+        complete({}, QStringLiteral("系统无法创建 MP4 编码器"));
         return;
     }
     QString staging =
         target.dir().absoluteFilePath(".ant-" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".mp4");
     session.outputURL = fileURL(staging);
     session.outputFileType = AVFileTypeMPEG4;
-    const auto exportRange = bounded["exportRange"].toObject();
-    const auto duration = Edit::filmEnd(bounded);
-    const auto start = qBound<qint64>(0, exportRange["inMs"].toInteger(), duration);
-    const auto end = qBound<qint64>(0, exportRange["outMs"].toInteger(duration), duration);
-    if (end <= start) {
-        emit exportFinished({}, QStringLiteral("时间线选区为空，请调整入点或出点"));
-        return;
-    }
+    // Filter transferred identifying items (including location), not the
+    // playback metadata or the composition's authored picture and sound.
+    session.metadataItemFilter = [AVMetadataItemFilter metadataItemFilterForSharing];
     session.videoComposition = t.video;
     session.audioMix = t.audio;
-    session.timeRange = CMTimeRangeMake(ms(start), ms(end - start));
+    session.timeRange = selectedRange;
     session.shouldOptimizeForNetworkUse = YES;
     d->timer.start();
     d->session = session;
+    d->exportTrace = trace;
+    if (trace) {
+        d->exportTraceStaging = staging;
+        d->exportTraceLastTick = -1;
+        d->exportTraceLastStatus = -1;
+        trace->phase("session_ready", nativeExportState(session, staging));
+    }
+    const auto deliver = [guard, session, trace, complete](const QString &output, const QString &error) {
+        if (!guard || guard->d->session != session)
+            return;
+        guard->d->progress = error.isEmpty() ? 1 : 0;
+        guard->d->session = nil;
+        guard->d->exportTrace.reset();
+        guard->d->exportTraceStaging.clear();
+        emit guard->exportChanged();
+        if (trace) trace->phase("gui_changed_return");
+        complete(output, error);
+        if (trace) trace->phase("gui_finished_return", {{"success", error.isEmpty()}});
+    };
     d->progress = 0;
+    using Dispatch = Impl::ManualExportDispatch;
+    if (owned)
+        d->manualExportDispatch = Dispatch::Waiting;
     emit exportChanged();
-    QPointer<MediaEngine> guard(this);
+    if (!guard)
+        return;
+    if (owned) {
+        const bool cancelled = d->manualExportDispatch == Dispatch::Cancelled;
+        d->manualExportDispatch = Dispatch::Inactive;
+        if (cancelled) {
+            // Nothing was dispatched; do not touch the uncreated stage path.
+            if (audioPadding)
+                audioPadding->remove();
+            if (trace) trace->phase("cancelled_before_dispatch");
+            deliver({}, QStringLiteral("导出已取消"));
+            return;
+        }
+    }
     const QString destination = target.absoluteFilePath();
+    if (trace) trace->phase("dispatch_enter");
     [session exportAsynchronouslyWithCompletionHandler:^{
+      // Retain the isolated source until AVFoundation has finished reading
+      // every inserted sample (success, failure or cancellation).
+      if (trace) trace->phase("callback_enter", nativeExportState(session, staging));
+      if (audioPadding) {
+          const bool removed = audioPadding->remove();
+          if (trace) trace->phase("audio_padding_cleanup", {{"removed", removed}});
+      }
       QString error;
       if (session.status == AVAssetExportSessionStatusCancelled)
           error = QStringLiteral("导出已取消");
       else if (session.status != AVAssetExportSessionStatusCompleted)
           error = errorText(session.error);
-      else {
+      else if (audioPadding && !paddedAudioCoverageCurrent(staging, selectedRange.duration)) {
+          error = QStringLiteral("导出音频时长待核对");
+          if (trace) trace->phase("audio_padding_output_invalid");
+      } else {
           const QByteArray from = QFile::encodeName(staging), to = QFile::encodeName(destination);
           // Atomic exclusive rename also works on writable volumes without hard links.
-          if (::renamex_np(from.constData(), to.constData(), RENAME_EXCL) != 0 &&
-              ::link(from.constData(), to.constData()) != 0)
-              error = QStringLiteral("保存导出文件失败：%1").arg(QString::fromLocal8Bit(strerror(errno)));
+          if (trace) trace->phase("publish_enter");
+          if (capture)
+              capture->observeBeforeRename(staging, destination);
+          const int renamed = ::renamex_np(from.constData(), to.constData(), RENAME_EXCL);
+          const int renameError = renamed == 0 ? 0 : errno;
+          int linked = -1, linkError = 0;
+          if (renamed != 0) {
+              linked = ::link(from.constData(), to.constData());
+              linkError = linked == 0 ? 0 : errno;
+              if (linked != 0)
+                  error = QStringLiteral("保存导出文件失败：%1").arg(QString::fromLocal8Bit(strerror(linkError)));
+          }
+          if (capture)
+              capture->observeRenameResult(renamed == 0);
+          if (trace) trace->phase("publish_return", {{"renameSucceeded", renamed == 0},
+              {"renameErrno", renameError}, {"linkAttempted", renamed != 0}, {"linkSucceeded", linked == 0},
+              {"linkErrno", linkError}, {"destinationPresent", QFileInfo(destination).isFile()},
+              {"destinationBytes", QFileInfo(destination).size()}});
       }
       if (session.status != AVAssetExportSessionStatusCompleted && error.isEmpty())
           error = QStringLiteral("系统未完成导出");
+      if (capture && !error.isEmpty()) {
+          if (session.status == AVAssetExportSessionStatusCancelled)
+              capture->revoke();
+          else
+              capture->abandon();
+      }
       QFile::remove(staging);
-      QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, error, destination] {
-        if (!guard)
-            return;
-        guard->d->progress = error.isEmpty() ? 1 : 0;
-        guard->d->session = nil;
-        emit guard->exportChanged();
-        emit guard->exportFinished(error.isEmpty() ? destination : QString{}, error);
+      if (trace) trace->phase("queue_enter", {{"reason", error.isEmpty() ? QString{} : Diagnostics::errorCode(error)},
+          {"stagingRemaining", QFileInfo::exists(staging)}});
+      const bool queued = QMetaObject::invokeMethod(QCoreApplication::instance(), [guard, error, destination, trace, deliver] {
+        if (trace) trace->phase("gui_delivery", {{"engineAlive", bool(guard)}});
+        deliver(error.isEmpty() ? destination : QString{}, error);
       }, Qt::QueuedConnection);
+      if (capture && !queued)
+          capture->abandon();
+      if (trace) trace->phase("queue_return", {{"queued", queued}});
     }];
+    if (trace) trace->phase("dispatch_return");
 }
-void MediaEngine::cancelExport() { [d->session cancelExport]; }
+bool MediaEngine::armManualSavedOutputStop(
+    const std::shared_ptr<ManualSavedOutputMac::Capture> &capture) noexcept {
+    if (!capture || !d->manualSavedOutputStop.expired())
+        return false;
+    d->manualSavedOutputStop = capture;
+    return true;
+}
+void MediaEngine::disarmManualSavedOutputStop(
+    const std::shared_ptr<ManualSavedOutputMac::Capture> &capture) noexcept {
+    if (capture && d->manualSavedOutputStop.lock() == capture)
+        d->manualSavedOutputStop.reset();
+}
+void MediaEngine::cancelExport() {
+    // Also works after d->session is cleared, before or during private readback.
+    // No signal/user callback is emitted by this revocation.
+    if (const auto capture = d->manualSavedOutputStop.lock())
+        capture->revoke();
+    if (const auto trace = d->exportTrace) trace->phase("cancel_requested");
+    using Dispatch = Impl::ManualExportDispatch;
+    if (d->manualExportDispatch != Dispatch::Inactive) {
+        d->manualExportDispatch = Dispatch::Cancelled;
+        return;
+    }
+    [d->session cancelExport];
+}
 void registerMediaTypes() {
     Sticker::registerTypes();
     registerSourcePreviewTypes();

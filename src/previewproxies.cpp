@@ -268,6 +268,14 @@ void Studio::pumpProxies() {
     watcher->setFuture(QtConcurrent::run(&proxyPool, [source, target, dir = directory, stop = stopProxy](QPromise<Result> &promise) {
         promise.setProgressRange(0, 100);
         try {
+#ifdef Q_OS_WIN
+            // A moved or replaced source must not create a fresh target
+            // as a side effect of a stale queue item. Keep the post-check.
+            if (MediaEngine::proxyFilePath(source, dir + "/proxies") != target) {
+                promise.addResult(qMakePair(QStringLiteral("原片已更新，正在重新匹配代理"), -1));
+                return;
+            }
+#endif
             bool audio = false;
             const auto made = MediaEngine::makeProxy(source, dir + "/proxies", stop, &audio,
                 [&](int percent) { promise.setProgressValue(percent); });
@@ -282,6 +290,46 @@ void Studio::pumpProxies() {
 }
 
 void Studio::restoreProxyQueue() {
+#ifdef Q_OS_WIN
+    // Durable keys are part of the recovery proof. Finish the cursor before
+    // any writes. Do not enqueue in memory until the transaction commits.
+    if (!db.count("pendingPreviewProxies")) return;
+    QList<QPair<QString, QString>> pending;
+    int obsolete = 0, withheld = 0;
+    const auto cache = directory + "/proxies";
+    db.transaction([&] {
+        QList<QString> retire;
+        db.visitNewest("pendingPreviewProxies", [&](const QString &key, const QJsonObject &job) {
+            if (key.isEmpty() || job.value("target") != key) {
+                ++withheld;
+                return true;
+            }
+            const auto version = WindowsPreviewCache::generation(cache, key);
+            if (version == WindowsPreviewCache::Generation::Unknown) {
+                ++withheld;
+                return true;
+            }
+            if (version == WindowsPreviewCache::Generation::Retired) {
+                // Superseded queue work only. Do not decode, re-key, remove
+                // old media, or grant a new source read during migration.
+                retire.append(key);
+                return true;
+            }
+            const auto source = job.value("source").toString();
+            if (source.isEmpty() || previewProxies.value(key).state == "ready")
+                retire.append(key);
+            else if (!previewProxies.contains(key))
+                pending.append({source, key});
+            return true;
+        });
+        for (const auto &key : retire) db.erase("pendingPreviewProxies", key);
+        obsolete = int(retire.size());
+    });
+    for (auto it = pending.crbegin(); it != pending.crend(); ++it)
+        scheduleProxy(it->first, it->second, false);
+    Diagnostics::record("media.proxy_queue_restored", {{"restored", int(pending.size())},
+                                                        {"obsolete", obsolete}, {"withheld", withheld}});
+#else
     const auto entries = db.list("pendingPreviewProxies");
     if (entries.isEmpty()) return;
     int restored = 0, obsolete = 0;
@@ -301,6 +349,7 @@ void Studio::restoreProxyQueue() {
         }
     });
     Diagnostics::record("media.proxy_queue_restored", {{"restored", restored}, {"obsolete", obsolete}});
+#endif
 }
 
 void Studio::prioritizeProxy(const QString &assetId, bool retry) {

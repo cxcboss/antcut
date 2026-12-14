@@ -157,7 +157,14 @@ QString errorCode(const QString &message) {
     if (reason.startsWith(u"未取得已核对的原片单人参考音色")) return "source_voice_unavailable";
     if (reason.startsWith(u"修剪范围超出素材时长") || reason.startsWith(u"返修修剪入点超出可用区间")) return "trim_out_of_bounds";
     if (reason.startsWith(u"连续剪辑超出启用的原片区间")) return "enabled_source_out_of_bounds";
-    if (reason.startsWith(u"模型未返回可执行的时间线剪辑指令")) return "empty_timeline_plan";
+    // Fixed internal authorization failures, never the raw owner/provider text.
+    if (reason.startsWith(u"本轮未授权新增音频或全片混音") ||
+        reason.startsWith(u"派生音频操作超出本轮授权") ||
+        reason.startsWith(u"本轮未授权全片混音") ||
+        reason.startsWith(u"本轮未授权新增库音频"))
+        return "audio_authority_denied";
+    if (reason.startsWith(u"模型未返回可执行的时间线剪辑指令") || reason == emptyPlanNotice())
+        return "empty_timeline_plan";
     if (reason.startsWith(u"模型回复缺少可读取的 JSON 对象")) return "plan_reply_not_json";
     if (reason.startsWith(u"每次最多向项目助手查询两项记录")) return "plan_lookup_limit";
     if (reason.startsWith(u"模型返回的剪辑指令 commands")) return "plan_commands_invalid";

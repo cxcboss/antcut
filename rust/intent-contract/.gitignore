@@ -1,0 +1,10 @@
+target/
+native-build/
+evidence/media/
+
+native-build-sdk/
+Helpers/
+Helpers
+native-home/
+release-artifact/
+evidence/

@@ -167,7 +167,7 @@ AntDialog {
                         id: row
                         anchors.fill: parent
                         anchors.margins: 6
-                        CheckBox {
+                        AntCheckBox {
                             checked: line.selected
                             Accessible.name: "剪去该区间"
                             onToggled: {

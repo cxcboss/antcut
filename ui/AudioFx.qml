@@ -24,7 +24,7 @@ ColumnLayout {
             visible: !root.timbrePage && root.items.some(c => (c.audioEffects || []).length > 0)
             text: "清除效果"
             plain: true
-            implicitHeight: 24
+            implicitHeight: Theme.controlSm
             onClicked: root.apply({audioEffects: []})
         }
     }
@@ -46,7 +46,7 @@ ColumnLayout {
                 text: modelData[1] + (mixed ? " · 混合" : "")
                 Layout.fillWidth: true
                 Layout.preferredWidth: 1
-                implicitHeight: 30
+                implicitHeight: Theme.controlSm
                 enabled: !studio.busy
                 active: root.items.length > 0 && root.items.every(matches)
                 Accessible.checkable: true

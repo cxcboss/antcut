@@ -2,8 +2,10 @@
 #include "common.h"
 #include "core/diagnostics.h"
 #include "core/edits.h"
+#include "core/transitions.h"
 #include "core/managercontext.h"
 #include "editplan.h"
+#include "selectedstylecomposition.h"
 #include <algorithm>
 
 namespace {
@@ -61,6 +63,15 @@ QString Studio::verifyEditStep(QJsonObject &job, const QJsonObject &command, con
         const auto ids = type == "remove" ? QJsonArray{command["clipId"]} : command["clipIds"].toArray();
         for (const auto &value : ids)
             if (indexOfId(clips, value.toString()) >= 0) return QStringLiteral("要删除的片段仍在时间线上");
+    } else if(type=="setTransition"){
+        // A revision or unrelated delta cannot prove the intended cut.
+        // Re-applying this idempotent exact transition to a private copy
+        // must leave the saved clip array unchanged.
+        try{
+            auto check=document;
+            Transition::apply(check,command);
+            if(check["clips"]!=document["clips"])return QStringLiteral("保存的转场未落在指定有效切点");
+        }catch(const std::exception&){return QStringLiteral("指定的转场切点已变化，无法核对");}
     } else if (type == "setTrackEnabled") {
         for (const auto &value : clips) {
             const auto clip = value.toObject();
@@ -81,7 +92,7 @@ QString Studio::verifyEditStep(QJsonObject &job, const QJsonObject &command, con
                              {"clipCount", clips.size()}, {"durationMs", endOf(clips)}});
     if (steps.size() > 150) steps.removeFirst();
     job["verifiedSteps"] = steps;
-    if (changed && !skipped && EditPlan::timelineCommand(type))
+    if (!skipped && EditPlan::timelineCommand(type) && db.applied("delta/" + pid + "/" + step))
         job["savedTimelineEdit"] = true;
     Diagnostics::record("editor.step_checked", {{"jobId", Diagnostics::id(job["id"])}, {"command", type},
         {"index", job["index"]}, {"changed", changed}, {"skipped", skipped}, {"revision", revision}});
@@ -95,7 +106,7 @@ bool Studio::repairEditStep(QJsonObject job, const QString &reason) {
     const bool rebuild = job["timelineRebuildTarget"].isString();
     const auto previousRepairs = job["repairCount"].toInt();
     const auto perStep = job["lastRepairedIndex"].toInt(-1) == index ? job["stepRepairCount"].toInt() : 0;
-    if (!job["verifiedEditing"].toBool() || job["stage"] != "execute" || job["status"] != "running" ||
+    if (job["legacyUnconfirmedStep"].toBool() || !job["verifiedEditing"].toBool() || job["stage"] != "execute" || job["status"] != "running" ||
         !activeJobs.contains(id) || index < 0 || index >= queue.size() ||
         previousRepairs >= (rebuild ? 12 : repairLimit) || (rebuild && perStep >= repairLimit))
         return false;
@@ -134,17 +145,43 @@ void Studio::acceptCompletionCheck(QJsonObject job, const QJsonObject &reply) {
     const auto summary = ManagerContext::safeText(check["summary"].toString(), 420);
     const auto commands = reply["commands"].toArray();
     const auto document = db.get("documents", job["projectId"].toString());
+    if(SelectedStyleComposition::requested(job)){
+        const auto proof=SelectedStyleComposition::current(db,job,document);
+        if(proof.isEmpty()||!SelectedStyleComposition::recordsCurrent(db,job,proof)||!SelectedStyleComposition::reviewCurrent(db,job,document)||
+           !SelectedStyleComposition::trimPlan(proof,document,commands)){
+            job["outcomeNotVerified"]=true;job["outcomePartial"]=db.hasRoundEdits(job.value("projectId").toString(),id);
+            job["wantsExport"]=false;updateJob(job);failJob(id,"已保存主画面或返修范围待核对。");return;
+        }
+    }
     const auto verified = job["verifiedSteps"].toArray();
-    const bool savedEdit = job["savedTimelineEdit"].toBool() || std::any_of(verified.cbegin(), verified.cend(), [](const auto &entry) {
-        const auto step = entry.toObject();
-        return step["result"] == "saved" && EditPlan::timelineCommand(step["command"].toObject()["type"].toString());
-    });
+    const bool savedEdit=job["savedTimelineEdit"].toBool()&&db.hasRoundEdits(job["projectId"].toString(),id);
     const bool requiresEdit = job["requiresTimelineEdit"].toBool();
     QJsonObject report{{"jobId", Diagnostics::id(id)}, {"projectId", Diagnostics::id(job["projectId"])},
         {"steps", verified.size()}, {"revision", document["revision"]}, {"commandCount", commands.size()},
         {"savedTimelineEdit", savedEdit}};
     if (QStringList{"passed", "needsChanges", "informational", "blocked"}.contains(state))
         report["replyStatus"] = state;
+    // Host validation is independent of the provider/helper. A malformed
+    // verifier cannot cause paragraph repair or any edit; at most one host
+    // correction for an otherwise accepted malformed envelope. Helpers'
+    // own exhausted protocol rejection remains terminal in planJob.
+    const bool validStatus=report.contains("replyStatus");
+    const bool validEnvelope=reply["completionCheck"].isObject()&&reply["commands"].isArray()&&validStatus&&
+        !summary.isEmpty()&&((state=="needsChanges")==!commands.isEmpty());
+    if(!validEnvelope){
+        report["result"]="unmet";report["reason"]="completion_commands_inconsistent";
+        Diagnostics::record("editor.completion_checked",report,Diagnostics::Level::Warning);
+        const QString feedback=QStringLiteral("验收回复格式无效。completionCheck.status 为 needsChanges 时必须提供非空且有效的修复 commands；passed、informational、blocked 时 commands 必须为空。请核对当前已保存草稿，不重复已执行步骤。");
+        if(!job["completionProtocolRepair"].toBool()&&connectionConfig(job["connectionId"].toString())["kind"]!="local"){
+            job["completionProtocolRepair"]=true;job["planFeedback"]=feedback;
+            job["checkingCompletion"]=true;job["stage"]="plan";job["phase"]="正在核对验收回复";
+            updateJob(job);queueAdvance(id,30);return;
+        }
+        const auto publicProject=job["timelineRebuildTarget"].toString(job["projectId"].toString());
+        job["outcomeNotVerified"]=true;job["outcomePartial"]=db.hasRoundEdits(publicProject,id);
+        job["lastValidatedPlanError"]=ManagerContext::safeText(feedback,400);
+        updateJob(job);failJob(id,QStringLiteral("模型验收不完整，请重新核对草稿。"));return;
+    }
     const auto clips = document["clips"].toArray();
     QJsonArray missing;
     const auto ids = [](const QJsonArray &array) {
@@ -219,10 +256,11 @@ void Studio::acceptCompletionCheck(QJsonObject job, const QJsonObject &reply) {
     report["result"] = "unmet";
     report["reason"] = reason;
     Diagnostics::record("editor.completion_checked", report, Diagnostics::Level::Warning);
-    QString message = QStringLiteral("剪辑要求还未全部达到，草稿已保存 · ") + summary;
-    if (reason == "completion_no_saved_edit")
-        message = QStringLiteral("验收时未发现本轮已保存的时间线修改");
-    else if (summary.isEmpty())
-        message = QStringLiteral("没有取得可核对的验收结果，草稿已保存");
-    failJob(id, message);
+    const auto publicProject=job["timelineRebuildTarget"].toString(job["projectId"].toString());
+    const bool publicSaved=db.hasRoundEdits(publicProject,id);
+    QString message=(publicSaved?QStringLiteral("剪辑要求还未全部达到，已保留本轮修改 · "):
+        QStringLiteral("剪辑要求还未全部达到，本轮尚未写入修改 · "))+summary;
+    if(reason=="completion_no_saved_edit")message=QStringLiteral("验收时未发现本轮已保存的时间线修改");
+    job["outcomeNotVerified"]=true;job["outcomePartial"]=publicSaved;updateJob(job);
+    failJob(id,message);
 }

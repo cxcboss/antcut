@@ -1,0 +1,157 @@
+{
+  "base": "H01c02",
+  "experiments": {
+    "01-connection-check.patch": {
+      "bytes": 51323,
+      "files": {
+        "src/assistant/Providers.swift": [
+          "5901482fdcec5f2312b067b7d5d951bc00dc5a591d0f63f316c7b64c579cf5c6",
+          "eb70df1e070f23abe5e974625e1fb2107b944457a4244464ae7465e92f84e1ab"
+        ],
+        "src/assistant/main.swift": [
+          "29bbc41824784d1bd8a710778059ea0c6b41805287de02bd6f6805e5b4b10efd",
+          "8696c75b5c54c0af35854f678be5785915547335e7c1528c292786c0d513abd1"
+        ],
+        "src/settings.cpp": [
+          "435010998110d3a7a986f6fe032dd6792a61ffc408886e37bbea1987b16cdc64",
+          "d601ca6d2d0e21cf12c34e51cf9e87e023c0c4cc401d4976aff3264ab5c0ac4b"
+        ],
+        "src/studio.h": [
+          "a0852f45c87c7e363a930b2347b11d321b845b75a39869927c9f8533d3ae9174",
+          "3e110466e2f14d81604b00b8fe9c0ca39df707c76181692e38b6a25500621f3e"
+        ],
+        "ui/ConnectionDialog.qml": [
+          "fcde5320814a9563b39e3f29a22ff51ce90807b526c1b15c437aa040e1ac9758",
+          "ba7caf4273b6dda05ec955d6055715f60d27b197e1680c20b4b4899c1e557547"
+        ],
+        "ui/EditorKeys.qml": [
+          "ead5a608dc40b36ccd85e429077c2c81f77ffccd7dca77e1aae248ec37d890d9",
+          "3babf7ab5c4eb3a3a630f086e172419d72dcb183bd8a0ba5fa41be15b1b3600e"
+        ],
+        "ui/Main.qml": [
+          "08b653aab8c6f3941d682e5cb0f20c5f8e763f71f3c8141a6bde61158b7120c4",
+          "fa3317c0a3aa92da7320b500088e5398a4e793975cb72ebe67e1b0c3a1a76c9b"
+        ],
+        "ui/Manager.qml": [
+          "52e25b5a503b2d170e5a2782bcf84ae908ee1f89143a9358dc969dadaf415b5d",
+          "7244d9f790236391ab5539466231c0cf6b5b2d7aa51a054ca88490ab9ec7e2c2"
+        ]
+      },
+      "sha256": "1dbe88187a788e3893ea264caf4818f62718b9332ec31b79547e8c314b877c2c"
+    },
+    "02-explicit-effort.patch": {
+      "bytes": 231048,
+      "files": {
+        "src/assistant/Providers.swift": [
+          "eb70df1e070f23abe5e974625e1fb2107b944457a4244464ae7465e92f84e1ab",
+          "1e7a85c8572bfa41247b6ea525cf899f4c2f59d0c0a894f79cbc87d311691aed"
+        ],
+        "src/assistant/VisionProvider.swift": [
+          "a6fa79e2e0e9077edc1a72cdc09149a48cbfa104e307710636be3b337a6d1b6e",
+          "78f3760d0d57019a56c93402b9e7d3bebc8db6b3fefd96da51bad354041213c5"
+        ],
+        "src/assistant/main.swift": [
+          "8696c75b5c54c0af35854f678be5785915547335e7c1528c292786c0d513abd1",
+          "9a6b00d5c8e450f9252ae7c1a6d0996b86ed2e1c936f69c4875f0fef48f171bc"
+        ],
+        "src/execution.cpp": [
+          "05b5730d1cd6265ddae29432753985664fad23efb38179b898a23ecd79fc3a54",
+          "49d41ea5398712037ad3123aeba03e21e4f3f2cc03f1ca42a145442fc209419f"
+        ],
+        "src/jobs.cpp": [
+          "165f39b86e6f72d699f3fa935307d62b117256b8e5c2bb26650ba2299a2d3815",
+          "a7ba68b7cb6c8a227ce55d9709d007ff65bb52e1fbd7e1a7c08c87dcce3c7f37"
+        ],
+        "src/settings.cpp": [
+          "d601ca6d2d0e21cf12c34e51cf9e87e023c0c4cc401d4976aff3264ab5c0ac4b",
+          "b7754c0ecd5bb32a5786c1dd64898aa09413958ccd254d9bc29ac912237e7543"
+        ],
+        "src/studio.h": [
+          "3e110466e2f14d81604b00b8fe9c0ca39df707c76181692e38b6a25500621f3e",
+          "bd7d93c66ee8e066d6e42c37ae48da91d02f819df3f33790720f00246f162342"
+        ],
+        "ui/Chat.qml": [
+          "8af5e5eaeaf34dd30268cd3e4461fa09e5a3c9be7fdb716d1db6fec621c8ae20",
+          "f803ff0013ae6faf3574cd86910bf1a61c4d6984c42067eaed29e38cecd00f59"
+        ],
+        "ui/ConnectionDialog.qml": [
+          "ba7caf4273b6dda05ec955d6055715f60d27b197e1680c20b4b4899c1e557547",
+          "904d1ffac8686cc73aaaf012c971c6096eff719b89c0ba6ea737c673956be83a"
+        ],
+        "ui/Manager.qml": [
+          "7244d9f790236391ab5539466231c0cf6b5b2d7aa51a054ca88490ab9ec7e2c2",
+          "5e70d1ea0d56110cfedf2e3ac57fd1ace8b0e1b83dfac232a7454d23a880d1e2"
+        ]
+      },
+      "sha256": "f43df40c0a2da9e325697bf0e1675053a790ee7a711485708b9198c17a6ec532"
+    },
+    "03-history-draft.patch": {
+      "bytes": 200439,
+      "files": {
+        "src/core/edits.cpp": [
+          "e82f2e6ddc4e10d12b47f71561c6dba534be3123a4255fa014a183364f8c79bf",
+          "8dacae1504de7983a87cf506eb37365a84704363b0fc2d43e5afcbcf4ece7823"
+        ],
+        "src/core/store.cpp": [
+          "66a8484fcdad0c77d946209fdf7245fa85576b24a1c16f6cb67cdc71c225c939",
+          "e42ad2382aab0cee913ef28be9203c65e8f1ebb9a6e43c71e46dbec52797c54f"
+        ],
+        "src/core/store.h": [
+          "4491e766ca3767d504392a6939f0df80750ee90c3c54e9e1c51190b9c380d453",
+          "97be64ea4dae90e9bb9b397d50a972b2e3259fc1fa57fe516b8c516597303fe4"
+        ],
+        "src/selectedplanhistory_p.h": [
+          "5de3d0ce4f903a9c82e8a42af3d5ca049fd2200ca3f46bdc90c7810d6ab4c46a",
+          "918b881d3c82e7ec4b309a45e3d6c44737d2c0f6591ddf533e0b7a08e2bb5388"
+        ],
+        "src/studio.cpp": [
+          "c524e013722a9874568713031bff38844f36243476851581e578ca4770a01e8d",
+          "76496c98f8867d63314364005fc23b2b1e2fe8cd4b3cbdfcd93ab286ad29da5a"
+        ],
+        "src/studio.h": [
+          "a0852f45c87c7e363a930b2347b11d321b845b75a39869927c9f8533d3ae9174",
+          "0f44034b68c14739f53bcb03e21a2b510d4ef25123a0ec5bbfbe22c7580cf60e"
+        ],
+        "ui/AntTextArea.qml": [
+          "bce594e728811cfb7617cffcf79d41f42c259892628c40da4af5a0afd6f91bd6",
+          "7abe6571d60f567a9605ac02086e1e19a38fed9d5e69ce4573d6101a8c9425e8"
+        ],
+        "ui/CaptionInspector.qml": [
+          "51e2a7ad54794d3cc2280794ec12fdb4dfaad5156c3bdf7626cad222e251e4a1",
+          "96337fe7c6314e0b227f46ef26843a7b1d80fd064c03109b177107654f91a34b"
+        ],
+        "ui/CaptionWrites.qml": [
+          "156d7dcd1b7b0ff9615f072f60df6a3623461c8cdbee9d5652b39498211bb31c",
+          "5b2f53b0256ec8f4005d63866bb36784fc7f731df27d127fc4dfdacedd6024b2"
+        ],
+        "ui/Chat.qml": [
+          "8af5e5eaeaf34dd30268cd3e4461fa09e5a3c9be7fdb716d1db6fec621c8ae20",
+          "8538a2c415c0f0247a9ec7c16f7be8fc5936f134be1a33675a860a7ca9f5fc73"
+        ],
+        "ui/Editor.qml": [
+          "694f97e1bd54ebebe28e0fa309244cd3f834b36f89b966bc7084146107956dfb",
+          "3b17ce75c3bbcaac94dc1e8482479d980f0efd0732922129317189588b4c30c6"
+        ],
+        "ui/TextActions.qml": [
+          "aea1ceafb652ded9549b791359b90bed9fcf208e6c581a861a11ee69dd18f01a",
+          "a9cc4c3b981c633e70ad35c80c2e12dfe31974843c883d41c2f55e3ad9cdc00a"
+        ],
+        "ui/Timeline.qml": [
+          "c22248aca6955ad8c00e39e29403c0f76a53408df18ec953ceeade9902534708",
+          "b4e9c488454222197dfbd1cfe35edea214446fd81b61d089474e7d10d3c57d94"
+        ]
+      },
+      "sha256": "8618a2b1843f9d7e82936b62cad83c1cfa211d57e41caae18f5f7b0004d5ebbd"
+    }
+  },
+  "order": [
+    [
+      "01-connection-check.patch",
+      "02-explicit-effort.patch"
+    ],
+    [
+      "03-history-draft.patch"
+    ]
+  ],
+  "schema": 1
+}

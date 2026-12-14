@@ -1,7 +1,12 @@
 #include "store.h"
 #include "diagnostics.h"
 #include "edits.h"
+#include <QCryptographicHash>
 #include <QDateTime>
+#include <QHash>
+#include <QSet>
+#include <cmath>
+#include <utility>
 #include <QDir>
 #include <QJsonDocument>
 #include <QUuid>
@@ -41,6 +46,13 @@ class Query {
     void json(int i, const QJsonDocument &j) {
         auto bytes = j.toJson(QJsonDocument::Compact);
         check(db, sqlite3_bind_blob(st, i, bytes.constData(), bytes.size(), SQLITE_TRANSIENT));
+    }
+    void bindBlob(int i, const QByteArray &bytes) {
+        check(db, bytes.isEmpty() ? sqlite3_bind_zeroblob(st, i, 0)
+                                  : sqlite3_bind_blob(st, i, bytes.constData(), bytes.size(), SQLITE_TRANSIENT));
+    }
+    QByteArray blob(int col) const {
+        return QByteArray(static_cast<const char *>(sqlite3_column_blob(st, col)), sqlite3_column_bytes(st, col));
     }
     bool next() {
         int rc = sqlite3_step(st);
@@ -146,11 +158,14 @@ void Store::sql(const char *s) const {
 }
 void Store::transaction(const std::function<void()> &op) {
     sql("BEGIN IMMEDIATE");
+    writeTransaction_=true;
     try {
         op();
         sql("COMMIT");
+        writeTransaction_=false;
     } catch (...) {
         sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        writeTransaction_=false;
         throw;
     }
 }
@@ -161,6 +176,42 @@ QJsonObject Store::get(const QString &space, const QString &id) const {
     auto value = q.next() ? q.data(0).object() : QJsonObject{};
     if (space == "documents" && !value.isEmpty()) Edit::updateFrameRate(value);
     return value;
+}
+std::optional<QByteArray> Store::manualExportMarkerBody() const {
+    Query q(db, "SELECT CAST(body AS BLOB) FROM items WHERE space='app' AND id='manualExport'");
+    if (!q.next())
+        return std::nullopt;
+    return q.blob(0);
+}
+std::optional<QJsonObject> Store::manualExportRecord(const QString &id) const {
+    Query q(db, "SELECT body FROM items WHERE space='exports' AND id=?");
+    q.bind(1, id);
+    if (!q.next())
+        return std::nullopt;
+    // An empty/invalid object is present, not a missing record to reconstruct.
+    return QJsonDocument::fromJson(q.blob(0)).object();
+}
+QJsonArray Store::manualExportRows() const {
+    Query q(db, "SELECT body FROM items WHERE space='exports' ORDER BY rowid");
+    QJsonArray rows;
+    while (q.next()) {
+        const auto row = QJsonDocument::fromJson(q.blob(0)).object();
+        if (!row.isEmpty())
+            rows.append(row);
+    }
+    return rows;
+}
+bool Store::isolateManualExportMarker(const QString &archiveId, const QByteArray &expectedBody) {
+    if (!writeTransaction_ || archiveId.isEmpty())
+        return false;
+    // Move only the exact pending app record. No parse/serialize and no
+    // change to any exports row, draft, path or physical file.
+    Query q(db, "UPDATE items SET space='manualExportRecoveryIsolated', id=? "
+                "WHERE space='app' AND id='manualExport' AND CAST(body AS BLOB)=?");
+    q.bind(1, archiveId);
+    q.bindBlob(2, expectedBody);
+    q.next();
+    return sqlite3_changes(db) == 1;
 }
 int Store::count(const QString &space) const {
     Query q(db, "SELECT COUNT(*) FROM items WHERE space=?");
@@ -250,6 +301,9 @@ QJsonArray Store::chatContext(const QString &scope, const QString &messageId, co
     earlier.bind(2, boundary);
     while (turns.size() < turnLimit && earlier.next()) {
         const auto row = earlier.data(0).object();
+        // These remain visible in local chat/archival APIs, but never
+        // become model context, including when a later turn was queued.
+        if(row["localEvidenceOnly"]==true)continue;
         newest.append(row);
         if (row["role"] == "user" && !row["credentialSetup"].toBool()) turns.append(row["id"].toString());
     }
@@ -264,7 +318,10 @@ QJsonArray Store::chatContext(const QString &scope, const QString &messageId, co
         replies.bind(1, space);
         replies.bind(2, boundary);
         replies.bind(3, jsonStrings(turns));
-        while (replies.next()) history.append(replies.data(0).object());
+        while (replies.next()) {
+            const auto row=replies.data(0).object();
+            if(row["localEvidenceOnly"]!=true)history.append(row);
+        }
     }
     return history;
 }
@@ -343,6 +400,21 @@ void Store::record(const QString &project, const QString &actor, const QString &
     q.json(6, QJsonDocument(patch));
     q.next();
 }
+bool Store::hasRoundEdits(const QString&projectId,const QString&roundId)const{
+    if(projectId.isEmpty()||roundId.isEmpty())return false;
+    Query q(db,"SELECT 1 FROM edits WHERE project=? AND roundid=? LIMIT 1");
+    q.bind(1,projectId);q.bind(2,roundId);return q.next();
+}
+bool Store::hasSingleActiveAIRoundEdit(const QString&projectId,const QString&roundId)const{
+    return hasActiveAIRoundEdits(projectId,roundId,1);
+}
+bool Store::hasActiveAIRoundEdits(const QString&projectId,const QString&roundId,qsizetype count)const{
+    if(projectId.isEmpty()||roundId.isEmpty()||count<=0||count>512)return false;
+    Query q(db,"SELECT actor,undone,retired FROM edits WHERE project=? AND roundid=? LIMIT ?");
+    q.bind(1,projectId);q.bind(2,roundId);q.bind(3,qint64(count)+1);
+    qsizetype actual=0;while(q.next()){if(q.str(0)!="AI"||q.number(1)!=0||q.number(2)!=0||++actual>count)return false;}
+    return actual==count;
+}
 QJsonArray Store::history(const QString &id, int limit, bool includeChanges, const QString &actor, int offset) const {
     const QByteArray fields = includeChanges ? "seq,actor,label,roundid,created,undone,patch"
                                              : "seq,actor,label,roundid,created,undone";
@@ -362,10 +434,15 @@ QJsonArray Store::history(const QString &id, int limit, bool includeChanges, con
             QJsonArray changes;
             for (auto v : q.data(6).array()) {
                 auto change = v.toObject();
+                // Exact array order is private replay metadata. History
+                // summaries (including assistant context) need the recorded
+                // edit label, not a potentially large list of stable IDs.
+                if (change.value("space") == "entityOrder") continue;
                 const auto field = change["field"].toString();
                 if (QStringList{"waveform", "filmstrip", "thumbnail", "proxyPath"}.contains(field))
                     continue;
                 change.remove("index");
+                change.remove("replayOverlap"); // private exact replay geometry, not a semantic edit
                 for (auto k : {"before", "after"})
                     if (change[k].isObject()) {
                         auto value = change[k].toObject();
@@ -383,6 +460,111 @@ QJsonArray Store::history(const QString &id, int limit, bool includeChanges, con
     }
     return out;
 }
+QJsonObject Store::readSelectedPlanTail(const QString &project,
+        const std::function<QJsonObject(const QJsonObject &,const QJsonArray &,bool)> &inspect) const {
+    if (!inspect || project.isEmpty() || project.size()>96 || writeTransaction_ ||
+        sqlite3_get_autocommit(db)==0) return {};
+    // Do not inherit an earlier reader's snapshot via synchronous reentry.
+    for (auto *st=sqlite3_next_stmt(db,nullptr);st;st=sqlite3_next_stmt(db,st))
+        if (sqlite3_stmt_busy(st)) return {};
+    // Leave the first cursor on SQLITE_ROW until *after* inspect returns.
+    // All nested SELECTs on the same connection share its SQLite read snapshot.
+    Query pin(db,"SELECT body FROM items WHERE space='documents' AND id=? AND "
+                 "typeof(body)='blob' AND length(body) BETWEEN 2 AND 4194304");
+    pin.bind(1,project);
+    if (!pin.next()) return {};
+    const auto bytes=pin.blob(0);
+    const auto parsed=QJsonDocument::fromJson(bytes);
+    if (!parsed.isObject() || parsed.toJson(QJsonDocument::Compact)!=bytes) return {};
+    auto doc=parsed.object();
+    if (doc.value("id")!=project || !doc.value("clips").isArray() || !doc.value("assets").isArray() ||
+        doc.value("clips").toArray().size()>1200 || doc.value("assets").toArray().size()>512) return {};
+    Edit::updateFrameRate(doc); // same normalization as Store::get
+    // The later native-only uniqueness read may need every edit of
+    // this project. Cap its range up front; a large old project still
+    // opens, edits, saves and exports normally without this optional proof.
+    {
+        Query count(db,"SELECT 1 FROM edits INDEXED BY edits_project WHERE project=? LIMIT 1 OFFSET 4096");
+        count.bind(1,project);
+        if (count.next()) return {};
+    }
+    QJsonArray rows;
+    bool capped=false;
+    {
+        // Include inactive edits and unknown actors. Never silently step
+        // over a second AI, retired branch, malformed or truncated patch.
+        Query q(db,R"sql(
+SELECT seq,actor,roundid,undone,retired,undoOrder,
+    typeof(actor)='text' AND length(CAST(actor AS BLOB)) BETWEEN 1 AND 32
+    AND typeof(roundid)='text' AND length(CAST(roundid AS BLOB))<=128
+    AND typeof(undone)='integer' AND typeof(retired)='integer' AND typeof(undoOrder)='integer'
+    AND typeof(patch)='blob' AND length(patch) BETWEEN 3 AND 1048576, patch
+FROM edits WHERE project=? ORDER BY seq DESC LIMIT 34
+)sql");
+        q.bind(1,project);
+        qint64 total=0;
+        while (q.next()) {
+            if (rows.size()==33) { capped=true; break; }
+            const auto seq=q.number(0), undone=q.number(3), retired=q.number(4), order=q.number(5);
+            if (q.number(6)!=1 || seq<=0 || (undone!=0 && undone!=1) || (retired!=0 && retired!=1) ||
+                (retired && !undone) || order<0 || (undone && !order)) return {};
+            const auto raw=q.blob(7);
+            if ((total+=raw.size())>4194304) return {};
+            const auto patch=QJsonDocument::fromJson(raw);
+            if (!patch.isArray() || patch.array().isEmpty() || patch.array().size()>1201 ||
+                patch.toJson(QJsonDocument::Compact)!=raw) return {};
+            const auto actor=q.str(1);
+            rows.append(QJsonObject{{"seq",seq},{"actor",actor},{"round",q.str(2)},{"undone",bool(undone)},
+                                    {"retired",bool(retired)},{"undoOrder",order},{"patch",patch.array()}});
+            if (actor=="AI") break;
+        }
+    }
+    return inspect(doc,rows,capped);
+}
+
+QJsonObject Store::selectedPlanTerminalReply(const QString &project,const QString &job,const QString &owner) const {
+    // Under the live document cursor, admit exactly the owner-bound job
+    // head. A missing expression index is not permission to scan other jobs.
+    {
+        Query head(db,"SELECT id FROM items INDEXED BY jobs_message WHERE space='jobHeads' "
+                      "AND json_extract(CAST(body AS TEXT),'$.messageId')=? LIMIT 2");
+        head.bind(1,owner);
+        if (!head.next() || head.str(0)!=job || head.next()) return {};
+    }
+    // Bound work *before* JSON parsing. Require the whole current project
+    // chat to fit, not just the newest suffix: a second reply is ambiguous.
+    const auto space=QStringLiteral("chat/")+project;
+    qint64 rows=0,total=0;
+    {
+        Query size(db,"SELECT length(CAST(id AS BLOB)),typeof(body)='blob',length(body) "
+                      "FROM items INDEXED BY items_space_sequence WHERE space=? LIMIT 129");
+        size.bind(1,space);
+        while (size.next()) {
+            const auto n=size.number(2);
+            if (++rows>128 || size.number(0)<1 || size.number(0)>128 ||
+                !size.number(1) || n<2 || n>262144 || (total+=n)>2097152) return {};
+        }
+    }
+    if (!rows) return {};
+    QJsonObject result;
+    Query q(db,"SELECT id,body FROM items INDEXED BY items_space_sequence WHERE space=? LIMIT 129");
+    q.bind(1,space);
+    while (q.next()) {
+        const auto raw=q.blob(1);
+        if (--rows<0 || raw.size()<2 || raw.size()>262144 || (total-=raw.size())<0) return {};
+        const auto d=QJsonDocument::fromJson(raw);
+        if (!d.isObject() || d.toJson(QJsonDocument::Compact)!=raw) return {};
+        const auto row=d.object();
+        if (row.value("id")!=q.str(0)) return {};
+        if (row.value("jobId")!=job && row.value("replyTo")!=owner) continue;
+        if (!result.isEmpty() || row.value("jobId")!=job || row.value("replyTo")!=owner ||
+            raw.size()>65536) return {};
+        result=row;
+    }
+    if (rows || total) return {};
+    return result;
+}
+
 QJsonArray Store::undoEntries(const QString &id, bool redo, bool round) const {
     QString sql;
     if (redo)
@@ -411,6 +593,700 @@ void Store::markUndo(qint64 seq, bool undone) {
     q.bind(2, seq);
     q.next();
 }
+
+
+namespace {
+constexpr int guardedHistoryRows=512, guardedRoundRows=64;
+constexpr qint64 historyTotalBytes=8388608;
+const QString historyWitnessSpace=QStringLiteral("nativeHistoryReplay/v1");
+constexpr char staleHistory[]="编辑历史或草稿已变化，未修改。";
+constexpr char unsupportedHistory[]="当前历史无法安全撤销或重做，未修改。";
+
+// A policy refusal leaves the saved status intact. A failed save, cursor
+// or post-write readback is still a StoreError, never a successful edit.
+void historyRequire(bool yes,const char *why=staleHistory) {
+    if (!yes) throw Store::EditHistory::Rejected(why);
+}
+void historyWritten(bool yes) {
+    if (!yes) throw StoreError("历史保存核对失败，请重开核对");
+}
+bool historyProject(const QString &id) { return !id.isEmpty(); }
+bool witnessedHistoryProject(const QString &id) {
+    const QUuid uuid(id);
+    return !uuid.isNull() && uuid.toString(QUuid::WithoutBraces)==id;
+}
+bool sparseHistoryValue(const QJsonValue &value) {
+    return value.isUndefined() || value.isNull();
+}
+QJsonObject plainManualHistoryShape(QJsonObject doc) {
+    // A legacy absent or null list had the ordinary native empty-list
+    // semantics. This is only a roundtrip comparison, not a write or CAS basis.
+    for (auto k:{"assets","clips"})
+        if (sparseHistoryValue(doc.value(k))) doc[k]=QJsonArray{};
+    return doc;
+}
+bool historyName(const QJsonValue &v,qsizetype max=128) {
+    const auto s=v.toString();
+    return v.isString() && !s.isEmpty() && s.size()<=max && !s.contains(QChar(0));
+}
+bool historyWhole(const QJsonValue &v,qint64 min,qint64 max=9007199254740991LL) {
+    const auto n=v.toInteger(-1);
+    return v.isDouble() && n>=min && n<=max;
+}
+QString historyDigest(const QByteArray &bytes) {
+    return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+}
+QString historyShape(QJsonObject value) {
+    value.remove("revision");
+    value.remove("updatedAt");
+    value.remove("openedAt");
+    const auto bytes=QJsonDocument(value).toJson(QJsonDocument::Compact);
+    return bytes.size()<=historyTotalBytes ? historyDigest(bytes) : QString{};
+}
+struct HistoryRow {
+    qint64 seq=0, order=0;
+    QString actor, round, label, digest;
+    bool undone=false, retired=false;
+    QJsonArray patch;
+};
+constexpr char historyColumns[] =
+    "seq,actor,roundid,label,undone,retired,undoOrder,"
+    "typeof(actor)='text' AND length(CAST(actor AS BLOB)) BETWEEN 1 AND 64 "
+    "AND typeof(roundid)='text' AND length(CAST(roundid AS BLOB))<=512 "
+    "AND typeof(label)='text' AND length(CAST(label AS BLOB))<=4096 "
+    "AND typeof(undone)='integer' AND typeof(retired)='integer' AND typeof(undoOrder)='integer' "
+    "AND typeof(patch)='blob' AND length(patch) BETWEEN 3 AND 1048576,"
+    "CASE WHEN typeof(patch)='blob' AND length(patch) BETWEEN 3 AND 1048576 THEN patch END";
+
+bool validHistoryPatch(const QJsonArray &a) {
+    if (a.isEmpty() || a.size()>2048) return false;
+    QSet<QString> seen, whole, fieldEntities;
+    for (const auto &v:a) {
+        const auto op=v.toObject();
+        const auto space=op.value("space").toString();
+        const auto id=op.value("id").toString(), field=op.value("field").toString(),
+                   sub=op.value("subfield").toString();
+        if (space=="entityOrder") {
+            const auto entity=op.value("entitySpace").toString();
+            if ((entity!="clips" && entity!="assets") || op.size()!=5 || op.value("version")!=1 ||
+                !op.value("beforeOrder").isArray() || !op.value("afterOrder").isArray() ||
+                seen.contains("order:"+entity)) return false;
+            for (auto k:{"beforeOrder","afterOrder"}) {
+                QSet<QString> list;
+                for (const auto &item:op.value(k).toArray()) {
+                    if (!historyName(item) || list.contains(item.toString())) return false;
+                    list.insert(item.toString());
+                }
+            }
+            seen.insert("order:"+entity);
+            continue;
+        }
+        if ((space!="clips" && space!="assets" && space!="project") ||
+            !op.value("id").isString() || (space=="project" ? !id.isEmpty() : !historyName(op.value("id"))))
+            return false;
+        const bool fieldOperation=op.contains("field"), nested=op.contains("subfield");
+        const bool before=op.contains("before"), after=op.contains("after");
+        if ((!before && !after) || op.value("before")==op.value("after")) return false;
+        if (fieldOperation) {
+            if (!historyName(op.value("field")) || field=="id" || op.contains("index") ||
+                (space=="project" && (field=="clips" || field=="assets" || field=="revision" ||
+                                      field=="openedAt" || field=="updatedAt" || field=="createdAt")) ||
+                (nested && (space=="project" || field!="look" || !historyName(op.value("subfield"))))) return false;
+        } else {
+            const auto entity=op.value(before?"before":"after");
+            if (space=="project" || nested || before==after || !historyWhole(op.value("index"),0) ||
+                !entity.isObject() || entity.toObject().value("id")!=id) return false;
+        }
+        for (auto i=op.constBegin();i!=op.constEnd();++i)
+            if (i.key()!="space" && i.key()!="id" && i.key()!="field" && i.key()!="subfield" &&
+                i.key()!="before" && i.key()!="after" && i.key()!="index" &&
+                !(i.key()=="replayOverlap" && space=="clips" && i.value().isArray())) return false;
+        const auto entity=space+QChar(0)+id;
+        if (fieldOperation) {
+            if (whole.contains(entity)) return false;
+            fieldEntities.insert(entity);
+        } else {
+            if (fieldEntities.contains(entity)) return false;
+            whole.insert(entity);
+        }
+        const auto key=entity+QChar(0)+field+QChar(0)+sub;
+        if (seen.contains(key)) return false;
+        seen.insert(key);
+    }
+    return true;
+}
+HistoryRow historyReadRow(Query &q,qint64 &total) {
+    HistoryRow r;
+    r.seq=q.number(0); r.order=q.number(6);
+    const auto undone=q.number(4), retired=q.number(5);
+    historyRequire(q.number(7)==1 && r.seq>0 && r.order>=0 && (undone==0 || undone==1) &&
+        (retired==0 || retired==1) && (!retired || undone)); // an old row may have no recorded cursor
+    const auto raw=q.blob(8);
+    historyRequire((total+=raw.size())<=historyTotalBytes,unsupportedHistory);
+    const auto parsed=QJsonDocument::fromJson(raw);
+    historyRequire(parsed.isArray() && parsed.toJson(QJsonDocument::Compact)==raw &&
+        validHistoryPatch(parsed.array()));
+    r.actor=q.str(1); r.round=q.str(2); r.label=q.str(3); r.undone=undone; r.retired=retired;
+    r.patch=parsed.array(); r.digest=historyDigest(raw);
+    return r;
+}
+void boundedHistory(sqlite3 *db,const QString &project) {
+    // Index-ordered metadata admission, before scanning or decoding the raw
+    // history of this scope. Other projects are not walked for attribution.
+    Query q(db,"SELECT seq FROM edits WHERE project=? ORDER BY seq DESC LIMIT 513");
+    q.bind(1,project);
+    int n=0;
+    while (q.next()) historyRequire(++n<=guardedHistoryRows,unsupportedHistory);
+}
+QList<HistoryRow> historyTargets(sqlite3 *db,const QString &project,bool redo,bool round) {
+    if (round) boundedHistory(db,project);
+    const auto sql=QByteArray("SELECT ")+historyColumns+" FROM edits WHERE project=? AND retired=0 AND "+
+        (redo ? QByteArray("undone=1 ORDER BY undoOrder DESC LIMIT 2") :
+         round ? QByteArray("undone=0 AND roundid=(SELECT roundid FROM edits WHERE project=? AND actor='AI' "
+                            "AND roundid<>'' AND undone=0 AND retired=0 ORDER BY seq DESC LIMIT 1) ORDER BY seq DESC LIMIT 65") :
+                 QByteArray("undone=0 ORDER BY seq DESC LIMIT 1"));
+    Query q(db,sql.constData());
+    q.bind(1,project);
+    if (round) q.bind(2,project);
+    QList<HistoryRow> out;
+    qint64 bytes=0;
+    while (q.next()) {
+        if (redo && !out.isEmpty()) {
+            historyRequire(out.first().order>q.number(6)); // never choose an ambiguous cursor
+            break;
+        }
+        historyRequire(out.size()<guardedRoundRows,unsupportedHistory);
+        auto row=historyReadRow(q,bytes);
+        historyRequire(row.undone==redo && !row.retired);
+        out.append(std::move(row));
+    }
+    return out;
+}
+QJsonArray historyTargetDisplay(const QList<HistoryRow> &rows) {
+    QJsonArray result;
+    for (const auto &r:rows) result.append(QJsonObject{{"seq",r.seq},{"patch",r.patch},{"label",r.label},
+        {"actor",r.actor},{"round",r.round},{"undone",r.undone},{"retired",r.retired},{"undoOrder",r.order}});
+    return result;
+}
+QList<HistoryRow> historyUniverse(sqlite3 *db,const QString &project) {
+    boundedHistory(db,project);
+    const auto sql=QByteArray("SELECT ")+historyColumns+" FROM edits WHERE project=? ORDER BY seq DESC LIMIT 513";
+    Query q(db,sql.constData());
+    q.bind(1,project);
+    QList<HistoryRow> out;
+    qint64 total=0;
+    while (q.next()) {
+        historyRequire(out.size()<guardedHistoryRows,unsupportedHistory);
+        out.append(historyReadRow(q,total));
+    }
+    return out;
+}
+
+struct HistoryWitness {
+    QList<qsizetype> effective;
+    qint64 group=-1;
+    bool native=false;
+    QString shape;
+};
+QString historyWitnessKey(const HistoryRow &r) { return QString::number(r.seq); }
+QList<qsizetype> historyAll(const HistoryRow &r) {
+    QList<qsizetype> out;
+    for (qsizetype i=0;i<r.patch.size();++i) out.append(i);
+    return out;
+}
+std::optional<HistoryWitness> readHistoryWitness(const QJsonObject &w,const QString &project,const HistoryRow &r) {
+    if (w.size()!=10 || w.value("version")!=1 || w.value("project")!=project || w.value("seq")!=r.seq ||
+        r.actor!="AI" || r.order<=0 || w.value("order")!=r.order || w.value("patch")!=r.digest ||
+        w.value("undone")!=r.undone || !w.value("native").isBool() || !historyWhole(w.value("group"),1) ||
+        !w.value("indices").isArray() || !w.value("shape").isString()) return {};
+    HistoryWitness out;
+    out.native=w.value("native").toBool();
+    out.group=w.value("group").toInteger();
+    out.shape=w.value("shape").toString();
+    qsizetype last=-1;
+    for (const auto &v:w.value("indices").toArray()) {
+        if (!historyWhole(v,last+1,r.patch.size()-1)) return {};
+        last=qsizetype(v.toInteger());
+        out.effective.append(last);
+    }
+    if (out.native ? (out.shape.size()!=64 || out.effective!=historyAll(r)) : !out.shape.isEmpty()) return {};
+    return out;
+}
+QJsonObject historyWitness(const QString &project,const HistoryRow &r,const HistoryWitness &w,qint64 order,bool undone) {
+    QJsonArray list;
+    for (auto index:w.effective) list.append(qint64(index));
+    return {{"version",1},{"project",project},{"seq",r.seq},{"order",order},{"patch",r.digest},
+            {"undone",undone},{"native",w.native},{"group",w.group},{"indices",list},{"shape",w.shape}};
+}
+
+bool historyReplayExact(QJsonObject &shadow,const QJsonArray &delta,bool reverse) {
+    if (delta.isEmpty()) return true;
+    auto candidate=shadow;
+    if (Edit::replay(candidate,delta,reverse)!=0 || candidate==shadow) return false;
+    auto original=candidate;
+    if (Edit::replay(original,delta,!reverse)!=0 || original!=shadow) return false;
+    shadow=std::move(candidate);
+    return true;
+}
+
+
+// Native, non-retired undo receipts are transparent only as one exact
+// adjacent chain. Every shape check is paired with strict replay on a value
+// copy, never an independent receipt-hash match or DB replay.
+constexpr qsizetype exactNeighborLimit=24;
+bool inactiveNativeTail(const QJsonObject &at,const QList<HistoryRow> &universe,
+        const QHash<qint64,HistoryWitness> &known,qint64 afterSeq,
+        qint64 orderCeiling=std::numeric_limits<qint64>::max()) {
+    auto copy=at;
+    qsizetype vertices=0;
+    for (auto it=universe.crbegin();it!=universe.crend();++it) {
+        const auto &r=*it; // ascending seq must also be next-to-last redo order
+        if (r.seq<=afterSeq) continue;
+        const auto witness=known.constFind(r.seq);
+        if (++vertices>exactNeighborLimit || !r.undone || r.retired || r.order<=0 || r.order>=orderCeiling ||
+            witness==known.constEnd() || !witness->native || witness->shape.isEmpty() ||
+            historyShape(copy)!=witness->shape || !historyReplayExact(copy,r.patch,false)) return false;
+        orderCeiling=r.order;
+    }
+    return true;
+}
+
+bool priorNativeReplays(const QJsonObject &at,const QList<HistoryRow> &universe,
+        const QHash<qint64,HistoryWitness> &known,qint64 beforeSeq) {
+    qint64 earliest=beforeSeq;
+    for (const auto &r:universe)
+        if (r.seq<beforeSeq && (r.order>0 || r.undone)) earliest=qMin(earliest,r.seq);
+    if (earliest==beforeSeq) return true;
+    auto copy=at;
+    qsizetype vertices=0;
+    qint64 orderCeiling=std::numeric_limits<qint64>::max();
+    for (const auto &r:universe) {
+        if (r.seq>=beforeSeq) continue;
+        if (r.seq<earliest) break;
+        const auto witness=known.constFind(r.seq);
+        // No jumping around an interposed manual writer, even if a later
+        // native replay or two text edits happened to leave the same bytes.
+        if (++vertices>exactNeighborLimit || r.undone || r.retired || r.order<=0 || r.order>=orderCeiling ||
+            witness==known.constEnd() || !witness->native || witness->shape.isEmpty() ||
+            !historyReplayExact(copy,r.patch,true) || historyShape(copy)!=witness->shape) return false;
+        orderCeiling=r.order;
+    }
+    return true;
+}
+
+bool mappingField(const QString &field) {
+    static const QSet<QString> keys{"startMs","durationMs","inMs","sourceDurationMs","speed"};
+    return keys.contains(field);
+}
+bool videoSeamField(const QString &field) {
+    static const QSet<QString> keys{"transition","transitionHold","transitionMs","videoLane","videoLaneOrder",
+        "disabled","fadeInMs","fadeOutMs","audioFadeInMs","audioFadeOutMs"};
+    return keys.contains(field);
+}
+bool captionTimeField(const QString &field) {
+    return field=="startMs" || field=="durationMs" || field=="inMs" || field=="autoReadingMs";
+}
+bool materialLinkField(const QString &field) {
+    static const QSet<QString> keys{"assetId","track","pairId","generatedCaption","generatedState","separatedFrom",
+        "sourceClipId","linkedClipId","parentClipId","generatedFrom","transcribedFrom","transcriptionOriginal",
+        "captionSourceId","sourceCaptionId","paragraphVoiceId","voiceClipId","captionClipId"};
+    return keys.contains(field);
+}
+using ClipRows=QHash<QString,QJsonObject>;
+ClipRows historyRows(const QJsonArray &array) {
+    historyRequire(array.size()<=1200,unsupportedHistory);
+    ClipRows rows;
+    for (const auto &v:array) {
+        const auto row=v.toObject();
+        const auto id=row.value("id").toString();
+        historyRequire(historyName(row.value("id")) && !rows.contains(id));
+        rows.insert(id,row);
+    }
+    return rows;
+}
+bool presentHistoryField(const QJsonValue &v) {
+    return !v.isUndefined() && !v.isNull() && v!="" && v!=false;
+}
+bool linkedHistoryCaption(const QJsonObject &row) {
+    for (const auto *k:{"pairId","generatedCaption","generatedState","sourceClipId","linkedClipId","parentClipId",
+                        "generatedFrom","transcribedFrom","transcriptionOriginal","captionSourceId","sourceCaptionId",
+                        "paragraphVoiceId","voiceClipId","captionClipId"})
+        if (presentHistoryField(row.value(k))) return true;
+    return false;
+}
+struct HistoryFences {
+    QSet<QString> life, text, captionTime;
+    bool video=false;
+    void observe(const QJsonObject &p,const ClipRows &clips) {
+        if (p.value("space")!="clips") { video=true; return; }
+        const auto id=p.value("id").toString(), field=p.value("field").toString();
+        const auto row=clips.value(id);
+        if (field.isEmpty() || materialLinkField(field)) {
+            life.insert(id);
+            if (row.value("track")!="subtitle" ||
+                p.value("before").toObject().value("track")=="video" ||
+                p.value("after").toObject().value("track")=="video" || field=="track") video=true;
+            return;
+        }
+        if (field=="text") text.insert(id);
+        if (captionTimeField(field) || field=="disabled") captionTime.insert(id);
+        if (row.value("track")!="subtitle" &&
+            (mappingField(field) || videoSeamField(field) || p.contains("replayOverlap"))) video=true;
+    }
+};
+
+bool safeVideoClock(const QJsonObject &clip,const ClipRows &assets) {
+    const auto asset=assets.value(clip.value("assetId").toString());
+    if (clip.value("track")!="video" || presentHistoryField(clip.value("videoLane")) ||
+        clip.value("disabled")==true || asset.value("kind")!="video" || asset.value("missing")==true) return false;
+    for (const auto *k:{"reverse","reversed","isReversed","reversePlayback","timeMap","timeWarp","speedCurve",
+                        "rateCurve","speedRamp","transition","transitionHold","transitionMs"})
+        if (presentHistoryField(clip.value(k)) && clip.value(k)!=0) return false;
+    const auto at=clip.value("startMs"), duration=clip.value("durationMs"), in=clip.value("inMs");
+    const auto explicitSpan=clip.value("sourceDurationMs"), speed=clip.value("speed");
+    const auto source=asset.value("durationMs");
+    const auto rate=speed.toDouble(1.0);
+    if ((!speed.isUndefined() && !speed.isNull() && !speed.isDouble()) || !std::isfinite(rate) ||
+        rate<0.1 || rate>10 || !historyWhole(at,0,3000000000LL) ||
+        !historyWhole(duration,1,3000000000LL) || !historyWhole(in,0,3000000000LL) ||
+        !historyWhole(source,1,3000000000LL) || at.toInteger()>3000000000LL-duration.toInteger() ||
+        (!explicitSpan.isUndefined() && !explicitSpan.isNull() && !historyWhole(explicitSpan,1,3000000000LL))) return false;
+    const auto span=explicitSpan.toInteger(qRound64(duration.toDouble()*rate));
+    return span>0 && span<=source.toInteger()-in.toInteger();
+}
+bool safeCaptionClock(const QJsonObject &clip) {
+    const auto start=clip.value("startMs"), duration=clip.value("durationMs");
+    return !linkedHistoryCaption(clip) && !presentHistoryField(clip.value("assetId")) &&
+        historyWhole(start,0,3000000000LL) &&
+        historyWhole(duration,1,3000000000LL) && start.toInteger()<=3000000000LL-duration.toInteger();
+}
+struct HistoryEffect {
+    QJsonArray delta;
+    QList<qsizetype> effective;
+    qsizetype conflicts=0; // retained entries whose direct current side also differed
+};
+
+// Only isolate independently editable subtitle fields and video clock groups
+// in a history with later writers. Unknown membership refuses the whole command.
+HistoryEffect guardedHistoryEffect(const HistoryRow &target,const QList<qsizetype> &prior,
+        const QJsonObject &shadow,const HistoryFences &later,bool reverse) {
+    const auto clips=historyRows(shadow.value("clips").toArray());
+    const auto assets=historyRows(shadow.value("assets").toArray());
+    bool blockVideo=later.video;
+    for (auto it=clips.constBegin();!blockVideo && it!=clips.constEnd();++it)
+        if (it.value().value("track")=="video")
+            for (auto k:{"transition","transitionHold","transitionMs"})
+                if (presentHistoryField(it.value().value(k)) && it.value().value(k)!=0) blockVideo=true;
+    QSet<QString> blockedCaptionTime;
+    const auto expected=reverse?"after":"before", replacement=reverse?"before":"after";
+    for (auto i:prior) {
+        const auto p=target.patch.at(i).toObject();
+        const auto id=p.value("id").toString(), key=p.value("field").toString();
+        const auto row=clips.value(id);
+        historyRequire(p.value("space")=="clips" && !p.contains("subfield") && !key.isEmpty(),unsupportedHistory);
+        if (row.isEmpty()) { historyRequire(later.life.contains(id),unsupportedHistory); continue; }
+        if (row.value("track")=="video" && (mappingField(key) || videoSeamField(key))) {
+            if (later.life.contains(id) || !safeVideoClock(row,assets) || videoSeamField(key) ||
+                p.contains("replayOverlap")) blockVideo=true;
+        } else if (row.value("track")=="subtitle" && captionTimeField(key) && !p.contains("replayOverlap")) {
+            if (later.life.contains(id) || later.captionTime.contains(id) || !safeCaptionClock(row) ||
+                (later.text.contains(id) && (key=="autoReadingMs" || row.value("autoReadingMs").isDouble())))
+                blockedCaptionTime.insert(id);
+        } else if (row.value("track")=="subtitle" && key=="text" && !p.contains("replayOverlap")) {
+            for (auto k:{"before","after"})
+                historyRequire(p.value(k).isString() || p.value(k).isUndefined(),unsupportedHistory);
+        } else {
+            historyRequire(later.life.contains(id),unsupportedHistory);
+        }
+    }
+    HistoryEffect out;
+    auto exact=shadow.value("clips").toArray();
+    QHash<QString,qsizetype> indexes;
+    for (qsizetype i=0;i<exact.size();++i) indexes.insert(exact.at(i).toObject().value("id").toString(),i);
+    QSet<QString> videoTouched, captionTouched;
+    for (auto i:prior) {
+        const auto p=target.patch.at(i).toObject();
+        const auto id=p.value("id").toString(), key=p.value("field").toString();
+        const auto row=clips.value(id);
+        const bool video=row.value("track")=="video";
+        const bool skip=later.life.contains(id) || (video ? blockVideo :
+            key=="text" ? later.text.contains(id) : blockedCaptionTime.contains(id));
+        if (skip) {
+            if (row.value(key)!=p.value(expected)) ++out.conflicts;
+            continue;
+        }
+        historyRequire(!row.isEmpty() && row.value(key)==p.value(expected)); // equality alone is not the source gate
+        const auto position=indexes.value(id,-1);
+        historyRequire(position>=0);
+        auto change=exact.at(position).toObject();
+        change.insert(key,p.value(replacement));
+        exact.replace(position,change);
+        out.delta.append(p);
+        out.effective.append(i);
+        if (video) videoTouched.insert(id);
+        else if (key!="text") captionTouched.insert(id);
+    }
+    QJsonObject wanted=shadow;
+    wanted["clips"]=exact;
+    const auto changed=historyRows(exact);
+    for (const auto &id:videoTouched) historyRequire(safeVideoClock(changed.value(id),assets),unsupportedHistory);
+    for (const auto &id:captionTouched) historyRequire(safeCaptionClock(changed.value(id)),unsupportedHistory);
+    auto native=shadow;
+    historyRequire(historyReplayExact(native,out.delta,reverse) && native==wanted,unsupportedHistory);
+    return out;
+}
+} // namespace
+
+QJsonArray Store::historyReplayTargets(const QString &project,HistoryReplayMode mode) const {
+    historyRequire(historyProject(project));
+    return historyTargetDisplay(historyTargets(db,project,mode==HistoryReplayMode::RedoOne,mode==HistoryReplayMode::UndoAIRound));
+}
+
+Store::HistoryReplayResult Store::applyHistoryReplay(const QString &project,const QJsonObject &expectedHead,
+        const QJsonArray &expectedTargets,HistoryReplayMode mode) {
+    historyRequire(writeTransaction_ && sqlite3_get_autocommit(db)==0 && historyProject(project));
+    const bool redo=mode==HistoryReplayMode::RedoOne, round=mode==HistoryReplayMode::UndoAIRound;
+    const auto targets=historyTargets(db,project,redo,round);
+    historyRequire(!targets.isEmpty() && historyTargetDisplay(targets)==expectedTargets);
+    const auto head=get("documents",project), card=get("projects",project);
+    const bool ai=targets.first().actor=="AI";
+    const auto storedRevision=head.value("revision"), cardRevision=card.value("revision");
+    historyRequire(head==expectedHead && head.value("id")==project && card.value("id")==project &&
+        !head.value("internalTimelineDraft").toBool() && head.value("trashedAt").toString().isEmpty() &&
+        card.value("trashedAt").toString().isEmpty());
+    if (ai) {
+        historyRequire(witnessedHistoryProject(project) && cardRevision==storedRevision &&
+            historyWhole(storedRevision,0,9007199254740990LL) &&
+            head.value("clips").isArray() && head.value("assets").isArray(),unsupportedHistory);
+    } else {
+        const auto manualRevision=[](const QJsonValue &value) {
+            return sparseHistoryValue(value) || historyWhole(value,0,9007199254740990LL);
+        };
+        historyRequire(manualRevision(storedRevision) && manualRevision(cardRevision) &&
+            storedRevision.toInteger(0)==cardRevision.toInteger(0));
+        for (auto k:{"clips","assets"})
+            historyRequire(head.value(k).isArray() || sparseHistoryValue(head.value(k)));
+    }
+    const auto revision=storedRevision.toInteger(0)+1;
+    HistoryReplayResult result;
+    auto shadow=head;
+    QList<HistoryWitness> nextWitnesses;
+
+    if (!ai) {
+        // Ordinary undo/redo uses the original native operation on its single
+        // actual user row, including structural edits and nonempty manual tool
+        // rounds. No AI marker required or written for normal user history.
+        historyRequire(!round && targets.size()==1 && targets.first().actor=="用户",unsupportedHistory);
+        // Native losses may only retain already-independent plain fields;
+        // do not persist a partial structural or mapping replay on conflict.
+        const auto &delta=targets.first().patch;
+        result.conflicts=Edit::replay(shadow,delta,!redo);
+        if (result.conflicts) {
+            const auto effective=redo ? Edit::diff(head,shadow) : Edit::diff(shadow,head);
+            for (const auto &v:delta) {
+                const auto p=v.toObject(); const auto field=p.value("field").toString();
+                historyRequire(p.value("space")=="clips" && !field.isEmpty() && !mappingField(field) &&
+                    !materialLinkField(field) && !videoSeamField(field) &&
+                    !p.contains("replayOverlap"),unsupportedHistory);
+            }
+            for (const auto &v:effective) historyRequire(std::any_of(delta.begin(),delta.end(),
+                [&](const auto &source){return source.toObject()==v.toObject();}));
+        } else {
+            auto restored=shadow;
+            historyRequire(Edit::replay(restored,delta,redo)==0 &&
+                plainManualHistoryShape(restored)==plainManualHistoryShape(head),unsupportedHistory);
+        }
+    } else {
+        const auto groupRound=targets.first().round;
+        QSet<qint64> targetSeq;
+        for (const auto &r:targets) {
+            historyRequire(r.actor=="AI" && !r.round.isEmpty() && r.round==groupRound,unsupportedHistory);
+            targetSeq.insert(r.seq);
+        }
+        const auto universe=historyUniverse(db,project);
+        qsizetype parts=0;
+        QHash<qint64,HistoryWitness> known;
+        for (const auto &r:universe) {
+            historyRequire((parts+=r.patch.size())<=4096,unsupportedHistory);
+            if (r.actor=="AI" && r.order>0) {
+                const auto w=readHistoryWitness(get(historyWitnessSpace,historyWitnessKey(r)),project,r);
+                if (w) known.insert(r.seq,*w);
+            }
+        }
+        bool clean=!redo;
+        const auto earliest=targets.last().seq, latest=targets.first().seq;
+        auto earliestInRound=earliest;
+        bool priorTrace=false;
+        for (const auto &r:universe) {
+            if (r.actor=="AI" && r.round==groupRound) earliestInRound=qMin(earliestInRound,r.seq);
+            if (!targetSeq.contains(r.seq) && r.seq>=earliest && r.seq<=latest) clean=false;
+            if (r.seq<earliest && (r.order>0 || r.undone)) priorTrace=true;
+        }
+        for (const auto &r:targets) {
+            const auto it=known.constFind(r.seq);
+            historyRequire(!r.order || it!=known.constEnd(),unsupportedHistory); // legacy replay had no exact effect witness
+            if (it!=known.constEnd() && it->effective!=historyAll(r)) clean=false;
+        }
+        if (clean) {
+            clean=inactiveNativeTail(head,universe,known,latest);
+            if (clean && priorTrace) {
+                auto prelude=head;
+                for (const auto &target:targets)
+                    if (!historyReplayExact(prelude,target.patch,true)) { clean=false; break; }
+                if (clean) clean=priorNativeReplays(prelude,universe,known,earliest);
+            }
+        }
+
+        HistoryFences retained;
+        for (const auto &target:targets) {
+            const auto previous=known.constFind(target.seq);
+            historyRequire(!redo || previous!=known.constEnd(),unsupportedHistory);
+            const auto prior=previous==known.constEnd() ? historyAll(target) : previous->effective;
+            HistoryWitness outcome;
+            outcome.group=redo ? previous->group : revision;
+            outcome.native=redo ? previous->native : clean;
+            if (outcome.native) {
+                if (redo) {
+                    historyRequire(!previous->shape.isEmpty() && historyShape(shadow)==previous->shape &&
+                        priorNativeReplays(shadow,universe,known,target.seq),unsupportedHistory);
+                }
+                historyRequire(prior==historyAll(target) && historyReplayExact(shadow,target.patch,!redo),unsupportedHistory);
+                // Re-prove the following dormant redo shapes from the actual
+                // newly restored state, without replaying them into the project.
+                if (redo) historyRequire(inactiveNativeTail(shadow,universe,known,target.seq,target.order),unsupportedHistory);
+                outcome.effective=prior;
+                outcome.shape=redo ? previous->shape : historyShape(shadow);
+                historyRequire(!outcome.shape.isEmpty(),unsupportedHistory);
+            } else {
+                auto fences=retained;
+                const auto clips=historyRows(shadow.value("clips").toArray());
+                for (const auto &side:universe) {
+                    // Redo must not overwrite a manual writer between two AI
+                    // rows of the same round, even when undo had restored it.
+                    const bool interposedUser=redo && side.actor=="用户" && !side.undone && side.seq>=earliestInRound;
+                    if (targetSeq.contains(side.seq) ||
+                        (side.seq<target.seq && !side.order && !side.undone && !interposedUser)) continue;
+                    const auto witness=known.constFind(side.seq);
+                    if (redo && side.seq<target.seq && !side.undone && witness!=known.constEnd() &&
+                        side.round==target.round && witness->group==previous->group) continue;
+                    for (qsizetype i=0;i<side.patch.size();++i) {
+                        // Absent/legacy markers do not prove that an inactive
+                        // row stopped affecting a field. Only actually reversed
+                        // indices of a verified receipt can be treated as gone.
+                        if (side.undone && witness!=known.constEnd() &&
+                            std::binary_search(witness->effective.cbegin(),witness->effective.cend(),i)) continue;
+                        fences.observe(side.patch.at(i).toObject(),clips);
+                    }
+                }
+                const auto effect=guardedHistoryEffect(target,prior,shadow,fences,!redo);
+                historyRequire(historyReplayExact(shadow,effect.delta,!redo),unsupportedHistory);
+                outcome.effective=effect.effective;
+                result.conflicts+=effect.conflicts;
+                // An unchanged later selected write also blocks any older
+                // selected write of the same field/dependency in this round.
+                for (qsizetype i=0;i<target.patch.size();++i)
+                    if (!std::binary_search(outcome.effective.cbegin(),outcome.effective.cend(),i))
+                        retained.observe(target.patch.at(i).toObject(),clips);
+            }
+            result.preserved+=target.patch.size()-outcome.effective.size();
+            nextWitnesses.append(std::move(outcome));
+        }
+    }
+
+    // No document, cursor or witness changes before the entire command has
+    // been planned. There are no callbacks or independent commits here.
+    shadow["revision"]=revision;
+    shadow["updatedAt"]=nowISO();
+    saveDocument(shadow);
+    for (qsizetype i=0;i<targets.size();++i) {
+        const auto &target=targets.at(i);
+        markUndo(target.seq,!redo);
+        qint64 order=0;
+        {
+            Query q(db,"SELECT undone,retired,undoOrder,typeof(undoOrder) FROM edits WHERE project=? AND seq=?");
+            q.bind(1,project);
+            q.bind(2,target.seq);
+            historyWritten(q.next() && q.number(0)==qint64(!redo) && q.number(1)==0 &&
+                q.number(2)>target.order && q.str(3)=="integer");
+            order=q.number(2);
+        }
+        if (ai) {
+            const auto key=historyWitnessKey(target);
+            const auto note=historyWitness(project,target,nextWitnesses.at(i),order,!redo);
+            put(historyWitnessSpace,key,note);
+            historyWritten(get(historyWitnessSpace,key)==note);
+        }
+    }
+    historyWritten(get("documents",project)==shadow && get("projects",project).value("revision")==revision);
+    result.document=std::move(shadow);
+    result.revision=revision;
+    result.affectedRows=targets.size();
+    return result;
+}
+
+// A workspace timestamp is not an edit. This exception is for the ordinary
+// local history operation only, not an online or candidate authorization.
+namespace {
+QJsonObject replayBasis(QJsonObject row) {
+    row.remove("openedAt");
+    return row;
+}
+bool historySameBasis(const QJsonObject &a, const QJsonObject &b, const QString &id) {
+    return a.value("id")==id && b.value("id")==id &&
+           a.value("revision")==b.value("revision") && replayBasis(a)==replayBasis(b);
+}
+QString localHistoryDigest(const QString &id, Store::EditHistory::Mode mode, const QJsonObject &head,
+                           const QJsonObject &card, const QJsonArray &targets) {
+    // An operation identifier only. It confers no authority and does not
+    // promise an effect until the full lineage has passed under the lock.
+    const QJsonArray witness{QStringLiteral("local-history-command/v1"), id, int(mode),
+                             replayBasis(head), replayBasis(card), targets};
+    return historyDigest(QJsonDocument(witness).toJson(QJsonDocument::Compact));
+}
+}
+
+Store::EditHistory::EditHistory(Store &store, QString project, Mode mode, QJsonObject head,
+                               QJsonObject card, QJsonArray targets, QString digest)
+    : store_(store), project_(std::move(project)), mode_(mode), head_(std::move(head)),
+      card_(std::move(card)), targets_(std::move(targets)), digest_(std::move(digest)),
+      thread_(std::this_thread::get_id()) {}
+
+Store::EditHistory Store::EditHistory::prepare(Store &store, const QString &project,
+                                              Mode mode, const QJsonObject &observedDoc) {
+    historyRequire(mode==Mode::UndoOne || mode==Mode::UndoAIRound || mode==Mode::RedoOne);
+    historyRequire(historyProject(project) && observedDoc.value("id")==project &&
+                   !store.writeTransaction_ && sqlite3_get_autocommit(store.db)!=0);
+    for (auto *st=sqlite3_next_stmt(store.db,nullptr);st;st=sqlite3_next_stmt(store.db,st))
+        historyRequire(!sqlite3_stmt_busy(st));
+
+    // Keep the cursor on SQLITE_ROW until the whole read projection (the
+    // same one used by the actual editor) and ordered target set are frozen.
+    Query snapshot(store.db,"SELECT 1 FROM items WHERE space='documents' AND id=?");
+    snapshot.bind(1,project);
+    historyRequire(snapshot.next());
+    const auto head=store.get("documents",project);
+    const auto card=store.get("projects",project);
+    historyRequire(historySameBasis(observedDoc,head,project) && card.value("id")==project &&
+                   !head.value("internalTimelineDraft").toBool() &&
+                   head.value("trashedAt").toString().isEmpty() && card.value("trashedAt").toString().isEmpty());
+    const auto targets=store.historyReplayTargets(project,mode);
+    const auto digest=localHistoryDigest(project,mode,head,card,targets);
+    return EditHistory(store,project,mode,head,card,targets,digest);
+}
+
+Store::EditHistory::Result Store::EditHistory::commit() && {
+    historyRequire(!consumed_.exchange(true) && std::this_thread::get_id()==thread_);
+    historyRequire(!targets_.isEmpty() &&
+                   store_.writeTransaction_ && sqlite3_get_autocommit(store_.db)==0);
+    const auto live=store_.get("documents",project_);
+    const auto card=store_.get("projects",project_);
+    historyRequire(historySameBasis(head_,live,project_) && historySameBasis(card_,card,project_) &&
+                   localHistoryDigest(project_,mode_,live,card,targets_)==digest_);
+    // This verifies the complete targets again, computes protected effects
+    // under the same write lock, then writes doc + flags + replay witnesses.
+    return store_.applyHistoryReplay(project_,live,targets_,mode_);
+}
+
 
 QVariantMap Store::usageReport(const QVariantMap &filters, int requestedPage, bool includeChoices) const {
     constexpr int pageSize = 30;
@@ -477,6 +1353,10 @@ QVariantMap Store::usageReport(const QVariantMap &filters, int requestedPage, bo
     for (const auto &expr : {paired + " THEN cached", paired + " THEN input",
                              plan + " THEN COALESCE(localHits,0)", plan + " THEN remoteRequests"})
         aggregates << "SUM(CASE WHEN " + expr + " END)";
+    // Native planner uncertainty is not a remote request or a cache miss.
+    aggregates << "COUNT(CASE WHEN id GLOB 'selected-plan/*' "
+                  "AND id=('selected-plan/' || json_extract(CAST(body AS TEXT),'$.jobId')) "
+                  "AND json_extract(CAST(body AS TEXT),'$.selectedPlanState') IN ('approved','dispatched') THEN 1 END)";
     Query total(db, (ledger + "SELECT " + aggregates.join(',') + fromLedger).toUtf8().constData());
     bindFilters(total);
     total.next();
@@ -524,7 +1404,7 @@ QVariantMap Store::usageReport(const QVariantMap &filters, int requestedPage, bo
         rows << row;
     }
     QVariantMap result{{"total", count}, {"page", page}, {"pages", pages}, {"rows", rows},
-                       {"metrics", metrics}, {"coverage", coverage}};
+                       {"metrics", metrics}, {"coverage", coverage}, {"unconfirmedPlans", total.number(column)}};
     if (includeChoices) {
         Query facets(db, (ledger + "SELECT connection,model,project,operation,"
                           "json_extract(CAST(body AS TEXT),'$.connectionName'),"

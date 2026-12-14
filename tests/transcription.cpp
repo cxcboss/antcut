@@ -52,6 +52,10 @@ int recognitionFixture(const QStringList &args, const QString &mode) {
         content.mid(offset + 8, 4).toHex() != "701790e8" ||
         content.right(4).toHex() != "701790e8") return 4;
     if (mode == "failure") return 5;
+    if (mode == "legacy-json" && args.contains("-ojf")) {
+        std::fputs("error: unknown option -ojf\n", stderr);
+        return 5;
+    }
     if (mode == "cancel") {
         QFile handshake(qEnvironmentVariable("ANT_TRANSCRIPTION_TEST_HANDSHAKE"));
         if (!handshake.open(QIODevice::WriteOnly)) return 7;
@@ -61,7 +65,9 @@ int recognitionFixture(const QStringList &args, const QString &mode) {
     QThread::msleep(140);
     QFile output(args.value(outputIndex + 1) + ".json");
     if (!output.open(QIODevice::WriteOnly)) return 6;
-    if (mode == "silence") {
+    if (mode == "invalid-rich" && args.contains("-ojf")) {
+        output.write(R"({"transcription":[)");
+    } else if (mode == "silence") {
         output.write(R"({"transcription":[]})");
     } else if (mode == "malformed") {
         output.write(R"({"transcription":[{"offsets":{"from":"0","to":500},"text":"错误"}]})");
@@ -373,6 +379,32 @@ int main(int argc, char **argv) {
         waitForTask(studio, source, "cancelled");
         studio.openProject(doc["id"].toString());
         require(recognized(studio, source) == regenerated, "切换项目后旧识别任务不得写入");
+        for (const auto &compat : {"legacy-json", "invalid-rich"}) {
+            qputenv("ANT_TRANSCRIPTION_TEST_MODE", compat);
+            invoke(studio, "generateCaptions", source);
+            require(waitForTask(studio, source, "succeeded").value("captionCount") == 2 &&
+                    recognized(studio, source).size() == 2 && clipById(studio, editedId) == editedCaption,
+                    "可选完整JSON不兼容时应一次回退，保留手工字幕");
+        }
+        const auto beforePostprocess = recognized(studio, source);
+        bool reachedPostprocess = false;
+        qputenv("ANT_TRANSCRIPTION_TEST_MODE", "success");
+        const auto connection = QObject::connect(&studio, &Studio::transcriptionTasksChanged, &studio, [&] {
+            const auto task = studio.transcriptionTasks().value(source).toMap();
+            if (reachedPostprocess || !task.value("message").toString().contains("整理字幕")) return;
+            reachedPostprocess = true;
+            studio.cancelCaptions(source);
+            require(recognized(studio, source) == beforePostprocess, "取消后台整理不可提交部分字幕");
+        });
+        invoke(studio, "generateCaptions", source);
+        waitForTask(studio, source, "cancelled");
+        require(reachedPostprocess, "后台整理取消入口未运行");
+        QObject::disconnect(connection);
+        invoke(studio, "generateCaptions", source);
+        require(waitForTask(studio, source, "succeeded").value("captionCount") == 2 &&
+                recognized(studio, source).size() == 2 && clipById(studio, editedId) == editedCaption,
+                "同片段重试不可写入已取消任务结果");
+
     } catch (const std::exception &error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

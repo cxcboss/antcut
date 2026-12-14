@@ -37,7 +37,7 @@ ColumnLayout {
         }
         ActionButton {
             visible: root.row.stage === "saved" && !!root.row.assetId
-            implicitHeight: 23
+            implicitHeight: Theme.controlSm
             plain: true; text: "定位"
             hint: "定位刚导入的素材"
             onClicked: root.locate(root.row.assetId)

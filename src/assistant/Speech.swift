@@ -135,7 +135,7 @@ private struct LearningRecognizer {
       return "\(file.path)|\(values.fileSize ?? 0)|\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)"
     }.joined(separator: "\n")
     let fingerprint = SHA256.hash(data: Data(signature.utf8)).map { String(format: "%02x", $0) }.joined()
-    self.cache = cache.appendingPathComponent("speech-windows-v1").appendingPathComponent(fingerprint)
+    self.cache = cache.appendingPathComponent("speech-windows-v2-timed").appendingPathComponent(fingerprint)
     try fm.createDirectory(at: self.cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
   }
 
@@ -144,30 +144,41 @@ private struct LearningRecognizer {
     let record = cache.appendingPathComponent(name + ".json")
     if let bytes = try? Data(contentsOf: record), let saved = try? object(bytes),
       num(saved, "startMs") == window.lowerBound, num(saved, "endMs") == window.upperBound,
+      let decoded = saved["decodedMs"] as? Int, decoded > 0, decoded <= window.count,
       let cues = saved["cues"] as? [Obj], cues.allSatisfy({ cue in
         let start = num(cue, "startMs"), end = num(cue, "endMs")
-        return window.contains(start) && end > start && end <= window.upperBound && !str(cue, "text").isEmpty
+        return window.contains(start) && end > start && end <= window.lowerBound + decoded && str(cue, "timing") == "segment" && !str(cue, "text").isEmpty
       }) {
       return cues
     }
     let output = temp.appendingPathComponent("cues-" + name)
     let wave = preparedWave ?? temp.appendingPathComponent("slice-" + name + ".wav")
     if preparedWave == nil { try extractReferenceWave(file, wave, window) }
-    _ = try run(cli.path, ["-m", model.path, "-f", wave.path, "-l", "auto", "-oj", "-of", output.path, "-nt"], supervise: true)
+    let decoded = min(window.count, try mediaMs(wave))
+    guard decoded > 0 else { throw Failure("无有效语音区间") }
+    // Keep actual decoder timestamps. -nt reported the whole padded window
+    // even for a short sentence and contaminated pace/style learning.
+    _ = try run(cli.path, ["-m", model.path, "-f", wave.path, "-l", "auto", "-oj", "-of", output.path], supervise: true)
     let result = try object(Data(contentsOf: output.appendingPathExtension("json")))
     guard let items = result["transcription"] as? [Obj] else { throw Failure("缺少带时间码的本地转写结果") }
     let cues: [Obj] = items.compactMap { item in
       guard let offsets = item["offsets"] as? Obj, let from = offsets["from"] as? Int,
-        let to = offsets["to"] as? Int, from >= 0, from < window.count, to > from else { return nil }
+        let to = offsets["to"] as? Int, from >= 0, from < decoded, to > from else { return nil }
       let line = str(item, "text").trimmingCharacters(in: .whitespacesAndNewlines)
       guard line.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+      // Sound annotations and a bare decoder-generated music/beep label are
+      // not a verified spoken example. Sidecar/user-supplied text is untouched.
+      let soundOnly = #"^\s*(?:\[\s*|\(\s*|（\s*|【\s*)?(?:beep|music|applause|instrumental|background music|silence|音乐|音樂|掌声|掌聲|纯音乐|純音樂|背景音乐|背景音樂|静音|靜音|哔声|嗶聲)\s*(?:\]|\)|）|】)?[.!。！]?\s*$"#
+      guard line.range(of: soundOnly, options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
       let simplified = line.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? line
-      return ["startMs": from + window.lowerBound, "endMs": min(to, window.count) + window.lowerBound,
-        "text": String(simplified.prefix(200))]
+      var cue: Obj = ["startMs": from + window.lowerBound, "endMs": min(to, decoded) + window.lowerBound,
+        "text": String(simplified.prefix(200)), "origin": "local_asr", "timing": "segment"]
+      if to > decoded { cue["timeClamped"] = true; if to - decoded > 500 { cue["uncertain"] = true } }
+      return cue
     }
     // Only completed results can satisfy a future window. An empty recognition is retried.
     if !cues.isEmpty {
-      try? data(["startMs": window.lowerBound, "endMs": window.upperBound, "cues": cues]).write(to: record, options: .atomic)
+      try? data(["startMs": window.lowerBound, "endMs": window.upperBound, "decodedMs": decoded, "cues": cues]).write(to: record, options: .atomic)
     }
     return cues.sorted { num($0, "startMs") < num($1, "startMs") }
   }

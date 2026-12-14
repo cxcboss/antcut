@@ -32,15 +32,21 @@ AntDialog {
     readonly property string kind: provider.kind
     readonly property bool voiceService: kind === "fish" || kind === "azure"
     readonly property bool usesAddress: kind === "api" || voiceService
+    readonly property bool storedSingleVision: record.singleVisionModel === true
+    readonly property bool canChooseSingleVision: Qt.platform.os === "osx" && !record.id && provider.id === "generic"
+    readonly property bool useSingleVision: storedSingleVision || (canChooseSingleVision && singleVision.checked)
     property string saveError: ""
     readonly property string addressError: usesAddress && endpoint.text.trim().length
                                            ? studio.connectionEndpointError(endpoint.text) : ""
     readonly property bool complete: nameInput.text.trim().length > 0 && !addressError
                                      && (kind !== "api" || endpoint.text.trim().length > 0)
+                                     && (!useSingleVision || (modelInput.text.trim().length > 0 && modelInput.text.trim().length <= 256
+                                                              && (storedSingleVision ? record.hasKey : secret.text.trim().length > 0)))
                                      && (kind !== "azure" || (endpoint.text.trim().length > 0 && (secret.text.length > 0 || record.hasKey)))
 
     function edit(row) {
         record = row || {}
+        singleVision.checked = false
         const tokenHost = /^https:\/\/token-plan-(cn|sgp|ams)\.xiaomimimo\.com(?:[:/]|$)/i
         const preset = record.kind === "api" && tokenHost.test(record.endpoint || "") ? "mimo-token" : record.provider
         const known = providers.findIndex(p => p.id === preset && p.kind === record.kind)
@@ -58,8 +64,13 @@ AntDialog {
         if (!complete) return false
         savedId = ""
         const value = {kind: kind, provider: provider.id, name: nameInput.text.trim(), model: modelInput.text.trim(),
-                       visionAuto: kind === "api",
+                       visionAuto: kind === "api" && !useSingleVision,
                        cliPath: usesAddress ? "" : cli.text.trim(), endpoint: usesAddress ? endpoint.text.trim() : ""}
+        if (useSingleVision) {
+            value.singleVisionModel = true
+            value.vision = true
+            value.visionModel = value.model
+        }
         if (record.id) value.id = record.id
         if (usesAddress && secret.text.length) value.apiKey = secret.text
         if (studio.saveConnection(value)) {
@@ -109,10 +120,11 @@ AntDialog {
                     id: type
                     objectName: "connectionKind"
                     Layout.fillWidth: true
-                    enabled: sheet.record.id !== "codex-official" && sheet.record.id !== "azure-speech"
+                    enabled: !sheet.storedSingleVision && sheet.record.id !== "codex-official" && sheet.record.id !== "azure-speech"
                     Accessible.name: "连接方式"
                     model: sheet.providers.map(p => p.name)
                     onActivated: index => {
+                        singleVision.checked = false
                         const provider = sheet.providers[index]
                         nameInput.text = provider.id === "generic" ? "" : provider.name
                         endpoint.text = provider.endpoint || ""
@@ -138,6 +150,7 @@ AntDialog {
                     Layout.fillWidth: true
                     visible: sheet.usesAddress
                     Accessible.name: "服务地址"
+                    readOnly: sheet.storedSingleVision
                     placeholderText: sheet.kind === "fish" ? "https://api.fish.audio" : sheet.kind === "azure" ? "https://eastasia.tts.speech.microsoft.com" : "基础地址或完整的 /chat/completions 地址"
                 }
                 Item { visible: !!sheet.addressError; implicitHeight: 1 }
@@ -156,6 +169,7 @@ AntDialog {
                     Layout.fillWidth: true
                     visible: !sheet.voiceService
                     Accessible.name: "模型 ID"
+                    readOnly: sheet.storedSingleVision
                     placeholderText: sheet.kind === "api" ? "可留空以获取服务模型目录" : "使用官方工具的默认模型"
                 }
                 Caption { text: "API Key"; visible: sheet.usesAddress }
@@ -165,6 +179,7 @@ AntDialog {
                     Layout.fillWidth: true
                     visible: sheet.usesAddress
                     Accessible.name: "API Key"
+                    readOnly: sheet.storedSingleVision
                     echoMode: TextInput.Password
                     placeholderText: sheet.record.hasKey ? "已保存，留空沿用"
                         : sheet.provider.id === "mimo-token" ? "套餐密钥（tp- 或 ttp-）" : "服务需要鉴权时填写"
@@ -178,11 +193,25 @@ AntDialog {
                     placeholderText: "自动查找官方工具"
                 }
             }
+            AntCheckBox {
+                id: singleVision
+                objectName: "singleVisionModelOnly"
+                visible: sheet.canChooseSingleVision
+                text: "整片剪辑只用此模型，不自动探测"
+            }
+            LabelText {
+                visible: sheet.useSingleVision
+                Layout.fillWidth: true
+                text: sheet.storedSingleVision ? "已锁定。更换地址、型号或密钥需新建连接。" : "需填写 API Key 和视觉模型。保存不测试，首次发送才请求。"
+                wrapMode: Text.Wrap
+                color: Theme.secondary
+            }
             RowLayout {
                 visible: !!sheet.record.id
                 Layout.fillWidth: true
                 ActionButton {
                     objectName: "test_" + sheet.record.id
+                    visible: !sheet.storedSingleVision
                     text: sheet.testing ? "测试中…" : "测试连接"
                     enabled: sheet.complete && !sheet.testing
                     onClicked: if (sheet.commit(false)) studio.testConnection(sheet.record.id)
@@ -194,7 +223,7 @@ AntDialog {
                     onClicked: if (sheet.commit(false)) studio.authorizeConnection(sheet.record.id)
                 }
                 ActionButton {
-                    visible: !sheet.voiceService
+                    visible: !sheet.voiceService && !sheet.storedSingleVision
                     text: "管理模型"
                     onClicked: if (sheet.commit(false)) sheet.modelsRequested(sheet.record.id)
                 }

@@ -1,4 +1,5 @@
 #include "mediaengine.h"
+#include "derivedimage.h"
 #include "proxycache.h"
 #include "audiomix.h"
 #include "core/transitions.h"
@@ -411,7 +412,8 @@ QString imagePath(const QJsonObject &asset, bool allowProxy) {
     return asset["path"].toString();
 }
 QImage decode(const Timeline &timeline, QSize size, qint64 position, bool allowProxy,
-              const std::shared_ptr<std::atomic_bool> &cancel) {
+              const std::shared_ptr<std::atomic_bool> &cancel, bool *complete = nullptr) {
+    if (cancel->load()) return {};
     QHash<QString, QImage> frames;
     for (const auto &clip : timeline.picturesAt(position)) {
         const auto asset = timeline.asset(clip);
@@ -426,13 +428,23 @@ QImage decode(const Timeline &timeline, QSize size, qint64 position, bool allowP
             const bool alpha = asset["alpha"].toBool();
             source = readFrame(path, time, qMax(size.width(), size.height()), cancel, alpha);
             // Containers with variable frame times can end before their advertised duration.
-            if (source.isNull() && time > 0 && !cancel->load())
+            if (source.isNull() && time > 0 && !cancel->load()) {
+                if (complete) *complete = false;
                 source = readFrame(path, qMax<qint64>(0, time - 100), qMax(size.width(), size.height()), cancel, alpha);
+            }
         }
         if (cancel->load()) return {};
+        if (source.isNull() && complete) *complete = false;
         frames.insert(clip["id"].toString(), source);
     }
     return compose(frames, timeline, size, position);
+}
+
+// Mapping the rendered tracks alone does not disable FFmpeg's automatic
+// first-input tags, stream dictionaries or chapters. Keep codec parameters,
+// display transforms, colour and the rendered timeline separate from them.
+QStringList renderedOutputOptions() {
+    return {"-map_metadata:g", "-1", "-map_metadata:s", "-1", "-map_chapters", "-1"};
 }
 
 QStringList videoEncoder(QSize size, int fps, bool proxy = false) {
@@ -447,6 +459,13 @@ QStringList videoEncoder(QSize size, int fps, bool proxy = false) {
 
 QString rangeExpression(qint64 start, qint64 end) {
     return QString("gte(t,%1)*lt(t,%2)").arg(seconds(start), seconds(end));
+}
+
+// Timeline samples are n/fps. For [startMs, endMs) both boundaries round up.
+// Splitting whole seconds keeps the arithmetic exact for nonnegative qint64
+// milliseconds at all supported frame rates (1..120).
+constexpr qint64 firstFrameAtOrAfter(qint64 ms, int fps) {
+    return ms / 1000 * fps + (ms % 1000 * fps + 999) / 1000;
 }
 
 QString tempo(double rate) {
@@ -512,8 +531,8 @@ bool addSticker(QStringList &graph, QString &picture, ExportInputs &inputs, cons
     crop.setLeft(crop.x() & ~1);
     crop.setTop(crop.y() & ~1);
     const int fps = timeline.fps;
-    const qint64 firstFrame = (startOf(clip) * fps + 999) / 1000;
-    const qint64 endFrame = (endOf(clip) * fps + 999) / 1000;
+    const auto firstFrame = firstFrameAtOrAfter(startOf(clip), fps);
+    const auto endFrame = firstFrameAtOrAfter(endOf(clip), fps);
     if (firstFrame >= endFrame) return true;
     const int period = Sticker::periodMs(clip);
     const int cycleFrames = qMax(1, period * fps / 1000);
@@ -544,15 +563,24 @@ bool addSticker(QStringList &graph, QString &picture, ExportInputs &inputs, cons
 }
 
 QString buildCaptionSequence(const Timeline &timeline, const QTemporaryDir &work) {
-    QList<qint64> boundaries{0, timeline.duration};
+    // Render the sparse sequence at the first actual sample of each state.
+    // The floor of n*1000/fps preserves comparisons to integer clip times.
+    // Subtract absolute positions (never sum rounded per-caption lengths);
+    // concat then rescales to 1/fps with <1ms error before rounding.
+    const auto sampleMs = [fps = timeline.fps](qint64 ms) {
+        return firstFrameAtOrAfter(ms, fps) * 1000 / fps;
+    };
+    QList<qint64> boundaries{0, sampleMs(timeline.duration)};
     for (const auto &clip : timeline.clips) {
         if (clip["track"] != "subtitle" || clip["text"].toString().isEmpty()) continue;
-        boundaries << startOf(clip) << endOf(clip);
+        const auto from = sampleMs(startOf(clip)), until = sampleMs(endOf(clip));
+        if (from < until) boundaries << from << until;
     }
     if (boundaries.size() == 2) return {};
     std::sort(boundaries.begin(), boundaries.end());
     boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
     QByteArray manifest("ffconcat version 1.0\n");
+    const auto rate = "\noption framerate " + QByteArray::number(timeline.fps) + '\n';
     QString frame;
     for (qsizetype i = 1; i < boundaries.size(); ++i) {
         QImage image(timeline.size, QImage::Format_ARGB32_Premultiplied);
@@ -562,10 +590,10 @@ QString buildCaptionSequence(const Timeline &timeline, const QTemporaryDir &work
         painter.end();
         frame = QString("caption-%1.png").arg(i);
         if (!image.save(work.filePath(frame), "PNG")) throw std::runtime_error("无法保存字幕缓存");
-        manifest += "file " + frame.toUtf8() + "\noption framerate 1000\nduration " +
+        manifest += "file " + frame.toUtf8() + rate + "duration " +
                     seconds(boundaries[i] - boundaries[i - 1]).toUtf8() + '\n';
     }
-    manifest += "file " + frame.toUtf8() + "\noption framerate 1000\n";
+    manifest += "file " + frame.toUtf8() + rate;
     const auto path = work.filePath("caption.ffconcat");
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(manifest) != manifest.size())
@@ -575,20 +603,23 @@ QString buildCaptionSequence(const Timeline &timeline, const QTemporaryDir &work
 
 void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, const QJsonObject &asset,
               QSize canvas, int fps, int input) {
-    const auto start = startOf(clip), length = lengthOf(clip);
+    const auto firstFrame = firstFrameAtOrAfter(startOf(clip), fps);
+    const auto endFrame = firstFrameAtOrAfter(endOf(clip), fps);
+    if (firstFrame >= endFrame) return; // No picture sample; the caller still mixes audio.
+    const auto length = lengthOf(clip);
     const bool still = asset["kind"] == "image";
     const auto rate = rateOf(clip);
     const auto source = qMax<qint64>(0, clip["inMs"].toInteger());
     QStringList filters;
     if (still) {
         filters << "tpad=stop_mode=clone:stop_duration=" + seconds(length) << QString("fps=%1").arg(fps)
-                << "trim=duration=" + seconds(length) << "setpts=PTS-STARTPTS";
+                << QString("trim=end_frame=%1").arg(endFrame - firstFrame) << "setpts=PTS-STARTPTS";
     } else {
         if (clip["transitionHold"].toBool()) {
             filters << QString("trim=start=%1:duration=%2").arg(seconds(source), seconds(clip["sourceDurationMs"].toInteger()))
                     << "setpts=PTS-STARTPTS" << QString("fps=%1").arg(fps)
                     << "tpad=stop_mode=clone:stop_duration=" + seconds(length)
-                    << "trim=duration=" + seconds(length);
+                    << QString("trim=end_frame=%1").arg(endFrame - firstFrame);
         } else {
             filters << QString("trim=start=%1:duration=%2").arg(seconds(source), seconds(qRound64(length * rate)))
                     << "setpts=(PTS-STARTPTS)/" + decimal(rate) << QString("fps=%1").arg(fps);
@@ -637,14 +668,17 @@ void addVideo(QStringList &graph, QString &picture, const QJsonObject &clip, con
     const auto fadeOut = qBound<qint64>(0, clip["fadeOutMs"].toInteger(), length - fadeIn);
     if (fadeIn) filters << "fade=in:st=0:d=" + seconds(fadeIn) + ":alpha=1";
     if (fadeOut) filters << "fade=out:st=" + seconds(length - fadeOut) + ":d=" + seconds(fadeOut) + ":alpha=1";
-    filters << "settb=AVTB" << "setpts=PTS+" + seconds(start) + "/TB";
+    // Shift the existing fps output by integral ticks. A fractional-second
+    // offset can round down in framesync and discard the first source frame.
+    filters << QString("settb=expr=1/%1").arg(fps) << QString("setpts=PTS+%1").arg(firstFrame);
     const auto overlay = "video" + QString::number(graph.size());
     graph << inputLabel + filters.join(',') + "[" + overlay + "]";
     const auto next = "picture" + QString::number(graph.size());
     const auto x = decimal(clip["positionX"].toDouble());
     const auto y = decimal(clip["positionY"].toDouble());
     graph << QString("[%1][%2]overlay=x='(W-w)/2+(%3)':y='(H-h)/2+(%4)':eof_action=pass:"
-                     "enable='%5'[%6]").arg(picture, overlay, x, y, rangeExpression(start, start + length), next);
+                     "enable='gte(n,%5)*lt(n,%6)'[%7]")
+                 .arg(picture, overlay, x, y).arg(firstFrame).arg(endFrame).arg(next);
     picture = next;
 }
 
@@ -722,6 +756,9 @@ QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &
     const auto first = qBound<qint64>(0, range["inMs"].toInteger(), timeline.duration);
     const auto last = qBound<qint64>(0, range["outMs"].toInteger(timeline.duration), timeline.duration);
     if (last <= first) return QStringLiteral("时间线选区为空，请调整入点或出点");
+    const auto firstFrame = firstFrameAtOrAfter(first, timeline.fps);
+    const auto endFrame = firstFrameAtOrAfter(last, timeline.fps);
+    if (firstFrame >= endFrame) return QStringLiteral("选区内没有画面采样点");
     QTemporaryDir work;
     if (!work.isValid()) return QStringLiteral("无法创建媒体导出缓存");
     ExportInputs inputs;
@@ -760,8 +797,10 @@ QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &
         graph << QString("[%1][%2:v:0]overlay=eof_action=pass[captioned]").arg(picture).arg(input);
         picture = "captioned";
     }
-    graph << QString("[%1]trim=start=%2:end=%3,setpts=PTS-STARTPTS,format=yuv420p[output]")
-                 .arg(picture, seconds(first), seconds(last));
+    // Restrict the completed picture to project samples, but retain the
+    // requested millisecond endpoints for the independent audio cut below.
+    graph << QString("[%1]trim=start_frame=%2:end_frame=%3,setpts=PTS-STARTPTS,format=yuv420p[output]")
+                 .arg(picture).arg(firstFrame).arg(endFrame);
     if (!audio.isEmpty()) {
         graph << QString("%1amix=inputs=%2:duration=longest:normalize=0,apad=whole_dur=%4,atrim=start=%3:end=%4,"
                          "asetpts=PTS-STARTPTS[sound]").arg(audio.join("")).arg(audio.size()).arg(seconds(first), seconds(last));
@@ -774,6 +813,7 @@ QString encode(const Timeline &timeline, const QJsonObject &doc, const QString &
     filter.close();
     inputs.args << "-/filter_complex" << filterFile << "-map" << "[output]";
     if (!audio.isEmpty()) inputs.args << "-map" << "[sound]" << "-c:a" << "aac" << "-b:a" << "192k";
+    inputs.args += renderedOutputOptions();
     inputs.args += videoEncoder(timeline.size, timeline.fps);
     inputs.args << "-movflags" << "+faststart" << "-f" << "mp4" << destination;
     return run("ffmpeg", inputs.args, 0, cancel, progress).error;
@@ -805,7 +845,11 @@ QJsonObject MediaEngine::probe(const QString &path) {
             if (!image.isNull()) { kind = "image"; size = image.size(); }
         }
         if (kind != "image") {
-            const auto result = run("ffprobe", {"-v", "error", "-show_streams", "-show_format", "-of", "json", path}, 15000);
+            // Only request the geometry, timing and stream selection fields used below.
+            const auto result = run("ffprobe", {"-v", "error", "-show_entries",
+                "stream=codec_type,codec_name,duration,width,height,avg_frame_rate:"
+                "stream_disposition=attached_pic:stream_side_data=rotation:format=duration",
+                "-of", "json", path}, 15000);
             const auto info = QJsonDocument::fromJson(result.output).object();
             QJsonObject video;
             int audioStream = 0;
@@ -865,11 +909,11 @@ bool MediaEngine::thumbnail(const QString &path, const QString &destination) {
         image = image.scaled(480, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     if (image.isNull()) return false;
     QSaveFile output(destination);
-    return output.open(QIODevice::WriteOnly) && image.save(&output, "PNG") && output.commit();
+    return output.open(QIODevice::WriteOnly) && DerivedImage::previewPixels(image).save(&output, "PNG") && output.commit();
 }
 
 QString MediaEngine::proxyFilePath(const QString &path, const QString &cacheDir) {
-    return QDir(cacheDir).filePath("proxy-windows-v1/" + identity(path) + ".mp4");
+    return WindowsPreviewCache::target(cacheDir, identity(path));
 }
 
 QString MediaEngine::makeProxy(const QString &path, const QString &cacheDir,
@@ -896,6 +940,7 @@ QString MediaEngine::makeProxy(const QString &path, const QString &cacheDir,
                      "-vf", scaledFilter(1280), "-fps_mode", "passthrough", "-an", "-pix_fmt", "yuv420p"};
     QSize bounds(source["width"].toInt(), source["height"].toInt());
     bounds.scale(1280, 1280, Qt::KeepAspectRatio);
+    args += renderedOutputOptions();
     args += videoEncoder(bounds, qMax(1, source["fps"].toInt(30)), true);
     args << "-movflags" << "+faststart" << staging;
     const auto length = qMax<qint64>(1, source["durationMs"].toInteger());
@@ -950,7 +995,8 @@ QJsonObject MediaEngine::timelineArtwork(const QString &path, const QString &cac
             const auto image = readFrame(path, (2 * i + 1) * duration / (2 * count), 192);
             const auto file = folder.filePath(QString("frame-%1.jpg").arg(i));
             QSaveFile output(file);
-            if (!image.isNull() && output.open(QIODevice::WriteOnly) && image.save(&output, "JPEG", 78) && output.commit())
+            if (!image.isNull() && output.open(QIODevice::WriteOnly) &&
+                DerivedImage::previewPixels(image).save(&output, "JPEG", 78) && output.commit())
                 strip.append(QUrl::fromLocalFile(file).toString(QUrl::FullyEncoded));
         }
     }
@@ -1001,20 +1047,35 @@ struct MediaEngine::Impl {
     qint64 anchor = 0, previousDecode = -1;
     bool playing = false, exporting = false;
     bool pending = false, decoderBusy = false;
-    quint64 frameRequest = 0;
     quint64 renderGeneration = 0;
-    qint64 requestedPosition = 0;
+    struct PreviewKey {
+        quint64 generation = 0;
+        qint64 position = -1;
+        QSize size;
+        bool allowProxy = false;
+        bool operator==(const PreviewKey &) const = default;
+    };
+    struct Decoded { QImage image; bool complete = true; };
+    PreviewKey flight, parked, skim;
+    bool flightHover = false;
+    PreviewKey previewKey(qint64 at, bool hoverRequest) const {
+        auto canvas = size();
+        if (hoverRequest && qMax(canvas.width(), canvas.height()) > 960)
+            canvas.scale(960, 960, Qt::KeepAspectRatio);
+        return {renderGeneration, qBound<qint64>(0, at, qMax<qint64>(0, timeline.duration - 1)),
+                canvas, hoverRequest || limit > 0};
+    }
     QElapsedTimer clock;
     QTimer timer;
     QImage frame, hover;
     std::map<QString, std::unique_ptr<Picture>> pictures;
-    QFutureWatcher<QImage> decoder;
+    QFutureWatcher<Decoded> decoder;
     QFutureWatcher<QImage> painter;
     bool painterBusy = false;
     qint64 lastPlaybackFrame = -1;
     const std::shared_ptr<CaptionRaster> captions = std::make_shared<CaptionRaster>();
     QFutureWatcher<QString> encoder;
-    const std::shared_ptr<std::atomic_bool> stopDecode = std::make_shared<std::atomic_bool>(false);
+    std::shared_ptr<std::atomic_bool> stopDecode = std::make_shared<std::atomic_bool>(false);
     std::shared_ptr<std::atomic_bool> cancel;
     std::map<QString, std::unique_ptr<Audio>> audio;
     std::map<QString, std::unique_ptr<PreparedAudio>> preparedAudio;
@@ -1053,10 +1114,12 @@ struct MediaEngine::Impl {
                 // Decode at the source in-point, then use the same clip-relative filters as export.
                 auto relative = clip;
                 relative["inMs"] = 0;
-                const auto result = run("ffmpeg", {"-nostdin", "-v", "error", "-ss", seconds(clip["inMs"].toInteger()),
+                QStringList args{"-nostdin", "-v", "error", "-ss", seconds(clip["inMs"].toInteger()),
                     "-i", source, "-map", "0:a:" + QString::number(qMax(0, stream)), "-vn", "-af",
-                    clipAudioFilters(relative).join(','), "-ar", "48000", "-c:a", "flac", "-compression_level", "0",
-                    folder->filePath("clip.flac")}, 0, cancel);
+                    clipAudioFilters(relative).join(','), "-ar", "48000", "-c:a", "flac", "-compression_level", "0"};
+                args += renderedOutputOptions();
+                args << folder->filePath("clip.flac");
+                const auto result = run("ffmpeg", args, 0, cancel);
                 if (!result.error.isEmpty()) return {{}, result.error};
                 if (original != identity(source)) return {{}, "原片已更新，请重新播放"};
                 return {folder, {}};
@@ -1081,6 +1144,10 @@ MediaEngine::MediaEngine(QObject *parent) : QObject(parent), d(std::make_unique<
     d->timer.setTimerType(Qt::PreciseTimer);
     d->timer.setInterval(33);
     connect(&d->timer, &QTimer::timeout, this, &MediaEngine::tick);
+    connect(this, &MediaEngine::frameChanged, this, [this] {
+        if (!d->playing) emit pausedFramePositionChanged();
+    });
+    connect(this, &MediaEngine::playingChanged, this, &MediaEngine::pausedFramePositionChanged);
     connect(&d->audioSources, &QFileSystemWatcher::fileChanged, this, [this](const QString &source) {
         d->audio.clear();
         std::erase_if(d->preparedAudio, [&](const auto &entry) { return entry.second->source == source; });
@@ -1101,6 +1168,11 @@ MediaEngine::~MediaEngine() {
 
 qint64 MediaEngine::positionMs() const { return d->position; }
 qint64 MediaEngine::hoverPositionMs() const { return d->hoverShown; }
+qint64 MediaEngine::pausedFramePositionMs() const {
+    if (d->playing || previewFrame().isNull()) return -1;
+    const auto &key = d->hover.isNull() ? d->parked : d->skim;
+    return key.generation == d->renderGeneration ? key.position : -1;
+}
 qint64 MediaEngine::durationMs() const { return d->timeline.duration; }
 bool MediaEngine::playing() const { return d->playing; }
 bool MediaEngine::exporting() const { return d->exporting; }
@@ -1113,6 +1185,7 @@ void MediaEngine::setPreviewLimit(int longEdge) {
     if (d->limit == longEdge) return;
     d->limit = longEdge;
     ++d->renderGeneration;
+    emit pausedFramePositionChanged();
     if (!d->playing && d->timeline.duration) decodeHover();
 }
 
@@ -1145,6 +1218,7 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame,
         d->document = signature;
         d->timeline = Timeline(doc);
         ++d->renderGeneration;
+        emit pausedFramePositionChanged();
         if (d->playing) tick();
         else decodeHover();
         return;
@@ -1155,7 +1229,6 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame,
     const bool resume = d->playing && !newProject;
     if (d->playing) playPause();
     d->document = signature;
-    ++d->frameRequest;
     ++d->renderGeneration;
     d->timeline = Timeline(doc);
     d->timer.setInterval(std::clamp(1000 / d->timeline.fps, 8, 33));
@@ -1179,46 +1252,81 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame,
 }
 
 void MediaEngine::decodeHover() {
-    ++d->frameRequest;
-    d->requestedPosition = qBound<qint64>(0, d->hovered >= 0 ? d->hovered : d->position,
-                                         qMax<qint64>(0, d->timeline.duration - 1));
-    if (d->decoderBusy) { d->pending = true; return; }
+    const bool hover = d->hovered >= 0;
+    const auto key = d->previewKey(hover ? d->hovered : d->position, hover);
+    if (hover && !d->hover.isNull() && d->skim == key) {
+        // The pointer returned to the visible frame. Do not let a detour overwrite it.
+        d->pending = false;
+        d->stopDecode->store(true);
+        return;
+    }
+    if (d->decoderBusy) {
+        // An identical in-flight request can change owner (hover -> paused or back).
+        const bool same = d->flight == key && !d->stopDecode->load();
+        d->pending = !same && d->timeline.duration > 0;
+        if (same) d->flightHover = hover;
+        else if (!hover || !d->flightHover || key.generation != d->flight.generation)
+            d->stopDecode->store(true);
+        return;
+    }
     if (!d->timeline.duration) return;
-    const auto position = d->requestedPosition;
-    const auto revision = d->frameRequest;
-    const auto generation = d->renderGeneration;
-    const bool hoverRequest = d->hovered >= 0;
-    const bool allowProxy = hoverRequest || d->limit > 0;
-    auto size = d->size();
-    if (hoverRequest && qMax(size.width(), size.height()) > 960)
-        size.scale(960, 960, Qt::KeepAspectRatio);
     d->decoderBusy = true;
-    connect(&d->decoder, &QFutureWatcher<QImage>::finished, this, [this, position, revision, generation, hoverRequest] {
+    d->flight = key;
+    d->flightHover = hover;
+    const auto cancel = d->stopDecode = std::make_shared<std::atomic_bool>(false);
+    connect(&d->decoder, &QFutureWatcher<Impl::Decoded>::finished, this, [this, key, cancel] {
         d->decoder.disconnect(this);
         d->decoderBusy = false;
-        if (generation == d->renderGeneration && (d->frameRequest == revision || (hoverRequest && d->hovered >= 0))) {
-            auto image = d->decoder.result();
-            if (!image.isNull() && hoverRequest && d->hovered >= 0) {
-                d->hover = std::move(image);
-                d->hoverShown = position;
+        const bool pending = std::exchange(d->pending, false);
+        const bool hovering = d->hovered >= 0;
+        const auto position = key.position;
+        // During uninterrupted motion only, allow intermediate progress towards the pointer.
+        // Leave/seek/commit cancels an unequal flight even if another hover starts immediately.
+        const bool progress = d->flightHover && hovering && (d->hoverShown < 0 ||
+            (d->hoverShown <= position && position <= d->hovered) ||
+            (d->hoverShown >= position && position >= d->hovered));
+        const bool current = d->playing || key == d->previewKey(hovering ? d->hovered : d->position, hovering);
+        if (!cancel->load() && key.generation == d->renderGeneration && (current || (pending && progress))) {
+            auto result = d->decoder.result();
+            const auto stamp = result.complete ? key : Impl::PreviewKey{};
+            if (!result.image.isNull() && hovering) {
+                d->hover = std::move(result.image);
+                d->skim = stamp;
+                d->hoverShown = stamp.position;
                 emit hoverPositionChanged();
-                emit hoverFrameReady(position);
+                if (result.complete && d->hovered >= 0 && d->skim == key && !d->hover.isNull())
+                    emit hoverFrameReady(position);
                 emit frameChanged();
-            } else if (!image.isNull() && !hoverRequest && (!d->playing || d->lastPlaybackFrame < position)) {
-                d->frame = std::move(image);
+            } else if (!result.image.isNull() && (!d->playing || d->lastPlaybackFrame < position)) {
+                d->frame = std::move(result.image);
+                d->parked = stamp;
                 if (d->playing) d->lastPlaybackFrame = position;
                 emit frameChanged();
             }
         }
-        if (std::exchange(d->pending, false)) decodeHover();
+        if (pending && !d->decoderBusy) decodeHover();
     }, Qt::SingleShotConnection);
-    d->decoder.setFuture(QtConcurrent::run([timeline = d->timeline, size, position, allowProxy, cancel = d->stopDecode] {
-        return decode(timeline, size, position, allowProxy, cancel);
+    d->decoder.setFuture(QtConcurrent::run([timeline = d->timeline, key, cancel] {
+        Impl::Decoded result;
+        result.image = decode(timeline, key.size, key.position, key.allowProxy, cancel, &result.complete);
+        return result;
     }));
 }
 
 void MediaEngine::seek(qint64 position) {
     const auto next = qBound<qint64>(0, position, d->timeline.duration);
+    const auto generation = d->renderGeneration;
+    const auto currentSeek = [this, generation, next] {
+        return generation == d->renderGeneration && d->position == next;
+    };
+    const bool hadHover = !d->hover.isNull();
+    const bool adopt = hadHover && !d->playing && d->skim == d->previewKey(next, false);
+    if (adopt) {
+        d->pending = false;
+        d->stopDecode->store(true);
+        d->frame = d->hover;
+        d->parked = d->skim;
+    }
     if (d->hovered >= 0) {
         d->hovered = -1;
         d->hoverShown = -1;
@@ -1229,6 +1337,8 @@ void MediaEngine::seek(qint64 position) {
         d->position = next;
         emit positionChanged();
     }
+    if (hadHover) emit frameChanged();
+    if (!currentSeek()) return;
     d->prepareAudio(next);
     if (d->playing) {
         d->waitingForAudio = false;
@@ -1236,17 +1346,19 @@ void MediaEngine::seek(qint64 position) {
         d->clock.restart();
         d->pictures.clear();
         d->audio.clear();
-        ++d->frameRequest;
         ++d->renderGeneration;
         d->lastPlaybackFrame = -1;
         d->previousDecode = -1;
         tick();
-    } else decodeHover();
+    } else if (!adopt) decodeHover();
 }
 
 void MediaEngine::hoverPreview(qint64 time) {
     if (!d->timeline.duration || d->playing) return;
     time = qBound<qint64>(0, time, d->timeline.duration);
+    // Ruler release can immediately restore pointer hover at the same raw time.
+    // Do not replace an exact seek with the preceding quantized hover across a cut.
+    if (!scrubbing() && d->hovered < 0 && time == d->position) return;
     time = qRound64(double(time * d->timeline.fps / 1000) * 1000 / d->timeline.fps);
     if (time == d->hovered) return;
     d->hovered = time;
@@ -1271,7 +1383,6 @@ void MediaEngine::updateScrubPosition(qint64 position) {
 }
 
 void MediaEngine::commitScrubPosition(qint64 position, bool resume) {
-    if (!d->hover.isNull()) d->frame = d->hover;
     seek(position);
     if (resume && !playing()) playPause();
 }
@@ -1297,9 +1408,11 @@ void MediaEngine::playPause() {
     d->pictures.clear();
     d->previousDecode = -1;
     d->lastPlaybackFrame = -1;
+    const auto generation = d->renderGeneration;
     emit playingChanged();
-    d->timer.start();
-    tick();
+    if (!d->playing) return;
+    if (!d->timer.isActive()) d->timer.start();
+    if (generation == d->renderGeneration) tick();
 }
 
 void MediaEngine::stop() {
@@ -1308,7 +1421,14 @@ void MediaEngine::stop() {
 }
 
 void MediaEngine::tick() {
-    auto position = d->waitingForAudio ? d->anchor : qMin(d->timeline.duration, d->anchor + d->clock.elapsed());
+    if (!d->playing) return;
+    const auto generation = d->renderGeneration;
+    const auto position = d->waitingForAudio ? d->anchor : qMin(d->timeline.duration, d->anchor + d->clock.elapsed());
+    const auto currentTick = [this, generation, position] {
+        return d->playing && d->renderGeneration == generation && d->position == position;
+    };
+    // Keep audio preparation before the readiness gate so a newly active
+    // processed clip cannot advance the clock before its preview is ready.
     d->prepareAudio(position);
     for (const auto &clip : d->timeline.clips) {
         if (!active(clip, position)) continue;
@@ -1327,9 +1447,11 @@ void MediaEngine::tick() {
         }
         const auto error = render.result().error;
         if (!error.isEmpty()) {
-            playPause();
+            // Erase before pause: its observers may replace the timeline.
             d->preparedAudio.erase(it);
-            emit mediaError(QStringLiteral("无法预听片段音效：") + error);
+            playPause();
+            if (!d->playing && d->renderGeneration == generation + 1)
+                emit mediaError(QStringLiteral("无法预听片段音效：") + error);
             return;
         }
     }
@@ -1341,6 +1463,9 @@ void MediaEngine::tick() {
         d->position = position;
         emit positionChanged();
     }
+    // Position observers can pause, seek or install a different timeline
+    // synchronously. Never give work for the prior position the new generation.
+    if (!currentTick()) return;
     if (position >= d->timeline.duration) { playPause(); return; }
 
     QHash<QString, QImage> frames;
@@ -1353,6 +1478,7 @@ void MediaEngine::tick() {
         activePictures.insert(id);
         auto &picture = d->pictures[id];
         if (!picture) {
+            if (!currentTick()) return;
             picture = std::make_unique<Impl::Picture>();
             auto *stream = picture.get();
             if (asset["kind"] == "image") {
@@ -1381,9 +1507,11 @@ void MediaEngine::tick() {
                 stream->player.setSource(QUrl::fromLocalFile(imagePath(asset, d->limit > 0)));
                 stream->player.setPlaybackRate(rateOf(clip));
                 stream->player.setPosition(sourceTime(clip, position));
+                if (!currentTick()) return;
                 stream->player.play();
             }
         }
+        if (!currentTick()) return;
         if (alpha && !picture->nativeAlpha && !picture->transparentFrame.isRunning()) {
             const auto path = asset["path"].toString();
             const auto time = sourceTime(clip,position);
@@ -1395,10 +1523,11 @@ void MediaEngine::tick() {
         if (picture->frame.isNull()) waiting |= !alpha;
         else frames.insert(id, picture->frame);
     }
+    if (!currentTick()) return;
     std::erase_if(d->pictures, [&](const auto &entry) { return !activePictures.contains(entry.first); });
+    if (!currentTick()) return;
     if (!waiting && !d->painterBusy) {
         d->painterBusy = true;
-        const auto generation = d->renderGeneration;
         connect(&d->painter, &QFutureWatcher<QImage>::finished, this, [this, generation, position] {
             d->painterBusy = false;
             if (!d->playing || generation != d->renderGeneration || position < d->lastPlaybackFrame) return;
@@ -1415,8 +1544,10 @@ void MediaEngine::tick() {
         decodeHover();
     }
 
+    if (!currentTick()) return;
     QSet<QString> activeAudio;
     for (const auto &sound : d->timeline.clips) {
+        if (!currentTick()) return;
         const auto lane = sound["track"].toString();
         if (!active(sound, position) || (lane != "video" && lane != "audio" && lane != "voice")) continue;
         if (lane == "video" && sound["audioDetached"].toBool()) continue;
@@ -1453,43 +1584,83 @@ void MediaEngine::tick() {
             player->setSource(QUrl::fromLocalFile(playbackPath));
             player->setPlaybackRate(processed ? 1 : rateOf(sound));
             player->setPosition(playbackTime(position));
+            if (!currentTick()) return;
             player->play();
         }
+        if (!currentTick()) return;
         stream->output.setVolume(processed ? 1.f : float(std::clamp(AudioMix::gain(sound) * AudioMix::duck(sound, position - startOf(sound)) * fadeMultiplier(sound, position, true), 0., 1.)));
     }
-    std::erase_if(d->audio, [&](const auto &entry) { return !activeAudio.contains(entry.first); });
+    if (currentTick())
+        std::erase_if(d->audio, [&](const auto &entry) { return !activeAudio.contains(entry.first); });
 }
 
 void MediaEngine::exportProject(const QJsonObject &doc, const QString &path) {
-    if (d->exporting) { emit mediaError("已有视频正在导出"); return; }
+    exportProjectImpl(doc, path, {});
+}
+
+void MediaEngine::exportProjectImpl(const QJsonObject &doc, const QString &path, ExportCompletion completion) {
+    if (d->exporting) {
+        const auto error = QStringLiteral("已有视频正在导出");
+        if (completion)
+            completion({}, error);
+        else
+            emit mediaError(error);
+        return;
+    }
+    const QPointer<MediaEngine> guard(this);
+    const auto complete = [guard, completion = std::move(completion)](const QString &output, const QString &error) {
+        if (!guard)
+            return;
+        if (completion)
+            completion(output, error);
+        if (guard)
+            emit guard->exportFinished(output, error);
+    };
     const QFileInfo target(path);
     if (path.isEmpty() || target.exists() || !target.dir().exists()) {
-        emit exportFinished({}, "请选择有效的空闲输出文件名");
+        complete({}, "请选择有效的空闲输出文件名");
         return;
+    }
+    // trimFilmTail itself adds signed timeline endpoints. Reject only overflow
+    // here; an otherwise valid long audio tail may still be cropped below.
+    for (const auto &entry : doc["clips"].toArray()) {
+        const auto clip = entry.toObject();
+        const auto start = clip["startMs"].toInteger(), length = clip["durationMs"].toInteger();
+        if ((length > 0 && start > LLONG_MAX - length) || (length < 0 && start < LLONG_MIN - length)) {
+            complete({}, "片段时间超出范围");
+            return;
+        }
     }
     auto bounded = doc;
     Edit::trimFilmTail(bounded);
     const Timeline timeline(bounded);
+    // Match the exact millisecond range accepted by export snapshot recovery.
+    if (timeline.duration > (qint64(1) << 53) - 1) { complete({}, "时间线时长超出范围"); return; }
     const auto duration = Edit::filmEnd(bounded);
-    if (duration <= 0) { emit exportFinished({}, "请先添加时间线片段"); return; }
+    if (duration <= 0) { complete({}, "请先添加时间线片段"); return; }
     const auto range = bounded["exportRange"].toObject();
     const auto first = qBound<qint64>(0, range["inMs"].toInteger(), duration);
     const auto last = qBound<qint64>(0, range["outMs"].toInteger(duration), duration);
-    d->cancel = std::make_shared<std::atomic_bool>(false);
+    const auto cancel = std::make_shared<std::atomic_bool>(false);
+    d->cancel = cancel;
     d->progress = 0;
     d->exporting = true;
     emit exportChanged();
+    if (!guard)
+        return;
     const auto stage = target.dir().filePath(".ant-" + uniqueName() + ".mp4");
     const auto destination = target.absoluteFilePath();
-    connect(&d->encoder, &QFutureWatcher<QString>::finished, this, [this, destination] {
+    connect(&d->encoder, &QFutureWatcher<QString>::finished, this, [this, destination, complete, cancel] {
+        if (d->cancel != cancel)
+            return;
         const auto error = d->encoder.result();
         d->cancel.reset();
         d->progress = error.isEmpty() ? 1 : 0;
         d->exporting = false;
         emit exportChanged();
-        emit exportFinished(error.isEmpty() ? destination : QString{}, error);
+        complete(error.isEmpty() ? destination : QString{}, error);
     }, Qt::SingleShotConnection);
-    d->encoder.setFuture(QtConcurrent::run([this, timeline, doc = std::move(bounded), stage, destination, cancel = d->cancel, first, last] {
+    d->encoder.setFuture(QtConcurrent::run([this, timeline, doc = std::move(bounded), stage, destination, cancel, first, last] {
         QString error;
         try {
             error = encode(timeline, doc, stage, cancel, [this, cancel, first, last](qint64 at) {

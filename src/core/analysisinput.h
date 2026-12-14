@@ -89,6 +89,9 @@ inline bool requestsProjectMetadata(const QJsonObject &job) {
 bool usesSourceLibrary(const QJsonObject &job, bool hasTimelinePicture);
 bool officialVisionModel(const QJsonObject &connection);
 
+inline bool assetHasOriginalAudio(const QJsonObject&asset) {
+    return asset["kind"]=="audio"||(asset["kind"]=="video"&&asset["hasAudio"].toBool(true));
+}
 inline QSet<QString> placedAssets(const QJsonObject &document) {
     QSet<QString> ids;
     for (const auto &entry : document["clips"].toArray())
@@ -96,11 +99,38 @@ inline QSet<QString> placedAssets(const QJsonObject &document) {
     return ids;
 }
 
+bool metadataOnlyTimelineRequest(const QJsonObject &job,const QJsonObject &document);
+
 inline QJsonObject requiredVideoRanges(const QJsonObject &job, const QJsonObject &document) {
+    // An explicit read-only source contract freezes the allowed source
+    // intervals at send time. Never expand to the library by heuristics.
+    const auto readScope=job["readEvidenceScope"].toObject();
+    if(!readScope.isEmpty()){
+        const bool same=readScope["projectId"]==document["id"];
+        const bool privateCopy=job["creativeDraft"].toBool()&&document["internalTimelineDraft"].toBool()&&
+            job["id"]==document["id"]&&job["projectId"]==document["id"]&&job["timelineRebuildTarget"]==readScope["projectId"]&&
+            job["scope"]==readScope["projectId"]&&job["creativeIntentKey"].isString();
+        if(readScope["version"]!=1||(!same&&!privateCopy))return {};
+        return readScope["ranges"].toObject();
+    }
+    // This narrow selected-style exception is bounded to the actual
+    // primary timeline at owner send. The host verifies the private proof
+    // before any analysis (never a generic media-bin fallback).
+    if(job.value("turnExecutionContract").toObject().value("selectedStyleShorten").toBool()){
+        const auto proof=job.value("selectedStyleProof").toObject();
+        if(proof.value("version")!=1||proof.value("projectId")!=document.value("id"))return {};
+        return proof.value("ranges").toObject();
+    }
+    const auto sourceCert=job.value("sourceScopeCertificate").toObject();
+    if(sourceCert.value("kind")=="finite_visual"){
+        if(sourceCert.value("version")!=1||sourceCert.value("projectId")!=document.value("id"))return {};
+        return sourceCert.value("ranges").toObject();
+    }
     // Keep the active source ranges for timeline clips and inspect whole, unused files
     // only when the request also involves the media bin.
     const bool explicitAnalysis = job["analysisOnly"].toBool();
-    if (!explicitAnalysis && requestsProjectMetadata(job)) return {};
+    const bool mustStudy = job["sourceStudy"].toBool() || job["creativeAuthority"].toBool() || job["creativeStudyOnly"].toBool();
+    if (!explicitAnalysis && !mustStudy && (requestsProjectMetadata(job) || metadataOnlyTimelineRequest(job,document))) return {};
     if (job["sourceStudy"].toBool() && job["reviewRevision"].isObject() && !job["manualContinuation"].toBool()) {
         const auto studied = job["analysisRanges"].toObject();
         if (!studied.isEmpty()) return studied;

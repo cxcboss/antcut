@@ -123,7 +123,36 @@ func digest(_ file: URL) throws -> String {
   return h.finalize().map { String(format: "%02x", $0) }.joined()
 }
 private let frameColorContext = CIContext(options: [.useSoftwareRenderer: false])
-func frameEvidence(_ image: CGImage) throws -> Obj {
+// Canonical pixels are computed only for explicitly requested low-confidence
+// visual text. A coarse grid prevents held frames differing only by tiny
+// encoding noise from counting as independent evidence.
+func textFrameIdentities(_ image: CGImage) -> (String,String)? {
+  let w=image.width,h=image.height
+  guard w>0,h>0,w<=2048,h<=2048 else { return nil }
+  var pixels=[UInt8](repeating:0,count:w*h*4)
+  let rendered=pixels.withUnsafeMutableBytes { buffer -> Bool in
+    guard let context=CGContext(data:buffer.baseAddress,width:w,height:h,bitsPerComponent:8,
+      bytesPerRow:w*4,space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return false }
+    context.draw(image,in:CGRect(x:0,y:0,width:w,height:h));return true
+  }
+  guard rendered else { return nil }
+  func hash(_ data:Data)->String{SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()}
+  var exact=Data("\(w)x\(h)|".utf8);exact.append(contentsOf:pixels)
+  var coarse=[UInt8]()
+  for y in 0..<8 { for x in 0..<8 {
+    let left=x*w/8,right=max(left+1,(x+1)*w/8),top=y*h/8,bottom=max(top+1,(y+1)*h/8)
+    var sums=[Int](repeating:0,count:3),count=0
+    for row in top..<min(bottom,h) {for col in left..<min(right,w){
+      let pos=(row*w+col)*4;count+=1
+      for c in 0..<3{sums[c]+=Int(pixels[pos+c])}
+    }}
+    guard count>0 else{return nil}
+    for c in 0..<3{coarse.append(UInt8((sums[c]/count)>>5))}
+  }}
+  return (hash(exact),hash(Data(coarse)))
+}
+func frameEvidence(_ image: CGImage, includeLowConfidenceText:Bool=false) throws -> Obj {
   let labels = VNClassifyImageRequest()
   let ocr = VNRecognizeTextRequest()
   ocr.recognitionLevel = .accurate
@@ -131,9 +160,8 @@ func frameEvidence(_ image: CGImage) throws -> Obj {
   let handler = VNImageRequestHandler(cgImage: image)
   try? handler.perform([labels])
   try? handler.perform([ocr])
-  let words = (ocr.results ?? []).compactMap { $0.topCandidates(1).first }.filter {
-    $0.confidence > 0.55
-  }.prefix(5).map { String($0.string.prefix(72)) }
+  let rawText=(ocr.results ?? []).compactMap{$0.topCandidates(1).first}
+  let words = rawText.filter { $0.confidence > 0.55 }.prefix(5).map { String($0.string.prefix(72)) }
   let tags = (labels.results ?? []).filter { $0.confidence > 0.30 }.prefix(4)
   let chinese = [
     "outdoor": "户外", "sky": "天空", "tree": "树木", "plant": "植物", "water": "水面", "building": "建筑",
@@ -168,11 +196,20 @@ func frameEvidence(_ image: CGImage) throws -> Obj {
     ? "画面上写着「" + words.prefix(1).joined() + "」。"
     : !items.isEmpty
       ? "画面中可以看到" + items.prefix(2).joined(separator: "和") + "。" : "这一段画面以" + tone + "为主。"
-  return [
+  var observation:Obj = [
     "description": description, "ocr": words,
     "labels": tags.map { ["label": $0.identifier, "confidence": Double($0.confidence)] as Obj },
     "tone": tone,
   ]
+  if includeLowConfidenceText {
+    let uncertain=rawText.filter{$0.confidence>=0.20&&$0.confidence<=0.55 && !$0.string.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}.prefix(5)
+    if !uncertain.isEmpty,let identities=textFrameIdentities(image) {
+      observation["ocrCandidates"]=uncertain.map{["text":String($0.string.prefix(72)),"confidence":Double($0.confidence),"lowConfidence":true] as Obj}
+      observation["observedFrameSha256"]=identities.0
+      observation["observedFrameCoarseSha256"]=identities.1
+    }
+  }
+  return observation
 }
 func evidenceTitle(_ segments: [Obj], _ file: URL) -> String {
   for s in segments {
@@ -196,7 +233,8 @@ func analyze(_ r: Obj) throws -> Obj {
   let file = url(str(r, "path"))
   let originalHash = try digest(file)
   let requestedRanges = r["sourceRanges"] as? [Obj]
-  let hash: String
+  let visualTextStudy=r["visualTextStudy"] as? Bool==true
+  var hash: String
   if let requestedRanges {
     let identity = requestedRanges.map { "\(num($0, "startMs")):\(num($0, "endMs"))" }.joined(separator: ",")
     hash = SHA256.hash(data: Data((originalHash + "|ranges|" + identity).utf8))
@@ -204,6 +242,7 @@ func analyze(_ r: Obj) throws -> Obj {
   } else {
     hash = originalHash
   }
+  if visualTextStudy {hash=SHA256.hash(data:Data((hash+"|visual-text-v1").utf8)).map{String(format:"%02x",$0)}.joined()}
   let cache = str(r, "cacheDir")
   guard !cache.isEmpty else { throw Failure("缺少缓存目录") }
   let store = url(cache).appendingPathComponent("vision-v5")
@@ -243,7 +282,7 @@ func analyze(_ r: Obj) throws -> Obj {
             at: CMTime(value: Int64(requested), timescale: 1000), actualTime: &actual)
           let actualMs = Int((CMTimeGetSeconds(actual) * 1000).rounded(.down))
           if requestedRanges != nil && !range.contains(actualMs) { return }
-          var s = try frameEvidence(image)
+          var s = try frameEvidence(image,includeLowConfidenceText:visualTextStudy)
           s["startMs"] = start
           s["endMs"] = end
           s["sampleMs"] = actualMs
@@ -259,7 +298,7 @@ func analyze(_ r: Obj) throws -> Obj {
         kCGImageSourceThumbnailMaxPixelSize: 800, kCGImageSourceCreateThumbnailWithTransform: true,
       ] as CFDictionary)
   {
-    var s = try frameEvidence(image)
+    var s = try frameEvidence(image,includeLowConfidenceText:visualTextStudy)
     s["startMs"] = 0
     s["endMs"] = 3000
     segments = [s]
@@ -267,11 +306,12 @@ func analyze(_ r: Obj) throws -> Obj {
     throw Failure("无法读取视频、图片或音频")
   }
   let title = evidenceTitle(segments, file)
-  let a: Obj = [
+  var a: Obj = [
     "title": title, "fileName": file.lastPathComponent, "sha256": hash, "durationMs": ms,
     "hasAudio": (!asset.tracks(withMediaType: .audio).isEmpty), "segments": segments,
     "source": "Apple Vision · 本地抽帧",
   ]
+  if visualTextStudy {a["visualTextEvidenceVersion"]=1}
   try data(a).write(to: record, options: .atomic)
   return ["analysis": a, "cached": false]
 }
@@ -284,9 +324,27 @@ func reportWorkerStage(_ r: Obj, _ stage: String) {
   FileHandle.standardError.write(line)
 }
 func worker(_ r: Obj) throws -> Obj {
+  // A marked operation cannot be replayed through an unpinned/general
+  // worker, including after the host has revoked its route.
+  if OrdinaryPlannerPin.reserved(r) { throw Failure("编排授权已变化") }
+  if OrdinaryVisionPin.marked(r["connection"] as? Obj ?? [:]), str(r,"op") != "analyze" {
+    throw Failure("素材模型授权已变化")
+  }
+  try OrdinaryZhipuFlash.checkDispatch(r)
   switch str(r, "op") {
+  case "selectedReviewFrames": return try selectedReviewFrames(r)
   case "analyze": return try analyzeWithProvider(r)
   case "plan": return try plan(r)
+  case "roleCompositionSemanticCandidate": return try roleCompositionSemanticCandidate(r)
+  case "sourceUnderstandingPlan": return try sourceUnderstandingPlan(r)
+  case "recognizedCreativePlan": return try recognizedCreativePlan(r)
+  case "recognizedCreativeReview": return try recognizedCreativeReview(r)
+  case "sourceUnderstandingMultiRolePlan": return try sourceUnderstandingMultiRolePlan(r)
+  case "standardConsultation": return try standardConsultation(r)
+  case "readonlyIntentProposal": return try readonlyIntentProposal(r)
+  case "normalDraftIntentProposal": return try normalDraftIntentProposal(r)
+  case "opaqueGenericPlan": return try opaqueGenericPlan(r)
+  case "opaqueDirectionalPlan": return try opaqueGenericPlan(r,directional:true)
   case "reviewEditor": return try reviewEditor(r)
   case "manage": return try homeManagementPlan(r)
   case "speak": return try cachedSpeech(r)
@@ -302,11 +360,43 @@ func worker(_ r: Obj) throws -> Obj {
   default: throw Failure("未知助手操作")
   }
 }
+private func readWorkerResult() throws -> Obj {
+  // A partial or mixed set of planner pins is still reserved. Strict
+  // bounded raw parsing precedes any generic operation dispatch.
+  if OrdinaryPlannerPin.marked { return try OrdinaryPlannerPin.run(FileHandle.standardInput) }
+  let bytes=FileHandle.standardInput.readDataToEndOfFile()
+  let r = try object(bytes)
+  if ["recognizedCreativePlan","recognizedCreativeReview"].contains(str(r,"op")) && recognizedCreativeInput(bytes)==nil {
+    throw Failure("语义素材方案资料无效")
+  }
+  if str(r,"op")=="roleCompositionSemanticCandidate" && roleSemanticInput(bytes)==nil {
+    throw Failure("本轮素材方案资料无效")
+  }
+  if str(r,"op")=="selectedReviewFrames" && (bytes.count>65536 || recognizedCreativeInput(bytes)==nil) {
+    throw Failure("选区抽帧资料无效")
+  }
+  if ["standardConsultation","readonlyIntentProposal","normalDraftIntentProposal"].contains(str(r,"op")) && (bytes.count>65536 || opaqueGenericInput(bytes)==nil) {
+    throw Failure("本轮咨询资料无效")
+  }
+  if ["opaqueGenericPlan","opaqueDirectionalPlan"].contains(str(r,"op")) && opaqueGenericInput(bytes)==nil {
+    throw Failure("本轮时间线方案资料无效")
+  }
+  if OrdinaryZhipuFlash.marked(r) {
+    do { return try worker(r) }
+    catch {
+      // Untrusted transport/decoder errors may contain URLs or local filenames.
+      let category = (error as? Failure)?.localizedDescription ?? ""
+      let allowed = ["模型服务未授权，未重试","模型服务限流，未重试","账号速率受限，未重试","模型服务繁忙，未重试","账号额度受限，未重试","账号未开放此模型，未重试","模型服务未确认，未重试","在线首剪传输未确认，未重试", "在线首剪超时，未重试",
+                     "在线首剪模型或地址不符，未发送", "在线首剪答复未完整核对，未接纳"]
+      throw Failure(allowed.contains(category) ? category : "在线首剪请求未确认，未重试")
+    }
+  }
+  return try worker(r)
+}
 watchParentIfNeeded()
 signal(SIGPIPE, SIG_IGN)
 do {
-  let r = try object(FileHandle.standardInput.readDataToEndOfFile())
-  FileHandle.standardOutput.write(try data(worker(r)))
+  FileHandle.standardOutput.write(try data(readWorkerResult()))
 } catch {
   var result: Obj = ["error": error.localizedDescription]
   if let failure = error as? Failure, !failure.usage.isEmpty { result["usage"] = failure.usage }

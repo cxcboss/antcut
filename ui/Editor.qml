@@ -3,18 +3,113 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import Ant.Media 1.0
 import QtCore
+import "PreviewTime.js" as PreviewTime
 
 Item {
     id: root
-    readonly property bool modalOpen: douyinPreview.visible || canvasDialog.visible || trim.visible
+    readonly property bool modalOpen: douyinPreview.visible || canvasDialog.visible || trim.visible || proposalPreview.visible ||
+        sourceRecognition.visible || selectedEntry.cycleActive || assistantPane?.ordinaryDraftModalOpen === true
+    NormalRolePopupScope { id: normalEditorMenus }
+    readonly property bool normalRoleEditorOverlay: normalEditorMenus.engaged || normalDouyin.engaged || normalCanvas.engaged ||
+        normalTrim.engaged || normalProposal.engaged || normalInterrupt.engaged
+    readonly property bool normalRoleShortcutBlocked: studio.normalRoleUiEnabled === true &&
+        (normalRoleEditorOverlay || assistantPane.normalRoleLocalOverlay || assistantPane.normalRoleReviewShortcutLock ||
+         sourceRecognition.popupCycleActive || !!sourceRecognition.normalCycle)
+    readonly property bool normalRoleOwnedOverlay: host.editorObscured === true || host.normalRoleOverlayBlocked === true ||
+        playerFocused || normalRoleEditorOverlay
+    NormalRolePopupFence { id: normalDouyin; target: douyinPreview }
+    NormalRolePopupFence { id: normalCanvas; target: canvasDialog }
+    NormalRolePopupFence { id: normalTrim; target: trim }
+    NormalRolePopupFence { id: normalProposal; target: proposalPreview }
+    NormalRolePopupFence { id: normalInterrupt; target: shield.interruptConfirmation }
+    function restoreNormalRoleDraftFocus(scope) {
+        if (!sourceRecognition.normalOwnerAvailable || root.modalOpen || studio.projectId !== scope) return
+        const focusAtClose = root.host.activeFocusItem
+        let owner = focusAtClose
+        while (owner && owner !== sourceRecognition.contentItem) owner = owner.parent
+        if (focusAtClose && focusAtClose !== root.host.contentItem && focusAtClose.objectName !== "assistantDraft" && !owner) return
+        Qt.callLater(() => {
+            if (root.host.activeFocusItem === focusAtClose && sourceRecognition.normalOwnerAvailable &&
+                !root.modalOpen && studio.projectId === scope) assistantPane.focusDraft()
+        })
+    }
+    // A verified ordinary queue can be presented independently of the
+    // experimental recognition dialog or selection in the material bin.
+    property var entryQueueView: ({})
+    property Item entryReturnFocus: null
+    readonly property bool hasEntryQueue: studio.sourceRecognitionUiEnabled === false &&
+        entryQueueView.projectId === studio.projectId && entryQueueView.entryQueue === true &&
+        entryQueueView.selectedQueue === true && !!entryQueueView.queueId
+    readonly property bool entryQueueActive: hasEntryQueue && entryQueueView.active === true
+    function refreshEntryQueue() {
+        const project = studio.projectId
+        if (!root.visible || !root.host.editing || !project || studio.sourceRecognitionUiEnabled !== false) {
+            entryQueueView = ({})
+            return
+        }
+        if (!selectedEntry.cycleActive && !entryQueueActive && !shield.activeJob.sourceUnderstandingQueue &&
+                !(importTools.showSelection && mediaPanel.visible)) return
+        const view = studio.sourceRecognitionView()
+        entryQueueView = view.projectId === project && studio.projectId === project ? view : ({})
+    }
+    function refreshEntryQueueSoon() { Qt.callLater(refreshEntryQueue) }
+    onVisibleChanged: refreshEntryQueueSoon()
+    function openSelectedRecognition(key, control) {
+        if (root.modalOpen || !selectedEntry.ownerAvailable) return
+        if (key) {
+            refreshEntryQueue()
+            if (!hasEntryQueue || key !== entryQueueView.queueId) return
+        }
+        entryReturnFocus = control
+        if (!selectedEntry.present(studio.projectId, key)) entryReturnFocus = null
+    }
+    property var proposalBackend: studio
+    readonly property real proposalNoticeInset: assistantVisible && assistantPane.proposals.length
+        ? assistantDock.width + 8 : 0
+    readonly property alias douyinActionNotice: douyinPreview.actionNotice
     objectName: "editingWorkspace"
     required property var host
     readonly property alias activeJob: shield.activeJob
     readonly property bool interactionLocked: shield.blocksInput
+    readonly property bool nativeInspectorDialogOpen: inspector.nativeColorDialogOpen
+    readonly property bool readOnlyPreview: shield.previewAvailable
     readonly property int assistantStatusHeight: shield.statusHeight
     property var snapshots: null
     property int observedRevision: -1
     readonly property bool followingAssistant: studio.busy
+    property bool assistantVisible: true
+    readonly property bool compactWorkbench: workArea.width > 0 && workArea.width < Theme.workbenchWideThreshold
+    property string compactPanel: "media"
+    function showToolPane(name, focus = false) {
+        if (name !== "media" && name !== "inspector") return
+        compactPanel = name
+        if (focus && compactWorkbench) {
+            if (name === "media") mediaPanel.forceActiveFocus(Qt.ShortcutFocusReason)
+            else inspector.forceActiveFocus(Qt.ShortcutFocusReason)
+        }
+    }
+    onCompactWorkbenchChanged: {
+        if (!compactWorkbench) {
+            // The narrow two-pane geometry must never overwrite a wide layout.
+            Qt.callLater(() => {
+                if (compactWorkbench || !layoutReady) return
+                const dockState = layoutSettings.value(workspaceLayout + "/" + docks.objectName, "")
+                if (dockState) docks.restoreState(dockState)
+                const state = layoutSettings.value(workspaceLayout + "/" + top.objectName, "")
+                if (state) top.restoreState(state)
+                else {
+                    materialDock.SplitView.preferredWidth = Qt.binding(() => top.width * (root.portrait ? .48 : workspaceLayout === "inspector" ? .43 : .29))
+                    inspectorDock.SplitView.preferredWidth = Qt.binding(() => top.width * (workspaceLayout === "media" ? .42 : .29))
+                }
+            })
+        }
+    }
+    function toggleAssistant() {
+        assistantVisible = !assistantVisible
+        layoutSettings.setValue("aiDock/visible", assistantVisible)
+        layoutSettings.sync()
+        if (assistantVisible) Qt.callLater(() => assistantPane.focusDraft())
+    }
     property bool ready: false
     property string observedProject: ""
     property string highlightedAsset: ""
@@ -52,7 +147,7 @@ Item {
     readonly property bool transitionBin: studio.panel === "转场"
     readonly property bool audioLibraryVisible: studio.panel === "音频" && audioLibrary.mode !== "project"
     readonly property bool canShowEdit: visible && host.editing && !host.editorObscured && !playerFocused && !douyinPreview.visible &&
-                                         !canvasDialog.visible && !trim.visible
+                                         !canvasDialog.visible && !trim.visible && !proposalPreview.visible
     readonly property var readingSources: new Map()
     property var pinnedAsset: ({})
     property var skimAsset: ({})
@@ -136,8 +231,10 @@ Item {
     function keepFocusOnChat() {
         if (!interactionLocked) return
         for (let item = host.activeFocusItem; item; item = item.parent) {
+            if (item === playerPane && readOnlyPreview) return
             if (item === workArea || item === focusPane) {
-                assistantPane.focusDraft()
+                if (assistantVisible) assistantPane.focusDraft()
+                else root.host.contentItem.forceActiveFocus(Qt.ShortcutFocusReason)
                 return
             }
         }
@@ -146,6 +243,12 @@ Item {
         if (interactionLocked) clearSourcePreview()
         if (interactionLocked && playerFocused) togglePlayerFocus()
         if (interactionLocked && assetDrag.Drag.active) assetDrag.Drag.cancel()
+        if (interactionLocked && !readOnlyPreview && media.playing) media.playPause()
+        keepFocusOnChat()
+    }
+    onReadOnlyPreviewChanged: {
+        if (interactionLocked && !readOnlyPreview && media.playing) media.playPause()
+        if (interactionLocked && !readOnlyPreview && media.scrubbing) media.endScrub()
         keepFocusOnChat()
     }
     Connections {
@@ -243,7 +346,7 @@ Item {
         else
             showCaption()
     }
-    function followEdits() {
+    function followEdits(preserveSelection = false) {
         const pid = studio.project.id || ""
         const revision = studio.project.revision || 0
         const previous = pid === observedProject ? snapshots : null
@@ -263,7 +366,7 @@ Item {
                 changed = c
         }
         if (changed) {
-            timeline.selection = changed.id
+            if (!preserveSelection) timeline.selection = changed.id
             highlightedAsset = changed.assetId || ""
             media.seek(changed.startMs)
         }
@@ -274,17 +377,19 @@ Item {
     Component.onCompleted: {
         ready = true
         followEdits()
+        refreshEntryQueueSoon()
         initialLayout.start()
     }
     Timer {
         id: initialLayout
         interval: 0
-        onTriggered: root.selectLayout("default")
+        onTriggered: root.selectLayout(layoutSettings.value("selected", "default"))
     }
     Connections {
         target: studio
         enabled: root.ready
         function onProjectChanged() {
+            root.refreshEntryQueueSoon()
             if (root.observedProject !== studio.projectId) {
                 root.clearSourcePreview()
                 root.clearBinSelection()
@@ -293,25 +398,34 @@ Item {
                 if (assetDrag.Drag.active) assetDrag.Drag.cancel()
                 timeline.resetProjectView()
                 inspector.tab = ""
+                root.compactPanel = "media"
                 term.clear()
                 bin.positionViewAtBeginning()
                 audioLibrary.resetProjectView()
                 stickerLibrary.resetProjectView()
                 transitions.resetProjectView()
-                if (root.workspaceLayout !== "default") initialLayout.start()
                 if (root.playerFocused) root.togglePlayerFocus()
                 if (douyinPreview.visible) douyinPreview.close()
                 if (canvasDialog.visible) canvasDialog.close()
                 if (trim.visible) trim.close()
+                if (proposalPreview.visible) proposalPreview.close()
             } else {
                 for (const f of [voiceFlight, captionFlight])
                     if (f.destination && !root.sameWrite(f.projectId, f.expected)) f.stop()
                 if (propertyFlight.destination && !propertyFlight.stillApplies()) propertyFlight.stop()
             }
-            root.followEdits()
+            root.followEdits(studio.ownNormalRoleProjectPresentation())
+        }
+        function onSourceRecognitionChanged() { root.refreshEntryQueueSoon() }
+        function onSettingsChanged() { root.refreshEntryQueueSoon() }
+        function onAssetCatalogChanged() { root.refreshEntryQueueSoon() }
+        function onPanelChanged() { root.refreshEntryQueueSoon() }
+        function onJobsChanged() {
+            if (root.entryQueueActive || shield.activeJob.sourceUnderstandingQueue) root.refreshEntryQueueSoon()
         }
         function onSelectionChanged() {
             if (studio.selectedClipId && root.binSelection.length > 0) root.clearBinSelection()
+            if (studio.selectedClipId && !root.interactionLocked) root.showToolPane("inspector")
         }
         function onAssetsChanged() {
             if (!root.sourceAsset.id) return
@@ -339,6 +453,7 @@ Item {
                 deliver(captionFlight, source, clip, "添加字幕", false)
                 showNotice("字幕已写入", clip.startMs, () => sameWrite(pid, clip))
             }
+            root.showToolPane("inspector")
             inspector.tab = "文本"
             if (clip) Qt.callLater(() => {
                 if (inspector.clipId === clip.id && inspector.activeTab === "文本") inspector.focusCaption()
@@ -346,6 +461,7 @@ Item {
         }
     }
     function editCanvas() {
+        if (studio.busy || interactionLocked) return
         frameWidth.text = String(studio.project.width)
         frameHeight.text = String(studio.project.height)
         frameRate.text = String(studio.project.fps)
@@ -388,6 +504,14 @@ Item {
         host: root.host
         videoAspect: (studio.project.width || 16) / (studio.project.height || 9)
     }
+    PendingProposalPreview {
+        id: proposalPreview
+        backend: root.proposalBackend
+        timelinePlayer: media
+        sourcePlayer: root.sourcePlayer
+        currentProjectId: studio.project.id || ""
+        fallbackFocus: () => { if (root.assistantVisible && root.visible) assistantPane.focusDraft() }
+    }
     readonly property var layoutOptions: [
         {id:"default", name:"默认布局"}, {id:"audio", name:"音频创作"},
         {id:"portraitRight", name:"竖屏创作（右）"}, {id:"portraitLeft", name:"竖屏创作（左）"},
@@ -401,11 +525,18 @@ Item {
         id: layoutSettings
         location: root.host.fileUrl(studio.dataPath + "/workspace-layout.ini")
         category: "Workspace"
+        Component.onCompleted: {
+            root.assistantVisible = value("aiDock/visible", true)
+            compactTools.SplitView.preferredWidth = Math.max(Theme.inspectorMinimumWidth,
+                Number(value("compactTools/width", Theme.compactToolsWidth)) || Theme.compactToolsWidth)
+        }
     }
     function rememberLayout() {
         if (!layoutReady)
             return
+        if (compactWorkbench) layoutSettings.setValue("compactTools/width", compactTools.width)
         for (const view of [outer, docks, rows, top]) {
+            if (compactWorkbench && (view === top || view === docks)) continue
             layoutSettings.setValue(workspaceLayout + "/" + view.objectName, view.saveState())
         }
         layoutSettings.sync()
@@ -427,7 +558,7 @@ Item {
             stored[view.objectName] = layoutSettings.value(key + "/" + view.objectName, "")
         // A restored pixel size must survive the asynchronous sizing of a newly loaded editor.
         const initial = (view, size) => stored[view.objectName] ? size() : Qt.binding(size)
-        assistantDock.SplitView.preferredWidth = initial(outer, () => Math.max(178, outer.width * .18))
+        assistantDock.SplitView.preferredWidth = initial(outer, () => Math.max(240, outer.width * .24))
         leftDock.SplitView.preferredWidth = initial(docks, () => docks.width * (workspaceLayout === "media" ? .37 : .32))
         rightDock.SplitView.preferredWidth = initial(docks, () => docks.width * (workspaceLayout === "inspector" ? .37 : .32))
         timelineDock.SplitView.preferredHeight = initial(rows, () => rows.height * (workspaceLayout === "audio" ? .48 : .31))
@@ -435,6 +566,7 @@ Item {
         inspectorDock.SplitView.preferredWidth = initial(top, () => top.width * (workspaceLayout === "media" ? .42 : .29))
         for (const view of views) {
             const state = stored[view.objectName]
+            if (compactWorkbench && (view === top || view === docks)) continue
             if (state)
                 view.restoreState(state)
         }
@@ -451,26 +583,15 @@ Item {
     }
     SplitView {
         id: outer
-        objectName: "assistantSplit"
+        objectName: "assistantSplitRightV1"
         anchors.fill: parent
         handle: Divider {}
         onResizingChanged: if (!resizing) root.rememberLayout()
         Item {
-            id: assistantDock
-            SplitView.minimumWidth: Math.min(178, outer.width * .20)
-            SplitView.maximumWidth: outer.width * .40
-            Chat {
-                id: assistantPane
-                anchors.fill: parent
-                host: root.host
-                projectChat: true
-                onStopRequested: shield.askToInterrupt()
-            }
-        }
-        Item {
             id: workArea
+            objectName: "workArea"
             SplitView.fillWidth: true
-            SplitView.minimumWidth: Math.min(590, outer.width * .70)
+            SplitView.minimumWidth: Math.min(Theme.workbenchMinimumWidth, outer.width * .73)
 
             SplitView {
                 id: docks
@@ -480,7 +601,7 @@ Item {
                 onResizingChanged: if (!resizing) root.rememberLayout()
                 Item {
                     id: leftDock
-                    visible: root.workspaceLayout === "portraitLeft" || root.workspaceLayout === "media"
+                    visible: !root.compactWorkbench && (root.workspaceLayout === "portraitLeft" || root.workspaceLayout === "media")
                     SplitView.minimumWidth: Math.min(168, docks.width * .26)
                 }
                 SplitView {
@@ -493,27 +614,66 @@ Item {
                     onResizingChanged: if (!resizing) root.rememberLayout()
                     SplitView {
                         id: top
-                        objectName: "upperSplit"
+                        objectName: "upperSplitV2"
                         SplitView.fillHeight: true
                         SplitView.minimumHeight: 166
                         handle: Divider {}
                         onResizingChanged: if (!resizing) root.rememberLayout()
                         Item {
+                            id: compactTools
+                            objectName: "compactToolDock"
+                            visible: root.compactWorkbench
+                            SplitView.minimumWidth: Theme.inspectorMinimumWidth
+                            SplitView.preferredWidth: Theme.compactToolsWidth
+                            SplitView.maximumWidth: Math.max(Theme.inspectorMinimumWidth, top.width - Theme.previewMinimumWidth - 8)
+                            ColumnLayout {
+                                anchors.fill: parent
+                                spacing: 4
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    ActionButton {
+                                        objectName: "compactMediaTab"
+                                        Layout.fillWidth: true
+                                        text: "素材"
+                                        active: root.compactPanel === "media"
+                                        Accessible.checkable: true
+                                        Accessible.checked: active
+                                        onClicked: root.showToolPane("media", true)
+                                    }
+                                    ActionButton {
+                                        objectName: "compactInspectorTab"
+                                        Layout.fillWidth: true
+                                        text: "属性"
+                                        active: root.compactPanel === "inspector"
+                                        Accessible.checkable: true
+                                        Accessible.checked: active
+                                        onClicked: root.showToolPane("inspector", true)
+                                    }
+                                }
+                                Item {
+                                    id: compactToolHost
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+                                }
+                            }
+                        }
+                        Item {
                             id: materialDock
-                            visible: root.workspaceLayout !== "media"
+                            visible: !root.compactWorkbench && root.workspaceLayout !== "media"
                             SplitView.minimumWidth: 165
                         }
                         Item {
                             id: playerDock
-                            visible: !root.portrait
+                            visible: root.compactWorkbench || !root.portrait
                             SplitView.fillWidth: true
-                            SplitView.minimumWidth: 154
+                            SplitView.minimumWidth: root.compactWorkbench ? Theme.previewMinimumWidth : 154
                         }
                         Item {
                             id: inspectorDock
-                            visible: root.workspaceLayout !== "inspector"
-                            SplitView.fillWidth: root.portrait
-                            SplitView.minimumWidth: 208
+                            visible: !root.compactWorkbench && root.workspaceLayout !== "inspector"
+                            SplitView.fillWidth: root.portrait && !root.compactWorkbench
+                            SplitView.minimumWidth: Theme.inspectorMinimumWidth
                         }
                     }
                     Item {
@@ -523,9 +683,39 @@ Item {
                 }
                 Item {
                     id: rightDock
-                    visible: root.workspaceLayout === "portraitRight" || root.workspaceLayout === "inspector"
-                    SplitView.minimumWidth: Math.min(208, docks.width * .29)
+                    visible: !root.compactWorkbench && (root.workspaceLayout === "portraitRight" || root.workspaceLayout === "inspector")
+                    SplitView.minimumWidth: Theme.inspectorMinimumWidth
                 }
+            }
+        }
+        Item {
+            id: assistantDock
+            visible: root.assistantVisible
+            SplitView.minimumWidth: Math.min(178, outer.width * .20)
+            SplitView.maximumWidth: Math.max(SplitView.minimumWidth,
+                Math.min(outer.width * .40, outer.width - workArea.SplitView.minimumWidth - 8))
+            Chat {
+                id: assistantPane
+                anchors.fill: parent
+                host: root.host
+                projectChat: true
+                ordinaryAllScopeAvailable: root.binSelection.length === 0
+                otherNormalRoleModalActive: root.normalRoleOwnedOverlay || sourceRecognition.popupCycleActive || selectedEntry.cycleActive
+                selectedPlanBlockedByEditor: !root.visible || !root.assistantVisible || root.normalRoleOwnedOverlay ||
+                    sourceRecognition.visible || sourceRecognition.popupCycleActive || !!sourceRecognition.normalCycle ||
+                    selectedEntry.cycleActive || douyinPreview.visible || canvasDialog.visible || trim.visible ||
+                    proposalPreview.visible || shield.interruptConfirmation.visible
+                onOrdinaryRecognitionRequested: sourceRecognition.open()
+                onNormalRoleRecognitionRequested: (scope, cycle) => {
+                    if (!root.visible || !root.assistantVisible || !root.host.editing || studio.projectId !== scope ||
+                        root.normalRoleOwnedOverlay || root.modalOpen || assistantPane.normalRoleLocalOverlay || assistantPane.normalReviewCycleActive || !sourceRecognition.openForNormalRole(scope, cycle)) {
+                        studio.discardNormalRoleUi(cycle)
+                        root.restoreNormalRoleDraftFocus(scope)
+                    }
+                }
+                proposalBackend: root.proposalBackend
+                onProposalPreviewRequested: (id, sourceControl) => proposalPreview.openFor(id, sourceControl)
+                onStopRequested: shield.askToInterrupt()
             }
         }
     }
@@ -582,8 +772,11 @@ Item {
         }
     }
     Panel {
+        id: mediaPanel
         objectName: "mediaBinPane"
-        parent: root.workspaceLayout === "media" ? leftDock : materialDock
+        parent: root.compactWorkbench ? compactToolHost : root.workspaceLayout === "media" ? leftDock : materialDock
+        visible: !root.compactWorkbench || root.compactPanel === "media"
+        onVisibleChanged: if (visible) root.refreshEntryQueueSoon()
         anchors.fill: parent
         ColumnLayout {
             id: toolContent
@@ -662,6 +855,7 @@ Item {
             }
             AudioLibrary {
                 id: audioLibrary
+                normalRolePopupOwner: normalEditorMenus
                 objectName: "audioLibrary"
                 visible: studio.panel === "音频"
                 Layout.fillWidth: true
@@ -670,6 +864,7 @@ Item {
             }
             StickerBin {
                 id: stickerLibrary
+                normalRolePopupOwner: normalEditorMenus
                 objectName: "stickerLibrary"
                 visible: studio.panel === "贴纸"
                 enabled: !root.interactionLocked && !studio.busy
@@ -680,6 +875,7 @@ Item {
             }
             TransitionBin {
                 id: transitions
+                normalRolePopupOwner: normalEditorMenus
                 visible: root.transitionBin
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -689,6 +885,12 @@ Item {
                 canEdit: !root.interactionLocked && !studio.busy
             }
             RowLayout {
+                id: importTools
+                readonly property bool showSelection: studio.panel === "素材" && studio.sourceRecognitionUiEnabled === false
+                readonly property real selectionWidth: selectedEntryOpen.implicitWidth +
+                    (root.hasEntryQueue && !root.entryQueueActive ? selectedEntryResult.implicitWidth + selectedEntryActions.spacing : 0)
+                readonly property bool wrapSelection: showSelection &&
+                    width < binAction.implicitWidth + selectionWidth + 2 * spacing + Theme.controlSm * 3
                 visible: !root.transitionBin && studio.panel !== "贴纸" && !root.audioLibraryVisible
                 Layout.fillWidth: true
                 ActionButton {
@@ -707,9 +909,48 @@ Item {
                     visible: studio.panel !== "字幕"
                     glyph: "homeSearch"
                     Layout.fillWidth: true
-                    implicitHeight: 30
+                    implicitHeight: Theme.controlSm
                     placeholderText: "搜索" + (studio.panel || "素材")
                     selectByMouse: true
+                    Layout.minimumWidth: 0
+                }
+                ActionButton {
+                    objectName: "sourceRecognitionOpen"
+                    visible: studio.panel === "素材" && studio.sourceRecognitionUiEnabled
+                    text: "素材识别"
+                    onClicked: sourceRecognition.open()
+                }
+            }
+            // Only wrap when the search field would have less than three control widths.
+            RowLayout {
+                id: wrappedSelection
+                visible: importTools.wrapSelection
+                Layout.fillWidth: true
+                RowLayout {
+                    id: selectedEntryActions
+                    parent: importTools.wrapSelection ? wrappedSelection : importTools
+                    visible: importTools.showSelection
+                    Layout.fillWidth: importTools.wrapSelection
+                    spacing: 8
+                    ActionButton {
+                        id: selectedEntryOpen
+                        objectName: "selectedRecognitionOpen"
+                        Layout.fillWidth: importTools.wrapSelection
+                        Layout.minimumWidth: Theme.controlSm
+                        enabled: selectedEntry.ownerAvailable && (root.entryQueueActive || selectedEntry.pickerAvailable)
+                        text: root.entryQueueActive ? "识别进度" : "选择素材"
+                        onClicked: root.openSelectedRecognition(root.entryQueueActive ? root.entryQueueView.queueId : "", selectedEntryOpen)
+                    }
+                    ActionButton {
+                        id: selectedEntryResult
+                        objectName: "selectedRecognitionResult"
+                        visible: root.hasEntryQueue && !root.entryQueueActive
+                        Layout.minimumWidth: Theme.controlSm
+                        enabled: selectedEntry.ownerAvailable
+                        plain: true
+                        text: "本批结果"
+                        onClicked: root.openSelectedRecognition(root.entryQueueView.queueId, selectedEntryResult)
+                    }
                 }
             }
             ActionButton {
@@ -735,7 +976,7 @@ Item {
                         text: modelData[1]
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
-                        implicitHeight: 27
+                        implicitHeight: Theme.controlSm
                         active: studio.assetCategory === modelData[0]
                         plain: !active
                         onClicked: studio.assetCategory = modelData[0]
@@ -1019,13 +1260,15 @@ Item {
                         text: "重试"
                         hint: modelData.proxyError || "重新生成预览代理"
                         plain: true
-                        implicitHeight: 23
+                        implicitHeight: Theme.controlSm
                         onClicked: studio.retryProxy(modelData.id)
                     }
                     Loader {
                         id: menuLoader
                         active: false
                         sourceComponent: AntMenu {
+                            objectName: studio.normalRoleUiEnabled === true ? "binAssetContext-" + modelData.id : ""
+                            normalRolePopupOwner: normalEditorMenus
                             AntMenuItem {
                                 text: "添加到时间线"
                                 enabled: ["video", "audio", "image"].includes(modelData.kind)
@@ -1121,20 +1364,26 @@ Item {
         readonly property string sourceAssetId: root.sourceAsset.id || ""
         readonly property real sourcePositionMs: root.skimAsset.id ? root.skimPosition : root.sourcePlayer.positionMs
         readonly property var controlPlayer: root.showSource ? root.sourcePlayer : media
+        readonly property bool compactControls: width < Theme.playerCompactWidth
         TapHandler {
-            onTapped: if (!root.interactionLocked) playerPane.forceActiveFocus(Qt.MouseFocusReason)
+            onTapped: if (!root.interactionLocked || root.readOnlyPreview) playerPane.forceActiveFocus(Qt.MouseFocusReason)
         }
-        parent: root.workspaceLayout === "portraitLeft" ? leftDock : root.workspaceLayout === "portraitRight" ? rightDock : playerDock
+        parent: root.compactWorkbench ? playerDock : root.workspaceLayout === "portraitLeft" ? leftDock : root.workspaceLayout === "portraitRight" ? rightDock : playerDock
         anchors.fill: parent
         visible: !root.playerFocused
         ColumnLayout {
             anchors.fill: parent
             spacing: 0
-            RowLayout {
+            GridLayout {
+                columns: playerPane.compactControls ? 3 : 4
+                columnSpacing: 4
+                rowSpacing: 4
                 Layout.fillWidth: true
-                Layout.margins: 9
+                Layout.margins: 8
                 LabelText {
                     Layout.fillWidth: true
+                    Layout.columnSpan: playerPane.compactControls ? 3 : 1
+                    Layout.minimumWidth: 0
                     text: root.showSource ? "素材预览 · " + root.sourceAsset.name
                         : media.durationMs > 0 ? "播放器 · " + studio.project.fps + " fps" : "播放器"
                     font.weight: Font.DemiBold
@@ -1144,7 +1393,7 @@ Item {
                     visible: !!root.pinnedAsset.id
                     text: "返回时间线"
                     plain: true
-                    implicitHeight: 26
+                    implicitHeight: Theme.controlSm
                     onClicked: root.clearSourcePreview()
                 }
                 ActionButton {
@@ -1152,16 +1401,23 @@ Item {
                     visible: !root.showSource
                     text: "抖音预览"
                     plain: true
-                    implicitHeight: 26
+                    implicitHeight: Theme.controlSm
                     enabled: !media.preparingTimeline && media.durationMs > 0
-                    onClicked: douyinPreview.open()
+                    hoverEnabled: !root.interactionLocked
+                    opacity: root.interactionLocked ? .42 : enabled ? 1 : .42
+                    onClicked: {
+                        if (root.interactionLocked) root.host.showNotice("AI 正在操作", "info", 1300)
+                        else douyinPreview.open()
+                    }
                 }
                 AntComboBox {
                     objectName: "previewQuality"
+                    normalRolePopupOwner: normalEditorMenus
                     visible: !root.showSource
                     Accessible.name: "预览画质"
-                    implicitWidth: 112
-                    implicitHeight: 26
+                    implicitWidth: playerPane.compactControls ? 80 : 112
+                    implicitHeight: Theme.controlSm
+                    enabled: !root.interactionLocked
                     textRole: "label"
                     model: [{id: "480", label: "480p"}, {id: "720", label: "720p"}, {id: "original", label: "原始画质"}]
                     currentIndex: Math.max(0, model.findIndex(choice => choice.id === studio.previewQuality))
@@ -1174,10 +1430,15 @@ Item {
                     visible: !root.showSource
                     hint: "播放器全屏"
                     enabled: !media.preparingTimeline && media.durationMs > 0
+                    hoverEnabled: !root.interactionLocked
+                    opacity: root.interactionLocked ? .42 : enabled ? 1 : .42
                     glyph: "editFit"
                     plain: true
-                    implicitHeight: 24
-                    onClicked: root.togglePlayerFocus()
+                    implicitHeight: Theme.controlSm
+                    onClicked: {
+                        if (root.interactionLocked) root.host.showNotice("AI 正在操作", "info", 1300)
+                        else root.togglePlayerFocus()
+                    }
                 }
             }
             Rectangle {
@@ -1246,20 +1507,35 @@ Item {
                 value: root.showSource ? playerPane.sourcePositionMs : media.positionMs
                 onPressedChanged: pressed ? playerPane.controlPlayer.beginScrub() : playerPane.controlPlayer.endScrub()
                 onMoved: playerPane.controlPlayer.scrubTo(value)
-                implicitHeight: 20
+                implicitHeight: Theme.controlSm
             }
-            RowLayout {
+            GridLayout {
+                columns: playerPane.compactControls ? 3 : 4
+                columnSpacing: 4
+                rowSpacing: 4
                 Layout.fillWidth: true
-                Layout.margins: 5
-                spacing: 1
+                Layout.margins: 4
                 LabelText {
+                    Layout.columnSpan: playerPane.compactControls ? 3 : 1
+                    Layout.minimumWidth: playerPane.compactControls ? Math.max(0, playerPane.width - 8) : 0
+                    horizontalAlignment: playerPane.compactControls ? Text.AlignHCenter : Text.AlignLeft
+                    objectName: "previewTimecode"
                     readonly property string totalTime: root.timecode(root.showSource ? root.sourceAsset.durationMs || 0 : media.durationMs)
-                    text: root.timecode(root.showSource ? playerPane.sourcePositionMs :
-                                        media.hoverPositionMs >= 0 ? media.hoverPositionMs : media.positionMs) + " / " + totalTime
-                    font.pixelSize: 10
+                    readonly property bool tracked: !root.showSource && PreviewTime.pausedTimeline(media)
+                    readonly property real frameMs: tracked ? PreviewTime.pausedPosition(media) : -1
+                    readonly property bool awaitingFrame: tracked && PreviewTime.awaiting(media, frameMs)
+                    readonly property real ordinaryTime: root.showSource ? playerPane.sourcePositionMs :
+                        media.hoverPositionMs >= 0 ? media.hoverPositionMs : media.positionMs
+                    readonly property string shownTime: !tracked ? root.timecode(ordinaryTime) :
+                        frameMs >= 0 ? root.timecode(frameMs) : "--:--:--:--"
+                    text: PreviewTime.presentation(shownTime, totalTime, awaitingFrame)
+                    color: awaitingFrame ? Theme.secondary : Theme.text
+                    font.pixelSize: Qt.platform.os === "windows" ? 12 : 10
                     Layout.fillWidth: true
                 }
                 ActionButton {
+                    objectName: "previewPrevFrame"
+                    Layout.alignment: Qt.AlignHCenter
                     glyph: "editPrev"
                     plain: true
                     hint: "上一帧"
@@ -1267,6 +1543,8 @@ Item {
                     onClicked: playerPane.controlPlayer.seek(Math.max(0, playerPane.controlPlayer.positionMs - 1000 / ((root.showSource ? root.sourceAsset.fps : studio.project.fps) || 25)))
                 }
                 ActionButton {
+                    objectName: "previewPlayPause"
+                    Layout.alignment: Qt.AlignHCenter
                     glyph: playerPane.controlPlayer.playing ? "" : "editPlay"
                     text: playerPane.controlPlayer.playing ? "Ⅱ" : ""
                     primary: true
@@ -1275,6 +1553,8 @@ Item {
                     onClicked: playerPane.controlPlayer.playPause()
                 }
                 ActionButton {
+                    objectName: "previewNextFrame"
+                    Layout.alignment: Qt.AlignHCenter
                     glyph: "editNext"
                     plain: true
                     hint: "下一帧"
@@ -1286,8 +1566,10 @@ Item {
     }
     ClipInspector {
         id: inspector
+        normalRolePopupOwner: normalEditorMenus
         objectName: "inspectorPane"
-        parent: root.workspaceLayout === "inspector" ? rightDock : inspectorDock
+        parent: root.compactWorkbench ? compactToolHost : root.workspaceLayout === "inspector" ? rightDock : inspectorDock
+        visible: !root.compactWorkbench || root.compactPanel === "inspector"
         anchors.fill: parent
         host: root.host
         clip: timeline.selected
@@ -1305,6 +1587,7 @@ Item {
     }
     Timeline {
         id: timeline
+        normalRolePopupOwner: normalEditorMenus
         onSelectionUsed: root.clearBinSelection()
         objectName: "timelinePane"
         parent: timelineDock
@@ -1315,7 +1598,7 @@ Item {
             onPressedChanged: if (pressed) root.clearSourcePreview()
         }
         onStickerDropped: (templateId, at, placement) => root.insertSticker(templateId, at, placement)
-        onEditTransition: inspector.tab = "转场"
+        onEditTransition: { root.showToolPane("inspector"); inspector.tab = "转场" }
         interactionLocked: root.interactionLocked || !root.canShowEdit
     }
     component ClipFlight: ResultFlight {
@@ -1340,7 +1623,55 @@ Item {
         z: 10
         projectId: studio.project.id || ""
         jobs: studio.activeJobsView
+        entryRecognitionView: root.entryQueueView
+        previewReadable: !media.preparingTimeline && media.durationMs > 0 && !media.exporting
+        editSurfaces: [mediaPanel, inspector, timeline]
         onBlockedInteraction: root.host.showNotice("AI 正在操作", "info", 1300)
+        onSourceRecognitionRequested: sourceRecognition.open()
+        onEntryRecognitionRequested: (key, control) => root.openSelectedRecognition(key, control)
+    }
+    SelectedRecognitionEntry {
+        id: selectedEntry
+        ownerAvailable: root.visible && root.host.editing && studio.sourceRecognitionUiEnabled === false &&
+            !root.normalRoleOwnedOverlay && !sourceRecognition.visible && !sourceRecognition.popupCycleActive &&
+            !sourceRecognition.normalCycle && !douyinPreview.visible && !canvasDialog.visible && !trim.visible &&
+            !proposalPreview.visible && !shield.interruptConfirmation.visible &&
+            !assistantPane.normalRoleLocalOverlay && !assistantPane.normalReviewCycleActive && !assistantPane.ordinaryDraftModalOpen
+        materialAvailable: mediaPanel.visible && importTools.showSelection
+        pickerAvailable: materialAvailable && !root.interactionLocked && !studio.busy
+        queueView: root.entryQueueView
+        onFinishedEntry: (project, settings) => {
+            const control = root.entryReturnFocus
+            root.entryReturnFocus = null
+            if (project !== studio.projectId || !selectedEntry.ownerAvailable || root.modalOpen) return
+            if (settings) {
+                if (selectedEntry.materialAvailable) root.host.showManager("模型连接")
+                return
+            }
+            const focusAtClose = root.host.activeFocusItem
+            Qt.callLater(() => {
+                if (project !== studio.projectId || !selectedEntry.ownerAvailable || root.modalOpen ||
+                        root.host.activeFocusItem !== focusAtClose) return
+                if (control?.visible && control.enabled) control.forceActiveFocus(Qt.PopupFocusReason)
+                else if (selectedEntryOpen.visible && selectedEntryOpen.enabled)
+                    selectedEntryOpen.forceActiveFocus(Qt.PopupFocusReason)
+                else if (mediaPanel.visible) mediaPanel.forceActiveFocus(Qt.PopupFocusReason)
+            })
+        }
+    }
+    SourceRecognitionDialog {
+        id: sourceRecognition
+        normalOwnerAvailable: root.visible && root.assistantVisible && root.host.editing &&
+            !root.normalRoleOwnedOverlay && !assistantPane.normalRoleLocalOverlay
+        onNormalRoleClosed: scope => root.restoreNormalRoleDraftFocus(scope)
+        onOrdinaryDraftRequested: {
+            if (!root.assistantVisible) root.toggleAssistant()
+            else Qt.callLater(() => assistantPane.focusDraft())
+        }
+    }
+    Connections {
+        target: studio
+        function onSourceComposeRecognitionRequested() { sourceRecognition.open() }
     }
     AntDialog {
         id: canvasDialog

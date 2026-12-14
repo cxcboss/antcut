@@ -6,6 +6,8 @@ import Ant.Media 1.0
 
 ColumnLayout {
     id: root
+    property var normalRolePopupOwner: null
+    readonly property bool colorDialogOpen: colors.visible
     required property var sticker
     property var stickers: sticker.id ? [sticker] : []
     readonly property string selectionKey: JSON.stringify(stickers.map(c => c.id))
@@ -192,6 +194,7 @@ ColumnLayout {
             border.color: Theme.strongLine
         }
     }
+    NormalRolePopupFence { target: colors; nativeDialog: true; popupScope: root.normalRolePopupOwner }
     ColorDialog {
         id: colors
         objectName: "stickerColorDialog"
@@ -230,7 +233,7 @@ ColumnLayout {
             LabelText { text: numberRow.modelData.label; Layout.fillWidth: true }
             InspectorNumber {
                 objectName: "sticker-" + numberRow.modelData.key
-                Layout.preferredWidth: numberRow.modelData.key === "durationMs" ? 120 : 105
+                Layout.preferredWidth: implicitWidth
                 label: "贴纸" + numberRow.modelData.label
                 minimum: numberRow.modelData.min
                 maximum: numberRow.modelData.max

@@ -7,11 +7,17 @@
 #include <QRectF>
 #include <atomic>
 #include <memory>
+#ifdef Q_OS_MACOS
+namespace ManualSavedOutputMac { class Capture; }
+#endif
 
 class MediaEngine final : public QObject {
     Q_OBJECT
     Q_PROPERTY(qint64 positionMs READ positionMs NOTIFY positionChanged)
     Q_PROPERTY(qint64 hoverPositionMs READ hoverPositionMs NOTIFY hoverPositionChanged)
+#ifdef Q_OS_WIN
+    Q_PROPERTY(qint64 pausedFramePositionMs READ pausedFramePositionMs NOTIFY pausedFramePositionChanged)
+#endif
     Q_PROPERTY(bool playing READ playing NOTIFY playingChanged)
     Q_PROPERTY(bool scrubbing READ scrubbing NOTIFY scrubbingChanged)
     Q_PROPERTY(qint64 durationMs READ durationMs NOTIFY durationChanged)
@@ -24,6 +30,11 @@ class MediaEngine final : public QObject {
     ~MediaEngine() override;
     qint64 positionMs() const;
     qint64 hoverPositionMs() const;
+#ifdef Q_OS_WIN
+    // Timeline time of the retained paused composite, not a source PTS or a swap receipt.
+    // -1 for playback, invalidated, missing or fallback layers. May differ from positionMs().
+    qint64 pausedFramePositionMs() const;
+#endif
     bool playing() const;
     bool scrubbing() const { return scrubActive; }
     qint64 durationMs() const;
@@ -65,6 +76,9 @@ class MediaEngine final : public QObject {
   signals:
     void positionChanged();
     void hoverPositionChanged();
+#ifdef Q_OS_WIN
+    void pausedFramePositionChanged();
+#endif
     void playingChanged();
     void scrubbingChanged();
     void durationChanged();
@@ -76,6 +90,17 @@ class MediaEngine final : public QObject {
     void hoverFrameReady(qint64 timeMs);
 
   private:
+    friend class Studio;
+    // Private invocation completion; the public signal remains an observer.
+    using ExportCompletion = std::function<void(const QString &, const QString &)>;
+#ifdef Q_OS_MACOS
+    void exportProjectImpl(const QJsonObject &, const QString &outputPath, ExportCompletion completion,
+                           std::shared_ptr<ManualSavedOutputMac::Capture> capture = {});
+    bool armManualSavedOutputStop(const std::shared_ptr<ManualSavedOutputMac::Capture> &capture) noexcept;
+    void disarmManualSavedOutputStop(const std::shared_ptr<ManualSavedOutputMac::Capture> &capture) noexcept;
+#else
+    void exportProjectImpl(const QJsonObject &, const QString &outputPath, ExportCompletion completion);
+#endif
     struct Impl;
     std::unique_ptr<Impl> d;
 #ifdef Q_OS_MACOS

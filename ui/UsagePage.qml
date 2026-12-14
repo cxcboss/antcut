@@ -28,6 +28,22 @@ ColumnLayout {
         return ({plan:"剪辑规划", guidance:"引导调整", analysis:"素材分析", test:"连接测试",
                     speech:"语音合成", audition:"音色试听", "@unknown":"未记录"})[key] || key || "未记录"
     }
+    function pendingPlanStatus(row) {
+        if (row.id !== "selected-plan/" + row.jobId) return ""
+        if (row.selectedPlanState === "approved") return "派发未确认"
+        if (row.selectedPlanState === "dispatched") return "送达未确认"
+        return ""
+    }
+    function planStatus(row) {
+        if (row.id !== "selected-plan/" + row.jobId) return ""
+        switch (row.selectedPlanState) {
+        case "approved": return "已批准，派发未确认"
+        case "dispatched": return "本机已派发，送达未确认"
+        case "response": return "已收到回包"
+        case "refusal": return "已收到回包，编排结果无效"
+        default: return ""
+        }
+    }
     function number(value) {
         return value === undefined || value === null ? "未记录" : Number(value).toLocaleString(Qt.locale(), "f", 0)
     }
@@ -219,11 +235,12 @@ ColumnLayout {
         Layout.fillWidth: true
         LabelText {
             Layout.fillWidth: true
-            text: root.errorText || (root.loading ? "读取中…" : root.number(root.report.total) + " 条用量记录")
+            text: root.errorText || (root.loading ? "读取中…" : root.number(root.report.total) +
+                  (root.report.unconfirmedPlans > 0 ? " 条记录 · " + root.number(root.report.unconfirmedPlans) + " 条编排用量未确认" : " 条用量记录"))
             color: root.errorText ? Theme.danger : Theme.secondary
             font.pixelSize: 12
         }
-        ActionButton { text: "重置筛选"; implicitHeight: 26; plain: true; onClicked: root.reset() }
+        ActionButton { text: "重置筛选"; implicitHeight: Theme.controlSm; plain: true; onClicked: root.reset() }
     }
     RowLayout {
         spacing: 7
@@ -236,7 +253,7 @@ ColumnLayout {
     Flow {
         Layout.fillWidth: true
         spacing: 16
-        LabelText { text: "模型请求  " + root.number(root.stats.remoteRequests); font.pixelSize: 11; color: Theme.secondary }
+        LabelText { text: (root.report.unconfirmedPlans > 0 ? "已记录请求  " : "模型请求  ") + root.number(root.stats.remoteRequests); font.pixelSize: 11; color: Theme.secondary }
         LabelText { text: "本地复用  " + root.number(root.stats.localHits); font.pixelSize: 11; color: Theme.secondary }
         LabelText { text: "计划命中率  " + root.pct(root.stats.planHits, root.stats.planHits + root.stats.planRequests); font.pixelSize: 11; color: Theme.secondary }
         LabelText { text: "输入缓存占比  " + root.pct(root.stats.pairedCached, root.stats.pairedInput); font.pixelSize: 11; color: Theme.secondary }
@@ -274,15 +291,13 @@ ColumnLayout {
             text: "暂无符合条件的用量记录"
             color: Theme.muted
         }
-        delegate: ActionButton {
+        delegate: Item {
             id: entry
             required property var modelData
-            plain: true
-            active: root.expandedRow === modelData.id
+            readonly property bool active: root.expandedRow === modelData.id
+            readonly property string planStatus: root.planStatus(modelData)
             width: details.width
-            height: active ? 54 + detailText.implicitHeight : 46
-            Accessible.name: root.operation(modelData.operation) + "，" + modelData.connectionName + "，查看明细"
-            onClicked: root.expandedRow = active ? "" : modelData.id
+            height: entryLayout.implicitHeight
             component Pair: ColumnLayout {
                 required property string firstLine
                 required property string secondLine
@@ -290,11 +305,23 @@ ColumnLayout {
                 Cell { text: parent.firstLine }
                 Cell { text: parent.secondLine; font.pixelSize: 11; color: Theme.secondary }
             }
-            contentItem: ColumnLayout {
-                spacing: 2
-                RowLayout {
-                    Layout.fillWidth: true; Layout.preferredHeight: 46
-                    Layout.leftMargin: 8; Layout.rightMargin: 8; spacing: 8
+            ColumnLayout {
+                id: entryLayout
+                width: parent.width
+                spacing: 4
+                ActionButton {
+                    objectName: "usageDetailToggle-" + entry.modelData.id
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 46
+                    plain: true
+                    active: entry.active
+                    Accessible.name: root.operation(entry.modelData.operation) + "，" + (entry.modelData.connectionName || "") +
+                                     (entry.planStatus ? "，" + entry.planStatus : "") + "，查看明细"
+                    onClicked: root.expandedRow = entry.active ? "" : entry.modelData.id
+                    leftPadding: 8
+                    rightPadding: 8
+                    contentItem: RowLayout {
+                    spacing: 8
                     Pair {
                         Layout.preferredWidth: 100
                         firstLine: entry.modelData.createdAt ? Qt.formatDateTime(new Date(entry.modelData.createdAt), "yyyy-MM-dd") : "未记录"
@@ -302,25 +329,34 @@ ColumnLayout {
                     }
                     Pair {
                         Layout.preferredWidth: 150
-                        firstLine: entry.modelData.connectionName
-                        secondLine: entry.modelData.model === "@unknown" ? "未记录" : entry.modelData.model
+                        firstLine: entry.modelData.connectionName || ""
+                        secondLine: entry.modelData.model === "@unknown" ? "未记录" : (entry.modelData.model || "")
                     }
                     Pair {
                         Layout.preferredWidth: 140
                         firstLine: root.operation(entry.modelData.operation)
-                        secondLine: entry.modelData.projectName
+                        secondLine: entry.modelData.projectName || ""
                     }
-                    Cell { Layout.preferredWidth: 105; text: root.number(entry.modelData.input) + " / " + root.number(entry.modelData.output) }
+                    Cell {
+                        Layout.preferredWidth: 105
+                        text: root.pendingPlanStatus(entry.modelData) ||
+                              (root.number(entry.modelData.input) + " / " + root.number(entry.modelData.output))
+                    }
                     Cell { Layout.preferredWidth: 102; text: root.cacheText(entry.modelData) }
+                    }
                 }
-                LabelText {
+                AntReadOnlyText {
                     id: detailText
-                    visible: entry.active; Layout.fillHeight: true; Layout.fillWidth: true
-                    elide: Text.ElideNone
+                    objectName: "usageDetail-" + entry.modelData.id
+                    visible: entry.active
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     Layout.leftMargin: 8; Layout.rightMargin: 8
-                    verticalAlignment: Text.AlignTop; wrapMode: Text.WrapAnywhere; font.pixelSize: 11; color: Theme.secondary
-                    text: entry.modelData.connectionName + " · " + (entry.modelData.model === "@unknown" ? "未记录" : entry.modelData.model)
-                          + " · " + entry.modelData.projectName + "\n模型请求 " + root.number(entry.modelData.remoteRequests)
+                    maximumHeight: 132
+                    color: Theme.secondary
+                    text: (entry.planStatus ? entry.planStatus + "\n" : "") +
+                          (entry.modelData.connectionName || "") + " · " + (entry.modelData.model === "@unknown" ? "未记录" : entry.modelData.model || "")
+                          + " · " + (entry.modelData.projectName || "") + "\n模型请求 " + root.number(entry.modelData.remoteRequests)
                           + "　服务端缓存 Token " + root.number(entry.modelData.cached) + "　画面复用 " + root.number(entry.modelData.cachedFrames)
                           + " 帧　语音字符 " + root.number(entry.modelData.ttsCharacters) + "\n估算节省输入 Token " + root.number(entry.modelData.savedInputTokens)
                           + "　估算节省输出 Token " + root.number(entry.modelData.savedOutputTokens)
@@ -333,12 +369,12 @@ ColumnLayout {
         visible: root.report.pages > 1
         Item { Layout.fillWidth: true }
         ActionButton {
-            text: "上一页"; implicitHeight: 28; enabled: root.requestedPage > 0
+            text: "上一页"; implicitHeight: Theme.controlSm; enabled: root.requestedPage > 0
             onClicked: { root.requestedPage--; root.refresh(false, false) }
         }
         LabelText { text: (root.requestedPage + 1) + " / " + root.report.pages; color: Theme.secondary }
         ActionButton {
-            text: "下一页"; implicitHeight: 28; enabled: root.requestedPage < root.report.pages - 1
+            text: "下一页"; implicitHeight: Theme.controlSm; enabled: root.requestedPage < root.report.pages - 1
             onClicked: { root.requestedPage++; root.refresh(false, false) }
         }
     }

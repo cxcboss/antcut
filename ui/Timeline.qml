@@ -7,6 +7,7 @@ import QtCore
 Panel {
     id: root
     required property var host
+    property var normalRolePopupOwner: null
     signal stickerDropped(string templateId, real at, var placement)
     signal editTransition()
     signal selectionUsed()
@@ -164,8 +165,8 @@ Panel {
     }
     readonly property var trackKinds: [["subtitle", "字幕"], ["sticker", "贴纸"], ["video", "视频"],
                                        ["audio", "原声"], ["voice", "配音"]]
-    readonly property real laneHeight: lanes.count === 1 ? Math.max(30, trackScroll.height - 24)
-        : Math.max(30, Math.min(62, (trackScroll.height - 24) / Math.max(1, lanes.count)))
+    readonly property real laneHeight: lanes.count === 1 ? Math.max(Theme.controlSm, trackScroll.height - 24)
+        : Math.max(Theme.controlSm, Math.min(62, (trackScroll.height - 24) / Math.max(1, lanes.count)))
     property real trackMoveY: -1
     property real rangeFrom: -1
     property real rangeTo: -1
@@ -358,6 +359,7 @@ Panel {
     ResultFlight { id: backingFlight }
     AntMenu {
         id: rangeMenu
+        normalRolePopupOwner: root.normalRolePopupOwner
         objectName: "timelineRangeMenu"
         parent: Overlay.overlay
         popupType: Popup.Item
@@ -378,6 +380,7 @@ Panel {
     }
     AntMenu {
         id: clipMenu
+        normalRolePopupOwner: root.normalRolePopupOwner
         objectName: "timelineClipMenu"
         parent: Overlay.overlay
         implicitWidth: 205
@@ -482,8 +485,8 @@ Panel {
     }
     property var resultMatches: null
     property int resultNotice: 0
-    readonly property string resultText: resultNotice && host.notification.visible &&
-        host.notification.noticeId === resultNotice ? host.notification.message : ""
+    readonly property string resultText: resultNotice && host.workspaceNotification.visible &&
+        host.workspaceNotification.noticeId === resultNotice ? host.workspaceNotification.message : ""
     onResultTextChanged: if (!resultText) resultMatches = null
     function showResult(text, stillApplies = null) {
         resultNotice = host.showNotice(text)
@@ -764,8 +767,8 @@ Panel {
                                 hint: (shown ? "隐藏" : "显示") + title + "轨道"
                                 Accessible.name: hint
                                 plain: true
-                                implicitWidth: 27
-                                implicitHeight: 25
+                                implicitWidth: Theme.controlSm
+                                implicitHeight: Theme.controlSm
                                 enabled: !root.interactionLocked && !studio.busy
                                 onClicked: root.toggleTrack(trackType, laneId, shown)
                             }

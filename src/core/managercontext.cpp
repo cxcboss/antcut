@@ -136,13 +136,14 @@ QJsonArray transcript(const QJsonArray &history, qsizetype before, int turnLimit
     qsizetype first = before;
     while (first > 0 && turns.size() < turnLimit) {
         const auto row = history.at(--first).toObject();
-        if (row["role"] == "user" && !row["credentialSetup"].toBool())
+        if (row["role"] == "user" && !row["credentialSetup"].toBool() && row["localEvidenceOnly"]!=true)
             turns.insert(row["id"].toString());
     }
     QJsonArray messages;
     QString previous;
     for (qsizetype i = first; i < history.size(); ++i) {
         const auto row = history.at(i).toObject();
+        if (row["localEvidenceOnly"]==true)continue;
         if (row["role"] == "user") {
             previous = i < before && !row["credentialSetup"].toBool() ? row["id"].toString() : QString();
             if (previous.isEmpty() || !turns.contains(previous)) continue;
@@ -304,7 +305,8 @@ QJsonObject videoSummary(const QJsonObject &analysis, const QJsonObject &referen
         const auto from = excerpts.first().toObject()["startMs"].toInteger();
         const auto to = excerpts.last().toObject()["endMs"].toInteger();
         QJsonObject sound{{"status", audio["status"]}, {"speakerStatus", audio["speakerStatus"]}, {"speakerCount", audio["speakerCount"]}};
-        for (const auto *key : {"speech", "levels", "speakers"}) {
+        sound["factEvidenceVersion"] = audio["factEvidenceVersion"];
+        for (const auto *key : {"speech", "levels", "speakers", "unverifiedAudioRanges"}) {
             QJsonArray rows;
             for (const auto &entry : audio[key].toArray()) {
                 auto row = entry.toObject();
@@ -647,7 +649,8 @@ QJsonObject ManagerContext::lookup(const Store &store, const QJsonObject &reques
     QJsonObject projectInfo;
     if (kind == "jobs") {
         auto job = [&](const QJsonObject &value) {
-            return value.isEmpty() || value["manager"].toBool() || (!pid.isEmpty() && value["projectId"] != pid) ||
+            return value.isEmpty() || value["manager"].toBool() || value["localEvidenceOnly"]==true ||
+                (!pid.isEmpty() && value["projectId"] != pid) ||
                 append(recordedJob(value));
         };
         if (!jobId.isEmpty())
@@ -694,7 +697,7 @@ QJsonObject ManagerContext::lookup(const Store &store, const QJsonObject &reques
             return {{"request", request}, {"error", "找不到这个项目的对话"}};
         store.visitNewest("chat/" + (pid.isEmpty() ? QStringLiteral("home") : pid),
             [&](const QString &, const QJsonObject &row) {
-                return row["credentialSetup"].toBool() || append(messageSummary(row, 500));
+                return row["credentialSetup"].toBool() || row["localEvidenceOnly"]==true || append(messageSummary(row, 500));
             });
     } else if (kind == "memories") {
         store.visitNewest("memory", [&](const QString &, const QJsonObject &item) {

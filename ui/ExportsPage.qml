@@ -6,27 +6,32 @@ ColumnLayout {
     id: page
     objectName: "libraryExports"
     required property var host
-    spacing: 10
+    spacing: 8
+    readonly property bool compact: width < 570
+    readonly property int actionColumns: width < 310 ? 2 : 3
     readonly property var rows: studio.exportTasks.slice().sort((a, b) =>
         Number(!["running", "queued"].includes(a.status)) - Number(!["running", "queued"].includes(b.status)))
-    RowLayout {
+    GridLayout {
+        columns: page.compact ? 2 : 3
         Layout.fillWidth: true
-        spacing: 8
+        columnSpacing: 8
+        rowSpacing: 4
         ColumnLayout {
+            Layout.columnSpan: page.compact ? 2 : 1
+            Layout.minimumWidth: 0
             Layout.fillWidth: true
-            spacing: 3
+            spacing: 4
             LabelText {
                 text: "默认导出位置"
                 font.weight: Font.DemiBold
             }
-            LabelText {
+            AntReadOnlyText {
+                objectName: "exportDefaultPath"
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 text: studio.outputDirectory || "项目或素材的默认位置"
                 color: Theme.secondary
-                font.pixelSize: 11
-                ToolTip.text: text
-                ToolTip.visible: pathHover.hovered && truncated
-                HoverHandler { id: pathHover }
+                maximumHeight: 40
             }
         }
         ActionButton {
@@ -49,7 +54,8 @@ ColumnLayout {
         Layout.fillHeight: true
         model: page.rows
         clip: true
-        spacing: 6
+        boundsBehavior: Flickable.StopAtBounds
+        spacing: 8
         ScrollBar.vertical: ScrollBar {}
         LabelText {
             anchors.centerIn: parent
@@ -65,28 +71,34 @@ ColumnLayout {
             readonly property string stateText: ({running:"正在导出", queued:"等待导出", completed:"已导出",
                                                    paused:"已暂停", cancelled:"已取消", failed:"导出失败"})[modelData.status] || ""
             width: exportList.width - 5
-            height: entry.implicitHeight + 18
+            height: entry.implicitHeight + 16
             color: Theme.inset
             border.color: Theme.line
             radius: 7
-            RowLayout {
+            GridLayout {
                 id: entry
-                x: 9
-                y: 9
-                width: parent.width - 18
-                spacing: 7
+                columns: page.compact ? page.actionColumns : 4
+                x: 8
+                y: 8
+                width: parent.width - 16
+                columnSpacing: 8
+                rowSpacing: 4
                 ColumnLayout {
+                    Layout.columnSpan: page.compact ? entry.columns : 1
+                    Layout.minimumWidth: 0
                     Layout.fillWidth: true
-                    spacing: 3
+                    spacing: 4
                     LabelText {
                         text: row.modelData.name || "视频"
                         Layout.fillWidth: true
                         font.weight: Font.DemiBold
                     }
-                    LabelText {
+                    AntReadOnlyText {
+                        objectName: "exportDetail-" + row.modelData.id
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         color: row.modelData.status === "failed" ? Theme.danger : Theme.secondary
-                        font.pixelSize: 11
+                        maximumHeight: 56
                         text: row.modelData.error || (row.modelData.path || row.stateText)
                     }
                     AntProgressBar {
@@ -96,6 +108,9 @@ ColumnLayout {
                     }
                 }
                 LabelText {
+                    Layout.columnSpan: page.compact && entry.columns === 2 ? 2 : 1
+                    Layout.fillWidth: page.compact
+                    Layout.minimumWidth: 0
                     text: row.running ? Math.round((row.modelData.progress || 0) * 100) + "%" : row.stateText
                     color: Theme.secondary
                     font.pixelSize: 11

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from provider_envelope_fixture import seal_fixture
 
 
 def fake_cli():
@@ -136,8 +137,8 @@ def check_cancel(worker, folder, cli, env):
                             env={**env, "ANT_FIXTURE_CASE": "cancel", "ANT_FIXTURE_PIDS": str(record)})
     handles = []
     try:
-        proc.stdin.write(json.dumps({"op": "plan", "prompt": "hello", "connection":
-                                    {"kind": "codex", "cliPath": str(cli)}}).encode())
+        proc.stdin.write(json.dumps(seal_fixture({"op": "plan", "prompt": "hello", "connection":
+                                    {"kind": "codex", "cliPath": str(cli)}})).encode())
         proc.stdin.close()
         for _ in range(150):
             if record.exists() and record.stat().st_size:
@@ -167,7 +168,7 @@ def check(worker, folder):
         if model is not None:
             connection["model"] = model
         request = {"op": op, "connection": connection, **request}
-        result = subprocess.run([worker], input=json.dumps(request).encode(), env={**env, "ANT_FIXTURE_CASE": mode},
+        result = subprocess.run([worker], input=json.dumps(seal_fixture(request) if request.get("op")=="plan" else request).encode(), env={**env, "ANT_FIXTURE_CASE": mode},
                                 capture_output=True, timeout=15, check=True)
         return json.loads(result.stdout)
 

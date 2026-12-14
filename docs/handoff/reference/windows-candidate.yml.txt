@@ -1,0 +1,92 @@
+name: Windows candidate gate (no publication)
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full SHA of the selected, reviewed ref (all candidate changes included)
+        required: true
+        type: string
+      keep_package:
+        description: Transfer this exact tested ZIP (otherwise evidence only)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: windows-2022
+    timeout-minutes: 100
+    env:
+      ANTCUT_EXPECT_SHA: ${{ inputs.expected_sha }}
+      PYTHONUTF8: '1'
+      RUSTUP_TOOLCHAIN: 1.92.0-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify source and prepare isolated workspace
+        shell: pwsh
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $env:ANTCUT_EXPECT_SHA -cnotmatch '^[0-9a-f]{40}$' -or $head -cne $env:ANTCUT_EXPECT_SHA -or $head -cne $env:GITHUB_SHA -or (git status --porcelain)) { throw 'Expected a clean, reviewed exact commit' }
+          $state = Join-Path $env:RUNNER_TEMP ('antcut-gate-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory $state | Out-Null
+          "ANTCUT_GATE_STATE=$state" >> $env:GITHUB_ENV
+      - name: Verify the evidence verifier
+        shell: pwsh
+        run: python scripts/windows-candidate/selftest.py
+      - name: Make legacy draft with the verified v0.8.8 Windows application
+        shell: pwsh
+        run: python scripts/windows-candidate/proof.py legacy-seed
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.9.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: qtmultimedia
+          cache: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - name: Pin Rust and run both crates on the Windows host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE) { throw 'Could not install pinned Rust' }
+          $info = rustc -vV
+          if ($LASTEXITCODE -or $info -notcontains 'release: 1.92.0' -or $info -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Unexpected Rust compiler' }
+          $cargo = cargo --version
+          if ($LASTEXITCODE -or $cargo -notmatch '^cargo 1\.92\.0 ') { throw 'Unexpected Cargo' }
+          $qt = & "$env:QT_ROOT_DIR/bin/qmake.exe" -query QT_VERSION
+          if ($LASTEXITCODE -or $qt.Trim() -ne '6.9.3') { throw 'Unexpected Qt' }
+          foreach ($crate in 'timeline-core','antcut-target') {
+            cargo test --locked --offline --release --target x86_64-pc-windows-msvc --target-dir "$env:ANTCUT_GATE_STATE/cargo/$crate" --manifest-path "rust/$crate/Cargo.toml"
+            if ($LASTEXITCODE) { throw "Rust tests failed: $crate" }
+          }
+      - name: Build and exercise the actual candidate
+        shell: pwsh
+        run: ./scripts/build-windows.ps1 -Test -Package -RustTimeline -RustTarget -CandidateGate
+      - name: Seal the evidence manifest
+        shell: pwsh
+        run: python scripts/windows-candidate/proof.py seal
+      - name: Upload small evidence (one day)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-candidate-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.ANTCUT_GATE_STATE }}/evidence/*.json
+          if-no-files-found: warn
+          retention-days: 1
+      - name: Transfer verified package only when requested
+        if: success() && inputs.keep_package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-candidate-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/AntCut_*_Windows-x64.zip
+            dist/AntCut_*_Windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

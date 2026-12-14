@@ -3,6 +3,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: root
+    property var normalRolePopupOwner: null
     required property var designs
     required property var clipIds
     property var changes: ({})
@@ -55,6 +56,7 @@ ColumnLayout {
         Layout.fillWidth: true
         LabelText { text: parent.caption; Layout.preferredWidth: 55 }
         AntComboBox {
+            normalRolePopupOwner: root.normalRolePopupOwner
             id: picker
             Layout.fillWidth: true
             Accessible.name: parent.caption

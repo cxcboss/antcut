@@ -29,6 +29,7 @@ int main(int argc, char **argv) {
     args.addOption({"data-dir", "指定草稿与素材分析目录", "directory"});
     args.addOption({"open-project", "打开资料库中指定的项目", "id"});
     args.addOption({"open-media", "新建草稿并导入视频", "file"});
+    args.addOption({"no-auto-update-check", "本次启动不自动检查更新"});
     args.process(app);
     QString dir = args.value("data-dir");
     Diagnostics::Session diagnostics(Diagnostics::logDirectory(dir));
@@ -78,6 +79,9 @@ int main(int argc, char **argv) {
         }
         auto window = qobject_cast<QQuickWindow *>(qml.rootObjects().first());
         hideNativeTitle(window);
+#ifdef Q_OS_MACOS
+        studio.bindManualVideoSaveWindow(window);
+#endif
         QMetaObject::Connection nextProjectFrame;
         const auto logViewFrame = [&](const QString &id, qint64 preparedMs, bool library) {
                 QObject::disconnect(nextProjectFrame);
@@ -97,10 +101,12 @@ int main(int argc, char **argv) {
             QObject::connect(&studio, &Studio::libraryViewPrepared, window,
                              [&](const QString &id, qint64 elapsed) { logViewFrame(id, elapsed, true); });
         }
-        QTimer::singleShot(2500, &updater, &ReleaseUpdater::check);
         QTimer updateTimer;
-        QObject::connect(&updateTimer, &QTimer::timeout, &updater, &ReleaseUpdater::check);
-        updateTimer.start(6 * 60 * 60 * 1000);
+        if (!args.isSet("no-auto-update-check")) {
+            QTimer::singleShot(2500, &updater, &ReleaseUpdater::check);
+            QObject::connect(&updateTimer, &QTimer::timeout, &updater, &ReleaseUpdater::check);
+            updateTimer.start(6 * 60 * 60 * 1000);
+        }
         bool resumed = false;
         const auto restore = [&] {
             if (resumed) return;

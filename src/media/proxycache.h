@@ -1,4 +1,5 @@
 #pragma once
+#include <QDir>
 #include <QFile>
 #include <QtEndian>
 
@@ -31,3 +32,27 @@ inline bool completeProxyContainer(const QString &path) {
     }
     return file.pos() == total && format && movie && data;
 }
+
+#ifdef Q_OS_WIN
+namespace WindowsPreviewCache {
+inline QString target(const QString &cache, const QString &hash) {
+    return QDir(cache).filePath(QStringLiteral("proxy-windows-v2/") + hash + QStringLiteral(".mp4"));
+}
+enum class Generation { Current, Retired, Unknown };
+// SQLite stores absolute addresses made by the cache, not arbitrary export
+// paths. Compare lexical addresses only: no stat on old or absent volumes.
+inline Generation generation(const QString &cache, const QString &address) {
+    if (cache.isEmpty() || address.size() < 69 || !address.endsWith(QStringLiteral(".mp4")))
+        return Generation::Unknown;
+    const auto hash = address.mid(address.size() - 68, 64);
+    for (const QChar c : hash) {
+        const auto u = c.unicode();
+        if (!((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f'))) return Generation::Unknown;
+    }
+    if (address == target(cache, hash)) return Generation::Current;
+    if (address == QDir(cache).filePath(QStringLiteral("proxy-windows-v1/") + hash + QStringLiteral(".mp4")))
+        return Generation::Retired;
+    return Generation::Unknown;
+}
+} // namespace WindowsPreviewCache
+#endif

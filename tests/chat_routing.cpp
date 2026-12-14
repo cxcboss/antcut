@@ -1,6 +1,7 @@
 #include "core/sourceanalysis.h"
 #include "common.h"
 #include "core/analysisinput.h"
+#include "providerrequest.h"
 #include "core/diagnostics.h"
 #include "media/mediaengine.h"
 #include "studio.h"
@@ -24,8 +25,10 @@ class Endpoint {
     QStringList models;
     QString lastTarget;
     QString lastInstruction;
-    QJsonObject lastPlan;
+    QJsonObject lastPlan,lastReview;
+    QByteArray lastRaw;
     int imageCount = 0;
+    bool captureImages = false;QList<QImage> lastImages;
     int expertReviews = 0;
     QString expertRevision;
     QSize sampledSize;
@@ -62,17 +65,19 @@ class Endpoint {
                     write(socket, {{"data", catalog}});
                     return;
                 }
+                lastRaw=buffer.mid(end + 4,length);
                 const auto payload = QJsonDocument::fromJson(buffer.mid(end + 4, length)).object();
                 models << payload["model"].toString();
                 const auto messages = payload["messages"].toArray();
                 if (!messages.isEmpty()) {
                     lastInstruction = messages.first().toObject()["content"].toString();
                     const auto content = messages.last().toObject().value("content");
-                    imageCount = 0;
+                    imageCount = 0;lastImages.clear();
                     for (const auto &part : content.toArray()) {
                         if (part.toObject()["type"] != "image_url") continue;
                         const auto uri = part.toObject()["image_url"].toObject()["url"].toString().toLatin1();
-                        sampledSize = QImage::fromData(QByteArray::fromBase64(uri.mid(uri.indexOf(',') + 1)), "JPEG").size();
+                        const auto image=QImage::fromData(QByteArray::fromBase64(uri.mid(uri.indexOf(',') + 1)), "JPEG");
+                        sampledSize=image.size();if(captureImages)lastImages.append(image);
                         ++imageCount;
                     }
                     lastPlan = QJsonDocument::fromJson(content.toString().toUtf8()).object();
@@ -86,6 +91,7 @@ class Endpoint {
                 pending = socket;
                 if (lastPlan["timeline"].isObject() && lastPlan["technicalReview"].isObject()) {
                     ++expertReviews;
+                    lastReview=lastPlan;
                     if (!expertRevision.isEmpty()) {
                         const auto fix = expertRevision;
                         expertRevision.clear();
@@ -347,9 +353,12 @@ void verifyMiMoStyleEdit(bool emptyFirstPlan) {
             "验收协议重试及失败应记录具体字段、次数和原因");
 }
 
+#include "requestintent.inc"
+
 int main(int argc, char **argv) {
     QGuiApplication app(argc,argv);
     try {
+        if (app.arguments().contains("--request-intent")) { testRequestIntent(); return 0; }
         if (app.arguments().contains("--mimo-style-plan") || app.arguments().contains("--mimo-style-verify")) {
             verifyMiMoStyleEdit(app.arguments().contains("--mimo-style-plan"));
             return 0;
@@ -472,17 +481,10 @@ int main(int argc, char **argv) {
             const QString editingRequest = "按照选择的风格剪辑当前视频，保留寻找线索的镜头";
             studio.send(editingRequest);
             awaitCondition(studio, [&] { return second.pending; });
-            require(second.lastPlan["manualEdits"].toArray().first().toObject()["label"] == "删除片段",
-                    "规划请求缺少最近的人工删除记录");
+            require(!second.lastPlan.contains("manualEdits")&&!second.lastPlan.contains("conversation")&&
+                    !second.lastPlan.contains("history")&&!second.lastPlan.contains("memories"),
+                    "规划器不得收到完整历史；当前保存的保留区间提供依据");
             const auto evidence = second.lastPlan["analysis"].toArray();
-            bool previousRequestInConversation = false;
-            for (const auto &entry : second.lastPlan["conversation"].toArray()) {
-                const auto message = entry.toObject();
-                if (message["role"] != "user") continue;
-                require(message["text"] != editingRequest, "当前请求重复进入对话历史");
-                if (message["text"] == "再调整一下节奏") previousRequestInConversation = true;
-            }
-            require(previousRequestInConversation, "同一项目没有保留前一轮对话");
             require(evidence.size() == 1, "规划缺少保留片段的画面证据");
             const auto analyzed = evidence.first().toObject()["analysis"].toObject()["segments"].toArray();
             require(!analyzed.isEmpty(), "保留范围没有帧");
@@ -673,7 +675,7 @@ int main(int argc, char **argv) {
                            frame.toObject()["visualProvider"] == "image-model-z";
                 }), "规划未收到所选模型补识别的画面");
         const auto explicitName = restored.project()["name"].toString();
-        visual.answer(8, 0, R"({"reply":"已分析画面","commands":[],"suggestedProjectName":"项目名：《彩纸·折船手工教程（完整版）》.mp4"})");
+        visual.answer(8, 0, R"({"reply":"已按风格调色","commands":[{"type":"setLook","clipId":"C1","preset":"warm"}],"suggestedProjectName":"项目名：《彩纸·折船手工教程（完整版）》.mp4"})");
         awaitCondition(restored, [&] { return !restored.busy(); });
         require(restored.project()["name"].toString() == explicitName, "已有名称被直接覆盖");
         QString titleOffer;
@@ -722,7 +724,7 @@ int main(int argc, char **argv) {
                     ["segments"].toArray() == sparse,
                 "改名副本应直接使用前一个项目的画面识别");
         const auto reusedJobId = restored.jobs().first().toMap()["id"].toString();
-        visual.answer(5, 0);
+        visual.answer(5, 0, R"({"reply":"已按风格调色","commands":[{"type":"setLook","clipId":"C1","preset":"warm"}]})");
         awaitCondition(restored, [&] { return !restored.busy(); });
         restored.reidentifyAsset(restored.assets().first().toMap()["id"].toString());
         awaitCondition(restored, [&] { return visual.pending; });
@@ -768,7 +770,7 @@ int main(int argc, char **argv) {
         require(!visual.imageCount && visual.lastPlan["analysis"].toArray().first().toObject()["analysis"].toObject()
                     ["segments"].toArray().first().toObject()["description"] == updated.first(),
                 "重新识别的结果没有成为后续项目的共用记录");
-        visual.answer(5, 0);
+        visual.answer(5, 0, R"({"reply":"已调整阴影","commands":[{"type":"setAdjustments","clipId":"C1","shadows":15}]})");
         awaitCondition(restored, [&] { return !restored.busy(); });
 
         const auto waitForConnectionTest = [&](int timeoutMs) {
@@ -820,9 +822,12 @@ int main(int argc, char **argv) {
         QProcess planner;
         planner.start(QCoreApplication::applicationDirPath() + "/AntAssistant", QStringList{});
         require(planner.waitForStarted(), "无法启动计划验收助手");
-        const QJsonObject request{{"op", "plan"}, {"prompt", "生成剪辑计划"},
+        QJsonObject request{{"op", "plan"}, {"prompt", "生成剪辑计划"},
             {"connection", QJsonObject{{"kind", "api"}, {"endpoint", slow.url()},
                                        {"model", "fixture"}, {"probeTimeout", 1}}}};
+        ProviderRequest::Context testContext;testContext.ownerProjectVerified=true;
+        const auto projected=ProviderRequest::project(request,testContext);
+        require(bool(projected),projected.error);request["providerEnvelope"]=projected.envelope;
         planner.write(QJsonDocument(request).toJson(QJsonDocument::Compact));
         planner.closeWriteChannel();
         restored.clearError();
@@ -911,6 +916,13 @@ int main(int argc, char **argv) {
         visual.answer(8, 0, QString::fromUtf8(QJsonDocument(QJsonObject{{"reply", "已调整字幕字号"},
             {"commands", QJsonArray{QJsonObject{{"type", "subtitle"}, {"clipId", caption}, {"fontSize", 46}}}}}).toJson()));
         awaitCondition(restored, [&] { return !restored.busy(); });
+        if(visual.expertReviews<2){
+            Store receiptDb(directory.path());
+            for(auto v:receiptDb.list("jobs")){
+                const auto j=v.toObject();if(j["prompt"]==confirmation)
+                    qWarning().noquote()<<j["status"].toString()<<j["phase"].toString()<<j["error"].toString();
+            }
+        }
         require(visual.expertReviews >= 2, "返修后未再次审片");
         const auto reviewed = restored.project()["clips"].toList();
         bool packed = false, captionPreserved = false;
@@ -1270,7 +1282,7 @@ int main(int argc, char **argv) {
         require(false, "请选择要运行的小米风格计划或验收测试");
 #endif
     } catch (const std::exception &e) {
-        qCritical() << e.what();
+        std::fprintf(stderr,"chat routing: %s\n",e.what());
         return 1;
     }
 }

@@ -1,6 +1,8 @@
 #include "studio.h"
 #include "common.h"
 #include "core/edits.h"
+#include "derivedaudioauthority.h"
+#include "providerwholescope.h"
 #include "media/audiomix.h"
 #include "media/audiotiming.h"
 #include "media/mediaengine.h"
@@ -107,15 +109,40 @@ void Studio::executeFinishing(const QJsonObject &job, const QJsonObject &command
     const bool mixing = command["type"] == "autoMixAudio";
     const bool cameraDialogue = command["prioritizeDialogue"].toBool() ||
         job["editorSkill"].toObject()["id"] == "interview";
-    const auto doc = db.get("documents", pid);
-    require(!doc.isEmpty(), "找不到要处理的草稿");
+    const auto doc = db.get("documents",pid);
+    require(!doc.isEmpty(),"找不到要处理的草稿");
+    const auto ownerText=job["prompt"].toString(),intentAtDispatch=editIntent(job);
+    const bool userTechnical=job["manualTechnical"].toBool();
+    const bool certifiedAppearance=!mixing&&ProviderWholeScope::pending(job);
+    if(certifiedAppearance){
+        const auto proof=ProviderWholeScope::current(db,job,doc);
+        require(proof.value("constraints").toObject().value("appearanceMatch").toBool()&&
+            command.value("mode").toString().isEmpty(),"本轮画面匹配要求待核对");
+    }
+    if(mixing&&!userTechnical)
+        require(DerivedAudioAuthority::ownerAuthority(ownerText,intentAtDispatch).mix,"本轮未授权全片混音");
     const auto epoch = epochs.value(id);
     auto watcher = new QFutureWatcher<QJsonArray>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [=, this] {
         watcher->deleteLater();
         if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
         try {
+            if(mixing&&!userTechnical){
+                const auto currentJob=db.get("jobs",id);
+                require(currentJob["projectId"]==pid&&currentJob["scope"]==job["scope"]&&
+                    currentJob["prompt"]==ownerText&&editIntent(currentJob)==intentAtDispatch&&DerivedAudioAuthority::ownerAuthority(ownerText,intentAtDispatch).mix&&
+                    db.get("documents",pid)==doc,"混音期间草稿或授权已变化");
+            }
             const auto values = watcher->result();
+            if(certifiedAppearance){
+                const auto currentJob=db.get("jobs",id),actual=db.get("documents",pid);
+                const auto spec=ProviderWholeScope::nativeConstraints(db,currentJob,actual);
+                require(currentJob.value("prompt")==ownerText&&currentJob.value("projectId")==pid&&actual==doc&&
+                    !spec.isEmpty()&&spec.value("appearanceMatch").toBool(),"画面匹配期间草稿或授权已变化");
+                auto shadow=actual;
+                if(!values.isEmpty())Edit::applyTimelineAction(shadow,"applyPictureMatch",{{"changes",values}});
+                WholePurpose::verifyPicture(spec,actual,shadow);
+            }
             const bool changed = !values.isEmpty() &&
                 edit(pid, mixing ? "applyAudioMix" : "applyPictureMatch", {{"changes", values}}, actor, id, step);
             if (!db.applied(step)) db.markApplied(step);

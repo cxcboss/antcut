@@ -179,7 +179,9 @@ bool Studio::manageCommand(const QJsonObject &job, const QJsonObject &cmd, const
         }
         db.markApplied(step);
     });
+    const auto voiceRoute=selectedVoiceGainEditorRoute();
     prefs = nextPrefs;
+    if(voiceRoute!=selectedVoiceGainEditorRoute())revokeSelectedVoiceGainLease();
     emit settingsChanged();
     if (!nextJob.isEmpty())
         emit jobsChanged();

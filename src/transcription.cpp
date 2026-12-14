@@ -4,6 +4,7 @@
 #include "core/diagnostics.h"
 #include "core/edits.h"
 #include "media/audiotiming.h"
+#include "media/captiontiming.h"
 #include "media/mediaengine.h"
 
 #ifdef Q_OS_WIN
@@ -12,6 +13,8 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QStandardPaths>
 #include <QTimer>
 #include <algorithm>
@@ -143,6 +146,10 @@ void Studio::cancelCaptions(const QString &clipId) {
     if (clipId.isEmpty() || clipId != activeTranscriptionClip) return;
     auto *process = transcriptionProcess.data();
     transcriptionProcess.clear();
+    if (auto *worker = transcriptionPostprocess.data()) {
+        transcriptionPostprocess.clear();
+        worker->cancel();
+    }
     if (process) {
         process->kill();
         if (process->state() == QProcess::NotRunning) process->deleteLater();
@@ -211,7 +218,7 @@ struct Studio::CaptionRun {
     QString key, project, ffmpeg, whisper, model;
     QList<Input> inputs;
     QJsonArray parts;
-    int next = 0, cueCount = 0;
+    int next = 0, cueCount = 0, unresolvedLong = 0;
     bool wholeTimeline = false, review = false;
 };
 
@@ -406,7 +413,9 @@ void Studio::recognizeNextCaptionClip(const std::shared_ptr<CaptionRun> &run) {
             changed = edit(run->project, "transcribeTimelineCaptions", {{"parts", run->parts}});
         else
             changed = edit(run->project, "transcribeCaptions", run->parts.first().toObject());
-        const auto message = changed ? QStringLiteral("已生成本地字幕") : QStringLiteral("已保留手动编辑的字幕");
+        const auto message = changed
+            ? (run->unresolvedLong ? QStringLiteral("已生成字幕，请核对分段") : QStringLiteral("已生成本地字幕"))
+            : QStringLiteral("已保留手动编辑的字幕");
         finishTranscription(run->key, "succeeded", message, run->cueCount);
         return;
     }
@@ -443,16 +452,77 @@ void Studio::recognizeNextCaptionClip(const std::shared_ptr<CaptionRun> &run) {
             const auto threads = QString::number(qBound(1, QThread::idealThreadCount() / 2, 4));
             const QStringList recognize{"-m", run->model, "-f", wave, "-l", "auto", "-oj", "-of", result,
                                         "-t", threads, "-ng", "-sns", "-ml", "42", "-sow"};
-            launchTranscriptionProcess(run->project, run->key, run->whisper, recognize,
-                [this, run, temp, result, actualLength, source, id](const QString &asrError, const QByteArray &) {
-                    require(asrError.isEmpty(), "本地字幕识别失败，请检查 whisper-cli 和模型");
-                    const auto cues = readCaptionCues(result + ".json", actualLength);
-                    if (!cues.isEmpty()) {
-                        run->parts.append(QJsonObject{{"clipId", id}, {"source", source}, {"cues", cues}});
-                        run->cueCount += int(cues.size());
-                    }
-                    recognizeNextCaptionClip(run);
-                });
+            const auto applyCues = [this, run, source, id](const QJsonArray &cues, int unresolved = 0) {
+                if (!cues.isEmpty()) {
+                    run->parts.append(QJsonObject{{"clipId", id}, {"source", source}, {"cues", cues}});
+                    run->cueCount += int(cues.size());
+                    run->unresolvedLong += unresolved;
+                }
+                recognizeNextCaptionClip(run);
+            };
+            const auto minimalDone = [temp, result, actualLength, applyCues, run](const QString &asrError, const QByteArray &) {
+                require(asrError.isEmpty(), "本地字幕识别失败，请检查 whisper-cli 和模型");
+                // Keep original speech-review boundaries for its destructive cut proposals.
+                const auto cues = readCaptionCues(result + ".json", actualLength);
+                applyCues(cues, run->review ? 0 : CaptionTiming::reviewCount(cues));
+            };
+            const auto minimal = [this, run, recognize, result, minimalDone] {
+                QFile::remove(result + ".json");
+                launchTranscriptionProcess(run->project, run->key, run->whisper, recognize, minimalDone);
+            };
+            // Full token metadata is optional and doesn't change the decoding parameters.
+            // Keep the established path for very long intervals and speech-review cuts.
+            if (run->review || actualLength > 30 * 60 * 1000) minimal();
+            else {
+                auto richArgs = recognize;
+                richArgs << "-ojf";
+                launchTranscriptionProcess(run->project, run->key, run->whisper, richArgs,
+                    [this, run, temp, wave, result, actualLength, progress, applyCues, minimal](const QString &error, const QByteArray &logs) {
+                        if (!error.isEmpty()) {
+                            const auto lower = logs.toLower();
+                            if (lower.contains("-ojf") && (lower.contains("unknown") || lower.contains("unrecognized") ||
+                                                         lower.contains("invalid option") || lower.contains("invalid argument") ||
+                                                         lower.contains("unsupported"))) {
+                                minimal();
+                                return;
+                            }
+                            require(false, "本地字幕识别失败，请检查 whisper-cli 和模型");
+                        }
+                        auto *worker = new QFutureWatcher<CaptionTiming::Result>(this);
+                        transcriptionPostprocess = worker;
+                        // A separate task identity rejects late results after cancel + same-clip retry.
+                        // The temporary WAV lives until the worker completes, even if Studio closes.
+                        connect(worker, &QFutureWatcher<CaptionTiming::Result>::finished, this,
+                            [this, run, worker, applyCues, minimal] {
+                                worker->deleteLater();
+                                if (transcriptionPostprocess != worker) return;
+                                transcriptionPostprocess.clear();
+                                if (activeTranscriptionClip != run->key) return;
+                                try {
+                                    const auto decoded = worker->result();
+                                    if (!decoded.error.isEmpty()) { minimal(); return; }
+                                    applyCues(decoded.cues, decoded.unresolvedLong);
+                                } catch (const StoreError &storeError) {
+                                    persisted = false;
+                                    finishTranscription(run->key, "failed", "保存字幕失败 · " + QString::fromUtf8(storeError.what()));
+                                } catch (const std::exception &e) {
+                                    finishTranscription(run->key, "failed", QString::fromUtf8(e.what()));
+                                }
+                            });
+                        connect(this, &Studio::projectChanged, worker, [this, worker, run] {
+                            if (transcriptionPostprocess != worker) return;
+                            if (scope() != run->project || !current["trashedAt"].toString().isEmpty() ||
+                                (run->key != timelineTask && indexOfId(current["clips"].toArray(), run->key) < 0))
+                                cancelCaptions(run->key);
+                        });
+                        worker->setFuture(QtConcurrent::run([temp, wave, result, actualLength](QPromise<CaptionTiming::Result> &promise) {
+                            const auto decoded = CaptionTiming::read(result + ".json", wave, actualLength,
+                                [&promise] { return promise.isCanceled(); });
+                            if (!promise.isCanceled()) promise.addResult(decoded);
+                        }));
+                        updateTranscription(run->key, "running", progress + "正在整理字幕…");
+                    });
+            }
             updateTranscription(run->key, "running", progress + "正在本地识别语音…");
         });
     updateTranscription(run->key, "running", progress + "正在提取片段原声…");

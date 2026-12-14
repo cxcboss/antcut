@@ -1,6 +1,7 @@
 #include "generatedgraphics.h"
 #include "common.h"
 #include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QPainter>
 #include <QPainterPath>
 #include <cmath>
@@ -23,7 +24,14 @@ void line(QPainter &painter, const QRectF &rect, const QString &value, int size,
     painter.setPen(color);
     painter.drawText(rect, align | Qt::AlignVCenter, QFontMetricsF(type).elidedText(value, Qt::ElideRight, rect.width()));
 }
+constexpr qreal labelTitleWidth = 205.;
+constexpr int labelTitlePixels = 18;
 QString valueLabel(double amount) { return QString::number(amount, 'g', 5); }
+}
+
+bool labelTitleFits(const QString &title) {
+    return qobject_cast<QGuiApplication *>(QCoreApplication::instance()) && !title.isEmpty() &&
+           QFontMetricsF(font(labelTitlePixels, true)).elidedText(title, Qt::ElideRight, labelTitleWidth) == title;
 }
 
 QJsonObject validate(const QJsonObject &spec) {
@@ -145,7 +153,7 @@ void paint(QPainter &painter, const QJsonObject &clip, const QColor &accent) {
     painter.setBrush(accent);
     painter.drawRoundedRect(QRectF(box.left() + 10, box.top() + 12, 4, 15), 2, 2);
     if (kind == "label" || kind == "badge") {
-        line(painter, {-98, detail.isEmpty() ? -17. : -22., 205, 25}, title, kind == "badge" ? 21 : 18, white, Qt::AlignLeft, true);
+        line(painter, {-98, detail.isEmpty() ? -17. : -22., labelTitleWidth, 25}, title, kind == "badge" ? 21 : labelTitlePixels, white, Qt::AlignLeft, true);
         if (!detail.isEmpty()) line(painter, {-98, 1, 205, 19}, detail, 13, secondary);
         return;
     }

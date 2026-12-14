@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import QtQuick.Window
 import Ant.Media 1.0
+import "PreviewTime.js" as PreviewTime
 
 FocusScope {
     id: root
@@ -39,7 +40,7 @@ FocusScope {
     }
     Rectangle {
         anchors.fill: parent
-        color: "#08090b"
+        color: Theme.previewFullscreenCanvas
         PreviewSurface {
             anchors.fill: parent
             engine: root.visible ? media : null
@@ -62,58 +63,59 @@ FocusScope {
         objectName: "fullscreenControls"
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: 24
-        width: Math.min(parent.width - 32, 540)
-        height: 47
-        radius: 14
-        color: "#df181b20"
-        border.color: "#70ffffff"
+        anchors.bottomMargin: Theme.previewControlsBottomMargin
+        width: Math.min(parent.width - 2 * Theme.previewControlsOuterMargin, Theme.previewControlsMaximumWidth)
+        height: Theme.previewControlsHeight
+        radius: Theme.previewControlsRadius
+        color: Theme.previewFullscreenChrome
+        border.color: Theme.previewFullscreenBorder
         visible: root.controlsShown
         HoverHandler { id: barHover; onHoveredChanged: if (!hovered && !progress.pressed) idle.restart() }
         MouseArea { anchors.fill: parent }
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 14
-            spacing: 7
-            AbstractButton {
+            anchors.leftMargin: Theme.previewControlsInset
+            anchors.rightMargin: Theme.previewControlsEndInset
+            spacing: Theme.previewControlsGap
+            ActionButton {
+                id: playControl
                 objectName: "fullscreenPlay"
-                Layout.preferredWidth: 34
-                Layout.preferredHeight: 32
+                Layout.minimumWidth: Theme.controlSm
+                Layout.preferredWidth: Theme.controlSm
+                Layout.maximumWidth: Theme.controlSm
+                Layout.preferredHeight: Theme.controlSm
                 Accessible.name: media.playing ? "暂停" : "播放"
-                hoverEnabled: true
+                glyph: media.playing ? "editPause" : "editPlay"
+                darkOverlay: true
+                plain: true
                 enabled: media.durationMs > 0
                 onClicked: media.playPause()
-                background: Rectangle {
-                    radius: 7
-                    color: parent.down ? "#45ffffff" : parent.hovered ? "#25ffffff" : "transparent"
-                    border.color: parent.visualFocus ? "#ffffff" : "transparent"
+                // Local cursor feedback; do not allocate extra handlers
+                // for every shared ActionButton across the workspace.
+                HoverHandler {
+                    cursorShape: playControl.enabled ? Qt.PointingHandCursor : Qt.ForbiddenCursor
                 }
-                contentItem: Item {
-                    ThemedIcon {
-                        anchors.centerIn: parent
-                        visible: !media.playing
-                        width: 15
-                        height: 15
-                        color: "#ffffff"
-                        source: "icons/editPlay.svg"
-                    }
-                    Text {
-                        anchors.centerIn: parent
-                        visible: media.playing
-                        text: "Ⅱ"
-                        color: "#ffffff"
-                        font.pixelSize: 16
-                        font.weight: Font.DemiBold
-                    }
-                }
+            }
+            LabelText {
+                objectName: "fullscreenFrameStatus"
+                readonly property bool tracked: root.visible && PreviewTime.pausedTimeline(media)
+                readonly property real frameMs: tracked ? PreviewTime.pausedPosition(media) : -1
+                readonly property bool awaitingFrame: tracked && PreviewTime.awaiting(media, frameMs)
+                visible: Qt.platform.os === "windows" && media.durationMs > 0
+                Layout.minimumWidth: implicitWidth
+                color: Theme.previewControlInk
+                font.pixelSize: 12
+                text: PreviewTime.waitingText()
+                // Reserve the same slider geometry throughout a press.
+                opacity: awaitingFrame ? 1 : 0
+                Accessible.ignored: !awaitingFrame
             }
             AntSlider {
                 id: progress
                 darkOverlay: true
                 objectName: "fullscreenProgress"
                 Layout.fillWidth: true
-                implicitHeight: 30
+                implicitHeight: Theme.controlSm
                 Accessible.name: "全屏播放进度"
                 from: 0
                 to: Math.max(1, media.durationMs)

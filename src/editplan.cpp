@@ -1,4 +1,8 @@
 #include "editplan.h"
+#include "wholepurpose.h"
+#include "creativeauthority.h"
+#include "derivedaudioauthority.h"
+#include "optionalvoiceauthority.h"
 #include "common.h"
 #include "core/diagnostics.h"
 #include "core/edits.h"
@@ -23,20 +27,11 @@ bool keepsMusic(const QString &intent) {
 }
 } // namespace
 
-bool requestsMusic(const QString &intent) {
-    static const QRegularExpression action(QStringLiteral(
-        R"((?:配乐|(?:加|配|选|用|找|挑|铺|补|换)[^。；，、\n]{0,18}(?:音乐|背景音|BGM)|音乐库[^。；，\n]{0,12}(?:添加|选|找)))"),
-        QRegularExpression::CaseInsensitiveOption);
-    for (const auto &clause : intent.split(QRegularExpression(QStringLiteral("[，,；;。！？\\n]")), Qt::SkipEmptyParts)) {
-        if (!keepsMusic(clause) &&
-            !containsAny(clause, {"不要", "不用", "不加", "别加", "去掉", "删除", "移除", "音量", "静音", "没有找到", "如果没有"}) &&
-            action.match(clause).hasMatch()) return true;
-    }
-    return false;
-}
+bool requestsMusic(const QString &intent) {return DerivedAudioAuthority::inspect(intent).music;}
+bool requestsGlobalMix(const QString &intent) {return DerivedAudioAuthority::inspect(intent).mix;}
 bool requestsTransition(const QString &intent) {
     for (const auto &clause : intent.split(QRegularExpression(QStringLiteral("[，,；;。！？\\n]")), Qt::SkipEmptyParts)) {
-        if (containsAny(clause, {"不要转场", "不加转场", "不要加转场", "不用转场", "移除", "删除", "去掉",
+        if (containsAny(clause, {"不要", "不加", "不添加", "不用", "不需要", "无需", "不必", "禁止", "别加", "移除", "删除", "去掉",
                                  "转场音效", "转场声音", "有哪些", "查看", "打开", "怎么", "如何"})) continue;
         if (clause.contains("转场") && containsAny(clause, {"加", "放", "设计", "用", "做", "配", "合适", "合理", "片", "剪"}))
             return true;
@@ -484,7 +479,8 @@ QJsonArray anchorGraphicsAndEffects(const QJsonObject &project, const QJsonArray
         auto effect = result.at(effectAt).toObject();
         effect["startMs"] = charts.first();
         result[effectAt] = effect;
-    } else if (effects == 0 && containsAny(intent, {"合成", "自己做", "自己生成"}) && intent.contains("提示音")) {
+    } else if (effects == 0 && DerivedAudioAuthority::inspect(intent).effect &&
+               containsAny(intent, {"合成", "自己做", "自己生成"}) && intent.contains("提示音")) {
         result.append(QJsonObject{{"type", "generateSound"}, {"soundId", "chime"}, {"startMs", charts.first()},
                                    {"durationMs", 450}, {"volumeDb", -15}});
     }
@@ -550,15 +546,45 @@ bool pictureCommand(const QJsonObject &command, const QJsonArray &clips) {
 
 QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &intent,
                    bool modelPlan, qint64 playhead, bool requireAssembly, bool allowEndAdjustment,
-                   const QString &originalIntent, const QJsonObject &studiedRanges) {
+                   const QString &originalIntent, const QJsonObject &studiedRanges,const QJsonObject&frozenConstraints) {
     if (!doc["id"].isString()) return commands;
     const auto start = doc["clips"].toArray();
+    const auto wholeSpec=frozenConstraints.value("wholePurpose").toObject();
+    const auto ownerContext=originalIntent.isEmpty()?intent:originalIntent;
+    const auto owner=frozenConstraints["derivedAudioOwner"].toString(ownerContext);
+    const auto audioAuthority=DerivedAudioAuthority::ownerAuthority(owner,ownerContext);
+    const bool exactImportedAudio=frozenConstraints["exactImportedAudioAuthority"].toBool();
     const bool hasPicture = !Edit::videoTimelineRanges(doc).isEmpty();
     const bool connect = (continuous(intent) || continuous(originalIntent)) && hasPicture;
-    const bool music = requestsMusic(intent);
-    const bool transition = requestsTransition(intent);
-    const bool preserveMusic = !music && (keepsMusic(intent) ||
-        containsAny(intent, {"其他不动", "其它不动", "其他内容保持", "其他保持", "其他都留着", "不改其他内容"}));
+    const bool noMusic=frozenConstraints["forbidNewMusic"].toBool(),noCaption=frozenConstraints["forbidNewCaption"].toBool(),
+        noVoice=frozenConstraints["forbidNewVoice"].toBool(),noTransition=frozenConstraints["forbidNewTransition"].toBool(),
+        protectedGain=frozenConstraints["sourceGainUnchanged"].toBool()||frozenConstraints["sourceSignalUnchanged"].toBool();
+    const bool protectedRate=frozenConstraints["sourceRateUnchanged"].toBool()||frozenConstraints["sourceSignalUnchanged"].toBool();
+    const bool protectedTimbre=frozenConstraints["sourceTimbreUnchanged"].toBool()||frozenConstraints["sourceSignalUnchanged"].toBool();
+    const bool protectedTiming=frozenConstraints["speechCoverage"].toBool()||frozenConstraints["sourceSpanUnchanged"].toBool()||frozenConstraints["sourcePositionUnchanged"].toBool()||
+        frozenConstraints["sourceTimelineDurationUnchanged"].toBool();
+    const bool protectedGainCurve=protectedGain&&std::any_of(start.cbegin(),start.cend(),[](const auto&v){
+        const auto c=v.toObject();
+        const bool original=c["track"]=="video"||(c["track"]=="audio"&&!c["separatedFrom"].toString().isEmpty());
+        return original&&(c["audioFadeInMs"].toInteger(c["fadeInMs"].toInteger())>0||
+            c["audioFadeOutMs"].toInteger(c["fadeOutMs"].toInteger())>0||!c["mixEnvelope"].toArray().isEmpty());
+    });
+    const auto guardDynamic=[&](const QString&type){
+        require(!(type=="cleanSpeech"&&(protectedTiming||protectedGainCurve)),
+            "用户要求保留原声范围、位置或增益曲线，请先确认能否删减口播");
+        require(!(type=="alignMusicBeats"&&(protectedTiming||protectedRate||protectedGainCurve)),
+            "音乐卡点可能改变原声速度或时间，请先确认允许调整范围");
+        require(!(type=="separateVocals"&&(protectedGain||protectedTimbre)),
+            "用户要求原声信号不变，请先确认是否允许人声分离");
+        require(!(type=="autoMixAudio"&&protectedGain),"用户要求原声音量不变，请勿自动混音修改原声");
+        require(type!="autoMixAudio"||audioAuthority.mix,"本轮未授权全片混音");
+    };
+    // Explicit owner constraints outrank both heuristic defaults and model
+    // preferences. Keep legitimate effects/narration requests independent.
+    const bool music=audioAuthority.music&&!noMusic&&!exactImportedAudio&&!frozenConstraints["musicDeliveredThisTurn"].toBool();
+    const bool transition=requestsTransition(intent)&&!noTransition;
+    const bool preserveMusic = audioAuthority.preservedRoles.contains("music") || (!music && (keepsMusic(owner) ||
+        containsAny(intent, {"其他不动", "其它不动", "其他内容保持", "其他保持", "其他都留着", "不改其他内容"})));
     QSet<QString> protectedMusicClips, protectedMusicAssets;
     if (preserveMusic)
         for (const auto &entry : start) {
@@ -587,9 +613,46 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         require(recut, "本轮要求剪选镜头，请用 assembleVideo 或其他实际剪镜头的指令");
     }
 
+    // Transition geometry must come from the simulated *post-edit*
+    // timeline, never a pre-edit frame/source timestamp. Report concrete
+    // eligible timeline cut positions; IDs of newly simulated split/assembly
+    // rows are not stable until native execution, so use exact atMs instead.
+    const auto transitionFailure=[&](const QJsonObject&command){
+        QStringList at;
+        for(const auto&cut:Transition::cuts(doc)){
+            if(at.size()>=12)break;
+            at.append(QString::number(cut.at));
+        }
+        const QString requested=command.value("atMs").isDouble()
+            ? QStringLiteral(" 请求的剪后 atMs=%1。").arg(command["atMs"].toInteger())
+            : QStringLiteral(" 指定的右侧镜头不是有效切点。");
+        return QStringLiteral("转场需要两个相邻、启用的主轨画面。")+requested+
+            (at.isEmpty()?QStringLiteral(" 当前剪后没有可用切点。只能在用户允许的范围内先切分或编排相邻镜头；否则询问用户。"):
+                QStringLiteral(" 当前方案剪后有效切点 atMs（毫秒）：%1。请保留已有效的剪辑目标，仅使用这些交界重新规划转场，不为转场移动或删除受保护片段。").arg(at.join("、")));
+    };
+    static const QSet<QString> checked{
+            "addClip", "assembleVideo", "closeVideoGaps", "trim", "trimLeft", "trimRight", "split", "splitAll",
+            "move", "remove", "removeClips", "setClipEnabled", "setTrackEnabled", "setWorkRange", "setSpeed", "setTransform", "volume", "setLook", "setFade",
+            "setAudioFade", "setAdjustments", "setAudioEffects", "detachAudio", "addSticker", "setSticker", "createGraphic", "framePicture", "setTransition"
+        };
     const auto simulate = [&](QJsonObject command) {
-        const auto type = command.value("type").toString();
-        const auto clipId = command.value("clipId").toString();
+        const auto type=command.value("type").toString();
+        const auto clipId=command.value("clipId").toString();
+        if(wholeSpec.value("selectedStyle")==true){
+            // Limited native current-picture commands. Sound/other
+            // components, export, arbitrary generation and whole-track
+            // changes do not acquire authority from the style modifier.
+            require(WholePurpose::selectedStyleCommand(wholeSpec,command),"本轮所选风格仅授权当前主画面与明确转场");
+        }
+        require(!(noMusic&&type=="addLibraryAudio"&&command["kind"]=="music"),"用户明确禁止新配乐，请保留原声和其他剪辑目标");
+        require(!(noVoice&&(type=="narrate"||type=="readClip")),"用户明确禁止新增旁白，请勿生成配音");
+        require(!(noCaption&&type=="subtitle"&&clipId.isEmpty()),"用户明确禁止新增字幕");
+        require(!(noTransition&&type=="setTransition"&&command["transitionId"]!="none"),"用户明确禁止新增转场");
+        guardDynamic(type);
+        require(DerivedAudioAuthority::commandAllowed(audioAuthority,command,doc,exactImportedAudio),"本轮未授权新增音频或全片混音");
+        // Explicit no-caption overrides a narration's implicit generated
+        // caption default, without removing the requested spoken text.
+        if(noCaption&&type=="narrate")command["caption"]=false;
         if (!clipId.isEmpty()) {
             const auto clips = doc["clips"].toArray();
             const auto clipIndex = indexOfId(clips, clipId);
@@ -597,11 +660,7 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
             if (fitReviewTrim && type == "trim")
                 command = fitReviewedTrim(doc, clips.at(clipIndex).toObject(), command, studiedRanges);
         }
-        static const QSet<QString> checked{
-            "addClip", "assembleVideo", "closeVideoGaps", "trim", "trimLeft", "trimRight", "split", "splitAll",
-            "move", "remove", "removeClips", "setClipEnabled", "setTrackEnabled", "setWorkRange", "setSpeed", "setTransform", "volume", "setLook", "setFade",
-            "setAudioFade", "setAdjustments", "setAudioEffects", "addSticker", "setSticker", "createGraphic", "framePicture", "setTransition"
-        };
+
         if (type == "removeClips") {
             const auto ids = command["clipIds"].toArray();
             require(!ids.isEmpty() && ids.size() <= 1000 && (!command.contains("ripple") || command["ripple"].isBool()),
@@ -629,18 +688,30 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
             Edit::apply(doc,"placeMotionClip",{{"command",command},{"asset",material}});
             command["motion"]=draft["motion"];
         }
+        if(type=="setTransition"){
+            const auto right=command.value("rightClipId").toString();
+            const auto at=command.value("atMs").toInteger(-1);
+            const bool hasAt=command.contains("atMs");
+            const auto tolerance=(1000/qBound(1,doc["fps"].toInt(30),120)+1)/2;
+            const auto eligible=Transition::cuts(doc);
+            const Transition::Cut*chosen=nullptr;
+            if(!hasAt||(at>=0&&at<=std::numeric_limits<qint32>::max())){
+                for(const auto&cut:eligible){
+                    if((!right.isEmpty()&&cut.rightId!=right)||(hasAt&&qAbs(cut.at-at)>tolerance)||
+                        (right.isEmpty()&&!hasAt))continue;
+                    if(!chosen||(!hasAt?false:qAbs(cut.at-at)<qAbs(chosen->at-at)))chosen=&cut;
+                }
+            }
+            require(chosen,transitionFailure(command));
+            // Both locators, when supplied, must agree. Never silently move
+            // a transition to a different adjacent clip after a bad plan.
+            command["atMs"]=chosen->at;
+        }
         if (checked.contains(type)) {
             if (Edit::applyTimelineAction(doc, type, command).isEmpty()) Edit::apply(doc, type, command);
         }
-        if (type == "setTransition" && command.value("transitionId") != "none") {
-            for (const auto &cut : Transition::cuts(doc))
-                if (cut.kind != Transition::Kind::None &&
-                    (cut.rightId == command.value("rightClipId").toString() ||
-                     qAbs(cut.at - command.value("atMs").toInteger(-10000)) <= 42)) {
-                    command["atMs"] = cut.at;
-                    break;
-                }
-        }
+        if(wholeSpec.value("selectedStyle")==true)
+            require(WholePurpose::selectedStyleStepResult(wholeSpec,original,doc),"本轮所选风格不得修改其他轨道或素材、超出原片范围");
         resolved.append(command);
     };
     const auto validatePicture = [&] {
@@ -650,12 +721,14 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
             require(!Edit::videoTimelineRanges(doc).isEmpty(), "成片必须保留画面");
             require(Edit::videoGaps(doc).isEmpty(), "剪辑方案仍有无画面空白，请校正镜头的剪后位置");
         }
-        const auto [minimum, maximum] = durationGoal(originalIntent.isEmpty() ? intent : originalIntent);
+        const auto typedTotal=wholeSpec.value("totalDuration").toObject();
+        const auto [minimum, maximum] = wholeSpec.isEmpty()?durationGoal(originalIntent.isEmpty()?intent:originalIntent):
+            qMakePair(typedTotal.value("minMs").toInteger(),typedTotal.value("maxMs").toInteger());
         if ((!requireAssembly && originalIntent.isEmpty()) || maximum <= 0 || !hasPicture) return;
         const auto ranges = Edit::videoTimelineRanges(doc);
         const auto measured = ranges.isEmpty() ? 0 : ranges.last().second;
         if (measured >= minimum && measured <= maximum) return;
-        const auto adjustment = allowEndAdjustment && !exactSourceTimes && lastPicture >= 0
+        const auto adjustment = wholeSpec.isEmpty() && allowEndAdjustment && !exactSourceTimes && lastPicture >= 0
             ? fitLastShot(original, doc, measured, minimum, maximum) : QJsonObject{};
         if (!adjustment.isEmpty()) {
             const auto clipId = adjustment["clipId"].toString();
@@ -685,9 +758,9 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
     for (qsizetype index = 0; index < commands.size(); ++index) {
         const auto command = commands.at(index).toObject();
         const auto type = command["type"].toString();
-        if (type == "addLibraryAudio" && ((preserveMusic && command["kind"] == "music") ||
+        if (type == "addLibraryAudio" && ((preserveMusic && !audioAuthority.music && command["kind"] == "music") ||
                                          (noDownloadedEffects && command["kind"] == "effect"))) continue;
-        if (type == "addClip" && protectedMusicAssets.contains(command["assetId"].toString())) continue;
+        if (type == "addClip" && protectedMusicAssets.contains(command["assetId"].toString())&& !audioAuthority.music&&!exactImportedAudio) continue;
         if (protectedMusicClips.contains(command["clipId"].toString()) &&
             (type == "remove" || type == "setClipEnabled" || type == "move" || type == "trim" || type == "setSpeed")) continue;
         if (type == "alignMusicBeats") beatAlignment = command;
@@ -700,6 +773,7 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         verifyDistinctSourceRanges(doc);
     if (transition && !hasCommand(resolved, "setTransition")) {
         const auto cuts = Transition::cuts(doc);
+        require(!cuts.isEmpty(),transitionFailure(QJsonObject{}));
         if (!cuts.isEmpty()) {
             auto cut = cuts.first();
             if (playhead > 0 && lastPicture < 0)
@@ -736,30 +810,62 @@ QJsonArray prepare(QJsonObject doc, const QJsonArray &commands, const QString &i
         else if (containsAny(intent, {"紧张", "悬疑"})) query = "suspense instrumental";
         resolved.append(QJsonObject{{"type", "addLibraryAudio"}, {"kind", "music"}, {"query", query}, {"startMs", 0}});
     }
-    if (!containsAny(intent, {"不要卡点", "不用卡点", "别卡点"})) {
-        if (!beatAlignment.isEmpty()) resolved.append(beatAlignment);
-        else if (containsAny(intent, {"音乐卡点", "做卡点", "卡点", "踩点", "卡拍"}))
-            resolved.append(QJsonObject{{"type", "alignMusicBeats"}});
+    if(!containsAny(intent,{"不要卡点","不用卡点","别卡点"})){
+        const auto existing=doc["clips"].toArray();
+        const bool backing=std::any_of(existing.cbegin(),existing.cend(),[](const auto&v){
+            const auto c=v.toObject();return c["track"]=="audio"&&c["libraryAudioKind"]=="music"&&!c["disabled"].toBool();
+        });
+        // No NEW music does not forbid explicitly aligning to existing music.
+        if(!beatAlignment.isEmpty()){guardDynamic("alignMusicBeats");resolved.append(beatAlignment);}
+        else if((!noMusic||backing)&&containsAny(intent,{"音乐卡点","做卡点","卡点","踩点","卡拍"})){
+            guardDynamic("alignMusicBeats");resolved.append(QJsonObject{{"type","alignMusicBeats"}});
+        }
     }
     if (!hasCommand(resolved, "cleanSpeech") && containsAny(intent, {"精简口播", "口播剪", "剪口播", "剪一下口播",
                     "剪掉停顿", "去掉停顿", "去语气词", "去掉语气词", "剪掉语气词", "口播顺一点"}) &&
-        !containsAny(intent, {"不剪口播", "不要剪口播", "保留停顿", "不要去"}))
-        resolved.append(QJsonObject{{"type", "cleanSpeech"}, {"removeFillers", true}});
-    const auto pictureClips = doc["clips"].toArray();
-    const bool hasBacking = std::any_of(pictureClips.cbegin(), pictureClips.cend(), [](const auto &value) {
-        const auto clip = value.toObject();
-        return clip["track"] == "audio" && clip["libraryAudioKind"] == "music" && !clip["disabled"].toBool();
-    });
-    const bool addingAudio = hasCommand(resolved, "addLibraryAudio") ||
-        (hasCommand(resolved, "narrate") && (hasBacking || (modelPlan && montage(intent))));
-    if (!hasCommand(resolved, "autoMixAudio") && (addingAudio || containsAny(intent, {"平衡声音", "混音", "平衡音量",
-        "声音平衡", "原声小一点", "忽大忽小", "配乐不要盖过", "配音压背景"})) &&
-        !containsAny(intent, {"不用混音", "不要改音量", "不要混音", "原声音量保持", "保持原声大小"}) &&
-        (addingAudio || !hasCommand(resolved, "volume")))
-        resolved.append(QJsonObject{{"type", "autoMixAudio"}, {"prioritizeDialogue",
-            containsAny(intent, {"突出对白", "对白优先", "保留对白", "口播清楚", "口播优先", "采访原声"})}});
+        !containsAny(intent, {"不剪口播", "不要剪口播", "保留停顿", "不要去"})){
+        guardDynamic("cleanSpeech");resolved.append(QJsonObject{{"type", "cleanSpeech"}, {"removeFillers", true}});
+    }
+    // The legacy product path writes directly after this simulation. Verify
+    // explicit no-addition/strict source-signal constraints now as well as
+    // the isolated creative path's later real publication proof. Only
+    // independently known constraints are included, not generic fuzzy
+    // target preservation or assumptions about generated materials.
+    QJsonObject preflightProtection;
+    for(auto key:{"forbidNewMusic","forbidNewCaption","forbidNewVoice","forbidNewTransition","keepSourceSound","sourceGainUnchanged",
+        "sourceSignalUnchanged","sourceRateUnchanged","sourceTimbreUnchanged","sourceSpanUnchanged",
+        "sourceTimelineDurationUnchanged","sourcePositionUnchanged","sourceSoundConflict"})
+        if(frozenConstraints[key].toBool())preflightProtection[key]=true;
+    if(!preflightProtection.isEmpty())CreativeAuthority::verifyProtected(preflightProtection,original,doc);
+    DerivedAudioAuthority::verifyProtectedRows(audioAuthority,original,doc);
+    if(frozenConstraints["optionalVoicePeerHash"].isString()){
+        const auto peerHash=frozenConstraints["optionalVoicePeerHash"].toString();
+        require(OptionalVoiceAuthority::samePeers(original,peerHash)&&OptionalVoiceAuthority::samePeers(doc,peerHash),
+            "可选旁白保护的原有声音或字幕已变化");
+    }
+    if(audioAuthority.mix&&!protectedGain&&!hasCommand(resolved, "autoMixAudio"))
+        resolved.append(QJsonObject{{"type","autoMixAudio"},{"prioritizeDialogue",
+            containsAny(owner,{"突出对白","对白优先","保留对白","口播清楚","口播优先","采访原声"})}});
     if (!hasCommand(resolved, "unifyPicture") && containsAny(intent, {"统一色调", "画面色调统一", "匹配色调", "画面统一", "统一画面"}))
         resolved.append(QJsonObject{{"type", "unifyPicture"}});
+    // FINAL native shadow: after all existing derived command generation.
+    // An ordinary whole certificate cannot authorize an unsimulated
+    // structural operation, an implicit new component or another project.
+    if(!wholeSpec.isEmpty()){
+        for(auto v:resolved){
+            const auto c=v.toObject();const auto type=c.value("type").toString();
+            const bool exportOnly=type=="export"&&wholeSpec.value("exportAllowed").toBool();
+            // Existing native picture matching only emits setAdjustments /
+            // framePicture. The exact current color-match request is a
+            // structural identity, with a second actual measured-value
+            // shadow/CAS immediately before its native property write.
+            const bool appearance=type=="unifyPicture"&&wholeSpec.value("appearanceMatch").toBool()&&
+                wholeSpec.value("nativeProtection").toObject().value("protectedIds").toArray().isEmpty()&&
+                c.size()==1;
+            require((checked.contains(type)&&type!="setWorkRange")||exportOnly||appearance,"整片方案含未能完整预检的操作");
+        }
+        WholePurpose::verifyPicture(wholeSpec,original,doc);
+    }
     return resolved;
 }
 }

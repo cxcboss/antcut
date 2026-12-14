@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import Ant.Media 1.0
+import "PreviewTime.js" as PreviewTime
 
 AntDialog {
     id: dialog
@@ -9,6 +10,7 @@ AntDialog {
     required property real videoAspect
     required property var host
     property int simulationNotice: 0
+    readonly property alias actionNotice: actionFeedback
     readonly property bool canRotate: videoAspect > 1
     property bool landscape: false
     readonly property bool wide: landscape && canRotate
@@ -37,6 +39,7 @@ AntDialog {
     }
 
     header: Item {
+        id: previewHeader
         implicitHeight: 54
         RowLayout {
             anchors.fill: parent
@@ -55,6 +58,17 @@ AntDialog {
                 onClicked: dialog.close()
             }
         }
+        // The user's simulated comment/share action belongs to this dialog.
+        // Keep it in the otherwise empty middle of the header, away from the
+        // phone action rail and close control. Background notices remain
+        // independently suspended, including pending errors.
+        NoticeCard {
+            id: actionFeedback
+            objectName: "douyinActionNotification"
+            width: Math.min(236, Math.max(0, previewHeader.width - 256))
+            x: (previewHeader.width - width) / 2
+            y: Math.max(0, (previewHeader.height - height) / 2)
+        }
     }
 
     component ScreenLabel: LabelText {
@@ -62,10 +76,10 @@ AntDialog {
         Accessible.ignored: true
     }
     function showAction(action) {
-        simulationNotice = host.showNotice(action, "info", 1350)
+        simulationNotice = actionFeedback.present(action, "info", 1350)
     }
     onClosed: {
-        if (simulationNotice) host.dismissNotice(simulationNotice)
+        if (simulationNotice) actionFeedback.dismiss(simulationNotice)
         simulationNotice = 0
     }
 
@@ -220,21 +234,16 @@ AntDialog {
                         height: status.height + topNav.height + 28
                         visible: !dialog.wide
                         radius: screen.radius
-                        gradient: Gradient {
-                            GradientStop { position: 0; color: "#db080c10" }
-                            GradientStop { position: .72; color: "#93080c10" }
-                            GradientStop { position: 1; color: "#00080c10" }
-                        }
+                        color: Theme.previewChrome
+                        Accessible.ignored: true
                     }
                     Rectangle {
                         anchors.bottom: parent.bottom
                         width: parent.width
                         height: dialog.wide ? 32 : screen.height - attribution.y + 28
                         radius: screen.radius
-                        gradient: Gradient {
-                            GradientStop { position: 0; color: "#00080c10" }
-                            GradientStop { position: 1; color: "#e8080c10" }
-                        }
+                        color: Theme.previewChrome
+                        Accessible.ignored: true
                     }
 
                     Item {
@@ -507,9 +516,15 @@ AntDialog {
                 onClicked: media.playPause()
             }
             LabelText {
-                text: dialog.clock(media.positionMs) + " / " + dialog.clock(media.durationMs)
+                objectName: "douyinPreviewTimecode"
+                readonly property bool tracked: dialog.visible && PreviewTime.pausedTimeline(media)
+                readonly property real frameMs: tracked ? PreviewTime.pausedPosition(media) : -1
+                readonly property bool awaitingFrame: tracked && PreviewTime.awaiting(media, frameMs)
+                readonly property string shownTime: !tracked ? dialog.clock(media.positionMs) :
+                    frameMs >= 0 ? dialog.clock(frameMs) : "--:--"
+                text: PreviewTime.presentation(shownTime, dialog.clock(media.durationMs), awaitingFrame)
                 color: Theme.secondary
-                font.pixelSize: 11
+                font.pixelSize: Qt.platform.os === "windows" ? 12 : 11
             }
             AntSlider {
                 Layout.fillWidth: true

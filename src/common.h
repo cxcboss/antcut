@@ -79,7 +79,8 @@ inline QJsonObject without(QJsonObject o, std::initializer_list<const char *> na
 inline QJsonObject jobSummary(const QJsonObject &job) {
     auto summary = without(job, {"analysis", "commands", "exportDocument", "attachments", "acceptedGuides", "handling",
                          "guides", "style", "sourcePaths", "recordRequests", "focusProjects", "managerRequests",
-                         "verifiedSteps", "paragraphTargets"});
+                         "verifiedSteps", "paragraphTargets", "creativeGuideProtections", "sourceUnderstandingMultiRoleGrant",
+                         "roleSkeletonAuthority","roleSkeletonDestination","roleSkeletonAccepted","roleCompositionV2OwnerGrant","sourceUnderstandingMultiRoleCommitGrant", "sourceUnderstandingMultiRoleRoute", "sourceUnderstandingMultiRoleSelection","recognizedCreativeOwner","recognizedCreativeSelectionHash","recognizedCreativeReviewHash","ordinaryWholeSubmissionConsent","homePrivateStageV2","readOnlyIntentProposalAtSend","normalDraftIntentProposalAtSend","normalDraftRoleHandoffAtSend","sourceClock16Receipt"});
     if (job["timelineRebuildTarget"].isString()) summary["projectId"] = job["timelineRebuildTarget"];
     return summary;
 }

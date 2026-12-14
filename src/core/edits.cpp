@@ -1,4 +1,7 @@
 #include "edits.h"
+#include <QMap>
+#include <QJsonDocument>
+#include <QCryptographicHash>
 #include "beatdraft.h"
 #include "diagnostics.h"
 #include "transitions.h"
@@ -16,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -299,7 +303,7 @@ void addMedia(QJsonArray &clips, const QJsonObject &asset, const QString &track,
     if (args.contains("volume")) c["volume"] = bounded(args, "volume", 0, 4);
     if (args.contains("text"))
         c["text"] = args["text"];
-    place(clips, c, number(args, "startMs", laneEnd(clips, track, c["videoLane"].toString())));
+    place(clips, c, number(args, "startMs", laneEnd(clips, track, c.value("videoLane").toString())));
 }
 // The last generated values are stored separately so re-voicing can distinguish
 // fields edited by hand from values it is safe to replace.
@@ -777,8 +781,8 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         const auto segments = args["segments"].toArray();
         if (segments.isEmpty() || segments.size() > 120)
             fail(QStringLiteral("连续剪辑需要 1 至 120 个源片区间"));
-        if (!doc["markers"].toArray().isEmpty() || !doc["workRange"].toObject().isEmpty() ||
-            !doc["exportSegments"].toArray().isEmpty())
+        if (!doc.value("markers").toArray().isEmpty() || !doc.value("workRange").toObject().isEmpty() ||
+            !doc.value("exportSegments").toArray().isEmpty())
             fail(QStringLiteral("时间线上已有标记或导出区间，请按已有时间线逐段编辑"));
         const auto assets = doc["assets"].toArray();
         QJsonArray remaining;
@@ -1176,16 +1180,28 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         }
         if (c["track"] != "subtitle")
             fail(QStringLiteral("所选片段并非字幕"));
-        if (args.contains("durationMs"))
+        const bool writesText = id.isEmpty() || args.contains("text");
+        const auto text = writesText ? requiredText(args, "text") : QString{};
+        if (args.contains("durationMs")) {
             c.remove("autoReadingMs");
-        else if (args.contains("text") && c["durationMs"] == c["autoReadingMs"] && c.contains("autoReadingMs")) {
-            const auto duration = readingDuration(requiredText(args, "text"));
-            c["durationMs"] = duration;
-            c["autoReadingMs"] = duration;
-            clampFades(c, duration);
+        } else if (!id.isEmpty() && writesText && c.value("text") != text) {
+            // Reading an absent marker through mutable QJsonObject::operator[]
+            // inserts null and can invalidate the other QJsonValueRef in a
+            // comparison. Only an actual, positive integer automatic duration
+            // matching the current duration authorizes a reading-time update.
+            // Imported/manual/legacy-null captions retain their exact timing,
+            // including the distinction between an absent and explicit null.
+            const auto currentDuration = c.value("durationMs").toInteger(-1);
+            const auto automaticDuration = c.value("autoReadingMs").toInteger(-1);
+            if (currentDuration > 0 && automaticDuration == currentDuration) {
+                const auto duration = readingDuration(text);
+                c["durationMs"] = duration;
+                c["autoReadingMs"] = duration;
+                clampFades(c, duration);
+            }
         }
-        if (id.isEmpty() || args.contains("text"))
-            c["text"] = requiredText(args, "text");
+        if (writesText)
+            c["text"] = text;
         if (args.contains("fontSize")) {
             c["fontSize"] = qRound(bounded(args, "fontSize", 8, 512));
             c.remove("fontSizeRatio");
@@ -1419,7 +1435,7 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             clips.removeAt(i);
             label = QStringLiteral("删除片段");
         } else if (type == "volume") {
-            if (c["audioDetached"].toBool()) fail(QStringLiteral("请选择分离后的音轨调整音量"));
+            if (c.value("audioDetached").toBool()) fail(QStringLiteral("请选择分离后的音轨调整音量"));
             double gain = args["volume"].toDouble(-1);
             if (args.contains("volumeDb"))
                 gain = std::pow(10.0, bounded(args, "volumeDb", -60, 12) / 20.0);
@@ -1750,6 +1766,13 @@ void fieldChanges(QJsonArray &patch, const QString &space, const QString &id, co
         patch.append(entry);
     }
 }
+// Order is part of the document, including ties between simultaneous layers.
+// Only unambiguous stable entity identities may participate in an order patch.
+QJsonArray entityOrder(const QJsonArray &rows) {
+    QJsonArray out;
+    for (const auto &row : rows) out.append(row.toObject().value("id"));
+    return out;
+}
 QJsonArray entityChanges(const QString &space, const QJsonArray &a, const QJsonArray &b) {
     QJsonArray patch;
     if (a == b) return patch;
@@ -1757,26 +1780,174 @@ QJsonArray entityChanges(const QString &space, const QJsonArray &a, const QJsonA
     QSet<QString> existing;
     nextById.reserve(b.size());
     existing.reserve(a.size());
-    // Preserve the first occurrence lookup and the patch order used by conditional undo.
+    // Preserve first-occurrence lookup and legacy patch order. Reuse these
+    // indexes to detect a changed relative order of surviving common rows;
+    // simple field edits/insertion/removal produce no additional metadata.
     for (qsizetype i = b.size(); i > 0; --i)
         nextById.insert(b.at(i - 1).toObject().value("id").toString(), i - 1);
+    qsizetype previousCommonIndex = -1;
+    bool reordered = false, removed = false, added = false;
     for (qsizetype i = 0; i < a.size(); ++i) {
         const auto old = a.at(i).toObject();
         const auto id = old["id"].toString();
         existing.insert(id);
         const auto next = nextById.constFind(id);
-        if (next == nextById.constEnd())
+        if (next == nextById.constEnd()) {
+            removed = true;
             patch.append(QJsonObject{{"space", space}, {"id", id}, {"before", old}, {"index", i}});
-        else if (const auto updated = b.at(*next).toObject(); updated != old)
-            fieldChanges(patch, space, id, old, updated);
+        } else {
+            if (*next < previousCommonIndex) reordered = true;
+            previousCommonIndex = *next;
+            if (const auto updated = b.at(*next).toObject(); updated != old)
+                fieldChanges(patch, space, id, old, updated);
+        }
     }
     for (qsizetype i = 0; i < b.size(); ++i) {
         const auto item = b.at(i).toObject();
         const auto id = item["id"].toString();
-        if (!existing.contains(id))
+        if (!existing.contains(id)) {
+            added = true;
             patch.append(QJsonObject{{"space", space}, {"id", id}, {"after", item}, {"index", i}});
+        }
+    }
+    // Older history has only entity insert/remove indexes. They cannot
+    // encode a permutation of retained IDs. Assets also must be restored
+    // before clip references and removed after them; in a mixed add/remove
+    // the temporary array can shift a restored asset's recorded index.
+    // This structural case needs the exact final order too, even when
+    // survivors have not moved relative to one another.
+    if ((reordered || (space == "assets" && removed && added)) && nextById.size() == b.size() && existing.size() == a.size() &&
+        !nextById.contains(QString()) && !existing.contains(QString())) {
+        patch.append(QJsonObject{{"space", "entityOrder"}, {"entitySpace", space}, {"version", 1},
+                                 {"beforeOrder", entityOrder(a)}, {"afterOrder", entityOrder(b)}});
     }
     return patch;
+}
+
+std::optional<QStringList> uniqueOrder(const QJsonValue &array) {
+    if (!array.isArray()) return std::nullopt;
+    QStringList ids;
+    QSet<QString> seen;
+    const auto values = array.toArray();
+    ids.reserve(values.size());
+    seen.reserve(values.size());
+    for (const auto &value : values) {
+        if (!value.isString()) return std::nullopt;
+        const auto id = value.toString();
+        if (id.isEmpty() || seen.contains(id)) return std::nullopt;
+        seen.insert(id);
+        ids.append(id);
+    }
+    return ids;
+}
+bool relativeCommonOrderChanged(const QStringList &before, const QStringList &after) {
+    QHash<QString, qsizetype> indexes;
+    indexes.reserve(after.size());
+    for (qsizetype i = 0; i < after.size(); ++i) indexes.insert(after.at(i), i);
+    qsizetype prior = -1;
+    for (const auto &id : before) {
+        const auto at = indexes.constFind(id);
+        if (at == indexes.cend()) continue;
+        if (*at < prior) return true;
+        prior = *at;
+    }
+    return false;
+}
+bool assetTurnover(const QStringList &before, const QStringList &after) {
+    const QSet<QString> old(before.cbegin(), before.cend()), next(after.cbegin(), after.cend());
+    return std::any_of(before.cbegin(), before.cend(), [&](const auto &id) { return !next.contains(id); }) &&
+           std::any_of(after.cbegin(), after.cend(), [&](const auto &id) { return !old.contains(id); });
+}
+struct ReplayOrder {
+    QString space;
+    QStringList target;
+    bool valid = false;
+    bool inputMatches = false;
+};
+QList<ReplayOrder> prepareOrders(const QJsonObject &original, const QList<QJsonObject> &orderChanges,
+                                 const QList<QJsonObject> &changes, bool reverse, QSet<QString> &blocked) {
+    QList<ReplayOrder> out;
+    QSet<QString> seen;
+    for (const auto &op : orderChanges) {
+        ReplayOrder r;
+        r.space = op.value("entitySpace").toString();
+        const bool knownSpace = r.space == "clips" || r.space == "assets";
+        if (knownSpace) {
+            if (seen.contains(r.space)) blocked.insert(r.space);
+            seen.insert(r.space);
+        }
+        const auto before = uniqueOrder(op.value("beforeOrder"));
+        const auto after = uniqueOrder(op.value("afterOrder"));
+        if (knownSpace && op.size() == 5 && op.value("version") == 1 && before && after &&
+            (relativeCommonOrderChanged(*before, *after) || (r.space == "assets" && assetTurnover(*before, *after))) &&
+            original.value(r.space).isArray()) {
+            r.target = reverse ? *before : *after;
+            const auto expected = reverse ? *after : *before;
+            const auto current = uniqueOrder(entityOrder(original.value(r.space).toArray()));
+            if (current) {
+                r.valid = true;
+                r.inputMatches = *current == expected;
+            }
+        }
+        if (knownSpace && !r.valid) blocked.insert(r.space);
+        out.append(std::move(r));
+    }
+    // The new diff never emits a direct entity-table replacement nor an ID
+    // field patch for an ordered namespace. Treat ambiguous mixed versions
+    // conservatively rather than let a corrupt delta change row identities.
+    for (const auto &p : changes) {
+        const auto space = p.value("space").toString(), field = p.value("field").toString();
+        if (space == "project" && seen.contains(field)) blocked.insert(field);
+        if (seen.contains(space) && field == "id") blocked.insert(space);
+    }
+    return out;
+}
+int replayOrders(QJsonObject &doc, const QList<ReplayOrder> &orders, const QSet<QString> &blocked) {
+    int conflicts = 0;
+    for (const auto &order : orders) {
+        if (!order.valid || blocked.contains(order.space) || !doc.value(order.space).isArray()) {
+            ++conflicts;
+            continue;
+        }
+        const auto list = doc.value(order.space).toArray();
+        const auto current = uniqueOrder(entityOrder(list));
+        if (current && *current == order.target) continue; // already restored / idempotent
+        // Never reorder around a later manual insertion/removal/permutation,
+        // or around a failed structural restoration/timing collision. The
+        // legacy conditional field operations have kept those live edits.
+        if (!order.inputMatches || !current || current->size() != order.target.size()) {
+            ++conflicts;
+            continue;
+        }
+        QHash<QString, qsizetype> positions;
+        positions.reserve(current->size());
+        for (qsizetype i = 0; i < current->size(); ++i) positions.insert(current->at(i), i);
+        QJsonArray reordered;
+        bool complete = true;
+        for (const auto &id : order.target) {
+            const auto at = positions.constFind(id);
+            if (at == positions.cend()) {
+                complete = false;
+                break;
+            }
+            // Reorder actual rows, never copy old entity contents on top of
+            // property changes a user made after the recorded edit.
+            reordered.append(list.at(*at));
+        }
+        if (!complete) {
+            ++conflicts;
+            continue;
+        }
+        doc[order.space] = reordered;
+    }
+    return conflicts;
+}
+bool uniqueAssetReference(const QJsonObject &doc, const QString &assetId) {
+    if (assetId.isEmpty()) return true;
+    int count = 0;
+    for (const auto &v : doc.value("assets").toArray())
+        if (v.toObject().value("id") == assetId && ++count > 1) return false;
+    return count == 1;
 }
 bool referenced(const QJsonObject &doc, const QString &assetId) {
     for (auto v : doc["clips"].toArray())
@@ -1787,10 +1958,186 @@ bool referenced(const QJsonObject &doc, const QString &assetId) {
 // A conditional undo can preserve a manually changed split tail while also trying
 // to restore the original full-length head. Keep the safe timing that existed before
 // replay for any affected clip; independent fields (e.g. gain or text) still replay.
-int preserveVideoRanges(QJsonObject &result, const QJsonObject &before) {
+// A continuous assembly can retain a disabled video over an enabled slot.
+// Ordinary placement still treats the disabled row as a real timeline row.
+// Persist the geometry of actual historical overlap pairs privately on an
+// existing field delta (not a second edit, row, or semantic effect).
+const QStringList &overlapGeometryKeys() {
+    static const QStringList keys{"id", "assetId", "track", "startMs", "durationMs", "inMs",
+                                  "sourceDurationMs", "speed", "videoLane", "videoLaneOrder", "disabled"};
+    return keys;
+}
+QJsonObject overlapGeometry(const QJsonObject &row) {
+    QJsonObject snapshot;
+    for (const auto &key : overlapGeometryKeys()) snapshot.insert(key, row.value(key));
+    return snapshot;
+}
+bool validOverlapGeometry(const QJsonObject &row) {
+    constexpr qint64 maxTime = std::numeric_limits<qint32>::max();
+    const auto at = row.value("startMs").toInteger(-1), duration = row.value("durationMs").toInteger(-1);
+    return row == overlapGeometry(row) && row.value("track") == "video" &&
+           !row.value("id").toString().isEmpty() && !row.value("assetId").toString().isEmpty() &&
+           at >= 0 && duration > 0 && at <= maxTime && duration <= maxTime;
+}
+bool disabledOverlap(const QJsonObject &a, const QJsonObject &b) {
+    return validOverlapGeometry(a) && validOverlapGeometry(b) &&
+           a.value("id") != b.value("id") &&
+           a.value("disabled").toBool() != b.value("disabled").toBool() &&
+           a.value("videoLane").toString() == b.value("videoLane").toString() &&
+           start(a) < end(b) && start(b) < end(a);
+}
+QString overlapPairKey(QString a, QString b) {
+    if (a > b) std::swap(a, b);
+    return QString::fromUtf8(QJsonDocument(QJsonArray{a,b}).toJson(QJsonDocument::Compact));
+}
+QHash<QString, QJsonObject> videoOverlapRows(const QJsonArray &rows) {
+    QHash<QString, QJsonObject> result;
+    for (const auto &v : rows) {
+        const auto row = overlapGeometry(v.toObject());
+        if (validOverlapGeometry(row)) result.insert(row.value("id").toString(), row);
+    }
+    return result;
+}
+QJsonArray overlapPair(const QJsonObject &a, const QJsonObject &b) {
+    if (a.value("id").toString() < b.value("id").toString()) return QJsonArray{a,b};
+    return QJsonArray{b,a};
+}
+constexpr qsizetype overlapComparisonBudget = 250000;
+std::optional<QMap<QString, QJsonArray>> disabledOverlapPairs(const QHash<QString, QJsonObject> &geometry) {
+    QMap<QString, QList<QJsonObject>> lanes;
+    bool disabled = false;
+    for (auto it = geometry.cbegin(); it != geometry.cend(); ++it) {
+        lanes[it->value("videoLane").toString()].append(it.value());
+        disabled |= it->value("disabled").toBool();
+    }
+    QMap<QString, QJsonArray> result;
+    if (!disabled) return result;
+    qsizetype comparisons = 0;
+    for (auto &lane : lanes) {
+        std::sort(lane.begin(), lane.end(), [](const auto &a, const auto &b){return start(a) < start(b);});
+        for (qsizetype i = 0; i < lane.size(); ++i) {
+            for (qsizetype j = i + 1; j < lane.size() && start(lane[j]) < end(lane[i]); ++j) {
+                if (++comparisons > overlapComparisonBudget) return std::nullopt;
+                const auto &a = lane[i], &b = lane[j];
+                if (!disabledOverlap(a,b)) continue;
+                result.insert(overlapPairKey(a.value("id").toString(), b.value("id").toString()), overlapPair(a,b));
+                // Unusually dense malformed historic timelines must not
+                // create an unbounded replay proof or partial authorization.
+                if (result.size() > 128) return std::nullopt;
+            }
+        }
+    }
+    return result;
+}
+QString overlapDigest(const QJsonArray &pair) {
+    return QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(pair).toJson(QJsonDocument::Compact),
+                                                      QCryptographicHash::Sha256).toHex());
+}
+void recordDisabledOverlapGeometry(QJsonArray &delta, const QJsonObject &before, const QJsonObject &after) {
+    const auto a = before.value("clips").toArray(), b = after.value("clips").toArray();
+    if (a == b || !std::any_of(delta.cbegin(),delta.cend(),[](const auto &v){const auto op=v.toObject();return op.value("space")=="clips"&&overlapGeometryKeys().contains(op.value("field").toString());})) return;
+    const auto hasDisabled = [](const QJsonArray &rows) {return std::any_of(rows.cbegin(), rows.cend(), [](const auto &v){const auto r=v.toObject();return r.value("track")=="video"&&r.value("disabled").toBool();});};
+    if ((!hasDisabled(a) && !hasDisabled(b)) || !uniqueOrder(entityOrder(a)) || !uniqueOrder(entityOrder(b))) return;
+    const auto old = videoOverlapRows(a), next = videoOverlapRows(b);
+    auto oldPairs = disabledOverlapPairs(old);
+    const auto nextPairs = disabledOverlapPairs(next);
+    if (!oldPairs || !nextPairs) return;
+    auto pairs = std::move(*oldPairs);
+    for (auto it = nextPairs->cbegin(); it != nextPairs->cend(); ++it) pairs.insert(it.key(),it.value());
+    if (pairs.size() > 128) return;
+    for (auto it = pairs.cbegin(); it != pairs.cend(); ++it) {
+        const auto pair = it.value();
+        const auto first = pair[0].toObject().value("id").toString(), second = pair[1].toObject().value("id").toString();
+        if (!old.contains(first)||!old.contains(second)||!next.contains(first)||!next.contains(second)) continue;
+        const auto from = overlapPair(old.value(first),old.value(second)), to = overlapPair(next.value(first),next.value(second));
+        if (from == to) continue;
+        // Stable row/source identity only; structural/retargeted changes use
+        // the existing conservative collision policy instead.
+        if (from[0].toObject().value("assetId") != to[0].toObject().value("assetId") ||
+            from[1].toObject().value("assetId") != to[1].toObject().value("assetId")) continue;
+        for (qsizetype i = 0; i < delta.size(); ++i) {
+            auto op = delta.at(i).toObject();
+            const auto id = op.value("id").toString(), field = op.value("field").toString();
+            if (op.value("space") != "clips" || (id != first && id != second) || !overlapGeometryKeys().contains(field)) continue;
+            auto evidence = op.value("replayOverlap").toArray();
+            evidence.append(QJsonObject{{"version",1},{"before",from},{"after",to},
+                                        {"beforeSha256",overlapDigest(from)},{"afterSha256",overlapDigest(to)}});
+            op["replayOverlap"] = evidence;
+            delta[i] = op;
+            break;
+        }
+    }
+}
+struct ReplayOverlap {
+    QJsonArray target;
+};
+QHash<QString, ReplayOverlap> exactReplayOverlaps(const QJsonObject &original, const QList<QJsonObject> &changes,
+                                                const QString &oldKey, const QString &newKey) {
+    QHash<QString, ReplayOverlap> proofs;
+    if (!std::any_of(changes.cbegin(), changes.cend(), [](const auto &p){return p.contains("replayOverlap");})) return proofs;
+    const auto rows = original.value("clips").toArray();
+    if (!uniqueOrder(entityOrder(rows))) return proofs;
+    const auto geometry = videoOverlapRows(rows);
+    QSet<QString> seen;
+    for (const auto &op : changes) {
+        if (!op.contains("replayOverlap")) continue;
+        if (op.value("space") != "clips" || !overlapGeometryKeys().contains(op.value("field").toString()) ||
+            !op.value("replayOverlap").isArray() || op.value("replayOverlap").toArray().size() > 128) continue;
+        for (const auto &e : op.value("replayOverlap").toArray()) {
+            const auto proof = e.toObject();
+            const auto from = proof.value(oldKey).toArray(), to = proof.value(newKey).toArray();
+            if (proof.size() != 5 || proof.value("version") != 1 || from.size() != 2 || to.size() != 2 ||
+                proof.value(oldKey+"Sha256") != overlapDigest(from) || proof.value(newKey+"Sha256") != overlapDigest(to)) continue;
+            const auto t0 = to[0].toObject(), t1 = to[1].toObject(), f0 = from[0].toObject(), f1 = from[1].toObject();
+            const auto id0 = t0.value("id").toString(), id1 = t1.value("id").toString();
+            if (id0.isEmpty() || id1.isEmpty() || id0 >= id1) continue;
+            const auto key = overlapPairKey(id0,id1);
+            if (seen.contains(key)) {proofs.remove(key);continue;}
+            seen.insert(key);
+            const auto anchorId = op.value("id").toString(), anchorField = op.value("field").toString();
+            if ((anchorId != id0 && anchorId != id1) || !disabledOverlap(t0,t1) || !validOverlapGeometry(f0) || !validOverlapGeometry(f1) ||
+                f0.value("id") != id0 || f1.value("id") != id1 || f0.value("assetId") != t0.value("assetId") || f1.value("assetId") != t1.value("assetId") ||
+                !geometry.contains(id0) || !geometry.contains(id1) || geometry.value(id0) != f0 || geometry.value(id1) != f1 ||
+                ((anchorId==id0?f0:f1).value(anchorField) == (anchorId==id0?t0:t1).value(anchorField))) continue;
+            // Every geometry difference must be exactly the same native
+            // field transition in the journal, and every geometry action
+            // for these rows must be represented. No fabricated, duplicated,
+            // partial, structural or stale proof can bypass collision review.
+            bool exact = true;
+            for (int n = 0; n < 2 && exact; ++n) {
+                const auto f = from[n].toObject(), t = to[n].toObject();
+                const auto id = t.value("id").toString();
+                QSet<QString> observed;
+                for (const auto &p : changes) {
+                    if (p.value("space") != "clips" || p.value("id") != id) continue;
+                    const auto field = p.value("field").toString();
+                    if (field.isEmpty()) {exact=false;break;}
+                    if (!overlapGeometryKeys().contains(field)) continue;
+                    if (observed.contains(field) || p.contains("subfield") || f.value(field) == t.value(field) ||
+                        p.value(oldKey) != f.value(field) || p.value(newKey) != t.value(field)) {exact=false;break;}
+                    observed.insert(field);
+                }
+                for (const auto &field : overlapGeometryKeys())
+                    if ((f.value(field) != t.value(field)) != observed.contains(field)) exact=false;
+            }
+            if (exact) proofs.insert(key,{to});
+        }
+    }
+    return proofs;
+}
+bool exactDisabledOverlapRestore(const QJsonObject &a, const QJsonObject &b,
+                                const QHash<QString, ReplayOverlap> &proofs) {
+    if (proofs.isEmpty() || a.value("disabled").toBool() == b.value("disabled").toBool()) return false;
+    const auto proof = proofs.constFind(overlapPairKey(a.value("id").toString(), b.value("id").toString()));
+    return proof != proofs.cend() && overlapPair(overlapGeometry(a),overlapGeometry(b)) == proof->target;
+}
+int preserveVideoRanges(QJsonObject &result, const QJsonObject &before,
+                        const QHash<QString, ReplayOverlap> &proofs) {
     const QJsonArray original = before["clips"].toArray();
     QJsonArray clips = result["clips"].toArray();
     int skipped = 0;
+    bool allowProofs = !proofs.isEmpty();
+    qsizetype comparisons = 0;
     while (true) {
         QSet<QString> collisions;
         QSet<QString> lanes;
@@ -1798,13 +2145,33 @@ int preserveVideoRanges(QJsonObject &result, const QJsonObject &before) {
             const auto c = value.toObject();
             if (c["track"] == "video") lanes.insert(c["videoLane"].toString());
         }
-        for (const auto &lane : lanes) {
-            const auto ordered = videos(clips, lane);
-            for (int i = 1; i < ordered.size(); ++i) {
-                if (start(ordered[i]) >= end(ordered[i - 1]))
-                    continue;
-                collisions.insert(ordered[i]["id"].toString());
-                collisions.insert(ordered[i - 1]["id"].toString());
+        const auto collide = [&](const QJsonObject &a, const QJsonObject &b){
+            collisions.insert(a.value("id").toString());
+            collisions.insert(b.value("id").toString());
+        };
+        if (allowProofs) {
+            for (const auto &lane : lanes) {
+                const auto ordered = videos(clips, lane);
+                for (qsizetype i = 0; i < ordered.size() && allowProofs; ++i) {
+                    // A permitted disabled row must not hide a later
+                    // enabled picture's independent collision.
+                    for (qsizetype j = i + 1; j < ordered.size() && start(ordered[j]) < end(ordered[i]); ++j) {
+                        if (++comparisons > overlapComparisonBudget) {allowProofs=false;break;}
+                        if (!exactDisabledOverlapRestore(ordered[i], ordered[j], proofs)) collide(ordered[i],ordered[j]);
+                    }
+                }
+                if (!allowProofs) break;
+            }
+        }
+        if (!allowProofs) {
+            // Legacy and normal edits retain the original O(n) adjacent
+            // collision scan. If the all-pairs proof budget was exhausted,
+            // discard every exemption and recalculate conservatively.
+            collisions.clear();
+            for (const auto &lane : lanes) {
+                const auto ordered = videos(clips, lane);
+                for (qsizetype i = 1; i < ordered.size(); ++i)
+                    if (start(ordered[i]) < end(ordered[i-1])) collide(ordered[i-1],ordered[i]);
             }
         }
         bool changed = false;
@@ -1816,10 +2183,12 @@ int preserveVideoRanges(QJsonObject &result, const QJsonObject &before) {
                 changed = true;
                 continue;
             }
-            auto item = clips.at(i).toObject(), old = original.at(prior).toObject();
-            for (const auto key : {"startMs", "durationMs", "inMs", "sourceDurationMs", "speed", "videoLane", "videoLaneOrder"}) {
-                if (item[key] == old[key])
-                    continue;
+            auto item = clips.at(i).toObject();
+            const auto old = original.at(prior).toObject();
+            for (const auto key : {"startMs", "durationMs", "inMs", "sourceDurationMs", "speed", "videoLane", "videoLaneOrder", "disabled"}) {
+                // Accessing an absent key through QJsonValueRef materializes
+                // an explicit null. Replay must retain the exact live data.
+                if (item.value(key) == old.value(key)) continue;
                 item.insert(key, old.value(key));
                 ++skipped;
                 changed = true;
@@ -1833,6 +2202,50 @@ int preserveVideoRanges(QJsonObject &result, const QJsonObject &before) {
     return skipped;
 }
 
+// A field-only replay cannot reorder or rename entities. Build each index
+// lazily (first duplicate wins, as in indexOf) and detach its Qt array once.
+struct ReplayFieldTable {
+    QJsonArray list;
+    QHash<QString, int> firstIndex;
+    int scanned = 0;
+    bool loaded = false, changed = false;
+    void load(QJsonArray values) {
+        if (loaded)
+            return;
+        list = std::move(values);
+        loaded = true;
+    }
+    int locate(const QString &wanted) {
+        const auto known = firstIndex.constFind(wanted);
+        if (known != firstIndex.cend())
+            return known.value();
+        // A short batch may only touch the first clip in a very large draft.
+        // Grow the prefix on demand; each row is indexed at most once.
+        while (scanned < list.size()) {
+            const int i = scanned++;
+            const auto id = list.at(i).toObject().value("id").toString();
+            if (!firstIndex.contains(id))
+                firstIndex.insert(id, i);
+            if (id == wanted)
+                return i;
+        }
+        return -1;
+    }
+};
+bool indexableFieldBatch(const QList<QJsonObject> &changes) {
+    // Avoid allocating an entire-project index to undo a single property.
+    if (changes.size() < 32)
+        return false;
+    return std::all_of(changes.cbegin(), changes.cend(), [](const QJsonObject &p) {
+        const auto space = p.value("space").toString(), field = p.value("field").toString();
+        if (field.isEmpty())
+            return false;
+        if (space == "project")
+            return field != "assets" && field != "clips";
+        return (space == "assets" || space == "clips") && field != "id";
+    });
+}
+
 } // namespace
 
 QJsonArray Edit::diff(const QJsonObject &before, const QJsonObject &after) {
@@ -1841,17 +2254,25 @@ QJsonArray Edit::diff(const QJsonObject &before, const QJsonObject &after) {
     for (const QString &space : {QStringLiteral("assets"), QStringLiteral("clips")})
         for (auto value : entityChanges(space, before[space].toArray(), after[space].toArray()))
             result.append(value);
+    recordDisabledOverlapGeometry(result, before, after);
     return result;
 }
 int Edit::replay(QJsonObject &doc, const QJsonArray &delta, bool reverse) {
     const QJsonObject original = doc;
     int conflicts = 0;
     const QString oldKey = reverse ? "after" : "before", newKey = reverse ? "before" : "after";
-    QList<QJsonObject> changes;
-    for (auto value : delta)
-        changes.append(value.toObject());
+    QList<QJsonObject> changes, orderChanges;
+    for (auto value : delta) {
+        auto part = value.toObject();
+        if (part.value("space") == "entityOrder") orderChanges.append(std::move(part));
+        else changes.append(std::move(part));
+    }
     if (reverse)
         std::reverse(changes.begin(), changes.end());
+    QSet<QString> blockedOrderSpaces;
+    const auto orders = orderChanges.isEmpty() ? QList<ReplayOrder>{} :
+        prepareOrders(original, orderChanges, changes, reverse, blockedOrderSpaces);
+    const bool indexed = orderChanges.isEmpty() && indexableFieldBatch(changes);
     auto priority = [&](const QJsonObject &p) {
         if (p.contains("field"))
             return 1;
@@ -1860,14 +2281,17 @@ int Edit::replay(QJsonObject &doc, const QJsonArray &delta, bool reverse) {
         return p.contains(newKey) ? 3 : 2;
     };
     // Restore referenced assets before clips; check for remaining references after clip removals.
-    std::stable_sort(changes.begin(), changes.end(), [&](const auto &a, const auto &b) {
-        const int left = priority(a), right = priority(b);
-        if (left != right)
-            return left < right;
-        if (left == 0 || left == 3)
-            return a["index"].toInt() < b["index"].toInt();
-        return false;
-    });
+    // All indexable patches have priority 1; input order is already stable.
+    if (!indexed) {
+        std::stable_sort(changes.begin(), changes.end(), [&](const auto &a, const auto &b) {
+            const int left = priority(a), right = priority(b);
+            if (left != right)
+                return left < right;
+            if (left == 0 || left == 3)
+                return a["index"].toInt() < b["index"].toInt();
+            return false;
+        });
+    }
     // Speed, source span and timeline duration encode one time mapping. If a
     // later trim changed that mapping, keep it intact during conditional undo.
     QSet<QString> retimed, blocked;
@@ -1875,12 +2299,14 @@ int Edit::replay(QJsonObject &doc, const QJsonArray &delta, bool reverse) {
     for (const auto &p : changes)
         if (p["space"] == "clips" && p["field"] == "speed")
             retimed.insert(p["id"].toString());
+    ReplayFieldTable originalTimes, clipFields, assetFields;
+    if (indexed && !retimed.isEmpty()) originalTimes.load(original["clips"].toArray());
     for (const auto &p : changes) {
         QString id = p["id"].toString(), field = p["field"].toString();
         if (p["space"] != "clips" || !retimed.contains(id) || !timingFields.contains(field))
             continue;
         const auto list = original["clips"].toArray();
-        int index = indexOf(list, id);
+        int index = indexed ? originalTimes.locate(id) : indexOf(list, id);
         if (index < 0)
             continue;
         auto value = list[index].toObject().value(field);
@@ -1890,6 +2316,20 @@ int Edit::replay(QJsonObject &doc, const QJsonArray &delta, bool reverse) {
     for (const auto &p : changes) {
         QString space = p["space"].toString(), id = p["id"].toString(), key = p["field"].toString();
         QJsonValue expected = p.value(oldKey), replacement = p.value(newKey);
+        if (blockedOrderSpaces.contains(space) || (space == "project" && blockedOrderSpaces.contains(key))) {
+            ++conflicts;
+            continue;
+        }
+        if (space == "clips" && blockedOrderSpaces.contains(QStringLiteral("assets"))) {
+            const auto asset = key == "assetId" ? replacement.toString() :
+                key.isEmpty() ? replacement.toObject().value("assetId").toString() : QString();
+            // A corrupt/duplicate ordered asset table cannot prove an
+            // identity for a restored or reassigned clip reference.
+            if (!uniqueAssetReference(doc, asset)) {
+                ++conflicts;
+                continue;
+            }
+        }
         if (space == "clips" && blocked.contains(id) && timingFields.contains(key)) {
             ++conflicts;
             continue;
@@ -1912,8 +2352,15 @@ int Edit::replay(QJsonObject &doc, const QJsonArray &delta, bool reverse) {
             ++conflicts;
             continue;
         }
-        QJsonArray list = doc[space].toArray();
-        int i = indexOf(list, id);
+        ReplayFieldTable *table = indexed ? (space == "clips" ? &clipFields : &assetFields) : nullptr;
+        QJsonArray single;
+        if (table) {
+            if (!table->loaded) table->load(doc[space].toArray());
+        } else {
+            single = doc[space].toArray();
+        }
+        QJsonArray &list = table ? table->list : single;
+        int i = table ? table->locate(id) : indexOf(list, id);
         if (!key.isEmpty()) {
             if (i < 0) {
                 ++conflicts;
@@ -1962,10 +2409,17 @@ int Edit::replay(QJsonObject &doc, const QJsonArray &delta, bool reverse) {
                 list.insert(std::clamp(p["index"].toInt(), 0, int(list.size())), replacement);
             }
         }
-        doc[space] = list;
+        if (table) table->changed = true;
+        else doc[space] = list;
     }
-    conflicts += preserveVideoRanges(doc, original);
-    updateFrameRate(doc);
+    if (clipFields.changed) doc["clips"] = clipFields.list;
+    if (assetFields.changed) doc["assets"] = assetFields.list;
+    if (!blockedOrderSpaces.contains(QStringLiteral("clips")))
+        conflicts += preserveVideoRanges(doc, original, exactReplayOverlaps(original, changes, oldKey, newKey));
+    conflicts += replayOrders(doc, orders, blockedOrderSpaces);
+    // When a versioned ordered namespace is malformed, don't infer derived
+    // frame-rate state by reading or materializing its unknown contents.
+    if (blockedOrderSpaces.isEmpty()) updateFrameRate(doc);
     return conflicts;
 }
 

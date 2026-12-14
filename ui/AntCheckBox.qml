@@ -3,12 +3,12 @@ import QtQuick.Controls.Basic
 
 CheckBox {
     id: control
-    hoverEnabled: true
+    hoverEnabled: enabled
     spacing: 8
     leftPadding: 0
     topPadding: 4
     bottomPadding: 4
-    implicitHeight: 30
+    implicitHeight: Theme.controlSm
     indicator: Rectangle {
         width: 16
         height: 16

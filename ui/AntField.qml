@@ -5,7 +5,8 @@ TextField {
     id: field
     property string glyph: ""
     font.pixelSize: 12
-    hoverEnabled: true
+    font.features: Theme.numericFontFeatures
+    hoverEnabled: enabled
     selectByMouse: true
     TextActions { target: field }
     leftPadding: glyph ? 30 : 10
@@ -14,7 +15,7 @@ TextField {
     placeholderTextColor: Theme.muted
     selectionColor: Theme.accent
     selectedTextColor: Theme.accentText
-    implicitHeight: 32
+    implicitHeight: Theme.controlSm
     ThemedIcon {
         visible: !!field.glyph
         source: visible ? "icons/" + field.glyph + ".svg" : ""

@@ -3,11 +3,21 @@
 #include "core/connectionkeys.h"
 #include "core/diagnostics.h"
 #include "media/mediaengine.h"
+#include "normaldraftrolepaired.h"
+#include "ownerauthorityexclusive.h"
+#include "rolecompositionuniverse.h"
+#include "core/sourceunderstandingcatalog.h"
+#include "sourceunderstandingplanproof.h"
+#include "providerwholescope.h"
+#include "core/sourceanalysis.h"
 #include "studio.h"
+#include "selectedplanusage.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QHostAddress>
+#include <QJsonDocument>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
 #include <QTimer>
@@ -18,6 +28,61 @@
 #endif
 
 namespace {
+QString lockedVisionId(const QJsonObject &row) {
+    const auto name = row.value("model").toString();
+    return row.value("singleVisionModel")==true && row.value("kind")=="api" &&
+           row.value("provider")=="generic" && row.value("vision")==true &&
+           row.value("visionAuto")==false && row.value("visionModel")==name &&
+           !name.isEmpty() && name==name.trimmed() && name.size()<=256 ? name : QString{};
+}
+namespace FlashEvidence {
+const QString model=QStringLiteral("glm-4.6v-flash");
+const QString base=QStringLiteral("https://open.bigmodel.cn/api/paas/v4");
+const auto marker="ordinaryZhipuFlashEvidenceV1";
+const auto receipt="onlineFlashReceipt";
+bool sameBundleHelper(const QString &exe) {
+    const auto macos=QDir(QCoreApplication::applicationDirPath()).canonicalPath();
+    if(!macos.endsWith("/Contents/MacOS"))return false;
+    const auto helpers=QDir::cleanPath(macos+"/../Helpers");
+    const QFileInfo file(exe),dir(helpers);
+    return !dir.isSymLink() && dir.isDir() && file.isFile() && file.isExecutable() &&
+           !file.isSymLink() && file.canonicalFilePath()==helpers+"/AntAssistant";
+}
+bool validReceipt(const QJsonValue &value, int pictures) {
+    const auto row=value.toObject();
+    const auto requests=row.value("requests").toArray();
+    if(pictures<0 || pictures>2048 || row.size()!=5 || row.value("model")!=model ||
+       row.value("batchType").toInteger(-1)!=(pictures?1:2) ||
+       row.value("batchCount").toInteger(-1)!=requests.size() ||
+       row.value("imageCount").toInteger(-1)!=pictures ||
+       requests.size()!=(pictures?(pictures+3)/4:1))return false;
+    static const QRegularExpression hex(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+    QSet<QString> seen;
+    int remaining=pictures;
+    for(const auto &item:requests){
+        const auto r=item.toObject();
+        const auto digest=r.value("requestIdDigest").toString();
+        const auto input=r.value("input").toInteger(-1), output=r.value("output").toInteger(-1);
+        const auto n=qMin(4,remaining);
+        const auto cached=r.value("cached");
+        if(r.size()!=(cached.isUndefined()?5:6) || !hex.match(digest).hasMatch() || seen.contains(digest) ||
+           input<1 || input>131072 || output<1 || output>32768 ||
+           r.value("total").toInteger(-1)!=input+output || r.value("imageCount").toInteger(-1)!=n ||
+           (!cached.isUndefined()&&(cached.toInteger(-1)<0||cached.toInteger(-1)>input)))return false;
+        seen.insert(digest);remaining-=n;
+    }
+    return remaining==0;
+}
+// Matches the existing numeric diagnostic; only called on a validated receipt.
+QString receiptSetHash(const QJsonObject &receipt) {
+    QByteArray joined;
+    for(const auto &item:receipt.value("requests").toArray())
+        joined+=item.toObject().value("requestIdDigest").toString().toLatin1();
+    return joined.isEmpty() ? QString{} :
+        QString::fromLatin1(QCryptographicHash::hash(joined,QCryptographicHash::Sha256).toHex());
+}
+} // namespace FlashEvidence
+
 bool voiceOnly(const QVariantList &dimensions) {
     return dimensions.size() == 1 && dimensions.first().toString() == "voice";
 }
@@ -157,6 +222,8 @@ QJsonObject Studio::connectionConfig(QString id) const {
     return c;
 }
 QString Studio::chatModel(const QString &id, bool management, const QString &projectId) const {
+    const auto registered = db.get("connections", id);
+    if (registered.value("singleVisionModel")==true) return lockedVisionId(registered);
     const auto choices = prefs[management ? "managerModelChoices" : "editorModelChoices"].toObject();
     if (!management) {
         const auto pid = projectId.isEmpty() ? current["id"].toString() : projectId;
@@ -420,6 +487,9 @@ bool Studio::configureChatModel(const QString &id, const QString &model, bool ma
         const auto next = model.trimmed();
         require(kind == "api" || kind == "codex" || kind == "gemini" || kind == "local", "这个连接不能作为助手模型");
         require(next.size() <= 256 && (kind != "api" || !next.isEmpty()), "请输入有效的模型 ID");
+        require(connection.value("singleVisionModel")!=true || next==lockedVisionId(connection), "此连接的模型已锁定");
+        const bool delegatedRouteChanged=!management&&projectId==current.value("id").toString()&&
+            (id!=activeConnectionId()||next!=chatModel(id,false,projectId));
         auto recent = connection["recentModels"].toVariant().toStringList();
         for (const auto &name : {chatModel(id, management, projectId), next}) {
             recent.removeAll(name);
@@ -448,7 +518,19 @@ bool Studio::configureChatModel(const QString &id, const QString &model, bool ma
             db.put("connections", id, connection);
             db.put("app", "preferences", updated);
         });
+        if(delegatedRouteChanged){
+            ++flashOriginSendGeneration;
+            flashOriginRun.reset();
+            revokeSelectedVoiceGainLease();
+            observeMixedCompositionAuthority(true);invalidateDelegatedCreativeProofs(true);
+        }
+        // Default editor changes can also affect an unpinned open project.
+        const auto voiceRoute=selectedVoiceGainEditorRoute();
         prefs = updated;
+        if(voiceRoute!=selectedVoiceGainEditorRoute())revokeSelectedVoiceGainLease();
+        observeSelectedRecognition();
+        revokeNormalRole();
+        observeNativeCreativeAuthorityMutation();
         saved = true;
         emit settingsChanged();
     });
@@ -459,6 +541,7 @@ bool Studio::saveChatModels(const QString &id, const QStringList &models) {
     safe([&] {
         auto connection = db.get("connections", id);
         const auto kind = connection["kind"].toString();
+        require(connection.value("singleVisionModel")!=true, "此连接的模型已锁定");
         require(kind == "api" || kind == "codex" || kind == "gemini", "这个连接由本机管理模型");
         QStringList selected;
         for (const auto &entry : models) {
@@ -470,7 +553,12 @@ bool Studio::saveChatModels(const QString &id, const QStringList &models) {
         connection["savedModels"] = QJsonArray::fromStringList(selected);
         if (connection["model"].toString().isEmpty() && kind == "api" && !selected.isEmpty())
             connection["model"] = selected.first();
+        const auto voiceRoute=selectedVoiceGainEditorRoute();
         db.put("connections", id, connection);
+        if(voiceRoute!=selectedVoiceGainEditorRoute())revokeSelectedVoiceGainLease();
+        observeSelectedRecognition();
+        revokeNormalRole();
+        observeNativeCreativeAuthorityMutation();
         emit settingsChanged();
         saved = true;
     });
@@ -478,6 +566,7 @@ bool Studio::saveChatModels(const QString &id, const QStringList &models) {
 }
 void Studio::refreshChatModels(const QString &id) {
     safe([&] {
+        if (db.get("connections",id).value("singleVisionModel")==true) return;
         const auto cfg = connectionConfig(id);
         require(cfg["kind"] == "api" || cfg["kind"] == "codex", "此连接可手动填写模型 ID");
         const QString key = "models/" + id;
@@ -486,7 +575,7 @@ void Studio::refreshChatModels(const QString &id) {
             [this, id, cfg](QJsonObject result, QString error) {
                 emit modelCatalogChanged();
                 auto row = db.get("connections", id);
-                if (row.isEmpty() || row.value("endpoint") != cfg.value("endpoint") ||
+                if (row.isEmpty() || row.value("singleVisionModel")==true || row.value("endpoint") != cfg.value("endpoint") ||
                     row.value("kind") != cfg.value("kind") || connectionConfig(id).value("apiKey") != cfg.value("apiKey"))
                     return;
                 row["catalogError"] = error;
@@ -505,7 +594,12 @@ void Studio::refreshChatModels(const QString &id) {
                         row["vision"] = true;
                     }
                 }
+                const auto voiceRoute=selectedVoiceGainEditorRoute();
                 db.put("connections", id, row);
+                if(voiceRoute!=selectedVoiceGainEditorRoute())revokeSelectedVoiceGainLease();
+                observeSelectedRecognition();
+                revokeNormalRole();
+                observeNativeCreativeAuthorityMutation();
                 emit settingsChanged();
             });
         emit modelCatalogChanged();
@@ -573,6 +667,38 @@ bool Studio::saveConnection(const QVariantMap &map) {
             require(c["model"].toString().size() <= 256, "请输入有效的模型 ID");
         }
         QString key = a["apiKey"].toString();
+        if (a.contains("singleVisionModel") || previous.value("singleVisionModel")==true) {
+#ifdef Q_OS_MACOS
+            const bool alreadyLocked = previous.value("singleVisionModel")==true;
+            require(a.value("singleVisionModel")==true && (previous.isEmpty() || alreadyLocked) &&
+                    kind=="api" && c.value("provider")=="generic", "单模型仅用于新建通用 API");
+            if (alreadyLocked)
+                require(!lockedVisionId(previous).isEmpty() && c.value("model")==previous.value("model") &&
+                        c.value("endpoint")==previous.value("endpoint") && key.trimmed().isEmpty(),
+                        "更换地址、型号或密钥需新建连接");
+            const QUrl endpoint(c.value("endpoint").toString(), QUrl::StrictMode);
+            const auto model = c.value("model").toString();
+            require(endpoint.scheme()=="https" && !endpoint.hasQuery() && !model.isEmpty() &&
+                    a.value("vision")==true && a.value("visionAuto")==false && a.value("visionModel")==model,
+                    "请指定 HTTPS 地址和唯一视觉模型");
+            c["kind"] = kind;
+            require(alreadyLocked ? previous.value("hasKey")==true :
+                    (!key.isEmpty() && key.size()<=4096 && std::all_of(key.cbegin(), key.cend(), [](QChar c) {
+                       return c.unicode()>=33 && c.unicode()<=126;
+                    })), "请填写有效的 API Key");
+            if (endpoint.host().compare("open.bigmodel.cn", Qt::CaseInsensitive)==0 ||
+                model.compare(FlashEvidence::model, Qt::CaseInsensitive)==0)
+                require(c.value("endpoint")==FlashEvidence::base && model==FlashEvidence::model,
+                        "请核对智谱普通接口地址及视觉型号");
+            c["singleVisionModel"] = true;
+            c["visionModel"] = model;
+            c["vision"] = true;
+            c["visionAuto"] = false;
+            for (const auto field : {"models","visionModels","catalogError","recentModels","savedModels"}) c.remove(field);
+#else
+            require(false, "此连接选项仅在 macOS 可用");
+#endif
+        }
         if (previous["hasKey"].toBool() && key.trimmed().isEmpty() && !c["endpoint"].toString().isEmpty()) {
             const QUrl prior(previous["endpoint"].toString()), next(c["endpoint"].toString());
             const auto priorPort = prior.port(prior.scheme() == "https" ? 443 : 80);
@@ -591,14 +717,28 @@ bool Studio::saveConnection(const QVariantMap &map) {
             require(!key.trimmed().isEmpty() || c["hasKey"].toBool(), "请填写 Azure Speech 资源密钥");
         }
         if (!key.trimmed().isEmpty() && !official) {
+            if(id==activeConnectionId())invalidateDelegatedCreativeProofs(true);
+            if(!selectedVoiceGainSelectionLease.isEmpty()&&id==activeConnectionId())revokeSelectedVoiceGainLease();
             ConnectionKeys::write(directory, id, key.trimmed());
+            if(id==activeConnectionId()){observeSelectedRecognition(true);observeMixedCompositionAuthority(true);}
+            // Check the actual key immediately, even if a later registry write throws.
+            revokeNormalRole();
+            observeNativeCreativeAuthorityMutation();
             c["hasKey"] = true;
         }
         if (c["name"].toString().isEmpty())
             c["name"] = kind;
         c["id"] = id;
         c["kind"] = kind;
+        const auto voiceRoute=selectedVoiceGainEditorRoute();
         db.put("connections", id, c);
+        if(voiceRoute!=selectedVoiceGainEditorRoute())revokeSelectedVoiceGainLease();
+        observeSelectedRecognition();
+        revokeNormalRole();
+        observeNativeCreativeAuthorityMutation();
+        if(id==activeConnectionId()&&(previous.value("endpoint")!=c.value("endpoint")||
+           previous.value("model")!=c.value("model")||previous.value("kind")!=c.value("kind")||!key.trimmed().isEmpty()))
+            invalidateDelegatedCreativeProofs(true);
         emit settingsChanged();
         feedback("连接已保存");
         saved = true;
@@ -613,9 +753,18 @@ bool Studio::saveConnection(const QVariantMap &map) {
 void Studio::deleteConnection(const QString &id) {
     safe([&] {
         require(!db.get("connections", id)["builtIn"].toBool(), "内置连接始终可用");
-        if (db.get("connections", id)["hasKey"].toBool())
+        if(!selectedVoiceGainSelectionLease.isEmpty()&&id==activeConnectionId())revokeSelectedVoiceGainLease();
+        if(id==activeConnectionId())invalidateDelegatedCreativeProofs(true);
+        if (db.get("connections", id)["hasKey"].toBool()){
             ConnectionKeys::remove(directory, id);
+            if(id==activeConnectionId()){observeSelectedRecognition(true);observeMixedCompositionAuthority(true);}
+            revokeNormalRole();
+            observeNativeCreativeAuthorityMutation();
+        }
         db.erase("connections", id);
+        observeSelectedRecognition();
+        revokeNormalRole();
+        observeNativeCreativeAuthorityMutation();
         if (prefs["activeConnectionId"] == id)
             prefs["activeConnectionId"] = "local";
         if (managerConnectionId() == id)
@@ -630,6 +779,7 @@ void Studio::deleteConnection(const QString &id) {
 }
 void Studio::testConnection(const QString &id) {
     safe([&] {
+        require(db.get("connections",id).value("singleVisionModel")!=true, "单模型连接只在整片发送时请求");
         require(!workers.contains("test/" + id), "这个连接正在测试");
         auto c = connectionConfig(id);
         feedback(c["kind"] == "codex" ? "正在用 Codex 发起一次简短测试" : "正在测试连接");
@@ -1126,12 +1276,415 @@ QString Studio::helperPath() const {
             return QDir::cleanPath(path);
     return {};
 }
+namespace {
+constexpr int selectedPlanBit=16;
+// M::identity and the native consent deliberately reserve mixed bit 4.
+// Neither bit alone (nor any additional owner) may ever launch this worker.
+constexpr int selectedPlanLane=selectedPlanBit|4;
+bool selectedPlanMarker(const QJsonObject&row){
+    const auto identity=row.value("sourceUnderstandingMultiRoleGrant").toObject();
+    return row.contains("ordinarySelectedPlanVersion")||identity.contains("ordinary")||identity.contains("ordinaryBatch");
+}
+bool selectedPlanHelper(const QString&exe){
+#ifdef Q_OS_MAC
+    // No ANT_ASSISTANT_PATH substitute for this purpose. Accept only the
+    // bundled helper or the actual sibling helper in a native build tree.
+    const auto bin=QDir(QCoreApplication::applicationDirPath()).canonicalPath();
+    const QFileInfo file(exe);
+    if(bin.isEmpty()||exe.isEmpty()||!file.isFile()||!file.isExecutable()||file.isSymLink())return false;
+    const auto path=file.canonicalFilePath();
+    return path==bin+"/AntAssistant"||path==QDir::cleanPath(bin+"/../Helpers/AntAssistant");
+#else
+    Q_UNUSED(exe);return false;
+#endif
+}
+// Pure reject-only check. The route and digest originate in the live
+// approved snapshot, never in the worker request or in durable markers.
+bool selectedPlanEnvelope(const QJsonObject&job,const QJsonObject&user,const QJsonObject&reg,
+                          const QJsonObject&request,const QJsonObject&pin){
+    namespace C=SourceUnderstandingCatalog;
+    namespace R=SourceUnderstandingPlanProof;
+    namespace E=OwnerAuthorityExclusive;
+    if(!C::exactKeys(pin,{"url","model","reviewSHA"})||
+       !C::exactKeys(request,{"op","connection","reviewJson"})||request.value("op")!="ordinarySelectedPicturePlan")return false;
+    const auto connection=request.value("connection").toObject();
+    const auto cid=job.value("connectionId").toString(),model=pin.value("model").toString();
+    const auto url=pin.value("url").toString(),digest=pin.value("reviewSHA").toString();
+    static const QRegularExpression modelShape(QStringLiteral(R"(\A[A-Za-z0-9._:/-]{1,128}\z)"));
+    static const QRegularExpression bearerShape(QStringLiteral(R"(\A[A-Za-z0-9._~+/-]+=*\z)"));
+    const auto credential=connection.value("apiKey").toString();
+    if(!C::id(cid)||reg.value("id")!=cid||reg.value("kind")!="api"||reg.value("authMode")=="official"||
+       reg.value("hasKey")!=true||reg.contains("apiKey")||!modelShape.match(model).hasMatch()||
+       reg.value("model")!=model||job.value("requestedModel")!=model||
+       user.value("connectionId")!=cid||user.value("requestedModel")!=model||
+       url.isEmpty()||R::ordinaryRecognitionDestination(reg.value("endpoint").toString())!=url||
+       R::ordinaryRecognitionDestination(url)!=url||digest.size()!=64||!C::fingerprint(digest)||
+       !C::exactKeys(connection,{"ordinaryPlanner","kind","endpoint","model","apiKey"})||
+       connection.value("ordinaryPlanner")!=true||connection.value("kind")!="api"||
+       connection.value("endpoint")!=url||connection.value("model")!=model||
+       credential.size()>4096||!bearerShape.match(credential).hasMatch())return false;
+
+    // These local grants are prerequisites for M::Frozen and N::commit;
+    // they do not confer any authority to send the mixed v1 projection.
+    const auto identity=job.value("sourceUnderstandingMultiRoleGrant").toObject();
+    const auto consent=job.value("sourceUnderstandingMultiRoleCommitGrant").toObject();
+    const auto route=R::route(reg,model);
+    if(!E::only(E::Family::MixedComposition,job,user)||job.value("mixedCompositionVersion")!=1||
+       user.value("mixedCompositionVersion")!=1||job.value("ordinarySelectedPlanVersion")!=1||
+       user.value("ordinarySelectedPlanVersion")!=1||E::any(job,user,{"directMixedOwnerProof","mixedCompositionAttempted",
+         "sourceUnderstandingMultiRoleNativeReceipt"})||route.isEmpty()||user.value("sourceUnderstandingMultiRoleRoute")!=route||
+       job.value("sourceUnderstandingMultiRoleRoute")!=route||job.contains("sourceUnderstandingMultiRoleSelection")||
+       user.value("sourceUnderstandingMultiRoleSelection")!=without(identity,{"job","epoch"})||
+       user.value("sourceUnderstandingMultiRoleGrant")!=identity||user.value("sourceUnderstandingMultiRoleCommitGrant")!=consent||
+       identity.value("version")!=1||identity.value("ordinary")!=1||!C::fingerprint(identity.value("ordinaryBatch").toString())||
+       identity.value("project")!=job.value("projectId")||identity.value("job")!=job.value("id")||
+       identity.value("owner")!=user.value("id")||identity.value("goal")!=user.value("text")||
+       identity.value("goal")!=job.value("prompt")||consent.value("version")!=1||
+       consent.value("authorityHash")!=C::hash(identity))return false;
+
+    const auto review=request.value("reviewJson").toString();
+    constexpr qsizetype maxBytes=2*1024*1024;
+    if(review.isEmpty()||review.size()>maxBytes)return false;
+    const auto raw=review.toUtf8();
+    if(raw.size()>maxBytes||QString::fromUtf8(raw)!=review)return false;
+    const auto document=QJsonDocument::fromJson(raw);
+    if(!document.isObject()||document.toJson(QJsonDocument::Compact)!=raw)return false;
+    const auto data=document.object();
+    return C::hash(data)==digest&&C::exactKeys(data,{"version","dispatch","writeAuthority","goal","videos",
+        "targetDurationMs","unobservedTime","localTracks"})&&data.value("version")==2&&data.value("writeAuthority")==false&&
+        data.value("goal")==identity.value("goal")&&data.value("videos").toArray().size()==2&&
+        data.value("targetDurationMs")==consent.value("durationMs")&&data.value("unobservedTime")=="unknown"&&
+        data.value("localTracks")=="fixed_locally_no_literals";
+}
+bool selectedPlanResult(const QJsonObject&result,const QString&model){
+    namespace C=SourceUnderstandingCatalog;
+    const auto raw=result.value("rawCandidate").toString();
+    const auto usage=result.value("usage").toObject();
+    const QJsonObject fixed{{"provider","api"},{"model",model},{"remoteRequests",1}};
+    if(!C::exactKeys(result,{"rawCandidate","usage"})||raw.isEmpty()||raw.toUtf8().size()>64*1024||
+       without(usage,{"input","output","cached"})!=fixed)return false;
+    for(const auto*field:{"input","output","cached"})
+        if(usage.contains(field)&&!C::num(usage.value(field),0,1000000000))return false;
+    return true; // The original content string still requires native review.
+}
+}
+// Persisted rows RESERVE a restrictive lane and can never grant entry. In
+// particular no late callback may fall through after stop/close removed RAM.
+int Studio::normalRoleWorkerReservation(const QString&key)const{
+    namespace H=NormalDraftRoleHandoff;namespace P=NormalDraftRolePaired;
+    if(key.isEmpty())return 0;
+    const auto j=db.get("jobs",key);
+    const auto mid=j.value("messageId").toString();
+    const auto o=mid.isEmpty()?QJsonObject{}:db.get("chat/"+j.value("scope").toString(),mid);
+    const bool parent=key==normalRoleJob||!db.get(H::space,key).isEmpty()||
+        !db.get(P::childSpace,key).isEmpty()||!db.get(H::space+"/role",key).isEmpty()||
+        j.contains(H::lineageKey)||o.contains(H::lineageKey);
+    const bool child=key==normalRoleChildJob||!db.get(H::space+"/childJob",key).isEmpty()||
+        !db.get(H::space+"/childOrigin",key).isEmpty()||(!mid.isEmpty()&&!db.get(H::space+"/childOrigin",mid).isEmpty());
+    // Legacy mixed is lane 4; an independently approved ordinary picture
+    // plan must own both 4 and 16. Damage can reserve but never authorize.
+    const auto mixedMarker=[](const QJsonObject&row){
+        for(const auto field:{"mixedCompositionVersion","directMixedOwnerProof","mixedCompositionAttempted",
+            "sourceUnderstandingMultiRoleGrant","sourceUnderstandingMultiRoleCommitGrant",
+            "sourceUnderstandingMultiRoleSelection","sourceUnderstandingMultiRoleRoute","sourceUnderstandingMultiRoleNativeReceipt"})
+            if(row.contains(field))return true;
+        return false;
+    };
+    const auto head=db.get("jobHeads",key);
+    const bool mixed=mixedCompositionRuns.contains(key)||mixedMarker(j)||mixedMarker(o)||mixedMarker(head);
+    const bool selected=key==selectedRecognition.owner||key==selectedRecognition.job||
+        SourceUnderstandingCatalog::selectedJobReserved(db,key,j)||
+        SourceUnderstandingCatalog::selectedJobReserved(db,key,head);
+    const bool plan=selectedPlanMarker(j)||selectedPlanMarker(o)||selectedPlanMarker(head)||selectedPlanReserved(key);
+    return int(parent)+2*int(child)+4*int(mixed)+8*int(selected)+selectedPlanBit*int(plan);
+}
+bool Studio::flashOriginRequired(const QJsonObject &job) {
+#ifdef Q_OS_MACOS
+    return job.value("singleVisionAtSend").toObject().value("model")==FlashEvidence::model;
+#else
+    Q_UNUSED(job);
+    return false;
+#endif
+}
+
+bool Studio::flashOriginOwnerCurrent(const QString &pid,const QJsonObject &owner) const {
+    const auto run=flashOriginRun;
+    const auto pin=owner.value("singleVisionAtSend").toObject();
+    return run && !shuttingDown && !changingHistorySession && run->session==selectedHistorySession &&
+        run->sendGeneration==flashOriginSendGeneration && !pid.isEmpty() && pid!="home" && run->project==pid &&
+        scope()==pid && current.value("id")==pid && flashOriginRequired(owner) && owner.value("role")=="user" &&
+        !run->owner.isEmpty() && owner.value("id")==run->owner && pin.size()==2 &&
+        pin.value("connectionId")==owner.value("connectionId") && pin.value("connectionId")==activeConnectionId() &&
+        pin.value("model")==owner.value("requestedModel") && !db.get("paused",pid).value("value").toBool() &&
+        !run->sendOwnerHash.isEmpty() && run->sendOwnerHash==ScopeEvidence::snapshotHash(without(owner,{"status"}));
+}
+
+bool Studio::flashOriginJobOwnerCurrent(const QJsonObject &job) const {
+    const auto run=flashOriginRun;
+    const auto id=job.value("id").toString(),pid=job.value("projectId").toString(),mid=job.value("messageId").toString();
+    if(!run || id.isEmpty() || run->job!=id || mid!=run->owner || run->epoch!=epochs.value(id) ||
+       !activeJobs.contains(id) || job.value("status")!="running" || job.value("scope")!=pid)return false;
+    const auto owner=db.get("chat/"+pid,mid);
+    return owner.value("status")=="running" && owner.value("text")==job.value("prompt") &&
+        owner.value("singleVisionAtSend")==job.value("singleVisionAtSend") &&
+        owner.value("connectionId")==job.value("connectionId") && owner.value("requestedModel")==job.value("requestedModel") &&
+        flashOriginOwnerCurrent(pid,owner);
+}
+
+QJsonObject Studio::flashOriginBasis(const QJsonObject &job,const QJsonObject &doc) const {
+    if(!flashOriginRequired(job) || shuttingDown || changingHistorySession) return {};
+    const auto id=job.value("id").toString(),pid=job.value("projectId").toString(),mid=job.value("messageId").toString();
+    const auto pin=job.value("singleVisionAtSend").toObject(),proof=job.value("providerWholeScopeAtSend").toObject();
+    const auto cid=pin.value("connectionId").toString();
+    if(id.isEmpty() || pid.isEmpty() || mid.isEmpty() || cid.isEmpty() || pin.size()!=2 ||
+       !activeJobs.contains(id) || job.value("status")!="running" || job.value("scope")!=pid ||
+       scope()!=pid || current.value("id")!=pid || doc.value("id")!=pid || !doc.value("clips").isArray() ||
+       !doc.value("clips").toArray().isEmpty() || !doc.value("assets").isArray() ||
+       doc.value("revision").toInteger(-1)<0 || proof.value("revision")!=doc.value("revision") ||
+       proof.value("sourcePolicy")!="current_imported" || cid!=activeConnectionId() ||
+       job.value("connectionId")!=cid || job.value("requestedModel")!=FlashEvidence::model ||
+       job.value("wantsExport").toBool() || job.value("sourceStudy")!=false ||
+       db.get("paused",pid).value("value").toBool()) return {};
+    const auto owner=db.get("chat/"+pid,mid),card=db.get("projects",pid),route=db.get("connections",cid);
+    if(owner.value("status")!="running" || owner.value("singleVisionAtSend")!=pin ||
+       owner.value("connectionId")!=cid || owner.value("requestedModel")!=FlashEvidence::model ||
+       lockedVisionId(route)!=FlashEvidence::model || route.value("endpoint")!=FlashEvidence::base ||
+       ProviderWholeScope::current(db,job,doc)!=proof) return {};
+    const auto sources=proof.value("sources").toObject();
+    const auto cert=job.value("sourceScopeCertificate").toObject();
+    if(sources.isEmpty() || sources.size()>15 || cert.isEmpty() || owner.value("sourceScopeCertificate")!=cert) return {};
+    const auto docHash=ScopeEvidence::snapshotHash(doc),cardHash=ScopeEvidence::snapshotHash(card),
+        sourceHash=ScopeEvidence::snapshotHash(sources),scopeHash=ScopeEvidence::snapshotHash(proof),
+        certHash=ScopeEvidence::snapshotHash(cert),
+        assetsHash=ScopeEvidence::snapshotHash(QJsonObject{{"assets",doc.value("assets")}});
+    if(docHash.isEmpty() || cardHash.isEmpty() || sourceHash.isEmpty() || scopeHash.isEmpty() ||
+       certHash.isEmpty() || assetsHash.isEmpty()) return {};
+    return {{"jobId",id},{"projectId",pid},{"ownerId",mid},{"model",FlashEvidence::model},
+        {"connectionId",cid},{"ownerHash",proof.value("ownerHash")},{"scopeHash",scopeHash},
+        {"certificateHash",certHash},{"sourceSnapshotHash",sourceHash},{"assetsHash",assetsHash},
+        {"beforeHash",docHash},{"beforeCardHash",cardHash},{"beforeRevision",doc.value("revision")},
+        {"beforeUpdatedAt",doc.value("updatedAt")},{"historyHead",proof.value("historyHead")}};
+}
+
+QJsonObject Studio::flashOriginObservations(const QJsonObject &job,const QJsonObject &accepted) const {
+    const auto proof=job.value("providerWholeScopeAtSend").toObject();
+    const auto sources=proof.value("sources").toObject();
+    const auto analysis=job.value("analysis").toArray();
+    if(sources.isEmpty() || sources.size()>15 || analysis.size()!=sources.size() || accepted.size()!=sources.size()) return {};
+    QJsonObject bound;
+    qint64 batches=0;
+    for(const auto &v:analysis){
+        const auto row=v.toObject();
+        const auto aid=row.value("assetId").toString();
+        if(aid.isEmpty() || bound.contains(aid) || !sources.contains(aid) || !accepted.contains(aid) ||
+           row.value("cached")!=false || row.value("sourceRanges")!=sources.value(aid).toObject().value("ranges") ||
+           !ProviderRebuild::record(proof,row)) return {};
+        const auto witnessed=accepted.value(aid).toObject();
+        const auto ref=row.value("ref").toString(),content=row.value("contentId").toString();
+        const auto saved=db.get(SourceAnalysis::dataSpace,ref);
+        if(saved.isEmpty() || !saved.value("segments").isArray()) return {};
+        const auto bytes=QJsonDocument(saved).toJson(QJsonDocument::Compact);
+        const auto hex=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());
+        const auto segments=saved.value("segments").toArray();
+        const auto segmentHash=ScopeEvidence::snapshotHash(QJsonObject{{"segments",segments}});
+        const auto frames=witnessed.value("frames").toInteger(-1),requests=witnessed.value("requests").toInteger(-1);
+        if(ref!=content+"/"+hex || frames<1 || frames>60 || requests!=(frames+3)/4 ||
+           segments.size()!=frames || segmentHash.isEmpty() || witnessed.value("segmentsHash")!=segmentHash ||
+           witnessed.value("receiptHash").toString().size()!=64 || witnessed.value("receiptSetHash").toString().size()!=64 ||
+           witnessed.value("requestHash").toString().size()!=64) return {};
+        batches+=requests;
+        auto verified=witnessed;
+        verified.insert("sourceRef",ref);
+        bound.insert(aid,verified);
+    }
+    return batches<=15 ? bound : QJsonObject{};
+}
+
 void Studio::launchWorker(const QString &key, QJsonObject request,
                           std::function<void(QJsonObject, QString)> done,
-                          std::function<void(const QString &)> onStage) {
+                          std::function<void(const QString &)> onStage,
+                          std::function<bool()> nativeRolePhase,
+                          std::shared_ptr<MixedCompositionHost::Run> mixedOwner,
+                          std::shared_ptr<SelectedRecognitionPhase> selectedPhase,
+                          std::shared_ptr<SelectedPlanHost::Run> selectedPlan) {
+    namespace H=NormalDraftRoleHandoff;
     const auto operation = request.value("op").toString();
     const auto connection = request.value("connection").toObject();
     const auto provider = connection["kind"].toString();
+    const int lane=normalRoleWorkerReservation(key);
+    const bool ordinaryPlanner=lane==selectedPlanLane;
+    // This is a deny-only routing policy, not source consent or a capability receipt.
+    const auto dispatch = db.get("jobs",key);
+    const auto single = dispatch.value("singleVisionAtSend").toObject();
+    const bool singleRequired = dispatch.contains("singleVisionAtSend") || connection.value("singleVisionModel")==true ||
+        db.get("connections",connection.value("id").toString()).value("singleVisionModel")==true;
+    const auto singleCurrent = [this,key,connection,operation,lane,singleRequired,single]{
+        if (!singleRequired) return true;
+        if (single.size()!=2 || lane || shuttingDown || !activeJobs.contains(key) ||
+            !QStringList{"analyze","plan","reviewEditor"}.contains(operation)) return false;
+        const auto cid = single.value("connectionId").toString();
+        const auto model = lockedVisionId(db.get("connections",cid));
+        const auto job = db.get("jobs",key);
+        const auto sender = db.get("chat/"+job.value("scope").toString(),job.value("messageId").toString());
+        const auto registered = db.get("connections",cid);
+        const auto pid=job.value("projectId").toString();
+        return !pid.isEmpty() && job.value("scope")==pid && scope()==pid && current.value("id")==pid &&
+            !db.get("paused",pid).value("value").toBool() && cid==activeConnectionId() &&
+            !model.isEmpty() && single.value("model")==model &&
+            job.value("status")=="running" && job.value("singleVisionAtSend")==single &&
+            job.value("connectionId")==cid && job.value("requestedModel")==model &&
+            sender.value("role")=="user" && sender.value("singleVisionAtSend")==single &&
+            sender.value("connectionId")==cid && sender.value("requestedModel")==model &&
+            connection.value("id")==cid && connection.value("kind")=="api" &&
+            connection.value("endpoint")==registered.value("endpoint") &&
+            connection.value("model")==model && connection.value("visionModel")==model &&
+            connection.value("vision")==true && connection.value("visionAuto")==false;
+    };
+    if (!singleCurrent()) { done({}, "单模型连接已变化，未发送。"); return; }
+    // Worker-only marker: never accept it from a generic caller or from the model.
+    if(request.contains(FlashEvidence::marker)||request.contains(FlashEvidence::receipt)){
+        done({}, "在线首剪入口不符，未发送。");return;
+    }
+    bool flashEvidence=false;
+    int flashPictures=0;
+#ifdef Q_OS_MACOS
+    const auto locked=db.get("connections",single.value("connectionId").toString());
+    flashEvidence=!single.isEmpty() &&
+        (single.value("model")==FlashEvidence::model || locked.value("endpoint")==FlashEvidence::base);
+    if(flashEvidence){
+        if(!flashOriginJobOwnerCurrent(dispatch)){
+            done({}, "在线首剪会话已变化，未发送。");return;
+        }
+        const auto whole=dispatch.value("providerWholeScopeAtSend").toObject();
+        if(single.value("model")!=FlashEvidence::model || locked.value("endpoint")!=FlashEvidence::base ||
+           connection.value("endpoint")!=FlashEvidence::base || connection.value("model")!=FlashEvidence::model ||
+           connection.value("apiKey").toString().isEmpty() || dispatch.value("sourceStudy")!=false ||
+           dispatch.value("scope")!=dispatch.value("projectId") || dispatch.value("manager")==true ||
+           whole.value("sourcePolicy")!="current_imported" || !dispatch.value("sourceScopeCertificate").isObject() ||
+           !dispatch.value("attachments").toArray().isEmpty() || request.value("sourceStudy")!=false){
+            done({}, "在线首剪模型、地址或素材范围不符，未发送。");return;
+        }
+        if(operation=="analyze"){
+            flashPictures=int(request.value("sampling").toObject().value("samples").toArray().size());
+            if(request.value("assetKind")!="video" || request.value("sourceRanges").toArray().isEmpty() ||
+               request.contains("audio") || request.contains("visualTextStudy") || request.contains("multimodalEvidenceVersion") ||
+               flashPictures<1 || flashPictures>2048){
+                done({}, "在线首剪抽帧范围不符，未发送。");return;
+            }
+        }else{
+            const auto mode=request.value("executionMode").toString();
+            if(operation!="plan" || dispatch.value("checkingCompletion")==true || dispatch.value("manualContinuation")==true ||
+               dispatch.value("planValidationAttempts").toInt()!=0 || dispatch.value("planFeedback").isString() ||
+               request.contains("planFeedback") || request.contains("reviewRevision") || request.contains("typedIntentContract") ||
+               request.contains("dialogueContract") || request.contains("opaqueFinitePlan") || request.contains("opaqueWholePlan") ||
+               (!mode.isEmpty()&&mode!="plan") || !request.value("providerEnvelope").isObject()){
+                done({}, "本轮只接纳首次在线编排，未发送后续请求。");return;
+            }
+        }
+    }
+#endif
+    // Bidirectional reservation: no generic worker, old mixed transport,
+    // partial grant or additional owner may enter with any planner marker.
+    if(((lane&selectedPlanBit)&&!ordinaryPlanner)||ordinaryPlanner!=bool(selectedPlan)||
+       ordinaryPlanner!=(operation=="ordinarySelectedPicturePlan")||
+       ordinaryPlanner!=connection.contains("ordinaryPlanner")||ordinaryPlanner!=request.contains("reviewJson")||
+       request.contains("ordinaryPlanner")||connection.contains("reviewJson")||
+       (ordinaryPlanner&&(onStage||nativeRolePhase||mixedOwner||selectedPhase||workers.contains(key)||cliWorkers.contains(key)))){
+        done({},"编排授权已变化。");return;
+    }
+    QJsonObject plannerPin;
+    QString plannerHelper;
+    if(ordinaryPlanner){
+        try{
+            plannerHelper=helperPath();
+            if(selectedPlanHelper(plannerHelper))plannerPin=selectedPlanWorkerPin(key,selectedPlan);
+        }catch(...){done({},"编排授权已变化。");return;}
+        if(plannerPin.isEmpty()){done({},"编排助手不可用。");return;}
+    }
+    const bool pairedPlanner=lane==1,pairedVision=lane==2;
+    const auto owner=lane?db.get("jobs",key):QJsonObject{};
+    const auto reg=lane?db.get("connections",owner.value("connectionId").toString()):QJsonObject{};
+    const auto selected=owner.value("requestedModel").toString();
+    const auto recog=pairedVision?sourceRecognitionRequestSnapshot({}).value("route").toObject():QJsonObject{};
+    const auto approved=reg.value("endpoint").toString();
+    const auto pinnedModel=pairedPlanner?selected:recog.value("visionModel").toString();
+    const bool ordinaryVision=lane==8&&selectedRecognition.context.ordinary;
+    const auto ordinaryURL=ordinaryVision?selectedRecognition.context.snapshot.value("finalVisualEndpoint").toString():QString{};
+    const auto ordinaryModel=ordinaryVision?selectedRecognition.context.snapshot.value("route").toObject().value("visionModel").toString():QString{};
+    const auto workerCurrent=[this,key,lane,owner,reg,recog,request,connection,operation,selected,approved,pinnedModel,nativeRolePhase,mixedOwner,selectedPhase,
+                              ordinaryVision,ordinaryURL,ordinaryModel,ordinaryPlanner,selectedPlan,plannerPin,plannerHelper,singleCurrent](bool handoff){
+        if(!singleCurrent())return false;
+        if(ordinaryPlanner){
+            try{
+                namespace C=SourceUnderstandingCatalog;
+                const auto pid=owner.value("projectId").toString(),mid=owner.value("messageId").toString();
+                const auto cid=owner.value("connectionId").toString();
+                if(shuttingDown||!activeJobs.contains(key)||!C::id(pid)||!C::id(mid)||!C::id(cid)||
+                   current.value("id")!=pid||scope()!=pid||owner.value("scope")!=pid||owner.value("id")!=key||
+                   owner.value("status")!="running"||owner.value("stage")!="plan"||owner.value("requiresTimelineEdit")!=true||
+                   db.get("paused",pid).value("value").toBool()||db.get("jobs",key)!=owner||db.get("connections",cid)!=reg||
+                   mixedCompositionRuns.contains(key)||normalRoleWorkerReservation(key)!=selectedPlanLane||
+                   !selectedPlanReserved(key)||plannerHelper!=helperPath()||!selectedPlanHelper(plannerHelper)||
+                   selectedPlanWorkerPin(key,selectedPlan)!=plannerPin)return false;
+                const auto user=C::ownerRow(db,pid,mid);
+                const auto identity=owner.value("sourceUnderstandingMultiRoleGrant").toObject();
+                const auto head=db.get("jobHeads",key);
+                if(!OwnerAuthorityExclusive::only(OwnerAuthorityExclusive::Family::MixedComposition,owner,head)||
+                   OwnerAuthorityExclusive::any(owner,head,{"directMixedOwnerProof","mixedCompositionAttempted",
+                     "sourceUnderstandingMultiRoleNativeReceipt"})||
+                   user.value("status")!="running"||identity.value("epoch").toInteger(-1)!=qint64(epochs.value(key))||
+                   !selectedPlanEnvelope(owner,user,reg,request,plannerPin))return false;
+                // Final owner check includes the live credential, selected
+                // evidence and consent. Claim once and hand off once only.
+                return selectedPlanWorkerCurrent(key,request,selectedPlan,handoff);
+            }catch(...){return false;}
+        }
+        if(normalRoleWorkerReservation(key)!=lane)return false;
+        if(connection.contains("ordinaryVisual")!=ordinaryVision)return false;
+        if(lane==8)return !nativeRolePhase&&!mixedOwner&&operation=="analyze"&&
+            (!ordinaryVision||(!ordinaryURL.isEmpty()&&!ordinaryModel.isEmpty()&&
+             SourceUnderstandingPlanProof::ordinaryRecognitionDestination(reg.value("endpoint").toString())==ordinaryURL&&
+             connection.value("endpoint")==ordinaryURL&&connection.value("visionModel")==ordinaryModel))&&
+            selectedRecognitionWorkerCurrent(key,request,selectedPhase,handoff);
+        if(selectedPhase)return false;
+        if(lane==4)return !nativeRolePhase&&operation=="sourceUnderstandingMultiRolePlan"&&
+            mixedCompositionWorkerCurrent(key,request,mixedOwner,handoff);
+        if(mixedOwner||operation=="sourceUnderstandingMultiRolePlan")return false;
+        if(!lane)return !nativeRolePhase;
+        if((lane!=1&&lane!=2)||!nativeRolePhase||!nativeRolePhase()||shuttingDown||!activeJobs.contains(key)||
+           db.get("jobs",key)!=owner||owner.value("status")!="running"||db.get("connections",owner.value("connectionId").toString())!=reg||
+           connection.value("kind")!="api"||connection.value("endpoint")!=approved||connection.value("model")!=selected||
+           !connection.value("apiKey").toString().isEmpty()||pinnedModel.isEmpty()||pinnedModel.size()>128)return false;
+        if(lane==1)return key==normalRoleJob&&operation=="roleCompositionSemanticCandidate"&&normalRolePlannerEgressCurrent(key,request);
+        const auto mid=owner.value("messageId").toString(),queue=owner.value("sourceUnderstandingQueue").toString();
+        const auto origin=db.get(H::space+"/childOrigin",mid);
+        return key==normalRoleChildJob&&operation=="analyze"&&normalRolePending&&
+            origin==QJsonObject{{"project",owner.value("projectId")},{"parent",normalRoleJob},{"child",mid}}&&
+            db.get(H::space+"/childJob",key)==origin&&normalRolePending->childBinding().value("job")==key&&
+            normalRoleChildCurrent(mid,queue)&&normalRolePending->envelope().value("snapshot").toObject().value("route")==recog&&
+            recog.value("kind")=="api"&&recog.value("selectedModel")==selected&&recog.value("endpoint")==approved&&
+            recog.value("connectionId")==owner.value("connectionId")&&connection.value("visionModel")==pinnedModel&&connection.value("vision")==true&&
+            request.value("multimodalEvidenceVersion")==1&&request.value("assetKind")=="video"&&request.value("sourceStudy")==false&&
+            RoleCompositionPlan::keys(request,{"op","multimodalEvidenceVersion","path","assetKind","sourceRanges","durationMs","sourceStudy","sampling","sourceKey","cacheDir","connection"});
+    };
+    const bool nativeRemoteAnalysis = lane||operation == "readonlyIntentProposal" || operation == "normalDraftIntentProposal" || (operation == "analyze" &&
+        (provider == "api" || (provider == "gemini" && !connection.value("apiKey").toString().isEmpty())) &&
+        (connection.value("vision").toBool() || request.value("remoteVision").toBool() ||
+         !connection.value("visionModel").toString().isEmpty()));
+    if (nativeRemoteAnalysis && shuttingDown) return;
+    if(!workerCurrent(false)){done({},"素材模型授权已变化。");return;}
+    QString pinnedURL;
+    if(pairedPlanner||pairedVision){
+        QUrl url(approved,QUrl::StrictMode);
+        if(!approved.startsWith("http://127.0.0.1:")||!url.isValid()||url.host()!="127.0.0.1"||url.port()<=0||
+           !url.userInfo().isEmpty()||url.hasQuery()||url.hasFragment()||
+           !QStringList{"","/","/v1","/v1/","/chat/completions","/v1/chat/completions"}.contains(url.path(QUrl::FullyEncoded))){
+            done({},"素材模型授权已变化。");return;
+        }
+        auto path=url.path();while(path.endsWith('/'))path.chop(1);
+        if(!path.endsWith("/chat/completions"))path+="/chat/completions";
+        url.setPath(path);pinnedURL=url.toString(QUrl::FullyEncoded);
+    }
     const QJsonObject worker{{"requestId", newId()}, {"jobId", Diagnostics::id(key)}, {"operation", operation},
         {"provider", QStringList{"api", "local", "codex", "gemini", "antigravity", "fish", "azure"}.contains(provider)
             ? provider : QString{}}};
@@ -1145,7 +1698,10 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         if (jsonError) data["jsonError"] = jsonError;
         Diagnostics::record("worker.finished", data, reason.isEmpty() ? Diagnostics::Level::Info : Diagnostics::Level::Warning);
     };
-    const auto exe = helperPath();
+    const auto exe = ordinaryPlanner ? plannerHelper : helperPath();
+    if(flashEvidence&&!FlashEvidence::sameBundleHelper(exe)){
+        done({}, "找不到同包在线首剪助手，未发送。");return;
+    }
     if (exe.isEmpty()) {
         report("worker_not_found");
         done({}, "找不到应用内置的 AI 助手");
@@ -1156,15 +1712,141 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         done({}, "操作已经在进行");
         return;
     }
+    // A reservation can only refuse work. Never replay an uncertain request,
+    // even if the process terminates before it delivers its first byte.
+    std::shared_ptr<FlashOriginRun> flashRun;
+    QString flashLedgerKey,flashRequestHash,flashAsset;
+    QJsonObject flashClaim,flashPlanObservations;
+    if(flashEvidence){
+        bool reserved=false;
+        try{
+            db.transaction([&]{
+                const auto pid=dispatch.value("projectId").toString(),mid=dispatch.value("messageId").toString();
+                const auto proof=dispatch.value("providerWholeScopeAtSend").toObject();
+                const auto sources=proof.value("sources").toObject();
+                const auto doc=db.get("documents",pid);
+                if(!singleCurrent()||!flashOriginJobOwnerCurrent(dispatch)||mid.isEmpty()||sources.isEmpty()||
+                   !doc.value("clips").isArray()||!doc.value("clips").toArray().isEmpty()||
+                   db.get("jobs",key)!=dispatch||dispatch.value("id")!=key||dispatch.value("wantsExport").toBool())return;
+                const auto ledgerKey=QString::fromLatin1(QCryptographicHash::hash(
+                    QJsonDocument(QJsonArray{pid,mid}).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256).toHex());
+                auto claims=db.get("singleVisionHandoffs",ledgerKey);
+                if(!claims.isEmpty()&&(claims.value("job")!=key||!claims.value("assets").isObject()||claims.contains("planner")))return;
+                const auto basis=flashOriginBasis(dispatch,doc);
+                if(basis.isEmpty())return;
+                flashRun=flashOriginRun;
+                if(claims.isEmpty()){
+                    if(operation!="analyze" || !flashRun || !flashRun->basis.isEmpty())return;
+                    flashRun->basis=basis;
+                }
+                if(!flashRun || flashRun->consumed || flashRun->basis!=basis ||
+                   flashRun->session!=selectedHistorySession || flashRun->epoch!=epochs.value(key) ||
+                   !flashRun->planner.isEmpty())return;
+                auto assets=claims.value("assets").toObject();
+                if(assets.size()!=flashRun->observations.size())return;
+                for(auto it=assets.constBegin();it!=assets.constEnd();++it)
+                    if(flashRun->observations.value(it.key()).toObject().value("frames")!=it.value())return;
+                if(operation=="analyze"){
+                    const auto aid=dispatch.value("analysisAssetId").toString();
+                    const auto source=sources.value(aid).toObject();
+                    const auto duration=source.value("durationMs").toInteger(-1);
+                    const auto samples=request.value("sampling").toObject().value("samples").toArray();
+                    if(aid.isEmpty()||assets.contains(aid)||source.value("id")!=aid||source.value("available")!=true||
+                       source.value("kind")!="video"||source.value("path")!=request.value("path")||
+                       source.value("ranges")!=request.value("sourceRanges")||duration<=0||duration>2048000||
+                       duration!=request.value("durationMs").toInteger(-1)||flashPictures!=(duration+999)/1000)return;
+                    for(qint64 i=0;i<samples.size();++i){
+                        const auto s=samples.at(i).toObject();
+                        if(s.size()!=3||s.value("startMs").toInteger(-1)!=i*1000||s.value("sampleMs").toInteger(-1)!=i*1000||
+                           s.value("endMs").toInteger(-1)!=qMin<qint64>(duration,i*1000+1000))return;
+                    }
+                    flashAsset=aid;
+                    assets[aid]=flashPictures;
+                }else{
+                    QSet<QString> verified;
+                    for(const auto &entry:dispatch.value("analysis").toArray()){
+                        const auto r=entry.toObject();const auto aid=r.value("assetId").toString();
+                        if(aid.isEmpty()||verified.contains(aid)||!assets.contains(aid)||!sources.contains(aid)||
+                           r.value("sourceRanges")!=sources.value(aid).toObject().value("ranges"))return;
+                        verified.insert(aid);
+                    }
+                    if(verified.size()!=sources.size()||assets.size()!=sources.size())return;
+                    flashPlanObservations=flashOriginObservations(dispatch,flashRun->observations);
+                    if(flashPlanObservations.isEmpty())return;
+                    claims["planner"]=true;
+                }
+                // The full request carries a credential. Hash only the bounded recipe
+                // or already-projected plan envelope, never connection or raw stdin.
+                QJsonObject projected;
+                if(operation=="analyze"){
+                    projected={{"assetId",flashAsset},{"sampling",request.value("sampling")},
+                               {"sourceRanges",request.value("sourceRanges")}};
+                }else{
+                    // Swift verifies this exact envelope SHA against the canonical payload.
+                    const auto payloadHash=request.value("providerEnvelope").toObject().value("sha256").toString();
+                    static const QRegularExpression hex(QStringLiteral(R"(\A[0-9a-f]{64}\z)"));
+                    if(!hex.match(payloadHash).hasMatch())return;
+                    projected={{"payloadSha256",payloadHash}};
+                }
+                flashRequestHash=ScopeEvidence::snapshotHash(QJsonObject{{"operation",operation},
+                    {"attempt",worker.value("requestId")},{"basisHash",ScopeEvidence::snapshotHash(basis)},{"input",projected}});
+                if(projected.isEmpty() || flashRequestHash.isEmpty())return;
+                claims["job"]=key;claims["assets"]=assets;
+                flashLedgerKey=ledgerKey;flashClaim=claims;
+                db.put("singleVisionHandoffs",ledgerKey,claims);
+                require(db.get("singleVisionHandoffs",ledgerKey)==claims,"画面请求记录不可用");
+                reserved=true;
+            });
+        }catch(...){reserved=false;}
+        if(!reserved || flashOriginRun!=flashRun){done({},"本轮来源或请求已变化，不重复发送。");return;}
+    }
+    const auto flashCurrent=[this,key,flashRun,flashAsset,flashLedgerKey,flashClaim,stage=dispatch.value("stage")]{
+        if(!flashRun || flashOriginRun!=flashRun || flashRun->consumed ||
+           flashRun->session!=selectedHistorySession || flashRun->epoch!=epochs.value(key) ||
+           !flashRun->planner.isEmpty())return false;
+        const auto job=db.get("jobs",key);
+        return flashOriginJobOwnerCurrent(job) && job.value("stage")==stage &&
+             (flashAsset.isEmpty() || job.value("analysisAssetId")==flashAsset) &&
+            db.get("singleVisionHandoffs",flashLedgerKey)==flashClaim &&
+            flashOriginBasis(job,db.get("documents",job.value("projectId").toString()))==flashRun->basis;
+    };
     Diagnostics::record("worker.started", worker);
     auto p = new AssistantProcess(this);
     workers.insert(key, p);
+    // This comes from the native call site, not a model-provided field.
+    // Native-owned observations must never self-renew their source send
+    // authority inside the helper after a malformed response.
+    if (operation == "analyze") request["nativeManagedVisualRequest"] = true;
+    if (flashEvidence) request[FlashEvidence::marker] = true;
+    p->setProperty("nativeRemoteAnalysis", nativeRemoteAnalysis);
     if (request["op"] == "speak" || request["op"] == "separateVocals")
         request["speechMode"] = speechMode();
     auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
-    auto env = QProcessEnvironment::systemEnvironment();
+    // The text-only Swift helper needs no inherited credentials, loader
+    // overrides, proxies or provider/feature flags. Mac passes this exact
+    // dictionary to posix_spawn. The credential remains stdin-only.
+    auto env = (ordinaryPlanner || flashEvidence) ? QProcessEnvironment{} : QProcessEnvironment::systemEnvironment();
+    // Process-private restrictions, never copied from the caller's environment,
+    // model, persisted job or network data. Each helper has one operation.
+    env.remove("ANTCUT_INTERNAL_NORMAL_ROLE_URL");env.remove("ANTCUT_INTERNAL_NORMAL_ROLE_MODE");env.remove("ANTCUT_INTERNAL_NORMAL_ROLE_MODEL");
+    env.remove("ANTCUT_INTERNAL_ORDINARY_VISION_URL");env.remove("ANTCUT_INTERNAL_ORDINARY_VISION_MODEL");
+    for(const auto&name:env.keys())
+        if(name.startsWith("ANTCUT_INTERNAL_ORDINARY_PLANNER_"))env.remove(name);
+    if(ordinaryPlanner){
+        env.insert("ANTCUT_INTERNAL_ORDINARY_PLANNER_URL",plannerPin.value("url").toString());
+        env.insert("ANTCUT_INTERNAL_ORDINARY_PLANNER_MODEL",plannerPin.value("model").toString());
+        env.insert("ANTCUT_INTERNAL_ORDINARY_PLANNER_REVIEW_SHA256",plannerPin.value("reviewSHA").toString());
+    }
+    if(ordinaryVision){
+        env.insert("ANTCUT_INTERNAL_ORDINARY_VISION_URL",ordinaryURL);
+        env.insert("ANTCUT_INTERNAL_ORDINARY_VISION_MODEL",ordinaryModel);
+    }
+    if(!pinnedURL.isEmpty()){
+        env.insert("ANTCUT_INTERNAL_NORMAL_ROLE_URL",pinnedURL);env.insert("ANTCUT_INTERNAL_NORMAL_ROLE_MODEL",pinnedModel);
+        env.insert("ANTCUT_INTERNAL_NORMAL_ROLE_MODE",pairedPlanner?"picture-plan":"visual-observe");
+    }
 #ifndef Q_OS_WIN
-    env.insert("PATH",
+    if(!ordinaryPlanner && !flashEvidence)env.insert("PATH",
                QDir::homePath() + "/.local/bin:" + QDir::homePath() +
                    "/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:" + env.value("PATH", "/usr/bin:/bin"));
 #endif
@@ -1198,19 +1880,124 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         };
         connect(p, &AssistantProcess::readyReadStandardError, this, drainStages);
     }
-    auto finish = [this, key, p, done, delivered, drainStages, report](QString err, const QString &processReason = {}) {
+    using UsageStep = SelectedPlanUsage::Step;
+    const auto note = [this, attempt = ordinaryPlanner ? SelectedPlanUsage::Attempt::from(owner)
+                                                      : SelectedPlanUsage::Attempt{}](UsageStep step) {
+        try {
+            attempt.record(db, step);
+        } catch (...) {
+            // Diagnostic already recorded. Approval must be durable before
+            // this worker can start; failure to upgrade keeps uncertainty.
+            return false;
+        }
+        // Never emit UI callbacks synchronously before the handoff check.
+        QTimer::singleShot(0, this, [this] { emit usageChanged(); });
+        return true;
+    };
+    auto finish = [this, key, p, done, delivered, drainStages, report, ordinaryPlanner, selected, note, singleCurrent,
+                   flashEvidence,flashPictures,flashRun,flashCurrent,flashAsset,flashRequestHash,
+                   flashPlanObservations,flashLedgerKey,flashClaim](QString err, const QString &processReason = {}) {
         if (*delivered)
             return;
         *delivered = true;
         if (drainStages)
             drainStages();
-        if (workers.value(key) == p)
+        const bool ownsWorker=workers.value(key)==p;
+        if (ownsWorker)
             workers.remove(key);
         auto data = p->readAllStandardOutput();
+        if(ordinaryPlanner&&(!ownsWorker||!activeJobs.contains(key)||!err.isEmpty()||data.size()>256*1024)){
+            data.clear();
+            if(err.isEmpty())err="编排请求未完成。";
+        }
         QJsonParseError parseError;
         auto json = QJsonDocument::fromJson(data, &parseError).object();
+        // Consume the worker-only proof. The return object, job/chat rows and
+        // all subsequent worker envelopes still never contain this raw proof.
+        const auto flashReceipt=json.take(FlashEvidence::receipt);
+        if(flashEvidence&&(!ownsWorker || !err.isEmpty() || json.contains("error") ||
+                !FlashEvidence::validReceipt(flashReceipt,flashPictures))){
+            const auto workerError=json.value("error").toString();
+            const bool trustedLocalError=ownsWorker && err.isEmpty() && json.size()==1 &&
+                QStringList{"模型服务未授权，未重试","模型服务限流，未重试","账号速率受限，未重试","模型服务繁忙，未重试","账号额度受限，未重试","账号未开放此模型，未重试","模型服务未确认，未重试","在线首剪传输未确认，未重试","在线首剪超时，未重试",
+                            "在线首剪模型或地址不符，未发送","在线首剪答复未完整核对，未接纳"}.contains(workerError);
+            json={};
+            err=trustedLocalError?workerError:QStringLiteral("在线首剪请求未确认，未重试。");
+        }
+        if(!singleCurrent()){
+            const auto usage = json.value("usage");
+            json = {};
+            if(usage.isObject())json["usage"] = usage;
+            err = "单模型连接已变化，结果未采用。";
+        }else if (flashEvidence && err.isEmpty()) {
+            const auto remember=[&]{
+                if(!flashCurrent())return false;
+                const auto seal=flashReceipt.toObject();
+                const auto receiptHash=ScopeEvidence::snapshotHash(seal),setHash=FlashEvidence::receiptSetHash(seal);
+                if(receiptHash.isEmpty() || setHash.isEmpty())return false;
+                const QJsonObject entry{{"requestHash",flashRequestHash},{"receiptHash",receiptHash},{"receiptSetHash",setHash},
+                    {"requests",seal.value("batchCount")},{"frames",flashPictures}};
+                if(!flashAsset.isEmpty()){
+                    const auto segments=json.value("analysis").toObject().value("segments");
+                    if(flashRun->observations.contains(flashAsset) || !segments.isArray() ||
+                       segments.toArray().size()!=flashPictures)return false;
+                    const auto segmentsHash=ScopeEvidence::snapshotHash(QJsonObject{{"segments",segments}});
+                    if(segmentsHash.isEmpty())return false;
+                    auto observed=entry;
+                    observed.insert("segmentsHash",segmentsHash);
+                    flashRun->observations.insert(flashAsset,observed);
+                }else{
+                    const auto job=db.get("jobs",key),checked=flashOriginObservations(job,flashRun->observations);
+                    const auto cmds=json.value("commands").toArray();
+                    if(checked.isEmpty() || checked!=flashPlanObservations || cmds.size()!=1)return false;
+                    const auto cmd=cmds.first().toObject();
+                    if(cmd.size()!=2 || cmd.value("type")!="assembleVideo" || cmd.value("segments").toArray().isEmpty())return false;
+                    auto plan=entry;
+                    plan.insert("commandHash",ScopeEvidence::snapshotHash(cmd));
+                    plan.insert("observationsHash",ScopeEvidence::snapshotHash(checked));
+                    plan.insert("ledgerKey",flashLedgerKey);
+                    plan.insert("ledgerHash",ScopeEvidence::snapshotHash(flashClaim));
+                    if(plan.value("commandHash").toString().isEmpty() ||
+                       plan.value("observationsHash").toString().isEmpty() ||
+                       plan.value("ledgerHash").toString().isEmpty())return false;
+                    flashRun->planner=plan;
+                }
+                return true;
+            };
+            bool kept=false;
+            try{kept=remember();}catch(const std::exception &){}
+            if(!kept){
+                const auto usage=json.value("usage");
+                json={};
+                if(usage.isObject())json["usage"]=usage;
+                err=QStringLiteral("本轮在线回执与草稿不一致，未采用。");
+            }
+        }
+        if(flashEvidence && !err.isEmpty() && flashOriginRun==flashRun)flashOriginRun.reset();
+        if(flashEvidence && err.isEmpty()){
+            // Local numeric observation only. No prompts, names, reply text or provider IDs.
+            const auto seal=flashReceipt.toObject();
+            Diagnostics::record("worker.flash_receipt_validated",
+                {{"jobId",Diagnostics::id(key)},{"model",FlashEvidence::model},{"batchCount",seal.value("batchCount")},
+                 {"imageCount",flashPictures},{"receiptSetSha256",FlashEvidence::receiptSetHash(seal)}});
+        }
+        if(ordinaryPlanner&&err.isEmpty()&&!selectedPlanResult(json,selected)){
+            const auto reason=json.value("error").toString();
+            // Only exact pre-POST singletons from the still-owned local helper.
+            // Arbitrary error text, a network failure or a missing result never qualifies.
+            if (!shuttingDown && (data == QByteArrayLiteral(R"({"error":"编排资料校验失败"})") ||
+                                  data == QByteArrayLiteral(R"({"error":"编排授权已变化"})")))
+                note(UsageStep::LocalRefusal);
+            const QJsonObject counted{{"error","编排结果无效"},
+                {"usage",QJsonObject{{"provider","api"},{"model",selected},{"remoteRequests",1}}}};
+            if(json!=counted)json={};
+            err=QStringList{"编排授权已变化","编排资料校验失败","编排请求未完成","编排结果无效"}.contains(reason)?
+                reason:QStringLiteral("编排结果无效");
+        }
         if (err.isEmpty())
-            err = json["error"].toString();
+            // Read the optional worker error without inserting an absent key.
+            // Strict one-shot provider contracts bind the exact result object.
+            err = json.value("error").toString();
         if (err.isEmpty() && json.isEmpty())
             err = "AI 助手没有返回可读结果";
         const auto reason = !processReason.isEmpty() ? processReason : err.isEmpty() ? QString{} : Diagnostics::errorCode(err);
@@ -1227,6 +2014,13 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         }
     };
 #ifdef Q_OS_MAC
+    if (ordinaryPlanner) {
+        connect(p, &AssistantProcess::failedToStart, this, [note] { note(UsageStep::NotDispatched); });
+        connect(p, &AssistantProcess::requestPipeClosed, this, [this, p, key, note](bool complete) {
+            if (!shuttingDown && workers.value(key) == p && activeJobs.contains(key))
+                note(complete ? UsageStep::Dispatched : UsageStep::NotDispatched);
+        });
+    }
     connect(p, &AssistantProcess::failedToStart, this, [finish, p](const QString &error) {
         p->deleteLater();
         finish(error, "worker_start_failed");
@@ -1234,7 +2028,13 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
 #else
     p->setProgram(exe);
     p->setProcessEnvironment(env);
-    connect(p, &AssistantProcess::started, this, [p, bytes] {
+    connect(p, &AssistantProcess::started, this, [this, p, bytes, key, nativeRemoteAnalysis, workerCurrent] {
+        // A stop while the HTTP analysis child was still starting must
+        // not feed the old request into a newly started process.
+        if (nativeRemoteAnalysis && (workers.value(key) != p||!workerCurrent(true))) {
+            p->kill();
+            return;
+        }
         p->write(bytes);
         p->closeWriteChannel();
     });
@@ -1245,11 +2045,12 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         }
     });
 #endif
-    connect(p, &AssistantProcess::finished, this, [finish, p](int, QProcess::ExitStatus status) {
+    connect(p, &AssistantProcess::finished, this, [finish, p, ordinaryPlanner](int code, QProcess::ExitStatus status) {
         p->deleteLater();
-        finish(status == QProcess::CrashExit ? "助手进程已停止" : QString());
+        finish(status == QProcess::CrashExit || (ordinaryPlanner&&code!=0) ? "助手进程已停止" : QString());
     });
     auto timeout = new QTimer(p);
+    if (nativeRemoteAnalysis) timeout->setObjectName("nativeRemoteAnalysisDeadline");
     timeout->setSingleShot(true);
     const bool httpConnection = connection["kind"] == "api" ||
         (connection["kind"] == "gemini" && !connection["apiKey"].toString().isEmpty());
@@ -1258,21 +2059,53 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
     const bool apiModels = operation == "models" && connection["kind"] == "api";
     int seconds = 15 * 60;
     if (apiTest) seconds = 25;
-    else if (apiPlan) seconds = 125;
+    else if (apiPlan || ordinaryPlanner) seconds = 125; // Swift POST deadline: 90s
     else if (apiModels) seconds = 75;
     else if (key == "voiceModel/install") seconds = 60 * 60;
     else if (operation == "separateVocals") seconds = 24 * 60 * 60;
     timeout->setInterval(seconds * 1000);
-    connect(timeout, &QTimer::timeout, p, [p, finish, apiTest, apiModels, apiPlan] {
+    connect(timeout, &QTimer::timeout, p, [p, finish, apiTest, apiModels, apiPlan, ordinaryPlanner] {
         auto message = QStringLiteral("AI 助手超时，可以重试本步");
         if (apiTest) message = QStringLiteral("连接测试超时，请检查网络和服务地址后重试");
         if (apiModels) message = QStringLiteral("获取模型超时，可以重试或手动填写模型 ID");
         if (apiPlan) message = QStringLiteral("生成剪辑计划超时，模型未及时返回完整结果，可重试");
+        if (ordinaryPlanner) message = QStringLiteral("编排请求超时。");
         p->kill();
         finish(message);
     });
+    if(selectedPhase){
+        auto *guard=new QTimer(p);
+        guard->setInterval(120);
+        // Complements native synchronous mutations for external file
+        // replacement noticed after handoff. Never grants egress itself.
+        connect(guard,&QTimer::timeout,this,[this,key,p,selectedPhase]{
+            if(workers.value(key)!=p||selectedRecognition.phase!=selectedPhase)return;
+            try{if(selectedPhase->current())return;}catch(...){}
+            observeSelectedRecognition(true);
+        });
+        guard->start();
+    }
+#ifdef Q_OS_MAC
+    // A durable approval is required before the final owner check, not
+    // between that check and start(). It can veto only; it grants nothing.
+    if (ordinaryPlanner && !note(UsageStep::Approved)) {
+        p->deleteLater();
+        finish(SelectedPlanUsage::approvalWriteFailed, SelectedPlanUsage::approvalWriteFailedCode);
+        return;
+    }
+#endif
     timeout->start();
 #ifdef Q_OS_MAC
+    bool flashMayStart=true;
+    if(flashEvidence){
+        try{flashMayStart=!*delivered && workers.value(key)==p && flashCurrent();}
+        catch(const std::exception &){flashMayStart=false;}
+    }
+    if((nativeRemoteAnalysis&&workers.value(key)!=p)||!workerCurrent(true)||!flashMayStart||
+       (ordinaryPlanner&&(*delivered||shuttingDown||workers.value(key)!=p||!activeJobs.contains(key)))){
+        if (ordinaryPlanner) note(UsageStep::NotDispatched);
+        p->deleteLater();finish("素材模型授权已变化。");return;
+    }
     p->start(exe, env, bytes);
 #else
     p->start();

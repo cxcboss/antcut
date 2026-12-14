@@ -250,7 +250,7 @@ Item {
     }
     readonly property var taskJobs: section === "批量任务"
         ? studio.jobs.filter(j => j.batchId || JobState.isProjectEdit(j)) : []
-    readonly property var filteredJobs: taskJobs.filter(j => jobFilter === "全部" || JobState.label(j.status) === jobFilter)
+    readonly property var filteredJobs: taskJobs.filter(j => jobFilter === "全部" || JobState.label(j) === jobFilter)
     property var groups: {
         let byId = {}, out = []
         for (let j of filteredJobs) {
@@ -304,7 +304,8 @@ Item {
             }
             AntComboBox {
                 visible: root.section === "批量任务"
-                model: ["全部", "排队中", "处理中", "已完成", "已暂停", "失败", "已取消"]
+                objectName: "managerJobFilter"
+                model: ["全部", "排队中", "处理中", "待补充", "待确认", "已答复", "已完成", "部分已保存", "已暂停", "失败", "已取消"]
                 onActivated: root.jobFilter = currentText
             }
             AntField {
@@ -507,7 +508,7 @@ Item {
                             Layout.maximumWidth: content.width
                             font.weight: Font.DemiBold
                             wrapMode: Text.Wrap
-                            text: root.section === "批量任务" ? "批次 · " + (card.record.items || []).length + " 个任务 · " + (card.record.items || []).filter(j => j.status === "completed").length + " 已完成" : card.record.name || card.record.text || card.record.label || card.record.path || ""
+                            text: root.section === "批量任务" ? "批次 · " + (card.record.items || []).length + " 个任务 · " + (card.record.items || []).filter(j => JobState.isEditComplete(j)).length + " 已完成" : card.record.name || card.record.text || card.record.label || card.record.path || ""
                         }
                         LabelText {
                             Layout.fillWidth: true
@@ -599,24 +600,29 @@ Item {
                                     }
                                 }
                                 AntProgressBar {
+                                    objectName: "managerJobProgress-" + modelData.id
                                     Layout.fillWidth: true
+                                    visible: JobState.showEditProgress(modelData)
                                     value: root.prog(modelData)
                                     indeterminate: modelData.status === "running" && modelData.stage === "plan"
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     LabelText {
-                                        text: modelData.error || modelData.phase || ""
+                                        text: JobState.detail(modelData)
                                         Layout.fillWidth: true
                                         font.pixelSize: 11
                                         wrapMode: Text.Wrap
                                     }
                                     ActionButton {
-                                        visible: ["failed", "error", "cancelled", "stopped", "canceled", "paused"].includes(modelData.status)
+                                        objectName: "managerJobRetry-" + modelData.id
+                                        visible: modelData.ordinarySelectedPlanVersion === undefined &&
+                                            ["failed", "error", "cancelled", "stopped", "canceled", "paused"].includes(modelData.status)
                                         text: modelData.status === "paused" ? "恢复" : "重试"
                                         onClicked: studio.retryJob(modelData.id)
                                     }
                                     ActionButton {
+                                        objectName: "managerJobCancel-" + modelData.id
                                         visible: ["pending", "queued", "running"].includes(modelData.status)
                                         text: "取消"
                                         onClicked: studio.cancelJob(modelData.id)

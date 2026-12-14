@@ -19,24 +19,141 @@ AntDialog {
     property int reviewEnd: 0
     property bool reviewing: false
     readonly property var plan: studio.portraitReport || ({})
-    readonly property var quality: studio.qualityReport || ({})
+    property var exportsReady: []
+    property bool recordsDirty: false
+    property var selectedRecord: null
+    property string scanRequest: ""
+    property string portraitRequest: ""
+    property string workspace: ""
+    property int dialogEpoch: 0
+    readonly property string cancelRequest: {
+        if (!visible || workspace !== studio.projectId || !studio.finishToolsRunning) return ""
+        if (portraitRequest && plan.status === "running" && plan.requestId === portraitRequest) return portraitRequest
+        return quality.status === "running" ? scanRequest : ""
+    }
+    readonly property bool recordMatches: !recordsDirty && sameRecord(selectedRecord, exportsReady[records.currentIndex])
+    readonly property var quality: {
+        const report = studio.qualityReport || {}
+        if (!scanRequest || report.requestId !== scanRequest) return {}
+        if (report.status === "ready" && (selectedRecord ?
+                report.exportId !== selectedRecord.id || report.projectId !== selectedRecord.projectId ||
+                report.recordPath !== selectedRecord.path : !!report.exportId || !!report.projectId))
+            return {status:"failed", message:"导出记录已变化，请重选。"}
+        return report
+    }
     readonly property var shots: plan.projectId === studio.project.id ? plan.rows || [] : []
     readonly property var selectedShots: shots.filter(s => s.transform && !omitted.includes(s.clipId)).map(s => s.clipId)
     readonly property bool planCurrent: plan.projectId === studio.project.id && plan.revision === studio.project.revision
-    readonly property var exportsReady: studio.exportTasks.filter(t => t.status === "completed" && t.path)
     function time(ms) {
         ms = Math.max(0, Math.round(ms || 0))
         return Math.floor(ms / 60000) + ":" + String(Math.floor(ms / 1000) % 60).padStart(2,"0")
                 + "." + String(ms % 1000).padStart(3,"0")
     }
+    function sameRecord(a, b) {
+        return !!a && !!b && a.id === b.id && a.path === b.path && a.projectId === b.projectId
+    }
+    function releaseScan() {
+        const request = scanRequest
+        scanRequest = ""
+        if (request) studio.releaseFinishRequest(request, workspace)
+    }
+    function clearReport() {
+        releaseScan()
+        stopReview()
+    }
+    function selectRecord(row) {
+        const index = exportsReady.findIndex(t => sameRecord(t, row))
+        const changed = index < 0 || !sameRecord(row, selectedRecord)
+        if (changed) {
+            releaseScan()
+            selectedRecord = index < 0 ? null : exportsReady[index]
+        }
+        records.currentIndex = index
+        if (changed) stopReview()
+    }
+    function refreshRecords() {
+        const tasks = studio.exportTasks
+        const seen = new Set(), duplicates = new Set()
+        for (const t of tasks) {
+            if (seen.has(t.id)) duplicates.add(t.id)
+            seen.add(t.id)
+        }
+        const next = tasks.filter(t => t.status === "completed" && !duplicates.has(t.id) &&
+                [t.id, t.path, t.projectId].every(v => typeof v === "string" && v.trim().length))
+            .map(t => ({id:t.id, path:t.path, projectId:t.projectId, label:(t.name || "视频") + "  ·  " + t.path}))
+        // Deferring the model must not defer revoking a vanished or moved record.
+        if (selectedRecord && !next.some(t => sameRecord(t, selectedRecord))) selectRecord(null)
+        if (recordsDirty) return
+        // Ignore progress-only changes. Never replace choices under a pressed delegate.
+        if (next.length === exportsReady.length &&
+                next.every((t, i) => sameRecord(t, exportsReady[i]) && t.label === exportsReady[i].label)) return
+        if (records.popup.visible) {
+            recordsDirty = true
+            records.popup.close()
+            return
+        }
+        exportsReady = next
+        if (selectedRecord) selectRecord(selectedRecord)
+        else records.currentIndex = -1
+    }
+    function finishRecordsRefresh() {
+        if (!recordsDirty) return
+        recordsDirty = false
+        if (visible) refreshRecords()
+        if (selectedRecord) selectRecord(selectedRecord)
+        else records.currentIndex = -1
+    }
+    function activateRecord(index) {
+        if (recordsDirty || !records.enabled || index !== records.currentIndex) return
+        const target = records.model[index]
+        refreshRecords()
+        selectRecord(!recordsDirty && target && studio.finishedRecordMatches(target.path, target.id, target.projectId)
+                     ? target : null)
+    }
     function openExport(row) {
         qualityTab = true
         open()
-        if (!studio.finishToolsRunning) scan(row.path, row.id)
+        selectRecord(row?.status === "completed" ? row : null)
+        scanRecord()
     }
-    function scan(path, id) {
-        stopReview()
-        studio.scanFinishedVideo(String(path), id)
+    function scanRecord() {
+        if (!visible || !qualityTab || studio.finishToolsRunning || !recordMatches) return
+        const target = selectedRecord
+        refreshRecords()
+        clearReport()
+        if (!recordMatches || !sameRecord(target, selectedRecord) || studio.finishToolsRunning) return
+        const previous = studio.qualityReport.requestId
+        const epoch = dialogEpoch
+        const scope = workspace
+        studio.scanFinishedRecord(target.path, target.id, target.projectId)
+        claimReport(previous, epoch, scope, sameRecord(target, selectedRecord))
+    }
+    function claimReport(previous, epoch, scope, targetUnchanged) {
+        const result = studio.qualityReport
+        if (!result.requestId || result.requestId === previous) return
+        if (!visible || !qualityTab || dialogEpoch !== epoch || scope !== studio.projectId || !targetUnchanged) {
+            studio.releaseFinishRequest(result.requestId, scope)
+            return
+        }
+        if (result.reason === "record_changed") selectRecord(null)
+        scanRequest = result.requestId || ""
+    }
+    function startPortrait() {
+        omitted = []
+        const previous = plan.requestId
+        const epoch = dialogEpoch
+        const scope = workspace
+        studio.analyzePortrait()
+        if (plan.status !== "running" || !plan.requestId || plan.requestId === previous) return
+        if (visible && dialogEpoch === epoch && scope === studio.projectId) portraitRequest = plan.requestId
+        else studio.releaseFinishRequest(plan.requestId, scope)
+    }
+    function releaseDialogRequests() {
+        ++dialogEpoch
+        studio.releaseFinishRequest(portraitRequest, workspace)
+        portraitRequest = ""
+        chooseFile.owner = null
+        selectRecord(null)
     }
     function stopReview() {
         if (previewFrame.player.playing) previewFrame.player.playPause()
@@ -44,17 +161,54 @@ AntDialog {
         reviewing = false
     }
     function playRange(start, end) {
+        if (selectedRecord) refreshRecords()
+        if (!visible || !qualityTab || recordsDirty || quality.status !== "ready" || !quality.canPreview) return
+        const request = scanRequest
+        const scope = workspace
+        if (!studio.finishedReviewCurrent(request, scope)) {
+            selectRecord(null)
+            return
+        }
         const player = previewFrame.player
         if (!reviewing && !player.openSource(quality.asset)) return
-        if (media.playing) media.playPause()
         reviewing = true
+        if (scanRequest !== request || !studio.finishedReviewCurrent(request, scope)) {
+            selectRecord(null)
+            return
+        }
+        if (media.playing) media.playPause()
         reviewEnd = end
         player.seek(start)
         if (!player.playing) player.playPause()
     }
-    onClosed: stopReview()
+    onAboutToShow: {
+        ++dialogEpoch
+        workspace = studio.projectId
+        refreshRecords()
+    }
+    onAboutToHide: releaseDialogRequests()
     onQualityTabChanged: if (!qualityTab) stopReview()
 
+    Connections {
+        target: studio
+        function onExportsChanged() {
+            if (!sheet.visible) return
+            sheet.refreshRecords()
+            const target = sheet.selectedRecord
+            if (target && !studio.finishedRecordMatches(target.path, target.id, target.projectId)) sheet.selectRecord(null)
+        }
+        function onProjectChanged() {
+            if (!sheet.visible || sheet.workspace === studio.projectId) return
+            sheet.releaseDialogRequests()
+            sheet.workspace = studio.projectId
+        }
+    }
+    Connections {
+        target: records.popup
+        function onClosed() {
+            if (sheet.recordsDirty) Qt.callLater(sheet.finishRecordsRefresh)
+        }
+    }
     Connections {
         target: previewFrame.player
         function onPositionChanged() {
@@ -64,9 +218,22 @@ AntDialog {
     }
     FileDialog {
         id: chooseFile
+        property var owner: null
         title: "选择要质检的成片"
         nameFilters: ["视频文件 (*.mp4 *.mov *.m4v *.mkv *.webm *.avi *.mts *.m2ts)", "所有文件 (*)"]
-        onAccepted: sheet.scan(selectedFile, "")
+        onRejected: owner = null
+        onAccepted: {
+            const pick = owner
+            owner = null
+            const file = String(selectedFile)
+            if (!pick || pick.workspace !== studio.projectId || pick.epoch !== sheet.dialogEpoch ||
+                    !sheet.visible || !sheet.qualityTab ||
+                    studio.finishToolsRunning || !file.startsWith("file:")) return
+            sheet.selectRecord(null)
+            const previous = studio.qualityReport.requestId
+            studio.scanFinishedVideo(file, "")
+            sheet.claimReport(previous, pick.epoch, pick.workspace, !sheet.selectedRecord)
+        }
     }
 
     contentItem: ColumnLayout {
@@ -76,9 +243,17 @@ AntDialog {
             ActionButton { text: "成品质检"; active: sheet.qualityTab; onClicked: sheet.qualityTab = true }
             Item { Layout.fillWidth: true }
             ActionButton {
-                visible: studio.finishToolsRunning
+                property var pressedRequest: null
+                visible: !!sheet.cancelRequest
                 text: "取消分析"
-                onClicked: studio.cancelFinishAnalysis()
+                onPressed: pressedRequest = {id: sheet.cancelRequest, workspace: sheet.workspace, epoch: sheet.dialogEpoch}
+                onCanceled: pressedRequest = null
+                onClicked: {
+                    const original = pressedRequest
+                    pressedRequest = null
+                    if (original && original.id === sheet.cancelRequest && original.epoch === sheet.dialogEpoch)
+                        studio.cancelFinishRequest(original.id, original.workspace)
+                }
             }
         }
         ColumnLayout {
@@ -97,7 +272,7 @@ AntDialog {
                     primary: true
                     enabled: !studio.finishToolsRunning && !!studio.project.id && !studio.busy
                     text: sheet.plan.status === "running" ? "正在取帧…" : "分析镜头"
-                    onClicked: { sheet.omitted = []; studio.analyzePortrait() }
+                    onClicked: sheet.startPortrait()
                 }
             }
             LabelText {
@@ -189,25 +364,38 @@ AntDialog {
                 Layout.fillWidth: true
                 AntComboBox {
                     id: records
+                    objectName: "finishExportRecord"
                     Layout.fillWidth: true
-                    model: sheet.exportsReady.map(t => t.name + "  ·  " + t.path)
-                    displayText: count ? currentText : "暂无已完成的导出"
+                    Layout.minimumWidth: 0
+                    model: sheet.exportsReady
+                    textRole: "label"
+                    valueRole: "id"
+                    displayText: sheet.recordMatches ? currentText : count ? "选择导出记录" : "暂无已完成的导出"
                     enabled: count > 0 && !studio.finishToolsRunning
+                    onActivated: index => sheet.activateRecord(index)
                 }
                 ActionButton {
                     objectName: "scanExportRecord"
                     primary: true
                     text: "扫描导出记录"
-                    enabled: !studio.finishToolsRunning && records.currentIndex >= 0 && records.currentIndex < sheet.exportsReady.length
-                    onClicked: { const row = sheet.exportsReady[records.currentIndex]; sheet.scan(row.path,row.id) }
+                    enabled: !studio.finishToolsRunning && sheet.recordMatches
+                    onClicked: sheet.scanRecord()
                 }
-                ActionButton { text: "选成品文件…"; enabled: !studio.finishToolsRunning; onClicked: chooseFile.open() }
+                ActionButton {
+                    text: "选成品文件…"
+                    enabled: !studio.finishToolsRunning
+                    onClicked: {
+                        chooseFile.owner = {workspace: studio.projectId, epoch: sheet.dialogEpoch}
+                        chooseFile.open()
+                    }
+                }
             }
             LabelText {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 color: Theme.secondary
-                text: sheet.quality.status === "running" ? "正在扫描成片的黑场、静帧、静音和响度…" :
+                text: studio.finishToolsRunning && !sheet.scanRequest ? "另有分析进行中" :
+                      sheet.quality.status === "running" ? "正在扫描成片的黑场、静帧、静音和响度…" :
                       sheet.quality.message || (sheet.quality.status === "ready" ? sheet.quality.asset.name + "  ·  "
                         + sheet.time(sheet.quality.durationMs) + (sheet.quality.hasAudio ? "  ·  整体响度 " + sheet.quality.loudness
                         + " LUFS  ·  真峰值 " + sheet.quality.peak + " dBTP" : "  ·  无音轨") :
@@ -215,7 +403,7 @@ AntDialog {
                 textFormat: Text.PlainText
             }
             ActionButton {
-                visible: sheet.quality.status === "ready" && !sheet.reviewing
+                visible: sheet.quality.status === "ready" && !!sheet.quality.canPreview && !sheet.reviewing
                 text: "预览整部成片"
                 onClicked: sheet.playRange(0,sheet.quality.durationMs)
             }
@@ -265,7 +453,11 @@ AntDialog {
                             LabelText { Layout.fillWidth: true; text: finding.modelData.label; font.weight: finding.modelData.expected ? Font.Normal : Font.DemiBold }
                             LabelText { color: Theme.secondary; font.pixelSize: 11; text: sheet.time(finding.modelData.startMs) + " – " + sheet.time(finding.modelData.endMs) }
                         }
-                        ActionButton { text: "播放此段"; onClicked: sheet.playRange(finding.modelData.startMs,finding.modelData.endMs) }
+                        ActionButton {
+                            text: "播放此段"
+                            enabled: !!sheet.quality.canPreview
+                            onClicked: sheet.playRange(finding.modelData.startMs,finding.modelData.endMs)
+                        }
                     }
                 }
             }

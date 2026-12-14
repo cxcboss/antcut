@@ -1,4 +1,5 @@
 #include "edits.h"
+#include "timelinegapguard.h"
 #include "analysisinput.h"
 #include "exportselection.h"
 #include "store.h"
@@ -13,9 +14,11 @@ namespace {
 void shiftFollowing(QJsonArray &clips, qint64 from, qint64 delta, const QJsonObject &clip) {
     for (int index = 0; index < clips.size(); ++index) {
         auto other = clips.at(index).toObject();
-        if (other["track"] == "video" && other["id"] != clip["id"] &&
-            other["videoLane"].toString() == clip["videoLane"].toString() && other["startMs"].toInteger() >= from) {
-            other["startMs"] = other["startMs"].toInteger() + delta;
+        // Read-only lookup: optional primary lane absent must not become a
+        // persisted null merely because an authorized suffix start moved.
+        if (other.value("track") == "video" && other.value("id") != clip.value("id") &&
+            other.value("videoLane").toString() == clip.value("videoLane").toString() && other.value("startMs").toInteger() >= from) {
+            other["startMs"] = other.value("startMs").toInteger() + delta;
             clips[index] = other;
         }
     }
@@ -257,7 +260,7 @@ QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const Q
                 args["enabled"].isBool(), "无效的轨道启用状态");
         for (int index = 0; index < clips.size(); ++index) {
             auto clip = clips.at(index).toObject();
-            if (clip["track"] != track || clip["videoLane"].toString() != lane) continue;
+            if (clip.value("track") != track || clip.value("videoLane").toString() != lane) continue;
             clip["disabled"] = !args["enabled"].toBool();
             clips[index] = clip;
         }
@@ -350,51 +353,48 @@ QString Edit::applyTimelineAction(QJsonObject &doc, const QString &type, const Q
         return QStringLiteral("应用到全部字幕");
     }
     if (type == "closeVideoGaps") {
-        const auto gaps = videoGaps(doc);
+        // Check before videoTimelineRanges computes any signed endpoints.
+        for (const auto &value : std::as_const(clips)) {
+            const auto clip = value.toObject();
+            TimelineGap::checkedEnd(clip["startMs"].toInteger(), clip["durationMs"].toInteger());
+        }
         const auto video = videoTimelineRanges(doc);
-        if (gaps.isEmpty() || video.isEmpty()) return QStringLiteral("检查画面连续性");
+        const TimelineGap::Map gaps(video);
+        if (gaps.empty() || video.isEmpty()) return QStringLiteral("检查画面连续性");
         require(doc["workRange"].toObject().isEmpty() && doc["exportSegments"].toArray().isEmpty() &&
                     doc["markers"].toArray().isEmpty(), "时间线有标记或指定导出区间，保留了原位置，请核对空白段");
-        const auto compact = [&gaps](qint64 at) {
-            qint64 removed = 0;
-            for (const auto &[from, to] : gaps)
-                removed += qBound<qint64>(0, at - from, to - from);
-            return at - removed;
-        };
-        const auto videoEnd = compact(video.last().second);
-        const auto original = clips;
+        const auto videoEnd = gaps.at(video.last().second, video.last().second).compacted;
+        // Preserve QJsonValue equality: missing/null, numbers, arrays and
+        // objects used by older files must not collapse to an empty string.
+        QHash<QPair<QJsonValue,QJsonValue>, uint64_t> lanes;
+        std::vector<TimelineGap::Row> rows;
+        rows.reserve(size_t(clips.size()));
         for (qsizetype i = 0; i < clips.size(); ++i) {
             auto clip = clips.at(i).toObject();
             const auto from = clip["startMs"].toInteger();
-            const auto to = from + clip["durationMs"].toInteger();
-            auto newStart = compact(from);
-            const bool intersects = std::any_of(gaps.cbegin(), gaps.cend(), [from, to](const auto &gap) {
-                return (from < gap.second && to > gap.first);
-            });
-            if (intersects && !clip["disabled"].toBool() && clip["track"] != "video") {
-                const bool inGap = std::any_of(gaps.cbegin(), gaps.cend(), [from](const auto &gap) {
-                    return from >= gap.first && from < gap.second;
-                });
-                require(inGap && to <= videoEnd, "有声音或字幕横跨空白段，收拢会改变已有内容的同步，请核对空白段");
+            const auto duration = clip["durationMs"].toInteger();
+            const auto to = from + duration; // preflight above
+            const auto pos = gaps.at(from, to);
+            auto newStart = pos.compacted;
+            // v0.8.8 materializes null optional keys on this short-circuited
+            // path. Keep its serialized draft byte-for-byte for readable input.
+            if (pos.intersects && !clip["disabled"].toBool() && clip["track"] != "video") {
+                require(pos.startsInGap && to <= videoEnd, "有声音或字幕横跨空白段，收拢会改变已有内容的同步，请核对空白段");
                 newStart = from;
+            }
+            const auto track = clip.value("track");
+            if (!clip.value("disabled").toBool() && track != "video") {
+                TimelineGap::checkedEnd(newStart, duration);
+                const auto key = qMakePair(track, clip.value("videoLane"));
+                auto it = lanes.constFind(key);
+                const auto group = it != lanes.cend() ? it.value() : uint64_t(lanes.size());
+                if (it == lanes.cend()) lanes.insert(key, group);
+                rows.push_back({group, from, newStart, duration});
             }
             clip["startMs"] = newStart;
             clips[i] = clip;
         }
-        const auto overlap = [](const QJsonObject &a, const QJsonObject &b) {
-            const auto first = a["startMs"].toInteger(), second = b["startMs"].toInteger();
-            return first < second + b["durationMs"].toInteger() && second < first + a["durationMs"].toInteger();
-        };
-        for (qsizetype i = 0; i < clips.size(); ++i) {
-            const auto a = clips.at(i).toObject();
-            if (a["disabled"].toBool() || a["track"] == "video") continue;
-            for (qsizetype k = 0; k < i; ++k) {
-                const auto b = clips.at(k).toObject();
-                if (a["track"] != b["track"] || a["videoLane"] != b["videoLane"] || b["disabled"].toBool()) continue;
-                require(!overlap(a, b) || overlap(original.at(i).toObject(), original.at(k).toObject()),
-                        "收拢会让同一轨道上的片段重叠，请核对空白段");
-            }
-        }
+        require(!TimelineGap::newOverlap(rows), "收拢会让同一轨道上的片段重叠，请核对空白段");
         doc["clips"] = clips;
         return QStringLiteral("收拢无画面空白");
     }

@@ -32,7 +32,10 @@ else
 fi
 cmake -S "$workspace" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     "-DCMAKE_PREFIX_PATH=$prefix" "-DQt6_DIR=$sdk/lib/cmake/Qt6" "-DCMAKE_OSX_DEPLOYMENT_TARGET=$target" \
-    "-DCMAKE_OSX_ARCHITECTURES=$(uname -m)"
+    "-DCMAKE_OSX_ARCHITECTURES=$(uname -m)" "-DANTCUT_RUST_TIMELINE=${ANT_RUST_TIMELINE:-OFF}" \
+    "-DANTCUT_TARGET_PILOT=${ANT_RUST_TARGET:-OFF}"
+grep -Fx "ANTCUT_RUST_TIMELINE:BOOL=${ANT_RUST_TIMELINE:-OFF}" "$build_dir/CMakeCache.txt"
+grep -Fx "ANTCUT_TARGET_PILOT:BOOL=${ANT_RUST_TARGET:-OFF}" "$build_dir/CMakeCache.txt"
 cmake --build "$build_dir" --parallel 6
 if [[ -z "$staging" ]]; then exit 0; fi
 staged="$staging/剪辑蚁.app"
@@ -45,7 +48,7 @@ rm -f "$staged/Contents/Helpers/local-vision-mac.sh"
 # require third-party runtimes and are selected speculatively by macdeployqt.
 drivers="$staged/Contents/PlugIns/sqldrivers"
 for plugin in qsqlmimer qsqlodbc qsqlpsql; do rm -f "$drivers/lib$plugin.dylib"; done
-python3 "$workspace/src/assistant/package_media.py" "$staged"
+python3 -IB "$workspace/src/assistant/package_mac_media.py" "$staged"
 python3 -B "$workspace/src/assistant/package_whisper.py" "$staged" "$target"
 python3 -B "$workspace/src/assistant/package_speaker_analysis.py" "$staged"
 python3 -B "$workspace/src/assistant/package_edge_speech.py" "$staged"
@@ -53,6 +56,7 @@ python3 -B "$workspace/src/assistant/package_motion.py" "$staged"
 ditto --norsrc --noextattr "$workspace/mac/ThirdParty/Qt" "$staged/Contents/Resources/ThirdParty/Qt"
 /usr/bin/xattr -cr "$staged"
 /usr/bin/codesign --force --sign - --timestamp=none "$staged/Contents/Helpers/ffmpeg"
+/usr/bin/codesign --force --sign - --timestamp=none "$staged/Contents/Helpers/ffprobe"
 /usr/bin/codesign --force --sign - --timestamp=none "$staged/Contents/Helpers/whisper-cli"
 /usr/bin/codesign --force --sign - --timestamp=none "$staged/Contents/Helpers/SpeakerDiarization/lib/libonnxruntime.dylib"
 /usr/bin/codesign --force --sign - --timestamp=none "$staged/Contents/Helpers/SpeakerDiarization/bin/sherpa-onnx-offline-speaker-diarization"

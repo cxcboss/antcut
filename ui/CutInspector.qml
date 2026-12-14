@@ -3,6 +3,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: root
+    property var normalRolePopupOwner: null
     readonly property var ids: studio.selectedClipIds
     property var pinnedCut: null
     readonly property var cuts: pinnedCut ? [pinnedCut] : studio.transitionCuts.filter(c =>
@@ -42,11 +43,12 @@ ColumnLayout {
             visible: root.targets.some(c => !!c.transitionId)
             plain: true
             text: "移除转场"
-            implicitHeight: 26
+            implicitHeight: Theme.controlSm
             onClicked: root.change({transitionId: "none"})
         }
     }
     AntComboBox {
+        normalRolePopupOwner: root.normalRolePopupOwner
         objectName: "inspectorCutTarget"
         visible: !root.pinnedCut
         Layout.fillWidth: true
@@ -57,6 +59,7 @@ ColumnLayout {
         onActivated: index => root.chosen = model[index].id
     }
     AntComboBox {
+        normalRolePopupOwner: root.normalRolePopupOwner
         objectName: "inspectorCutPreset"
         Layout.fillWidth: true
         model: root.presets

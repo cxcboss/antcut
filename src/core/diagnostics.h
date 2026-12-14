@@ -13,6 +13,7 @@ void record(const QString &event, const QJsonObject &fields = {}, Level level = 
             const std::source_location &where = std::source_location::current());
 QString id(const QJsonValue &value);
 QString errorCode(const QString &message);
+inline QString emptyPlanNotice() { return QStringLiteral("未生成可用的剪辑方案"); }
 QString logDirectory(const QString &customLibrary = {});
 QString activeDirectory();
 

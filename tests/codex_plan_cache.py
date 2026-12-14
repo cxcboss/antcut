@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from provider_envelope_fixture import seal_fixture
 from tempfile import TemporaryDirectory
 
 
@@ -44,7 +45,7 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"cached_in
 
     def run(req):
         result = json.loads(subprocess.check_output(
-            [worker], input=json.dumps(req, ensure_ascii=False).encode(), timeout=15
+            [worker], input=json.dumps(seal_fixture(req), ensure_ascii=False).encode(), timeout=15
         ))
         assert "error" not in result, result
         return result
@@ -96,9 +97,8 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"cached_in
     hit(legacy, False)
     entries = [json.loads(line) for line in journal.read_text().splitlines()]
     assert set(entries[0]) == {"selectedClipId", "prompt"}
-    assert "conversation" not in entries[-1] and entries[-1]["library"]["projects"] == {
-        "fields": ["id", "name"], "rows": [[n, n] for n in "abc"]
-    }
+    assert "conversation" not in entries[-1] and "history" not in entries[-1]
+    assert "projects" not in entries[-1].get("library", {}), "unrelated project index leaked"
     assert secret not in journal.read_text()
     files = list((folder / "codex-plans-v1").glob("*.json"))
     assert files and all(secret not in path.read_text() for path in files)

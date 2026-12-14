@@ -107,26 +107,52 @@ private func planMediaStamps(_ r: Obj) -> Obj {
   return stamps
 }
 
-func codexEditorPlan(_ r: Obj, _ connection: Obj, system: String, payload: Obj) throws -> Obj {
-  let volume = explicitSelectedVolume(r)
+func codexEditorPlan(_ r: Obj, _ connection: Obj, system: String, payload: Obj, geometryOnly:Bool=false) throws -> Obj {
+  let verifying = str(r,"executionMode") == "verify"
+  let typed = r["typedIntentContract"] is Obj || r["opaqueFinitePlan"] as? Bool == true || r["opaqueWholePlan"] as? Bool == true
+  // The absolute-volume shortcut is an edit plan, never a verification or
+  // typed contract. Those requests retain their complete restricted schema.
+  let volume = (geometryOnly || verifying || typed || str(payload,"selectedClipId") != str(r,"selectedClipId")) ? nil : explicitSelectedVolume(r)
   let instructions: String
   let input: Obj
   if volume != nil {
     instructions = "只按 prompt 把选段音量设置为给定百分比。输出 JSON，reply 是一句简短中文，commands 仅含一条 {\"type\":\"volume\",\"clipId\":选段 ID,\"volume\":0 到 1 的数值}。"
-    input = ["selectedClipId": str(r, "selectedClipId"), "prompt": str(r, "prompt")]
+    input = ["selectedClipId": str(payload, "selectedClipId"), "prompt": str(payload, "prompt")]
   } else {
     instructions = system
-    input = compactCodexPayload(payload)
+    input = r["opaqueWholePlan"] as? Bool == true ? payload : compactCodexPayload(payload)
   }
   let user = String(decoding: try data(input), as: UTF8.self)
   func generate() throws -> Obj {
     var counts = Obj()
+    var checks = [Obj]()
     func validated(_ text: String) throws -> Obj {
-      let result = try checkedPlan(parsedMessage(text), r)
+      let parsed: Obj
+      do { parsed = try parsedMessage(text) }
+      catch {
+        if verifying {
+          throw CompletionProtocolFailure(reason:"plan_reply_not_json",field:"completionCheck",message:"验收回复缺少可读取的 JSON 对象",previousStatus:"missing",rawCommandCount:nil)
+        }
+        throw error
+      }
+      let result = try checkedPlan(parsed, r, geometryOnly:geometryOnly)
       guard !oversizedSceneNarration(result, r) else {
         throw Failure("每条旁白需要对应一个短句，长度应和朗读时间相符")
       }
+      if verifying {
+        var row: Obj = ["attempt":checks.count+1,"completionStatus":str(parsed["completionCheck"] as? Obj ?? [:],"status")]
+        if let count=(parsed["commands"] as? [Any])?.count { row["rawCommandCount"]=count }
+        checks.append(row)
+      }
       return result
+    }
+    func rejected(_ error: Error, retry: Bool) -> Bool {
+      guard let failure=error as? CompletionProtocolFailure else { return false }
+      var row=failure.diagnostic;row["attempt"]=checks.count+1;row["retry"]=retry
+      checks.append(row);return true
+    }
+    func stopped(_ error: Error) -> Obj {
+      return ["error":error.localizedDescription,"usage":counts,"planChecks":checks,"cached":false]
     }
     let (text, initialCounts) = try codexText(instructions, connection, user: user)
     counts = initialCounts
@@ -135,8 +161,14 @@ func codexEditorPlan(_ r: Obj, _ connection: Obj, system: String, payload: Obj) 
     do {
       result = try validated(text)
     } catch {
+      let protocolRejected=rejected(error,retry:!typed)
+      if typed {
+        if protocolRejected { return stopped(error) }
+        throw Failure(error.localizedDescription,usage:counts)
+      }
       let retryInput = try planRepairInput(input, error)
-      let correction = "validationFeedback 记录上次方案的校验错误。修正该错误并保留用户其他要求，使用原项目中的 ID，只输出完整 JSON。"
+      var correction = "validationFeedback 记录上次方案的校验错误。修正该错误并保留用户其他要求，使用原项目中的 ID，只输出完整 JSON。"
+      if verifying { correction += "\n"+verificationRepairInstruction }
       do {
         let (revised, used) = try codexText(instructions + "\n" + correction, connection, user: retryInput)
         for key in ["input", "output", "cached"] where used[key] != nil {
@@ -144,12 +176,16 @@ func codexEditorPlan(_ r: Obj, _ connection: Obj, system: String, payload: Obj) 
         }
         counts["remoteRequests"] = 2
         result = try validated(revised)
-      } catch { throw Failure(error.localizedDescription, usage: counts) }
+      } catch {
+        if rejected(error,retry:false) || (verifying && protocolRejected) { return stopped(error) }
+        throw Failure(error.localizedDescription, usage: counts)
+      }
     }
     guard matchesSelectedVolume(result, volume) else {
       throw Failure("Codex 返回的片段或音量与本次明确指令不一致，请重试。", usage: counts)
     }
     result["usage"] = counts
+    if verifying { result["planChecks"] = checks }
     result["cached"] = false
     return result
   }
@@ -158,7 +194,7 @@ func codexEditorPlan(_ r: Obj, _ connection: Obj, system: String, payload: Obj) 
   let requestID = str(r, "planRequestId")
   // A retry can reuse any plan. Independent messages can only share a confirmed absolute volume
   // assignment. Adding a subtitle, toggling a favorite, undoing or exporting remains a new request.
-  guard !directory.isEmpty, volume != nil || !requestID.isEmpty else { return try generate() }
+  guard !geometryOnly, !directory.isEmpty, volume != nil || !requestID.isEmpty else { return try generate() }
   let runtime = try CodexRuntime(connection)
   let executable = runtime.executable.resolvingSymlinksInPath().path
   let state = r.filter { !["cacheDir", "op", "connection", "planRequestId"].contains($0.key) }
@@ -199,7 +235,7 @@ func codexEditorPlan(_ r: Obj, _ connection: Obj, system: String, payload: Obj) 
     return result
   }
   let result = try generate()
-  if (stamps as NSDictionary).isEqual(to: planMediaStamps(r)) {
+  if result["error"] == nil, (stamps as NSDictionary).isEqual(to: planMediaStamps(r)) {
     let entry: Obj = ["key": key, "plan": result.filter { ["reply", "commands"].contains($0.key) },
                       "counts": result["usage"] as? Obj ?? [:]]
     if let bytes = try? data(entry) {

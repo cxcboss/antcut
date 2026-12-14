@@ -1,4 +1,24 @@
+#include "selectionintentproposal.h"
+#include "sourceunderstandingplanproof.h"
+#include "recognizedcreativehost.h"
+#include "finiteartifact.h"
+#include "finitetiming.h"
+#include "homescope.h"
+#include "selectedstylecomposition.h"
+#include "providerwholescope.h"
+#include "providerrequest.h"
+#include "selectedplanhistory_p.h"
+#include "sourcescopecertificate.h"
+#include "directionalfreshproof.h"
+#include "finitesourcefresh.h"
+#include "typedintent.h"
+#include "scopeevidence.h"
+#include "legacyscoped.h"
+#include "selectedvoicegain.h"
+#include "musicplacement.h"
 #include "studio.h"
+#include "bingeometryproof.h"
+#include "priorreference.h"
 #include "audiocatalog.h"
 #include "core/diagnostics.h"
 #include "core/transitions.h"
@@ -8,20 +28,79 @@
 #include "core/edits.h"
 #include "core/files.h"
 #include "media/mediaengine.h"
+#include "media/speechevidence.h"
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFutureWatcher>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #include <QStandardPaths>
 #include <QStringDecoder>
 #include <QTimer>
 #include <QtConcurrent>
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace {
+// The UI projection may include generated proxy fields. Bind edits to its
+// stored basis, including revision, not to rendered equality. Opening a
+// project is only an openedAt touch and must not invalidate an unchanged edit.
+bool sameEditBasis(const QJsonObject &seen, const QJsonObject &live) {
+    if (seen.isEmpty() || live.isEmpty() || seen.value("id") != live.value("id") ||
+        seen.value("revision") != live.value("revision")) return false;
+    return seen.value("openedAt") == live.value("openedAt") ? seen == live :
+           without(seen, {"openedAt"}) == without(live, {"openedAt"});
+}
+qint64 nextEditRevision(const QJsonObject &doc) {
+    const auto field = doc.value("revision");
+    const auto revision = field.isUndefined() || field.isNull() ? 0 : field.toInteger(-1);
+    // QML numbers must also be able to distinguish successive revisions.
+    constexpr qint64 maxExact = 9007199254740991LL;
+    require(revision >= 0 && revision < maxExact, "草稿版本无效");
+    return revision + 1;
+}
+bool savedEditProject(const Store &store, const QJsonObject &doc) {
+    if (doc.value("internalTimelineDraft").toBool()) return true;
+    const auto head = store.get("projects", doc.value("id").toString());
+    return head.value("id") == doc.value("id") && head.value("revision") == doc.value("revision") &&
+           head.value("updatedAt") == doc.value("updatedAt");
+}
+// First-cut native postconditions equivalent to the ordinary completion
+// check, but here a mismatch can still roll back the edit and its receipt.
+bool flashOriginPicture(const QJsonObject &before,const QJsonObject &after,const QJsonObject &command) {
+    const auto clips=after.value("clips").toArray(),planned=command.value("segments").toArray();
+    if(command.size()!=2 || command.value("type")!="assembleVideo" || !before.value("clips").isArray() ||
+       !before.value("clips").toArray().isEmpty() || before.value("assets")!=after.value("assets") ||
+       before.value("name")!=after.value("name") || clips.isEmpty() || clips.size()!=planned.size())return false;
+    qint64 at=0;
+    for(qsizetype i=0;i<clips.size();++i){
+        const auto c=clips.at(i).toObject(),a=planned.at(i).toObject();
+        const auto n=a.value("durationMs").toInteger(-1);
+        if(n<1 || n>2147483647LL-at || c.value("assetId")!=a.value("assetId") ||
+           c.value("inMs")!=a.value("inMs") || c.value("durationMs")!=a.value("durationMs") ||
+           c.value("startMs").toInteger(-1)!=at || c.value("track")!="video" ||
+           !c.value("videoLane").toString().isEmpty() || c.value("speed").toDouble(1)!=1 ||
+           c.value("volume").toDouble(1)!=1 || c.value("disabled").toBool() ||
+           c.value("audioDetached").toBool() || c.contains("transition"))return false;
+        at+=n;
+    }
+    return true;
+}
+qint64 editSeq(const QJsonArray &tip) {
+    return tip.isEmpty() ? 0 : tip.first().toObject().value("seq").toInteger(-1);
+}
+QJsonArray withoutPreviewProxyFields(const QJsonValue &value) {
+    QJsonArray rows;
+    for (const auto& item : value.toArray()) {
+        auto row=item.toObject();
+        row.remove("proxyState");row.remove("proxyPath");row.remove("proxyError");
+        rows.append(row);
+    }
+    return rows;
+}
 QVariantList newest(QJsonArray arr, const QString &field) {
     QVariantList v = arr.toVariantList();
     std::stable_sort(v.begin(), v.end(), [&](const QVariant &a, const QVariant &b) {
@@ -65,6 +144,51 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
         reducedMotion = value;
         emit reduceMotionChanged();
     });
+    // These receiver slots are installed ahead of callbacks that can
+    // synchronously restore the old project, source, owner or job.
+    const auto observePlan=[this]{observeSelectedPlan();};
+    connect(this,&Studio::projectChanged,this,observePlan,Qt::DirectConnection);
+    connect(this,&Studio::conversationChanged,this,observePlan,Qt::DirectConnection);
+    connect(this,&Studio::jobsChanged,this,observePlan,Qt::DirectConnection);
+    connect(this,&Studio::assetsChanged,this,observePlan,Qt::DirectConnection);
+    connect(this,&Studio::settingsChanged,this,[this]{observeSelectedPlan(true);},Qt::DirectConnection);
+    const auto observeSelectionAuthority=[this]{observeSelectedRecognition();};
+    connect(this,&Studio::projectChanged,this,observeSelectionAuthority,Qt::DirectConnection);
+    connect(this,&Studio::settingsChanged,this,observeSelectionAuthority,Qt::DirectConnection);
+    connect(this,&Studio::conversationChanged,this,observeSelectionAuthority,Qt::DirectConnection);
+    connect(this,&Studio::jobsChanged,this,observeSelectionAuthority,Qt::DirectConnection);
+    // First direct catalog observer consumes this exact emission's in-stack
+    // own-publication permit before any other observer can reenter Studio.
+    connect(this,&Studio::assetCatalogChanged,this,[this]{
+        std::function<bool()> permit;
+        permit.swap(normalRoleOwnAssetSignal);
+        const bool admitted=permit&&permit();
+        observeSelectedRecognition();
+        if(!admitted)revokeNormalRole();
+    },Qt::DirectConnection);
+    // Synchronous invalidation closes a transient switch/edit/revert window.
+    // The continuation itself performs the full current owner/source checks.
+    const auto observeMixed=[this]{observeMixedCompositionAuthority();};
+    connect(this,&Studio::conversationChanged,this,observeMixed,Qt::DirectConnection);
+    connect(this,&Studio::jobsChanged,this,observeMixed,Qt::DirectConnection);
+    connect(this,&Studio::assetCatalogChanged,this,observeMixed,Qt::DirectConnection);
+    connect(this,&Studio::projectChanged,this,&Studio::checkSourceCompose);
+    connect(this,&Studio::settingsChanged,this,&Studio::checkSourceCompose);
+    connect(this,&Studio::settingsChanged,this,&Studio::observeNativeCreativeAuthorityMutation,Qt::DirectConnection);
+    connect(this,&Studio::projectChanged,this,&Studio::observeNativeCreativeAuthorityMutation,Qt::DirectConnection);
+    connect(this,&Studio::assetCatalogChanged,this,&Studio::observeSourceClock16Authority,Qt::DirectConnection);
+    connect(this,&Studio::conversationChanged,this,&Studio::observeSourceClock16Authority,Qt::DirectConnection);
+    // Scope previews are single-use. Conservative invalidation on any
+    // relevant UI mutation also denies switch/restore ABA.
+    connect(this,&Studio::selectionChanged,this,&Studio::discardOrdinaryWholeDraft,Qt::DirectConnection);
+    connect(this,&Studio::projectChanged,this,&Studio::observeNormalRoleDocument,Qt::DirectConnection);
+    connect(this,&Studio::selectionChanged,this,&Studio::revokeNormalRole,Qt::DirectConnection);
+    connect(this,&Studio::selectionChanged,this,&Studio::revokeReadOnlyIntentProposals,Qt::DirectConnection);
+    connect(this,&Studio::assetCatalogChanged,this,&Studio::revokeReadOnlyIntentProposals,Qt::DirectConnection);
+    connect(this,&Studio::assetCatalogChanged,this,&Studio::discardOrdinaryWholeDraft,Qt::DirectConnection);
+    connect(this,&Studio::conversationChanged,this,&Studio::observeOrdinaryWholeDraftScope,Qt::DirectConnection);
+    connect(this,&Studio::jobsChanged,this,&Studio::observeOrdinaryWholeDraftScope,Qt::DirectConnection);
+
     jobProgressTimer.setSingleShot(true);
     jobProgressTimer.setInterval(80);
     connect(&jobProgressTimer, &QTimer::timeout, this, &Studio::jobsChanged);
@@ -82,11 +206,25 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     prefs = db.get("app", "preferences");
     projectOrdering = db.get("app", "projectOrdering");
     media->setPreviewLimit(previewQuality() == "480" ? 854 : previewQuality() == "original" ? 0 : 1280);
-    if (db.count("jobHeads") != db.count("jobs"))
-        for (auto value : db.list("jobs")) {
-            auto j = value.toObject();
-            db.put("jobHeads", j["id"].toString(), jobSummary(j));
-        }
+    if (db.count("jobHeads") != db.count("jobs")) {
+        // Backfill missing legacy heads in row order. A corrupted job body
+        // must never redirect this repair to someone else's existing head.
+        db.transaction([&] {
+            QSet<QString> existing;
+            db.visitNewest("jobHeads", [&](const QString &key, const QJsonObject &) {
+                existing.insert(key);
+                return true;
+            });
+            QList<QPair<QString, QJsonObject>> missing;
+            db.visitNewest("jobs", [&](const QString &key, const QJsonObject &job) {
+                if (!key.isEmpty() && job.value("id") == key && !existing.contains(key))
+                    missing.append({key, jobSummary(job)});
+                return true;
+            });
+            for (auto it = missing.crbegin(); it != missing.crend(); ++it)
+                db.put("jobHeads", it->first, it->second);
+        });
+    }
     if (!prefs.contains("activeConnectionId"))
         prefs["activeConnectionId"] = "local";
     if (!prefs.contains("managerConnectionId"))
@@ -142,7 +280,6 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
             failure(s);
         }
     });
-    connect(media, &MediaEngine::exportFinished, this, &Studio::finishManualExport);
     connect(media, &MediaEngine::exportChanged, this, &Studio::exportsChanged);
     connect(this, &Studio::jobsChanged, this, &Studio::exportsChanged);
     QDir().mkpath(directory + "/generated");
@@ -150,18 +287,62 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     lastBusy = busy();
 }
 Studio::~Studio() {
+#ifdef Q_OS_MACOS
+    manualSavedOutputClosing = true;
+    invalidateManualSavedOutputScope();
+#endif
     appShutdown->store(true);
     shuttingDown = true;
+    manualExportRun.reset(); // The durable marker remains eligible for normal cold recovery.
+    if(selectedPlanRun)observeSelectedPlan(true);
+    selectedRecognitionPreview={};retireSelectedRecognition(selectedRecognition.owner);
+    retireSourceClock16Owner(sourceClock16Lease.owner);
+    // Revoke actual native HTTP analysis owners before any synchronous
+    // draft flush or subsystem cleanup. On Mac, AssistantProcess is a
+    // QObject rather than QProcess: the old QProcess-only child sweep
+    // below cannot stop it. A retired child may still be awaiting reap.
+    const auto ownedWorkerKeys = workers.keys();
+    for (const auto &key : ownedWorkerKeys) {
+        if (auto p = workers.value(key); p && p->property("nativeRemoteAnalysis").toBool()) {
+            epochs[key]++;
+            activeJobs.remove(key);
+            workers.remove(key);
+        }
+    }
+    for (auto *p : findChildren<AssistantProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
+        if (!p->property("nativeRemoteAnalysis").toBool()) continue;
+        // Disconnect the native finished/stage/start callbacks before
+        // kill. Keep the child parented for normal QObject destruction.
+        p->disconnect(this);
+        if (auto *deadline = p->findChild<QTimer *>("nativeRemoteAnalysisDeadline", Qt::FindDirectChildrenOnly))
+            deadline->stop();
+        p->kill();
+    }
+    longSourceNativePreparedAuthority={};longSourceNativeOwnerConfigs.clear();
+    if(longRangeMonitor)longRangeMonitor->cancelled.store(true);
+    longRangeMonitor.reset();longRangeRead.reset();
+    SourceUnderstandingPlanProof::clear(this);
+    for(const auto&monitor:std::as_const(currentTimelineEvidenceMonitors))monitor->cancelled.store(true);
+    currentTimelineEvidenceMonitors.clear();
+    for(const auto&token:std::as_const(sourceAudioCancels))if(token)token->store(true);
+    invalidateDirectionalFreshProofs(false);invalidateBinGeometryProofs(false);invalidateDelegatedCreativeProofs(false);FiniteArtifact::revokeForStudio(this);FiniteTiming::revokeForStudio(this);
+    cancelAllPendingProposalProofs();
+    typedPlanSessions.clear();
     safe([&] { flushDrafts(); });
     delete audioCatalog;
     stopProxy->store(true);
     for (auto p : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) {
         p->disconnect(this);
         if (p->state() != QProcess::NotRunning) {
-            p->terminate();
-            if (!p->waitForFinished(350)) {
+            if (p->property("nativeRemoteAnalysis").toBool()) {
                 p->kill();
                 p->waitForFinished(1500);
+            } else {
+                p->terminate();
+                if (!p->waitForFinished(350)) {
+                    p->kill();
+                    p->waitForFinished(1500);
+                }
             }
         }
     }
@@ -263,8 +444,28 @@ QVariantList Studio::memories() const {
 QVariantList Studio::usage() const {
     return newest(db.list("usage"), "createdAt");
 }
+namespace {
+QJsonArray visibleChatRows(const QJsonArray&rows){
+    QJsonArray visible;
+    for(auto v:rows){
+        auto row=v.toObject();
+        if(row["role"]=="user"&&row["retryBinding"].isObject()&&row["rawUserText"].isString()){
+            // The durable owner intent is reused for planning; present
+            // exactly the text the human actually typed in this new turn.
+            row["text"]=row["rawUserText"];
+            row.remove("retryBinding");row.remove("rawUserText");
+        }
+        if(row["role"]=="user"&&row["ownerProjectRoute"].isObject()&&row["projectRouteRawText"].isString()){
+            row["text"]=row["projectRouteRawText"];row.remove("projectRouteRawText");
+        }
+        row.remove("ownerProjectRoute");
+        visible.append(row);
+    }
+    return visible;
+}
+}
 QVariantList Studio::messages() const {
-    return db.list("chat/" + scope()).toVariantList();
+    return visibleChatRows(db.list("chat/"+scope())).toVariantList();
 }
 QVariantMap Studio::messagePage(int limit) const {
     const auto s = scope();
@@ -272,8 +473,9 @@ QVariantMap Studio::messagePage(int limit) const {
     auto recent = db.latestMessages(s, limit + 1);
     const bool hasEarlier = recent.size() > limit;
     if (hasEarlier) recent.removeFirst();
-    return {{"messages", recent.toVariantList()}, {"hasEarlier", hasEarlier},
-            {"hasQueued", !db.activeMessages(s, false, 1).isEmpty()}};
+    return {{"messages",visibleChatRows(recent).toVariantList()},{"hasEarlier",hasEarlier},
+            {"hasQueued", !db.activeMessages(s, false, 1).isEmpty()},
+            {"queuePaused",s!="home"&&db.get("paused",s).value("value").toBool()}};
 }
 QVariantList Studio::attachments() const {
     return db.list("attachment/" + scope()).toVariantList();
@@ -305,7 +507,23 @@ QString Studio::managerConnectionId() const {
 bool Studio::autoMemory() const {
     return prefs["autoMemory"].toBool(true);
 }
+void Studio::observeNativeCreativeAuthorityMutation() {
+    if(selectedPlanRun)observeSelectedPlan();
+    observeSelectedRecognition();
+    // One synchronous native mutation boundary; each independent authority
+    // retains its own relevant immutable route/owner, no shared write rights.
+    observeMixedCompositionAuthority();
+    observeLongSourceNativeAuthority();
+    observeSourceClock16Authority();
+    observeDelegatedCreativeAuthority();
+    revokeReadOnlyIntentProposals();
+    discardOrdinaryWholeDraft();
+}
 void Studio::persistPrefs() {
+    observeSelectedRecognition();
+    revokeNormalRole();
+    // prefs has already been changed in memory by the native caller.
+    observeNativeCreativeAuthorityMutation();
     db.put("app", "preferences", prefs);
     emit settingsChanged();
 }
@@ -428,6 +646,12 @@ void Studio::selectChatConnection(const QString &id, bool management) {
         auto c = db.get("connections", id);
         require(!c.isEmpty(), "找不到连接");
         require(c["kind"] != "fish" && c["kind"] != "azure", "请选择剪辑规划连接，音色服务可在风格中设置");
+        if(!management&&id!=activeConnectionId()){
+            ++flashOriginSendGeneration;
+            flashOriginRun.reset(); // Changing away and back cannot revive pending evidence.
+            revokeSelectedVoiceGainLease();
+            observeMixedCompositionAuthority(true);invalidateDelegatedCreativeProofs(true);
+        }
         if (!management && !current["id"].toString().isEmpty()) {
             const auto pid = current["id"].toString();
             auto routes = prefs["editorProjectRoutes"].toObject();
@@ -465,9 +689,39 @@ void Studio::setClipSelection(const QStringList &ids, const QString &primary) {
     }
     const QString nextPrimary = next.contains(primary) ? primary : next.value(next.size() - 1);
     if (next == clipSelection && nextPrimary == selection) return;
+#ifdef Q_OS_MACOS
+    const ManualSavedOutputMutationGuard snapshotBoundary(this, true);
+#endif
     clipSelection = next;
     selection = nextPrimary;
+    revokeSelectedVoiceGainLease();
     emit selectionChanged();
+}
+// Compare only the effective editor route across a synchronous mutation.
+// No network, secrets, model catalog, display labels or durable grant.
+QStringList Studio::selectedVoiceGainEditorRoute() {
+    if(selectedVoiceGainSelectionLease.isEmpty())return {};
+    try {
+        const auto id=activeConnectionId();
+        const auto row=db.get("connections",id);
+        if(!id.isEmpty()&&row.value("kind")=="api")
+            return {id,chatModel(id,false),row.value("endpoint").toString(),
+                    row.value("provider").toString(),row.value("authMode").toString()};
+    } catch(const std::exception &) {
+        // Loss of proof revokes only this witness, not the settings change.
+    }
+    revokeSelectedVoiceGainLease();
+    return {};
+}
+void Studio::revokeSelectedVoiceGainLease() {
+    if(!selectedVoiceGainSelectionLease.isEmpty()){
+        for(auto it=directionalFreshRuns.cbegin();it!=directionalFreshRuns.cend();++it){
+            const auto&run=it.value();
+            if(run&&run->selectedVoiceGainLease==selectedVoiceGainSelectionLease&&run->monitor)
+                run->monitor->cancelled.store(true,std::memory_order_relaxed);
+        }
+        selectedVoiceGainSelectionLease.clear();
+    }
 }
 void Studio::setPanel(const QString &p) {
     if (activePanel != p) {
@@ -504,6 +758,8 @@ void Studio::clearError() {
     emit feedbackChanged();
 }
 void Studio::setDraft(const QString &text) {
+    selectedPlanDraftChanging(text);
+    revokeNormalDraftIntentOnDraftChange(text);
     const auto id = scope();
     pendingDrafts.insert(id, connectionFromMessage(text).isEmpty() ? text : QString{});
     draftWriteTimer.start();
@@ -548,25 +804,44 @@ void Studio::openProjectFromLibrary(const QString &id) {
 
 void Studio::activateProject(const QString &id, bool preparePreviewInBackground) {
     safe([&] {
+        const QScopedValueRollback changingSession(changingHistorySession,true);
+        const auto openingSession = ++selectedHistorySession;
+        selectedHistoryClock.reset(); // retire even on same-ID reopen; never transfer across workspaces
         QElapsedTimer elapsed;
         elapsed.start();
-        auto d = db.get("documents", id);
-        if (d.isEmpty() || !d["trashedAt"].toString().isEmpty()) {
-            Diagnostics::record("project.open_failed", {{"projectId", Diagnostics::id(id)}, {"elapsedMs", elapsed.elapsed()},
-                                {"reason", d.isEmpty() ? "project_missing" : "project_trashed"}}, Diagnostics::Level::Warning);
-            require(!d.isEmpty(), "找不到这个草稿");
-            require(d["trashedAt"].toString().isEmpty(), "请先在最近删除中恢复这个项目");
-        }
-        d["openedAt"] = nowISO();
+        const auto readOpened = [&] {
+            const auto doc = db.get("documents", id);
+            if (doc.isEmpty() || !doc.value("trashedAt").toString().isEmpty()) {
+                Diagnostics::record("project.open_failed", {{"projectId", Diagnostics::id(id)}, {"elapsedMs", elapsed.elapsed()},
+                                    {"reason", doc.isEmpty() ? "project_missing" : "project_trashed"}}, Diagnostics::Level::Warning);
+                require(!doc.isEmpty(), "找不到这个草稿");
+                require(doc.value("trashedAt").toString().isEmpty(), "请先在最近删除中恢复这个项目");
+            }
+            require(doc.value("id") == id, "草稿标识不一致");
+            return doc;
+        };
+        auto d = readOpened();
+#ifdef Q_OS_MACOS
+        // Includes same-ID reopen. The old epoch is retired before any
+        // preview/audio/selection signal can synchronously reenter.
+        const ManualSavedOutputMutationGuard snapshotBoundary(this, true);
+#endif
         auto nextPrefs = prefs;
         nextPrefs["lastProject"] = id;
         db.transaction([&] {
+            require(selectedHistorySession == openingSession && !shuttingDown, "工作区已切换");
+            // This recency update must not rewrite the timeline read before
+            // BEGIN IMMEDIATE if another window saved while we were opening.
+            d = readOpened();
+            d["openedAt"] = nowISO();
             db.saveDocument(d);
             db.put("app", "preferences", nextPrefs);
         });
         const auto storageMs = elapsed.elapsed();
         prefs = nextPrefs;
         const bool alreadyOpen = projectId() == id;
+        if(!alreadyOpen){observeSelectedPlan(true);observeSelectedRecognition(true);observeMixedCompositionAuthority(true);}
+        if(!alreadyOpen){revokeNormalRole();invalidateDirectionalFreshProofs(true);invalidateBinGeometryProofs(true);invalidateDelegatedCreativeProofs(true);FiniteArtifact::revokeForStudio(this);FiniteTiming::revokeForStudio(this);}
         stopLibraryAudio();
         if (!alreadyOpen)
             setSelectedClipId({});
@@ -576,8 +851,12 @@ void Studio::activateProject(const QString &id, bool preparePreviewInBackground)
             if (media->playing()) media->playPause();
             media->setTimeline({});
         }
+        if (selectedHistorySession != openingSession || shuttingDown) return;
+        d = readOpened(); // show the latest committed head, not our earlier recency write
         mediaProjectId = id;
         current = d;
+        manualEditDocument = d;
+        observeNativeCreativeAuthorityMutation();
         savedAssetRows = d.value("assets").toArray();
         clipView.reset();
         clipIds.reset();
@@ -596,7 +875,7 @@ void Studio::activateProject(const QString &id, bool preparePreviewInBackground)
         Diagnostics::record("project.opened", {{"projectId", Diagnostics::id(d.value("id"))}, {"revision", d.value("revision").toInteger()},
                             {"assetCount", d.value("assets").toArray().size()}, {"clipCount", d.value("clips").toArray().size()}});
         setPanel("素材");
-        emit projectChanged();
+        publishProjectChanged();
         emit libraryChanged();
         emit conversationChanged();
         emit jobsChanged();
@@ -617,10 +896,21 @@ void Studio::projectWorkspaceReady(const QString &id) {
 
 void Studio::goHome() {
     safe([&] {
+        const QScopedValueRollback changingSession(changingHistorySession,true);
+        ++selectedHistorySession;
+        selectedHistoryClock.reset(); // retire even on same-ID reopen; never transfer across workspaces
         const auto previous = projectId();
         if (previous.isEmpty()) return;
+#ifdef Q_OS_MACOS
+        const ManualSavedOutputMutationGuard snapshotBoundary(this, true);
+#endif
+        observeSelectedPlan(true);
+        observeSelectedRecognition(true);
+        observeMixedCompositionAuthority(true);
+        invalidateDirectionalFreshProofs(true);invalidateBinGeometryProofs(true);invalidateDelegatedCreativeProofs(true);FiniteArtifact::revokeForStudio(this);FiniteTiming::revokeForStudio(this);
         QElapsedTimer elapsed;
         elapsed.start();
+        revokeNormalRole();
         projectOpenTime.invalidate();
         openingProjectId.clear();
         stopLibraryAudio();
@@ -631,12 +921,14 @@ void Studio::goHome() {
         media->clearHoverPreview();
         setSelectedClipId({});
         current = {};
+        manualEditDocument = {};
+        observeNativeCreativeAuthorityMutation();
         savedAssetRows = {};
         invalidateAssetViews();
         clipView.reset();
         clipIds.reset();
         cutView.reset();
-        emit projectChanged();
+        publishProjectChanged();
         emit assetCatalogChanged();
         emit assetsChanged();
         emit timelineClipsChanged();
@@ -647,12 +939,43 @@ void Studio::goHome() {
         emit libraryViewPrepared(previous, elapsed.elapsed());
     });
 }
-void Studio::refreshProject(const QString &id, bool mediaChanged, const QJsonObject &saved) {
+void Studio::publishProjectChanged(ProjectPresentation *own) {
+#ifdef Q_OS_MACOS
+    const ManualSavedOutputMutationGuard snapshotBoundary(this, true);
+#endif
+    ProjectPresentation ordinary;
+    // Nested publication always gets a fresh, unprivileged presentation;
+    // the outer hint stays retired even if the same document returns.
+    if(projectPresentation)projectPresentation->retired=true;
+    // Qualify before emit: Qt/QML delivery need not follow native slot order.
+    auto *frame=!projectPresentation&&own&&normalRoleProjectPresentationCurrent(*own)?own:&ordinary;
+    const QScopedValueRollback guard(projectPresentation,frame);
+    emit projectChanged();
+}
+bool Studio::normalRoleProjectPresentationCurrent(const ProjectPresentation &p) const {
+    return !p.retired&&p.saved&&p.run&&!p.job.isEmpty()&&!shuttingDown&&!normalRolePending&&
+        p.generation==normalRoleGeneration&&p.epoch==epochs.value(p.job)&&p.job==normalRoleJob&&
+        activeJobs.contains(p.job)&&roleCompositionRuns.value(p.job).get()==p.run&&
+        selection.isEmpty()&&clipSelection.isEmpty()&&current.value("id")==p.saved->value("id")&&
+        current.value("revision")==p.saved->value("revision")&&current.value("clips")==p.saved->value("clips")&&
+        savedAssetRows==p.saved->value("assets").toArray();
+}
+bool Studio::ownNormalRoleProjectPresentation() const {
+    return projectPresentation&&normalRoleProjectPresentationCurrent(*projectPresentation);
+}
+void Studio::refreshProject(const QString &id, bool mediaChanged, const QJsonObject &saved,
+                            const std::function<bool()> &ownRoleCatalogPermit, ProjectPresentation *own) {
     if (!id.isEmpty() && current.value("id") == id) {
+#ifdef Q_OS_MACOS
+        const ManualSavedOutputMutationGuard snapshotBoundary(this, true);
+#endif
         const auto previousAssets = current.value("assets");
         const auto previousClips = current.value("clips");
         const auto previousFps = current.value("fps");
         current = saved.isEmpty() ? db.get("documents", id) : saved;
+        manualEditDocument = current;
+        observeSelectedRecognition();
+        observeMixedCompositionAuthority();
         projectView.reset();
         const auto nextClips = current.value("clips").toArray();
         const bool clipsChanged = previousClips != nextClips;
@@ -676,7 +999,17 @@ void Studio::refreshProject(const QString &id, bool mediaChanged, const QJsonObj
             prepareProxies(current);
             if (previousAssets != current.value("assets")) {
                 invalidateAssetViews();
+                // Only this one emit may be derived from the exact native
+                // CAS. No marker is active during proxy preparation or
+                // subsequent notifications. The first direct receiver takes
+                // it, so a nested emission cannot inherit it.
+                if(ownRoleCatalogPermit&&!normalRoleOwnAssetSignal&&!saved.isEmpty()&&
+                   previousAssets.isArray()&&current.value("assets").isArray()&&
+                   withoutPreviewProxyFields(previousAssets)==withoutPreviewProxyFields(current.value("assets"))&&
+                   withoutPreviewProxyFields(current.value("assets"))==withoutPreviewProxyFields(saved.value("assets")))
+                    normalRoleOwnAssetSignal=ownRoleCatalogPermit;
                 emit assetCatalogChanged();
+                normalRoleOwnAssetSignal={};
                 emit assetsChanged();
             }
         } else {
@@ -687,7 +1020,7 @@ void Studio::refreshProject(const QString &id, bool mediaChanged, const QJsonObj
         if (mediaChanged)
             media->setTimeline(current, true, media->preparingTimeline());
         if (clipsChanged) emit timelineClipsChanged();
-        emit projectChanged();
+        publishProjectChanged(own&&own->saved==&saved?own:nullptr);
     }
     emit libraryChanged();
 }
@@ -713,15 +1046,336 @@ void Studio::guardManual() const {
     require(scope() != "home", "请先打开草稿");
     require(!isLocked(scope()), "AI 正在修改草稿，可以先停止本轮");
 }
+// Shared readback of immutable receipt/job ownership. Neither the reply nor
+// a saved bit alone counts; callers also check the actual Store history.
+QJsonObject Studio::flashOriginReceiptForJob(const QJsonObject &job,int index,bool completed) const {
+    const auto id=job.value("id").toString(),pid=job.value("projectId").toString(),mid=job.value("messageId").toString();
+    if(!flashOriginRequired(job) || id.isEmpty() || pid.isEmpty() || mid.isEmpty() ||
+       job.value("scope")!=pid || job.value("status")!=(completed?"completed":"running") ||
+       job.value("stage")!="execute" || job.value("index").toInteger(-1)!=index ||
+       (index!=0 && index!=1) || (completed && index!=1) || job.value("adviceOnly").toBool() ||
+       job.value("outcomeNotVerified").toBool() || job.value("outcomePartial").toBool() ||
+       job.value("manager").toBool() || job.value("wantsExport").toBool() || job.value("sourceStudy")!=false ||
+       job.value("checkingCompletion").toBool() || !job.value("reviewRevision").toObject().isEmpty() ||
+       db.get("jobHeads",id)!=jobSummary(job))return {};
+    const auto pin=job.value("singleVisionAtSend").toObject(),whole=job.value("providerWholeScopeAtSend").toObject();
+    const auto owner=db.get("chat/"+pid,mid);
+    if(pin.size()!=2 || owner.value("role")!="user" || owner.value("id")!=mid ||
+       owner.value("status")!=(completed?"done":"running") || owner.value("text")!=job.value("prompt") ||
+       owner.value("singleVisionAtSend")!=pin || owner.value("providerWholeScopeAtSend")!=whole ||
+       owner.value("connectionId")!=pin.value("connectionId") || job.value("connectionId")!=pin.value("connectionId") ||
+       owner.value("requestedModel")!=pin.value("model") || job.value("requestedModel")!=pin.value("model") ||
+       !SourceScope::wholeCurrent(job.value("sourceScopeCertificate").toObject(),job,owner,whole) ||
+       whole.value("sourcePolicy")!="current_imported")return {};
+    const auto commands=job.value("commands").toArray();
+    if(commands.size()!=1)return {};
+    const auto cmd=commands.first().toObject(),native=without(cmd,{"stepId"});
+    const auto sid=cmd.value("stepId").toString(),step=id+"/"+sid;
+    if(sid.isEmpty() || native.size()!=2 || native.value("type")!="assembleVideo" ||
+       native.value("segments").toArray().isEmpty() || !db.applied(step) || !db.applied("delta/"+pid+"/"+step) ||
+       !db.hasSingleActiveAIRoundEdit(pid,id))return {};
+    const auto receipt=db.get(flashOriginSpace,id),basis=receipt.value("basis").toObject(),plan=receipt.value("planner").toObject();
+    const auto pre=basis.value("beforeRevision").toInteger(-1),post=receipt.value("afterRevision").toInteger(-1);
+    const auto observed=receipt.value("observations").toObject();
+    const auto ledger=db.get("singleVisionHandoffs",plan.value("ledgerKey").toString());
+    if(receipt.value("version")!=1 || receipt.value("state")!="native_committed" || receipt.value("step")!=step ||
+       pre<0 || pre>=9007199254740991LL || post!=pre+1 || receipt.value("seq").toInteger(-1)<=0 ||
+       basis.value("historyHead").toInteger(-1)<0 ||
+       receipt.value("seq").toInteger(-1)<=basis.value("historyHead").toInteger(-1) ||
+       receipt.value("patchHash").toString().size()!=64 || receipt.value("afterHash").toString().size()!=64 ||
+       basis.value("beforeHash").toString().size()!=64 || basis.value("jobId")!=id || basis.value("projectId")!=pid ||
+       basis.value("ownerId")!=mid || basis.value("model")!=pin.value("model") ||
+       basis.value("connectionId")!=pin.value("connectionId") || basis.value("ownerHash")!=whole.value("ownerHash") ||
+       basis.value("beforeRevision")!=whole.value("revision") || basis.value("historyHead")!=whole.value("historyHead") ||
+       basis.value("scopeHash")!=ScopeEvidence::snapshotHash(whole) ||
+       basis.value("certificateHash")!=ScopeEvidence::snapshotHash(job.value("sourceScopeCertificate").toObject()) ||
+       basis.value("sourceSnapshotHash")!=ScopeEvidence::snapshotHash(whole.value("sources").toObject()) ||
+       plan.value("commandHash")!=ScopeEvidence::snapshotHash(native) || plan.value("requests")!=1 || plan.value("frames")!=0 ||
+       plan.value("requestHash").toString().size()!=64 || plan.value("receiptHash").toString().size()!=64 ||
+       plan.value("receiptSetHash").toString().size()!=64 ||
+       observed.isEmpty() || plan.value("observationsHash")!=ScopeEvidence::snapshotHash(observed) ||
+       ledger.value("job")!=id || ledger.value("planner")!=true ||
+       plan.value("ledgerHash")!=ScopeEvidence::snapshotHash(ledger))return {};
+    if(index==0){
+        const auto preceding=job.value("stepStartRevision");
+        if(job.value("activityStepId")!=sid ||
+           (!preceding.isUndefined() && !preceding.isNull() && preceding!=basis.value("beforeRevision")))return {};
+    }else{
+        const auto verified=job.value("verifiedSteps").toArray();
+        const auto stepRecord=verified.size()==1?verified.first().toObject():QJsonObject{};
+        if(job.value("stepStartRevision")!=basis.value("beforeRevision") || job.value("savedTimelineEdit")!=true ||
+           stepRecord.value("index")!=0 || stepRecord.value("result")!="saved" ||
+           stepRecord.value("command")!=native || stepRecord.value("revision")!=receipt.value("afterRevision"))return {};
+    }
+    if(completed && (job.value("outcomeVerified")!=true || job.value("progress")!=1 ||
+        job.value("phase")!="已完成"))return {};
+    return receipt;
+}
+
+// Opening even the same project retires this session. A matching document
+// hash (which ignores openedAt) must not resurrect a consumed worker chain.
+bool Studio::flashOriginCommitCurrent(const QJsonObject &job) const {
+    const auto run=flashOriginRun;
+    const auto id=job.value("id").toString(),pid=job.value("projectId").toString();
+    return run && run->consumed && !run->committed.isEmpty() && !shuttingDown && !changingHistorySession &&
+        run->session==selectedHistorySession && run->epoch==epochs.value(id) && activeJobs.contains(id) &&
+        run->basis.value("jobId")==id && run->basis.value("ownerId")==job.value("messageId") &&
+        run->basis.value("projectId")==pid && job.value("scope")==pid && scope()==pid && current.value("id")==pid &&
+        run->basis.value("model")==job.value("requestedModel") && run->basis.value("connectionId")==job.value("connectionId") &&
+        job.value("connectionId")==activeConnectionId() &&
+        !db.get("paused",pid).value("value").toBool();
+}
+
+QJsonObject Studio::flashOriginStepReceipt(const QJsonObject &job,int index) const {
+    if(!flashOriginCommitCurrent(job))return {};
+    const auto run=flashOriginRun;
+    const auto id=job.value("id").toString(),pid=job.value("projectId").toString();
+    const auto doc=db.get("documents",pid),receipt=flashOriginReceiptForJob(job,index,false);
+    const auto tip=db.undoEntries(pid,false,false),history=db.history(pid,2,false);
+    if(doc.isEmpty() || receipt.isEmpty() || receipt!=run->committed || tip.size()!=1 || history.isEmpty() ||
+       doc.value("revision")!=receipt.value("afterRevision") || !savedEditProject(db,doc) ||
+       ScopeEvidence::snapshotHash(doc)!=receipt.value("afterHash"))return {};
+    const auto raw=tip.first().toObject(),row=history.first().toObject();
+    const auto prior=history.size()==1?QJsonValue(0):history.at(1).toObject().value("seq");
+    if(prior!=receipt.value("basis").toObject().value("historyHead") ||
+       raw.value("seq")!=receipt.value("seq") || row.value("seq")!=raw.value("seq") ||
+       row.value("actor")!="AI" || row.value("roundId")!=id || row.value("undone")!=false ||
+       receipt.value("patchHash")!=ScopeEvidence::snapshotHash(QJsonObject{{"patch",raw.value("patch")}}) ||
+       db.get("jobs",id)!=job || !sameEditBasis(doc,db.get("documents",pid)) ||
+       !savedEditProject(db,doc))return {};
+    return receipt;
+}
+
+QJsonObject Studio::flashOriginParent(const QString &project) const {
+    if(shuttingDown || changingHistorySession || scope()!=project || current.value("id")!=project)return {};
+    // Use the existing bounded raw-history read snapshot. No write or lease:
+    // this is intentionally not called by the request/worker path.
+    return db.readSelectedPlanTail(project,[&](const QJsonObject &live,const QJsonArray &rows,bool capped)->QJsonObject{
+        if(capped || rows.isEmpty() || !sameEditBasis(live,manualEditDocument) || !savedEditProject(db,live) ||
+           live.value("internalTimelineDraft").toBool() || !live.value("trashedAt").toString().isEmpty())return {};
+        const auto root=rows.last().toObject();
+        const auto id=root.value("round").toString();
+        if(id.isEmpty() || root.value("actor")!="AI" || root.value("undone")!=false || root.value("retired")!=false ||
+           root.value("undoOrder")!=0)return {};
+        const auto job=db.get("jobs",id);
+        if(job.value("projectId")!=project || job.value("scope")!=project)return {};
+        const auto receipt=flashOriginReceiptForJob(job,1,true);
+        const auto basis=receipt.value("basis").toObject();
+        const auto patch=root.value("patch").toArray();
+        if(receipt.isEmpty() || basis.value("projectId")!=project || root.value("seq")!=receipt.value("seq") || patch.isEmpty() ||
+           ScopeEvidence::snapshotHash(QJsonObject{{"patch",patch}})!=receipt.value("patchHash"))return {};
+        const auto predecessor=db.history(project,1,false,{},int(rows.size()));
+        const auto prior=predecessor.isEmpty()?QJsonValue(0):predecessor.first().toObject().value("seq");
+        if(prior!=basis.value("historyHead"))return {};
+        const auto reply=db.selectedPlanTerminalReply(project,id,basis.value("ownerId").toString());
+        if(reply.value("role")!="assistant" || reply.value("status")!="done" || !reply.value("execution").isObject())return {};
+        const auto r=live.value("revision").toInteger(-1),saved=receipt.value("afterRevision").toInteger(-1);
+        if(r<saved || r-saved!=rows.size()-1)return {}; // a replay or an unrecorded edit is not a new lease
+        auto after=live;
+        if(rows.size()>1){
+            SelectedPlanHistory::Index visible;
+            SelectedPlanHistory::Manual suffix;
+            if(!visible.build(live))return {};
+            for(qsizetype i=0;i<rows.size()-1;++i){
+                const auto row=rows.at(i).toObject();
+                if(row.value("undone")!=false || row.value("retired")!=false || row.value("undoOrder")!=0 ||
+                   !suffix.visit(row,visible,after))return {};
+            }
+            after.insert("revision",receipt.value("afterRevision"));
+            after.insert("updatedAt",receipt.value("afterUpdatedAt"));
+        }
+        if(ScopeEvidence::snapshotHash(after)!=receipt.value("afterHash"))return {};
+        auto before=after;
+        if(Edit::replay(before,patch,true)!=0 || Edit::diff(before,after)!=patch)return {};
+        auto forward=before;
+        if(Edit::replay(forward,patch,false)!=0 || forward!=after)return {};
+        before.insert("revision",basis.value("beforeRevision"));
+        before.insert("updatedAt",basis.value("beforeUpdatedAt"));
+        const auto cmd=without(job.value("commands").toArray().first().toObject(),{"stepId"});
+        const auto observed=receipt.value("observations").toObject();
+        if(ScopeEvidence::snapshotHash(before)!=basis.value("beforeHash") ||
+           ScopeEvidence::snapshotHash(QJsonObject{{"assets",live.value("assets")}})!=basis.value("assetsHash") ||
+           !flashOriginPicture(before,after,cmd) || flashOriginObservations(job,observed)!=observed)return {};
+        return {{"version",1},{"readOnly",true},{"authorization","none"},{"projectId",project},
+                {"jobId",id},{"rootSeq",root.value("seq")},{"revision",r},{"documentHash",ScopeEvidence::snapshotHash(live)},
+                {"receiptHash",ScopeEvidence::snapshotHash(receipt)}};
+    });
+}
+
 bool Studio::edit(const QString &id, const QString &type, QJsonObject args, const QString &actor,
-                  const QString &round, const QString &step) {
+                  const QString &round, const QString &step,const QJsonObject &typedReceipt,const QJsonObject &scopedAuthorization) {
+    const auto editSession = selectedHistorySession;
+    const bool manual = actor == "用户";
+    // Asset jobs first check their original source/path at completion. They
+    // and other owned rounds retain their own intent scope, not the active tab.
+    const bool useView = manual && round.isEmpty() && !id.isEmpty() && current.value("id") == id &&
+                         type != "setProxy" && type != "relinkAsset";
+    // A synchronous final caption write can arrive during navigation
+    // while the retiring editor is still visible. Bind it to that exact
+    // basis; a separately queued inactive target still uses durable CAS.
+    const QJsonObject view = useView ? manualEditDocument : QJsonObject{};
+    const auto viewCurrent = [&] {
+        return !shuttingDown && selectedHistorySession == editSession &&
+               current.value("id") == id && sameEditBasis(view, manualEditDocument);
+    };
+    const auto job=actor=="AI"&&!round.isEmpty() ? db.get("jobs",round) : QJsonObject{};
+    if(actor=="AI"&&!round.isEmpty()){
+        require(!SelectionIntentProposal::marked(db,job)&&db.get(SelectionIntentProposal::space,"job/"+round).isEmpty()&&
+            !SourceUnderstandingCatalog::selectedJobReserved(db,round,job)&&
+            !SourceUnderstandingCatalog::selectedJobReserved(db,round,db.get("jobHeads",round)),"只读规划不执行剪辑。");
+    }
     if (db.applied(step))
         return false;
-    auto before = db.get("documents", id);
-    require(!before.isEmpty(), "草稿不存在");
+    const auto before = db.get("documents", id);
+    require(!before.isEmpty() && before.value("id") == id, "草稿不存在");
+    if (useView) require(viewCurrent() && sameEditBasis(view, before), "草稿已变化，请重开后重试");
+#ifdef Q_OS_MACOS
+    const ManualSavedOutputMutationGuard snapshotBoundary(this, this->current.value("id") == id);
+#endif
+    // Existing scoped execution carries its native proof. An ordinary AI
+    // write also checks the durable selected-whole marker, including
+    // accidental direct repair callers. Typed receipts retain their own gate.
+    const bool chosenStyle=!scopedAuthorization.isEmpty()&&SelectedStyleComposition::requested(scopedAuthorization);
+    // Independently recognize the durable whole-style marker before
+    // native writes, including accidental direct review/repair callers.
+    const auto wholeJob=actor=="AI"&&!round.isEmpty()&&typedReceipt.isEmpty()?db.get("jobs",round):QJsonObject{};
+    const auto flashRun=flashOriginRun;
+    const bool flashOrigin=flashOriginRequired(job) || flashOriginRequired(wholeJob) || (actor=="AI" && flashRun &&
+        flashRun->basis.value("jobId")==round);
+    const bool wholeStyle=ProviderWholeScope::guardedVisual(scopedAuthorization)||ProviderWholeScope::guardedVisual(db,wholeJob);
+    const bool localDirectory=HomeDirectoryBatch::requested(wholeJob);
+    require(!wholeStyle||!localDirectory,"目录批量和整片草稿授权冲突。");
+    std::shared_ptr<ProposalSourceProof::LiveFile> directorySource;
+    if(localDirectory){
+        require(actor=="AI"&&wholeJob.value("projectId")==id&&wholeJob.value("status")=="running"&&
+            activeJobs.contains(round)&&HomeScope::childCurrent(db,wholeJob),"目录批量授权已变化。");
+        const auto input=wholeJob.value("homeDirectoryInput").toObject(),desc=input.value("descriptor").toObject();
+        const bool importing=type=="importAssets"&&step==HomeDirectoryBatch::sourceStep(wholeJob)&&
+            wholeJob.value("stage")=="prepare"&&before.value("revision")==wholeJob.value("homeChildBasis").toObject().value("initialRevision")&&
+            before.value("assets").toArray().isEmpty()&&before.value("clips").toArray().isEmpty()&&
+            args.value("assets").toArray().size()==1&&args.value("append").toBool()&&
+            args.value("assets").toArray().first().toObject().value("contentId")==input.value("proof").toObject().value("sha256");
+        const auto planned=HomeDirectoryBatch::planned(wholeJob,before);
+        const bool speaking=type=="voiceClip"&&step==HomeDirectoryBatch::speechStep(wholeJob)&&wholeJob.value("stage")=="execute"&&
+            wholeJob.value("index").toInt(-1)==0&&!planned.isEmpty()&&wholeJob.value("commands").toArray()==QJsonArray{planned}&&
+            HomeDirectoryBatch::receiptCurrent(db,wholeJob,before,HomeDirectoryBatch::sourceStep(wholeJob))&&
+            args.value("text")==planned.value("text")&&args.value("startMs")==planned.value("startMs")&&args.value("caption")==planned.value("caption")&&
+            args.value("asset").toObject().value("path")==directory+"/generated/"+round+"/home-directory-speech.wav"&&
+            args.value("replaceVoiceClipIds").toArray().isEmpty()&&args.value("alignedCaptions").toArray().isEmpty();
+        require(importing||speaking,"目录批量仅允许原片与指定旁白字幕。");
+        directorySource=ProposalSourceProof::holdNativeFile(desc.value("path").toString(),desc.value("objectStamp").toString());
+        require(bool(directorySource),"目录原片已变化。");
+    }
+
+    const auto artifactJob=actor=="AI"&&!round.isEmpty()&&!typedReceipt.isEmpty()?db.get("jobs",round):wholeJob;
+    const bool finiteArtifact=FiniteArtifact::requested(artifactJob)||FiniteArtifact::requested(scopedAuthorization);
+    if(finiteArtifact)require(!chosenStyle&&!wholeStyle&&!localDirectory&&actor=="AI"&&activeJobs.contains(round)&&
+        typedReceipt.isEmpty()&&!scopedAuthorization.isEmpty()&&artifactJob==scopedAuthorization&&scope()==id&&current.value("id")==id&&
+        type=="createGraphic"&&step==FiniteArtifact::step(artifactJob)&&
+        artifactJob.value("commands").toArray()==QJsonArray{args}&&
+        FiniteArtifact::current(this,db,artifactJob,before,epochs.value(round)),"文字标签授权已变化。");
+    const bool finiteTiming=FiniteTiming::requested(artifactJob)||FiniteTiming::requested(scopedAuthorization);
+    require(type!="finiteTimingNative"||finiteTiming,"仅接受本机片段授权。");
+    if(finiteTiming)require(!finiteArtifact&&!chosenStyle&&!wholeStyle&&!localDirectory&&actor=="AI"&&activeJobs.contains(round)&&
+        typedReceipt.isEmpty()&&!scopedAuthorization.isEmpty()&&artifactJob==scopedAuthorization&&scope()==id&&current.value("id")==id&&
+        type=="finiteTimingNative"&&step==FiniteTiming::step(artifactJob)&&artifactJob.value("commands").toArray()==QJsonArray{args}&&args==FiniteTiming::command(artifactJob)&&
+        FiniteTiming::current(this,db,artifactJob,before,epochs.value(round)),"片段授权已变化。");
+    const bool scoped=!scopedAuthorization.isEmpty()&&!chosenStyle&&!wholeStyle&&!finiteArtifact&&!finiteTiming;
+    QJsonObject wholeSpec;
+    if(wholeStyle){
+        const auto n=wholeJob.value("index").toInt(-1);const auto commands=wholeJob.value("commands").toArray();
+        const auto command=n>=0&&n<commands.size()?commands.at(n).toObject():QJsonObject{};
+        wholeSpec=ProviderWholeScope::nativeConstraints(db,wholeJob,before);
+        require(!chosenStyle&&actor=="AI"&&wholeJob.value("status")=="running"&&activeJobs.contains(round)&&
+            wholeJob.value("projectId")==id&&wholeJob.value("scope")==id&&wholeJob.value("index")==scopedAuthorization.value("index")&&
+            wholeJob.value("providerWholeScopeAtSend")==scopedAuthorization.value("providerWholeScopeAtSend")&&
+            !wholeSpec.isEmpty()&&WholePurpose::selectedStyleCommand(wholeSpec,command)&&
+            step==round+"/"+command.value("stepId").toString()&&type==command.value("type")&&
+            without(args,{"stepId"})==without(command,{"stepId"}),
+            "整片主画面授权已变化，未修改。");
+    }
+    const bool sourcePlan=SourceUnderstandingPlanProof::marked(db,wholeJob)||SourceUnderstandingPlanProof::marked(db,scopedAuthorization);
+    require(!sourcePlan||(wholeStyle&&wholeSpec.value("sourceUnderstandingPlanSeal")==wholeJob.value("sourceUnderstandingPlanSeal")&&
+        sourceUnderstandingPlanLive(wholeJob,before,false)),"原片规划授权已变化。");
+    const bool binGeometry=wholeStyle&&wholeSpec.contains("binGeometry");
+    QJsonObject geometryDescriptors,geometryBinding,geometrySourceProof;
+    BinGeometryProof::Held geometryFiles;
+    if(binGeometry){
+        const auto proof=wholeJob.value("providerWholeScopeAtSend").toObject();
+        geometryDescriptors=BinGeometryProof::descriptors(proof,before);
+        geometryBinding=BinGeometryProof::live(this).value(round);
+        geometrySourceProof=geometryBinding.value("sourceProof").toObject();
+        require(BinGeometryOwner::enabled()&&scope()==id&&current.value("id")==id&&wholeJob.value("status")=="running"&&
+            !geometryBinding.isEmpty()&&geometryBinding==BinGeometryProof::binding(wholeJob,before,args,epochs.value(round),geometrySourceProof)&&
+            BinGeometryProof::hold(geometryDescriptors,geometrySourceProof,geometryFiles),"原片完整字节或画布授权已变化。");
+    }
+    const auto scopedJob=scoped?db.get("jobs",round):QJsonObject{};
+    if(FiniteSourceFresh::required(artifactJob)||FiniteSourceFresh::required(scopedAuthorization))
+        require(scoped&&actor=="AI"&&typedReceipt.isEmpty()&&FiniteSourceFresh::required(scopedJob),"有限原片授权仅接受原生范围步骤。");
+    const bool directionalFresh=scoped&&(DirectionalFreshProof::required(scopedJob)||
+        DirectionalFreshProof::required(scopedAuthorization)||
+        (DirectionalFreshProof::enabled()&&DirectionalFreshProof::directional(scopedAuthorization)));
+    const bool finiteFresh=scoped&&(FiniteSourceFresh::required(scopedJob)||FiniteSourceFresh::required(scopedAuthorization)||
+        (FiniteSourceFresh::enabled()&&FiniteSourceFresh::candidate(scopedJob.value("scopeAtSend").toObject(),before)));
+    require(!(finiteFresh&&directionalFresh),"原片核对授权冲突。");
+    const bool sourceFresh=directionalFresh||finiteFresh;
+    // This process-local pointer is deliberately not serializable as an
+    // authorization. The live map and epoch are checked again in SQLite.
+    const auto freshRun=sourceFresh?directionalFreshRuns.value(round):std::shared_ptr<DirectionalFreshRun>{};
+    QJsonObject freshReceipt;
+    // Keep the exact native object held through db.transaction's commit;
+    // POSIX still cannot prohibit arbitrary external writers.
+    std::shared_ptr<ProposalSourceProof::LiveFile> freshObject;
+    QJsonObject styleJob;
+    if(chosenStyle){
+        styleJob=db.get("jobs",round);
+        const auto index=styleJob.value("index").toInt(-1);const auto commands=styleJob.value("commands").toArray();
+        const auto command=index>=0&&index<commands.size()?commands.at(index).toObject():QJsonObject{};
+        const auto proof=SelectedStyleComposition::current(db,styleJob,before);
+        require(actor=="AI"&&styleJob.value("status")=="running"&&activeJobs.contains(round)&&!proof.isEmpty()&&
+            proof==scopedAuthorization.value("selectedStyleProof").toObject()&&SelectedStyleComposition::recordsCurrent(db,styleJob,proof)&&
+            styleJob.value("index")==scopedAuthorization.value("index")&&
+            step==round+"/"+command.value("stepId").toString()&&type=="trim"&&command.value("type")==type&&
+            command.value("clipId")==args.value("clipId")&&command.value("inMs")==args.value("inMs")&&
+            command.value("durationMs")==args.value("durationMs")&&SelectedStyleComposition::trimPlan(proof,before,QJsonArray{args}),
+            "所选风格的主画面授权已变化。");
+    }
+    QJsonObject scopeEntry,scopePrior;
+    int scopeIndex=-1;
+    if(scoped){
+        require(actor=="AI"&&scopedJob.value("scopeBoundSteps").isArray()&&
+            scopedAuthorization.value("scopeBoundSteps")==scopedJob.value("scopeBoundSteps")&&
+            scopedAuthorization.value("scopeAtSend")==scopedJob.value("scopeAtSend")&&
+            scopedAuthorization.value("index")==scopedJob.value("index"),"原片段授权已改变。");
+        const auto plan=scopedJob["scopeBoundSteps"].toArray();scopeIndex=scopedJob["index"].toInt(-1);
+        require(scopeIndex>=0&&scopeIndex<plan.size(),"原片段步骤不存在。");
+        scopeEntry=plan.at(scopeIndex).toObject();
+        if(scopeIndex>0){
+            const auto priorStep=round+"/"+plan.at(scopeIndex-1).toObject()["stepId"].toString();
+            if(db.applied("delta/"+id+"/"+priorStep))scopePrior=db.get("scopedWriteReceipts",priorStep);
+        }
+        require(id==scopedJob["projectId"]&&step==round+"/"+scopeEntry["stepId"].toString()&&
+            type==scopeEntry["command"].toObject()["type"]&&
+            without(args,{"stepId"})==scopeEntry["command"].toObject()&&
+            ScopeEvidence::planBeforeMatches(scopedJob,scopeEntry,scopeIndex,before,scopePrior),
+            "原片段授权已改变。");
+        if(scopedJob["scopeAtSend"].toObject()["exactLegacyRequired"].toBool()){
+            const auto binding=scopedJob["scopeAtSend"].toObject();
+            require(scopeEntry["exactLegacy"].toBool()&&scopeIndex==0&&plan.size()==1&&
+                scopeEntry["command"]==binding["exactLegacyPlan"].toObject()["command"]&&
+                LegacyScoped::beforeMatches(binding,before,scopedJob["prompt"].toString()),
+                "原片段或源素材已改变。");
+        }
+    }
     auto after = before;
     QString label;
-    if (type == "trimFilmTail" && actor == "AI") {
+    if(finiteTiming){
+        after=FiniteTiming::shadow(artifactJob,before);require(!after.isEmpty(),"片段结果超出授权。");
+        label=args.value("operation").toObject().value("kind")=="speed"?QStringLiteral("常规变速"):QStringLiteral("添加转场 · 叠化");
+    } else if(binGeometry){
+        after=Edit::prepareBinGeometry(before,args.value("segments").toArray(),wholeSpec.value("binGeometry").toObject());
+        label=QStringLiteral("按明确画布连续编排主轨镜头");
+    }else if (type == "trimFilmTail" && actor == "AI") {
         Edit::trimFilmTail(after);
         label = QStringLiteral("清理画面结束后的片段");
     } else {
@@ -732,30 +1386,391 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
             Edit::updateFrameRate(after);
     }
     auto patch = Edit::diff(before, after);
-    if (type == "rename" && patch.isEmpty())
-        feedback("项目名称已保留");
+    if(finiteArtifact)require(!FiniteArtifact::generatedRow(before,after,without(args,{"stepId"}),patch).isEmpty(),
+        "文字标签结果超出授权。");
+    if(localDirectory)require(!patch.isEmpty()&&(type=="importAssets"?HomeDirectoryBatch::basePicture(wholeJob,after):
+        HomeDirectoryBatch::validSpeechResult(wholeJob,before,after)),"目录批量实际保存范围不符。");
+    if(wholeStyle)require(!patch.isEmpty()&&WholePurpose::selectedStyleStepResult(wholeSpec,before,after),
+        "整片主画面实际结果超出授权或未发生变化。");
+    if(wholeStyle&&wholeSpec.value("emptyCreativeV2")==true){
+        const auto cmd=wholeJob.value("commands").toArray().first().toObject();
+        require(WholePurpose::emptyCreativeResult(wholeSpec,before,after,cmd),"实际编排超出授权范围");
+        WholePurpose::verifyPicture(wholeSpec,before,after);
+    }
+    if(scoped&&scopeEntry["afterSemanticHash"].isString())
+        require(!patch.isEmpty()&&ScopeEvidence::semanticHash(after)==scopeEntry["afterSemanticHash"],"实际片段结果与核对范围不一致。");
+    if(scoped&&scopeEntry["exactLegacy"].toBool())
+        require(!patch.isEmpty()&&scopeEntry["exactResultHash"].toString().size()==64&&
+            LegacyScoped::resultHash(before,after,scopeEntry["command"].toObject())==scopeEntry["exactResultHash"],
+            "实际片段结果与核对范围不一致。");
+    if(!typedReceipt.isEmpty()){
+        require(TypedIntent::enabled()&&actor=="AI"&&!round.isEmpty()&&!step.isEmpty()&&!patch.isEmpty()&&
+            typedReceipt["project_id"]==id&&step==round+"/"+typedReceipt["step_id"].toString()&&
+            typedReceipt["before_revision"]==before["revision"]&&
+            typedReceipt["before_hash"]==TypedIntent::fingerprint(before),"写入前状态已改变");
+        after["revision"]=nextEditRevision(before);
+        require(typedReceipt["after_revision"]==after["revision"]&&
+            typedReceipt["after_hash"]==TypedIntent::fingerprint(after),"原生修改与核验不一致");
+    }
+    FiniteTiming::HeldSet timingHeld;
+    if(sourcePlan){
+        const auto run=SourceUnderstandingPlanProof::get(this,round);
+        require(run&&run->verifyResult&&run->verifyResult(run->initial,after),"原片规划实际编排待核对。");
+    }
+    bool alreadyApplied = false;
+    QJsonArray manualCommitTip;
+    QJsonObject flashBound,flashCommit;
     db.transaction([&] {
+        if (db.applied(step)) {
+            alreadyApplied = true;
+            return;
+        }
+        const auto live = db.get("documents", id);
+        require(manual ? sameEditBasis(before, live) : before == live, "草稿已变化，请重开后重试");
+        if (useView) {
+            require(viewCurrent() && sameEditBasis(view, live), "草稿已变化，请重开后重试");
+            require(!isLocked(id), "AI 正在修改草稿，可以先停止本轮");
+        }
+        if (manual) after.insert("openedAt", live.value("openedAt"));
+        const auto previousSeq = manual && !patch.isEmpty() ? editSeq(db.history(id, 1)) : 0;
+        if(finiteTiming){
+            require(activeJobs.contains(round)&&scope()==id&&db.get("documents",id)==before&&db.get("jobs",round)==artifactJob&&!patch.isEmpty(),"片段保存前已变化。");
+            timingHeld=FiniteTiming::consume(this,db,artifactJob,before,epochs.value(round));
+            require(FiniteTiming::heldCurrent(timingHeld)&&timingHeld.proof==artifactJob.value("finiteTimingAtSend").toObject().value("sources").toArray(),"原片核对已变化。");
+        }
+        if(finiteArtifact)require(activeJobs.contains(round)&&scope()==id&&db.get("documents",id)==before&&
+            db.get("jobs",round)==artifactJob&&FiniteArtifact::consume(this,db,artifactJob,before,epochs.value(round)),
+            "文字标签保存前已变化。");
+        if(localDirectory)require(db.get("documents",id)==before&&db.get("jobs",round)==wholeJob&&!db.applied(step)&&
+            db.get(HomeDirectoryBatch::receiptSpace(),step).isEmpty()&&HomeScope::childCurrent(db,wholeJob),"目录批量保存前已变化。");
+        if(wholeStyle)require(db.get("documents",id)==before&&!db.applied(step)&&activeJobs.contains(round)&&
+            db.get("jobs",round)==wholeJob&&ProviderWholeScope::nativeConstraints(db,wholeJob,before)==wholeSpec&&
+            db.get("wholeStyleWriteReceipts",step).isEmpty(),"整片主画面在保存前已变化。");
+        if(sourcePlan)require(sourceUnderstandingPlanLive(wholeJob,before,false)&&
+            wholeSpec.value("sourceUnderstandingPlanSeal")==wholeJob.value("sourceUnderstandingPlanSeal"),"原片规划授权在保存前变化。");
+        if(binGeometry)require(scope()==id&&current.value("id")==id&&BinGeometryProof::live(this).value(round)==geometryBinding&&
+            geometryBinding==BinGeometryProof::binding(wholeJob,before,args,epochs.value(round),geometrySourceProof)&&
+            BinGeometryProof::current(geometryDescriptors,geometryFiles),"原片或画布授权在保存前变化。");
+        if(chosenStyle)require(db.get("documents",id)==before&&!db.applied(step)&&activeJobs.contains(round)&&
+            db.get("jobs",round)==styleJob&&!SelectedStyleComposition::current(db,styleJob,before).isEmpty(),
+            "主画面在保存前已变化。");
+        if(scoped)require(db.get("documents",id)==before&&!db.applied(step)&&db.get("scopedWriteReceipts",step).isEmpty(),
+            "原草稿已变更，未修改。");
+        if(scoped&&SelectedVoiceGain::marked(scopedJob)){
+            const auto owner=db.get("chat/"+id,scopedJob.value("messageId").toString());
+            // The phase update before this transaction can notify a real
+            // selection change or Stop synchronously. Recheck here too.
+            require(activeJobs.contains(round)&&db.get("jobs",round)==scopedJob&&current.value("id")==id&&
+                activeConnectionId()==scopedJob.value("connectionId").toString()&&!db.get("paused",id).value("value").toBool()&&
+                SelectedVoiceGain::current(scopedJob,owner,before,scope(),selection,clipSelection,selectedVoiceGainSelectionLease),
+                "配音选区已变化，未修改。");
+        }
+        // The past receipt only identifies a target. Recheck the still
+        // active single native round at the same transaction as this new
+        // edit; neither an undone/retired round nor a mutated receipt can
+        // authorize an in-flight continuation.
+        if(scoped&&PriorReference::scopedRequired(scopedJob))
+            require(db.get("jobs",round)==scopedJob&&PriorReference::scopedCurrent(db,scopedJob,before),
+                "上轮片段记录已变化，未修改。");
+        if(sourceFresh){
+            const auto live=db.get("jobs",round);
+            require(freshRun&&freshRun->finite==finiteFresh&&freshRun->ready&&freshRun->executing&&!freshRun->consumed&&!patch.isEmpty()&&live==scopedJob&&
+                directionalFreshCurrent(round,freshRun,live,before,args)&&
+                step==round+"/"+freshRun->binding.value("stepId").toString()&&id==freshRun->binding.value("projectId").toString(),
+                "原片完整字节或片段授权已变化，未修改。");
+            // Consume only at the actual native transaction. A rollback
+            // cannot make this in-memory one-shot writable again.
+            const auto desc=finiteFresh?FiniteSourceFresh::descriptor(freshRun->binding):freshRun->binding;
+            freshObject=finiteFresh?freshRun->held:ProposalSourceProof::holdNativeFile(desc.value("path").toString(),desc.value("objectStamp").toString());
+            require(bool(freshObject)&&(!finiteFresh||ProposalSourceProof::nativeFileCurrent(freshObject,desc.value("path").toString(),desc.value("objectStamp").toString())),"原片对象已变化，未修改。");
+            freshRun->consumed=true;
+            freshReceipt=finiteFresh?FiniteSourceFresh::receipt(freshRun->binding,freshRun->nonce):DirectionalFreshProof::receipt(freshRun->binding,freshRun->nonce);
+            require(!freshReceipt.isEmpty()&&freshReceipt.value("bindingHash")==live.value(finiteFresh?"finiteSourceFreshBindingHash":"directionalFreshBindingHash"),
+                "原片核对记录待核实。");
+        }
+        if(!typedReceipt.isEmpty()){
+            require(db.get("documents",id)==before&&!db.applied(step)&&
+                db.get("typedIntentReceipts",step).isEmpty()&&PriorReference::basisCurrent(db,typedBasis(db.get("jobs",round))),
+                "草稿或写入记录已改变");
+        }
+        if(flashOrigin){
+            require(flashRun && flashOriginRun==flashRun && !flashRun->consumed &&
+                flashRun->session==selectedHistorySession && flashRun->epoch==epochs.value(round) &&
+                flashRun->basis.value("jobId")==round && flashRun->basis.value("projectId")==id &&
+                !flashRun->planner.isEmpty(), "本轮在线回执已失效，未修改。");
+            // A native attempt cannot reuse its proof, even on validation or SQLite rollback.
+            flashRun->consumed=true;
+            const auto actualJob=db.get("jobs",round);
+            const auto cmd=without(args,{"stepId"});
+            const auto sid=args.value("stepId").toString();
+            const auto telemetry=actualJob.value("stepStartRevision");
+            // The frozen receipt/transaction owns the revision. An older
+            // lexical classifier may not emit this optional progress field.
+            require(telemetry.isUndefined() || telemetry.isNull() || telemetry==live.value("revision"),
+                "本轮草稿修订待核对，未修改。");
+            require(actor=="AI" && type=="assembleVideo" && typedReceipt.isEmpty() && !patch.isEmpty() &&
+                flashOriginRequired(job) && actualJob==job && actualJob.value("stage")=="execute" &&
+                actualJob.value("index").toInteger(-1)==0 && actualJob.value("commands").toArray()==QJsonArray{args} &&
+                actualJob.value("activityStepId")==sid &&
+                !sid.isEmpty() && step==round+"/"+sid && !db.hasRoundEdits(id,round) &&
+                !db.applied("delta/"+id+"/"+step) && db.get(flashOriginSpace,round).isEmpty() &&
+                flashOriginBasis(actualJob,live)==flashRun->basis &&
+                flashRun->planner.value("commandHash")==ScopeEvidence::snapshotHash(cmd) &&
+                flashOriginPicture(before,after,cmd), "本轮在线回执或草稿已变化，未修改。");
+            const auto ledgerKey=flashRun->planner.value("ledgerKey").toString();
+            const auto ledger=db.get("singleVisionHandoffs",ledgerKey);
+            flashBound=flashOriginObservations(actualJob,flashRun->observations);
+            require(!flashBound.isEmpty() && ScopeEvidence::snapshotHash(flashBound)==flashRun->planner.value("observationsHash") &&
+                ledger.value("job")==round && ledger.value("planner")==true &&
+                ScopeEvidence::snapshotHash(ledger)==flashRun->planner.value("ledgerHash"),
+                "本轮画面观察记录待核对，未修改。");
+            auto flashSpec=ProviderWholeScope::nativeConstraints(db,actualJob,live);
+            require(!flashSpec.isEmpty(), "本轮画面范围待核对，未修改。");
+            if(WholePurpose::measuredToneSlots(flashSpec)){
+                flashSpec["requireNativeSlotTones"]=true;
+                flashSpec["nativeSlotToneFacts"]=ProviderRequest::wholeNativeSlotTones(
+                    db,actualJob,flashSpec.value("observedRanges").toObject());
+            }
+            WholePurpose::verifyPicture(flashSpec,live,after);
+        }
         if (!patch.isEmpty()) {
             after["updatedAt"] = nowISO();
-            after["revision"] = before["revision"].toInteger() + 1;
+            after["revision"] = nextEditRevision(before);
+            require(after.value("id") == id, "草稿标识不一致");
             db.saveDocument(after);
             db.record(id, actor, label, round, patch);
+            if (manual) {
+                manualCommitTip = db.undoEntries(id, false, false);
+                const auto row = manualCommitTip.isEmpty() ? QJsonObject{} : manualCommitTip.first().toObject();
+                require(previousSeq >= 0 && editSeq(manualCommitTip) > previousSeq &&
+                        row.value("patch").toArray() == patch && row.value("label") == label &&
+                        db.get("documents", id) == after && savedEditProject(db, after), "保存记录核对失败");
+            }
+            // The applied-step index is transactional and already crash safe.
+            // A receipt is specific to the job step and project, never another
+            // command or an unrelated manual/proxy revision.
+            if (actor == "AI" && !round.isEmpty() && !step.isEmpty()) {
+                db.markApplied("delta/" + id + "/" + step);
+                if(finiteTiming){
+                    const auto proof=FiniteTiming::receipt(db,artifactJob,before,after,patch);
+                    require(!proof.isEmpty()&&db.get(FiniteTiming::receiptSpace(),step).isEmpty(),"片段保存记录待核对。");
+                    db.put(FiniteTiming::receiptSpace(),step,proof);
+                }
+                if(finiteArtifact){
+                    const auto proof=FiniteArtifact::receipt(db,artifactJob,before,after,patch);
+                    require(!proof.isEmpty()&&db.get(FiniteArtifact::receiptSpace(),step).isEmpty(),"文字标签原生记录待核对。");
+                    db.put(FiniteArtifact::receiptSpace(),step,proof);
+                }
+                if(localDirectory){
+                    const auto a=ScopeEvidence::semanticHash(after),b=ScopeEvidence::semanticHash(before);
+                    require(a.size()==64&&b.size()==64,"目录批量写入记录待核对。");
+                    const auto lineage=db.history(id,1,false),nativeEntries=db.undoEntries(id,false,false);
+                    require(lineage.size()==1&&nativeEntries.size()==1&&lineage.first().toObject().value("seq")==nativeEntries.first().toObject().value("seq")&&
+                        nativeEntries.first().toObject().value("patch")==patch,"目录批量原生记录待核对。");
+                    db.put(HomeDirectoryBatch::receiptSpace(),step,{{"version",1},{"jobId",round},{"projectId",id},{"step",step},
+                        {"input",wholeJob.value("homeDirectoryInput")},{"beforeHash",b},{"afterHash",a},{"afterRevision",after.value("revision")},
+                        {"seq",lineage.first().toObject().value("seq")},{"patchHash",ScopeEvidence::snapshotHash(QJsonObject{{"patch",patch}})}});
+                }
+                if(wholeStyle){
+                    const auto a=ScopeEvidence::snapshotHash(after),b=ScopeEvidence::snapshotHash(before);
+                    require(a.size()==64&&b.size()==64,"整片主画面保存记录待核对。");
+                    const QJsonObject marker{{"version",1},{"projectId",id},{"jobId",round},
+                        {"proofHash",ScopeEvidence::snapshotHash(wholeJob.value("providerWholeScopeAtSend").toObject())}};
+                    const auto priorMarker=db.get("wholeStyleRounds",round);
+                    require(priorMarker.isEmpty()||priorMarker==marker,"整片主画面回合记录待核对。");
+                    db.put("wholeStyleRounds",round,marker);
+                    QJsonObject receipt{{"version",1},{"projectId",id},{"jobId",round},
+                        {"index",wholeJob.value("index")},{"proofHash",ScopeEvidence::snapshotHash(wholeJob.value("providerWholeScopeAtSend").toObject())},
+                        {"commandHash",ScopeEvidence::snapshotHash(without(args,{"stepId"}))},
+                        {"beforeHash",b},{"afterHash",a},{"beforeRevision",before.value("revision")},{"afterRevision",after.value("revision")}};
+                    if(sourcePlan)receipt["sourceUnderstandingPlanSeal"]=wholeSpec.value("sourceUnderstandingPlanSeal");
+                    if(RecognizedCreativeHost::marked(wholeJob)){
+                        const auto semanticRun=SourceUnderstandingPlanProof::get(this,round);
+                        require(sourcePlan&&semanticRun&&semanticRun->semanticNativeBinding,
+                                "语义草稿授权待核对。");
+                        const auto binding=semanticRun->semanticNativeBinding(wholeJob,step,before,after,receipt);
+                        require(!binding.isEmpty()&&RecognizedCreativeHost::persistActual(db,wholeJob,step,receipt,binding),
+                                "语义草稿保存记录待核对。");
+                    }
+                    if(binGeometry){
+                        const auto prior=TypedIntent::fingerprint(before),next=TypedIntent::fingerprint(after);
+                        require(prior.size()==64&&next.size()==64,"画布原生记录待核对。");
+                        receipt["binGeometry"]=wholeSpec.value("binGeometry");
+                        receipt["geometryBeforeHash"]=prior;receipt["geometryAfterHash"]=next;
+                        receipt["geometrySourceProof"]=geometrySourceProof;
+                    }
+                    db.put("wholeStyleWriteReceipts",step,receipt);
+                }
+                if(scoped){
+                    const auto afterHash=ScopeEvidence::snapshotHash(after);
+                    require(afterHash.size()==64,"片段结果无法核实。");
+                    const auto beforeHash=ScopeEvidence::snapshotHash(before);
+                    require(beforeHash.size()==64,"片段初始状态无法核实。");
+                    QJsonObject receipt{{"projectId",id},{"stepId",scopeEntry["stepId"]},
+                        {"beforeRevision",before["revision"]},{"beforeHash",beforeHash},
+                        {"afterRevision",after["revision"]},{"afterHash",afterHash}};
+                    const auto provenance=LegacyScoped::receiptTarget(scopedJob,scopeEntry,after);
+                    for(auto it=provenance.constBegin();it!=provenance.constEnd();++it)receipt[it.key()]=it.value();
+                    if(scopeEntry["exactLegacy"].toBool()){
+                        receipt["exactResultHash"]=scopeEntry["exactResultHash"];
+                        const auto target=scopeEntry["command"].toObject()["clipId"].toString();
+                        const auto expectedSource=scopedJob["scopeAtSend"].toObject()["exactLegacyPlan"].toObject()["sourceIdentity"].toString();
+                        const bool removed=type=="remove";
+                        const auto sourceDoc=removed?before:after;
+                        require(expectedSource.size()==64&&
+                            LegacyScoped::sourceIdentity(sourceDoc,ScopeEvidence::referenceRow(sourceDoc,target))==expectedSource,
+                            "源素材已改变，未修改草稿。");
+                        receipt["sourceIdentity"]=expectedSource;
+                        receipt["exactOwnerTurn"]=scopedJob["messageId"];
+                        receipt["exactPromptHash"]=ScopeEvidence::promptHash(scopedJob["prompt"].toString());
+                        const auto rows=after["clips"].toArray();
+                        const int head=indexOfId(rows,target);
+                        QJsonArray actualRows;
+                        if(removed){
+                            const auto binding=scopedJob.value("scopeAtSend").toObject(),plan=binding.value("exactLegacyPlan").toObject();
+                            const auto stamp=LegacyScoped::removedRowStamp(plan);
+                            require(head<0&&!stamp.isEmpty()&&plan.value("removalBeforeRow")==ScopeEvidence::referenceRow(before,target),
+                                "删除结果无法核实。");
+                            receipt["exactRemovedRow"]=stamp;receipt["exactResultRows"]=actualRows;
+                            require(LegacyScoped::removalResultCurrent(binding,scopeEntry,receipt,after),"删除范围或原素材已改变。");
+                        }else{
+                            require(head>=0&&(type!="split"||head+1<rows.size()),"片段结果无法核实。");
+                            for(int i=head;i<=head+(type=="split"?1:0);++i){
+                                const auto row=rows.at(i).toObject();
+                                actualRows.append(QJsonObject{{"id",row["id"]},{"rowHash",ScopeEvidence::snapshotHash(row)}});
+                            }
+                            receipt["exactResultRows"]=actualRows;
+                        }
+                    }
+                    if(directionalFresh)receipt["directionalSourceProof"]=freshReceipt;
+                    if(finiteFresh)receipt["finiteSourceProof"]=freshReceipt;
+                    db.put("scopedWriteReceipts",step,receipt);
+                }
+                if(type=="addClip"&&args["track"]=="audio"){
+                    const auto owner=db.get("jobs",round);
+                    if(owner["importedMusicAuthority"].isObject()){
+                        auto command=args;command["type"]=type;
+                        const auto proof=MusicPlacement::receipt(owner,id,round,step,command,before,after);
+                        require(!proof.isEmpty()&&db.get("importedMusicReceipts",step).isEmpty(),"配乐写入记录待核对");
+                        db.put("importedMusicReceipts",step,proof);
+                    }
+                }
+                // A source-study fact notice can only refer to text actually
+                // created/changed in this exact committed step. Persist IDs
+                // and hashes in the same transaction, never the raw words.
+                if ((type=="subtitle"||type=="voiceClip") && db.get("jobs",round).value("sourceStudy").toBool()) {
+                    const auto textReceipt=SpeechEvidence::textWriteReceipt(patch);
+                    if(!textReceipt.isEmpty())db.put("factTextReceipts",id+"/"+step,textReceipt);
+                }
+            }
         }
         db.markApplied(step);
+        if(flashOrigin){
+            const auto tip=db.undoEntries(id,false,false),head=db.history(id,1,false);
+            const auto row=tip.isEmpty()?QJsonObject{}:tip.first().toObject();
+            const auto history=head.isEmpty()?QJsonObject{}:head.first().toObject();
+            const auto seq=editSeq(tip);
+            const auto afterHash=ScopeEvidence::snapshotHash(after),patchHash=ScopeEvidence::snapshotHash(QJsonObject{{"patch",patch}});
+            const auto priorSeq=flashRun->basis.value("historyHead").toInteger(-1);
+            require(priorSeq>=0 && seq>priorSeq && history.value("seq")==seq && history.value("actor")=="AI" && history.value("roundId")==round &&
+                history.value("undone")==false && row.value("patch")==patch &&
+                db.hasSingleActiveAIRoundEdit(id,round) && db.applied(step) && db.applied("delta/"+id+"/"+step) &&
+                db.get("documents",id)==after && savedEditProject(db,after) && !afterHash.isEmpty() && !patchHash.isEmpty(),
+                "本轮在线草稿保存记录待核对。");
+            // This proves a native commit only. A later reader must additionally
+            // bind the completed same-owner job and active, non-retired history.
+            const QJsonObject receipt{{"version",1},{"state","native_committed"},{"basis",flashRun->basis},
+                {"step",step},{"seq",seq},{"patchHash",patchHash},{"observations",flashBound},{"planner",flashRun->planner},
+                {"afterHash",afterHash},{"afterRevision",after.value("revision")},{"afterUpdatedAt",after.value("updatedAt")}};
+            db.put(flashOriginSpace,round,receipt);
+            require(db.get(flashOriginSpace,round)==receipt &&
+                ProviderRebuild::recordRanges(job.value("providerWholeScopeAtSend").toObject(),job)==
+                    job.value("analysisRanges").toObject(),"本轮在线草稿来源保存失败。");
+            flashCommit=receipt;
+        }
+        if(!typedReceipt.isEmpty())db.put("typedIntentReceipts",step,typedReceipt);
+        // The worker proved an opened object; sample its current path once
+        // more after the native save/receipt but before transaction commit.
+        // Detection here rolls back doc, history, delta and proof together.
+        // This cannot create a global atomic lock spanning SQLite and the
+        // external filesystem (particularly remote/unsupported filesystems).
+        if(localDirectory){
+            const auto desc=wholeJob.value("homeDirectoryInput").toObject().value("descriptor").toObject();
+            require(ProposalSourceProof::nativeFileCurrent(directorySource,desc.value("path").toString(),desc.value("objectStamp").toString()),
+                "目录原片在保存时变化，未修改。");
+        }
+        if(finiteTiming)require(FiniteTiming::heldCurrent(timingHeld),"原片在保存时发生变化，未修改。");
+        if(binGeometry)require(BinGeometryProof::current(geometryDescriptors,geometryFiles),"原片在画布保存时变化，未修改。");
+        if(sourceFresh){
+            const auto desc=finiteFresh?FiniteSourceFresh::descriptor(freshRun->binding):freshRun->binding;
+            require(ProposalSourceProof::nativeFileCurrent(freshObject,desc.value("path").toString(),
+                desc.value("objectStamp").toString()),"原片在保存时发生变化，未修改。");
+        }
     });
+    if (alreadyApplied) return false;
+    // Keep the original consumed witness through refresh and delayed finish.
+    // Never reattach a revoked run, even if the same project is visible again.
+    if (flashOrigin && flashRun && flashOriginRun==flashRun) flashRun->committed=flashCommit;
+    if (type == "rename" && patch.isEmpty()) feedback("项目名称已保留");
+    const bool geometryCurrentAfterCommit=!binGeometry||BinGeometryProof::current(geometryDescriptors,geometryFiles);
+    const bool timingAfterCommit=!finiteTiming||FiniteTiming::heldCurrent(timingHeld);
+    freshObject.reset();
     if (!patch.isEmpty()) {
         persisted = true;
         Diagnostics::record("edit.saved", {{"projectId", Diagnostics::id(id)}, {"jobId", Diagnostics::id(round)},
                              {"command", type}, {"actor", actor == "AI" ? "ai" : "user"}, {"revision", after["revision"]}});
-        if (id != scope() && (type == "importAssets" || type == "dropAssets" || type == "relinkAsset" || type == "pasteClips"))
-            prepareProxies(after);
-        const bool libraryOnly = type == "removeAssets" || (type == "importAssets" && !args["append"].toBool(true) &&
-            (before["clips"].toArray().isEmpty() || (before["width"] == after["width"] &&
-                before["height"] == after["height"] && before["fps"] == after["fps"])));
-        refreshProject(id, !libraryOnly && type != "rename" && type != "favorite" && type != "moveProject" &&
-                           type != "setWorkRange" && type != "addMarker" && !type.endsWith("ExportSegment") &&
-                           type != "clearExportSegments", after);
+        if (manual) {
+            // COMMIT succeeded. A later writer or read error is not a
+            // rollback and must never trigger replay of the user command.
+            bool verified = false;
+            try {
+                const bool headBeforeTip = sameEditBasis(after, db.get("documents", id));
+                const auto tip = db.undoEntries(id, false, false);
+                const bool applied = step.isEmpty() || db.applied(step);
+                const bool savedProject = savedEditProject(db, after);
+                const auto head = db.get("documents", id);
+                verified = headBeforeTip && sameEditBasis(after, head) &&
+                           tip == manualCommitTip && applied && savedProject;
+                if (verified) after = head;
+            } catch (const StoreError &) {
+                // Store logs the read error; retain the successful commit.
+            }
+            if (!verified) {
+                Diagnostics::record("edit.readback_pending", {{"projectId", Diagnostics::id(id)},
+                                     {"command", type}, {"revision", after["revision"]}}, Diagnostics::Level::Warning);
+                if (selectedHistorySession == editSession && !shuttingDown) feedback("已保存，请重开核对");
+                return true;
+            }
+            // An old presentation must not rebind a newly opened same-ID view.
+            if (selectedHistorySession != editSession || shuttingDown) return true;
+        }
+        const auto publishSavedView = [&] {
+            if (id != scope() && (type == "importAssets" || type == "dropAssets" || type == "relinkAsset" || type == "pasteClips"))
+                prepareProxies(after);
+            const bool libraryOnly = type == "removeAssets" || (type == "importAssets" && !args["append"].toBool(true) &&
+                (before["clips"].toArray().isEmpty() || (before["width"] == after["width"] &&
+                    before["height"] == after["height"] && before["fps"] == after["fps"])));
+            refreshProject(id, !libraryOnly && type != "rename" && type != "favorite" && type != "moveProject" &&
+                               type != "setWorkRange" && type != "addMarker" && !type.endsWith("ExportSegment") &&
+                               type != "clearExportSegments", after);
+        };
+        if (manual) {
+            try {
+                publishSavedView();
+            } catch (const std::exception &) {
+                Diagnostics::record("edit.presentation_pending", {{"projectId", Diagnostics::id(id)},
+                                     {"command", type}, {"revision", after["revision"]}}, Diagnostics::Level::Warning);
+                if (selectedHistorySession == editSession && !shuttingDown) feedback("已保存，界面请重开");
+                return true;
+            }
+            if (selectedHistorySession != editSession || shuttingDown) return true;
+        } else {
+            publishSavedView();
+            if (flashOrigin && !flashOriginCommitCurrent(job)) return true; // done() closes the running job.
+        }
         feedback("已保存 · " + label);
+        if ((manual && (selectedHistorySession != editSession || shuttingDown)) ||
+            (flashOrigin && !flashOriginCommitCurrent(job))) return true;
         if (id == scope() && (type == "detachAudio" || type == "separateVocals")) {
             const auto source = args["clipId"].toString();
             const auto keep = args["keep"].toString("both");
@@ -768,9 +1783,14 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
                 break;
             }
         }
-        if (id == scope())
+        if (id == scope() && (!manual || (selectedHistorySession == editSession && !shuttingDown)))
             reportTimelineEdit(id, type, args["clipId"].toString(), actor == "AI", patch);
     }
+    // External source bytes and SQLite cannot form a global transaction.
+    // A post-commit change is reported as an already-saved result pending
+    // verification; it is never relabeled as rolled back.
+    if(!geometryCurrentAfterCommit)require(false,"已有画布写入，原片状态待核对。");
+    if(!timingAfterCommit&&activeJobs.contains(round))throw std::runtime_error("原片已发生变化，草稿已有写入待核对。");
     return !patch.isEmpty();
 }
 void Studio::perform(const QString &type, const QVariantMap &input) {
@@ -797,6 +1817,12 @@ void Studio::perform(const QString &type, const QVariantMap &input) {
                 require(!isLocked(id), "文件夹中有正在剪辑的项目，请先停止任务");
                 children.append(db.get("documents", id));
             }
+#ifdef Q_OS_MACOS
+            const ManualSavedOutputMutationGuard snapshotBoundary(this,
+                std::any_of(children.cbegin(), children.cend(), [this](const QJsonObject &doc) {
+                    return doc.value("id") == current.value("id");
+                }));
+#endif
             const auto deleted = nowISO();
             bool closeCurrent = false;
             db.transaction([&] {
@@ -871,28 +1897,87 @@ void Studio::perform(const QString &type, const QVariantMap &input) {
 void Studio::reverseEdit(bool redoAction, bool round) {
     safe([&] {
         guardManual();
-        auto rows = db.undoEntries(scope(), redoAction, round);
-        require(!rows.isEmpty(), redoAction ? "没有可以重做的操作" : "没有可以撤销的操作");
-        auto doc = db.get("documents", scope());
-        int conflicts = 0;
+        const auto id = scope();
+        const auto session = selectedHistorySession;
+        const auto view = manualEditDocument;
+        const auto sameWorkspace = [&] {
+            return !shuttingDown && !changingHistorySession && selectedHistorySession == session &&
+                   current.value("id") == id;
+        };
+        const auto before = db.get("documents", id);
+        require(sameWorkspace() && view.value("id") == id && sameEditBasis(view, before) &&
+                before.value("trashedAt").toString().isEmpty(), "草稿已变化，请重开后重试");
+        using EditHistory = Store::EditHistory;
+        using Mode = EditHistory::Mode;
+        require(!(redoAction && round), "撤重操作不明确");
+        const auto mode = redoAction ? Mode::RedoOne : round ? Mode::UndoAIRound : Mode::UndoOne;
+        auto prepared = EditHistory::prepare(db, id, mode, before);
+        require(!prepared.empty(), redoAction ? "没有可以重做的操作" : "没有可以撤销的操作");
+        const auto count = prepared.size();
+#ifdef Q_OS_MACOS
+        const ManualSavedOutputMutationGuard snapshotBoundary(this, true);
+#endif
+        QJsonObject expected;
+        QJsonArray undoTip, redoTip;
+        qsizetype conflicts = 0, preserved = 0;
+        bool changed = false;
         db.transaction([&] {
-            for (auto v : rows) {
-                auto row = v.toObject();
-                conflicts += Edit::replay(doc, row["patch"].toArray(), !redoAction);
-                db.markUndo(row["seq"].toInteger(), !redoAction);
-            }
-            doc["updatedAt"] = nowISO();
-            doc["revision"] = doc["revision"].toInteger() + 1;
-            db.saveDocument(doc);
+            const auto doc = db.get("documents", id);
+            require(sameWorkspace() && sameEditBasis(view, manualEditDocument) &&
+                    sameEditBasis(before, doc), "草稿已变化，请重开后重试");
+            guardManual();
+            const auto operation = std::move(prepared).commit();
+            expected = operation.document;
+            require(operation.affectedRows == count && expected.value("id") == id &&
+                    nextEditRevision(doc) == operation.revision && expected.value("revision") == operation.revision,
+                    "撤重保存核对失败");
+            conflicts = operation.conflicts;
+            preserved = operation.preserved;
+            changed = without(expected, {"revision","updatedAt","openedAt"}) !=
+                      without(doc, {"revision","updatedAt","openedAt"});
+            undoTip = db.undoEntries(id, false, false);
+            redoTip = db.undoEntries(id, true, false);
+            require(db.get("documents", id) == expected && savedEditProject(db, expected), "撤销保存核对失败");
         });
-        Diagnostics::record("edit.replayed", {{"projectId", Diagnostics::id(doc["id"])}, {"revision", doc["revision"]},
+        persisted = true;
+        bool verified = false;
+        try {
+            const bool headBeforeTips = sameEditBasis(expected, db.get("documents", id));
+            const auto undo = db.undoEntries(id, false, false);
+            const auto redo = db.undoEntries(id, true, false);
+            const bool savedProject = savedEditProject(db, expected);
+            const auto head = db.get("documents", id);
+            verified = headBeforeTips && sameEditBasis(expected, head) &&
+                       undo == undoTip && redo == redoTip && savedProject;
+            if (verified) expected = head;
+        } catch (const StoreError &) {
+            // A failed post-COMMIT read cannot undo the recorded operations.
+        }
+        Diagnostics::record("edit.replayed", {{"projectId", Diagnostics::id(id)}, {"revision", expected.value("revision")},
                              {"action", redoAction ? "redo" : round ? "undo_round" : "undo"},
-                             {"changes", rows.size()}, {"conflicts", conflicts}});
-        refreshProject(scope());
-        feedback((redoAction ? QString("已重做")
-                  : round    ? QString("已撤销这轮 AI 剪辑")
-                             : QString("已撤销")) +
-                 (conflicts ? QString("，保留 %1 处后续修改").arg(conflicts) : QString()));
+                             {"changes", qint64(count)}, {"conflicts", qint64(conflicts)}, {"retained", qint64(preserved)},
+                             {"readback", verified ? "current" : "pending"}});
+        if (!sameWorkspace()) return;
+        if (!verified) {
+            feedback("已提交，请重开核对");
+            return;
+        }
+        try {
+            refreshProject(id, true, expected);
+        } catch (const std::exception &) {
+            Diagnostics::record("edit.replay_presentation_pending", {{"projectId", Diagnostics::id(id)},
+                                 {"revision", expected.value("revision")}}, Diagnostics::Level::Warning);
+            if (sameWorkspace()) feedback("已提交，界面请重开");
+            return;
+        }
+        if (!sameWorkspace()) return;
+        if (!changed) {
+            feedback("历史已更新，内容未改");
+        } else if (preserved || conflicts) {
+            feedback(redoAction ? "已部分重做，保留冲突项" : "已部分撤销，保留冲突项");
+        } else {
+            feedback(redoAction ? "已重做" : round ? "已撤销这轮 AI 剪辑" : "已撤销");
+        }
     });
 }
 void Studio::undo() {
@@ -1098,6 +2183,7 @@ void Studio::attach(QJsonObject a) {
     a["id"] = id;
     a["role"] = "auto";
     db.put(space, id, a);
+    revokeNormalDraftIntentOnDraftChange(QString{});
 }
 void Studio::attachUrls(const QVariantList &urls) {
     safe([&] {
@@ -1137,6 +2223,7 @@ void Studio::attachLibraryItems(const QVariantList &items) {
 void Studio::removeAttachment(const QString &id) {
     safe([&] {
         db.erase("attachment/" + scope(), id);
+        revokeNormalDraftIntentOnDraftChange(QString{});
         emit conversationChanged();
     });
 }
@@ -1150,6 +2237,7 @@ void Studio::setAttachmentRole(const QString &id, const QString &role) {
             return;
         a["role"] = role;
         db.put(s, id, a);
+        revokeNormalDraftIntentOnDraftChange(QString{});
         emit conversationChanged();
     });
 }
@@ -1185,10 +2273,17 @@ void Studio::recordMessage(const QString &s, QJsonObject msg) {
     if (!msg.contains("createdAt"))
         msg["createdAt"] = nowISO();
     db.put("chat/" + s, msg["id"].toString(), msg);
+    if(selectedRecognition.owner==msg["id"].toString())observeSelectedRecognition();
+    if(sourceClock16Lease.generation&&sourceClock16Lease.owner==msg["id"].toString())
+        observeSourceClock16Authority();
 }
 void Studio::setMessageStatus(const QString &s, const QString &id, const QString &state) {
     auto m = db.get("chat/" + s, id);
     if (!m.isEmpty()) {
+        if(state=="done"||state=="error"||state=="stopped"){
+            if(flashOriginRun && flashOriginRun->project==s && flashOriginRun->owner==id)flashOriginRun.reset();
+            longSourceNativeOwnerConfigs.remove(id);FiniteArtifact::revoke(m);FiniteSourceFresh::revoke(m);FiniteTiming::revoke(m);
+        }
         if ((state == "done" || state == "error" || state == "stopped") && m.contains("earlyGuides")) {
             const auto guides = m.take("earlyGuides").toArray();
             for (const auto &item : guides) {
@@ -1204,6 +2299,7 @@ void Studio::setMessageStatus(const QString &s, const QString &id, const QString
 void Studio::say(const QString &s, const QString &text, const QJsonObject &job) {
     if (!text.isEmpty()) {
         QJsonObject message{{"role", "assistant"}, {"text", text}, {"status", "done"}};
+        if(job.value("ordinarySelectedPlanVersion")==1||SelectedVoiceGain::marked(job))message["localEvidenceOnly"]=true;
         if (job["messageId"].isString())
             message["replyTo"] = job["messageId"];
         if (job["id"].isString()) {
