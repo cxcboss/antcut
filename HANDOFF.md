@@ -1,23 +1,42 @@
-# 剪辑蚁 · 2026-12-15 开发交接
+# 剪辑蚁开发交接
 
-**从这个分支继续，不从发布 ZIP 反推代码。** 本分支以 macOS 实机生成第一份真实在线草稿的 H01c02 为工作树。版本字段仍是 0.8.8 / Mac build 46，和正式下载相同的版本号不代表相同代码。这里没有新 Release、签名安装包或已验证的 Windows 同版成品。
-
-## 本机开始
-
-用全新目录，保留已有工作副本和项目。以下命令不切换旧目录的分支，也不触发模型：
+开发主线为 `main`。在新目录中运行以下命令获取最新代码。
 
 ```sh
-git clone --single-branch --branch handoff/antcut-20261215 -c core.autocrlf=false https://github.com/cxcboss/antcut.git antcut-handoff
-cd antcut-handoff
-git rev-parse HEAD
+git clone --branch main -c core.autocrlf=false https://github.com/cxcboss/antcut.git
+cd antcut
 git status --short
+```
+
+## 从哪里开始
+
+| 工作 | 入口 |
+| --- | --- |
+| 构建、测试和本机交付 | [必读](必读.md)、[开发说明](docs/开发说明.md)、[发布准则](docs/发布准则.md) |
+| 工作台、时间线与连接设置 | [Qt 界面](ui/)、[Studio](src/studio.cpp)、[模型连接](src/settings.cpp) |
+| 工程数据、编辑与撤销 | [核心模块](src/core/)、[诊断日志](docs/诊断日志.md) |
+| AI 剪辑与在线复检 | [模型辅助进程](src/assistant/)、[任务执行](src/execution.cpp)、[复检](src/editreview.cpp) |
+| 媒体、花字、图表与动画 | [媒体模块](src/media/)、[动效模板](motion/)、[第三方曲线](src/third_party/aheasing/) |
+| 回归与平台构建 | [测试](tests/)、[构建脚本](scripts/)、[持续集成](.github/workflows/) |
+
+## 当前进度
+
+Mac 开发版已在独立资料库实测普通在线连接的人机接力、风格学习、配对字幕与片尾复检、复检中断重试、模型目录和可编辑花字与图表。单视觉模型首剪仍要求空时间线。双端一致性、网络中断覆盖范围、启动及返回首页性能仍需复核。版本与构建号沿用 0.8.8 / 46，未发布新版本。
+
+## 2026-12-15 原始交接快照
+
+以下结论只适用于历史提交 [4326a7d](https://github.com/cxcboss/antcut/tree/4326a7dcfca3c885787ad607721dbc68aadb55a5)。需要复核当时的快照时，在单独的空目录执行以下命令。日常开发使用上面的主线。
+
+```sh
+git clone --no-checkout -c core.autocrlf=false https://github.com/cxcboss/antcut.git antcut-handoff
+cd antcut-handoff
+git switch --detach 4326a7dcfca3c885787ad607721dbc68aadb55a5
 python3 -I -B docs/handoff/verify_handoff.py
-git switch -c dev/continue-saved-draft
 ```
 
 Windows 可用 `py -3 -I -B docs/handoff/verify_handoff.py`。先将 HEAD 与交接时单独给出的提交号比对。校验使用 Python 3.9+ 标准库，只读检查交接快照、实验补丁上下文与剪辑时码，不安装依赖、不碰实际资料库、不请求 API；不等于编译或实机验收。已有未提交工作不要强行覆盖、重置或放弃，另开工作目录即可。
 
-## 当前进度
+### 原始快照验收范围
 
 | 能确认的事 | 结论 |
 | --- | --- |
@@ -37,5 +56,3 @@ Windows 可用 `py -3 -I -B docs/handoff/verify_handoff.py`。先将 HEAD 与交
 ## 安全与范围
 
 不要在仓库、命令行参数、日志或截图中放凭据。真实测试需有权使用相应服务和素材，并核对所选模型、外发内容及费用。当前连接在本机存储凭据，文件访问限制不等于加密；优先使用独立、可撤销的测试凭据。不提交真实工程、逐帧内容、模型正文、个人目录或历史原始日志。第三方许可文件按原组件保留，本交接不新增对模型、视频、整套程序或第三方运行时的再分发授权。
-
-正式版继续看 [主分支](https://github.com/cxcboss/antcut) 和 [发布记录](https://github.com/cxcboss/antcut/releases)。本分支保留原始说明及历史实验记录；理解当前状态时以本页和实测矩阵为准。

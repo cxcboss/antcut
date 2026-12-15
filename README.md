@@ -1,7 +1,8 @@
-> **开发交接分支 · 2026-12-15**　从 [HANDOFF.md](HANDOFF.md) 开始。此处不是正式发布：Mac 已验证真实在线首剪，双端同稿多轮仍待完成。下文为源码原附说明，功能状态以交接矩阵为准。
-> [正式版说明](https://github.com/cxcboss/antcut/tree/5edeb8a007e31e157c689025c5e1df95d1775801) · [开发与构建](docs/handoff/BUILD.md) · [实测记录](docs/handoff/TEST-MATRIX.md)
-
 # 剪辑蚁
+
+[下载稳定版](https://github.com/cxcboss/antcut/releases/latest) · [使用指南](docs/使用指南.md) · [开发说明](docs/开发说明.md) · [开发交接](HANDOFF.md)
+
+开发主线为 `main`。源码包含尚在验收的功能，已发布版本的功能和平台支持以对应发行说明为准。
 
 剪辑蚁是一个 AI 视频剪辑工作台，可在同一条时间线上手动编辑、用对话修改视频、添加旁白与字幕，并从参考视频或现有项目学习剪辑风格。
 
