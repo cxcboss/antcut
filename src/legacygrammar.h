@@ -9,7 +9,7 @@ namespace LegacyGrammar {
 enum class Reference { None, Selection, History };
 enum class PriorAction { None, CompletedEdit, Trim, Gain, Split };
 enum class ContextAssertion { None, CurrentProject, SamePriorProject };
-enum class Operation { None, Keep, Cut, Split, Shorten, Gain, VisualFade, CaptionText, Remove };
+enum class Operation { None, Keep, Cut, Split, Shorten, Gain, VisualFade, CaptionText, Remove, Move };
 enum class GainMode { None, Set, SetDown, SetUp, Decrease, Increase, Scale, PointsDown, PointsUp };
 enum class Edge { None, Head, Tail };
 enum class Domain { Unspecified, Timeline, Clip, Source };
@@ -463,6 +463,9 @@ inline Clause compose(const QString &s){
             if(timeAt>=0||opAt>=0||edgeAt>=0||domainAt>=0)return {};continue;
         }
         if(k==Kind::Continue){
+            // “把最后一段视频的结尾再剪短一秒” has a concrete
+            // target, so 再 here never supplies an implicit history reference.
+            if(prev==Kind::Tail&&targetAt>=0&&t.text=="再"&&next==Kind::Shorten)continue;
             if(c.continuation||timeAt>=0||opAt>=0||edgeAt>=0||domainAt>=0)return {};c.continuation=true;continue;
         }
         if(k==Kind::Limit){
@@ -737,6 +740,10 @@ inline Protection protectedObject(QString s){
 inline Protection protection(QString s){
     static const QRegularExpression courtesy(QStringLiteral("^(?:(?:请你|请您|请|麻烦你|麻烦您|麻烦))*"));
     s.remove(courtesy);
+    // Protect all captions, including the user's manually edited rows.
+    static const QRegularExpression manualCaptions(QStringLiteral(
+        R"(^(?:保留)?(?:我)?(?:手工|手动|人工)(?:加|添加|修改|改)(?:过)?的字幕(?:不动|不改|保持原样|保持不变)$)"));
+    if(manualCaptions.match(s).hasMatch())return {ProtectionKind::RoleHold,{},NoField,{"subtitle"}};
     // Keep the previously certified no-addition/placement forms; the
     // following compositional grammar covers general pre/postposed holds.
     const auto old=specificProtection(s);
@@ -939,7 +946,9 @@ inline Syntax removalParse(const QString&raw){
     const auto turn=ClauseCertificate::classify(owner.hasLiteral?OwnerLocator::mask(raw,owner):raw);
     using A=ClauseCertificate::Act;
     if(!turn.complete||raw.size()>1000)return {};
-    static const QString pref=QStringLiteral("(?:(?:请你|请您|请|帮我|替我|麻烦你|麻烦|先|直接|只|仅))*");
+    // Only explicit requests for help can take the polite question form.
+    // Capability questions and conditional clauses still fail the turn guard.
+    static const QString pref=QStringLiteral("(?:(?:能不能|可不可以|能否)(?:帮我|替我))?(?:(?:请你|请您|请|帮我|替我|麻烦你|麻烦|先|直接|只|仅))*");
     static const QString op=QStringLiteral("(?:删除|删掉|删去|移除|去掉|移出时间线)");
     static const QString captions=QStringLiteral("(?:(?:倒数)?第[0-9零〇一二两三四五六七八九十百]+(?:条|行|段|个)(?:的)?字幕|(?:当前)?(?:选中|所选)的?字幕|(?:现有的?|已有的?|当前的?)?唯一(?:一条)?字幕)");
     static const QString noun="(?:"+locatorPattern()+"|"+captions+")";
@@ -1003,6 +1012,15 @@ inline Syntax removalParse(const QString&raw){
     out.valid=true;return out;
 }
 inline Syntax parse(const QString &raw){
+    static const QRegularExpression selectedMove(QStringLiteral(
+        R"(^(?:请|帮我)?(?:把|将)?(?:当前)?(?:选中|所选)的?视频(?:片段)?(?:移动到|移到|移至)(?:时间线)?([0-9]{1,5})(?:[.．]([0-9]{1,3}))?秒(?:处)?[。！!]?$)"));
+    const auto move=selectedMove.match(raw.trimmed());
+    if(move.hasMatch()){
+        Syntax s;s.valid=true;s.operation=Operation::Move;
+        s.reference=s.target.ref=Reference::Selection;s.target.role="video";
+        s.ms=move.captured(1).toLongLong()*1000+move.captured(2).leftJustified(3,'0').toInt();
+        return s;
+    }
     if(const auto removal=removalParse(raw);removal.valid)return removal;
     if(const auto property=propertyParse(raw);property.valid)return property;
     Syntax out;

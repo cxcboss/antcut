@@ -308,6 +308,9 @@ inline QJsonObject compile(const QJsonObject &doc,const QString &prompt,const QS
     }else if(captionOp){
         if(syntax.captionText.isEmpty()||syntax.captionText==row.value("text"))return {};
         cmd={{"type","subtitle"},{"clipId",target},{"text",syntax.captionText}};
+    }else if(syntax.operation==O::Move){
+        if(n<0||n==start||n+dur>2147483647LL)return {};
+        cmd={{"type","move"},{"clipId",target},{"startMs",n}};
     }else if(syntax.operation==O::Split){
         QSet<qint64> candidates;
         auto add=[&](qint64 at){if(at>start&&at<start+dur)candidates.insert(at);};
@@ -375,6 +378,20 @@ inline bool candidateMatches(const QJsonObject &candidate,const QJsonObject &com
 inline QString resultHash(const QJsonObject &before,QJsonObject after,const QJsonObject &command){
     const auto type=command["type"].toString(),id=command["clipId"].toString();
     const auto targetRow=ScopeEvidence::referenceRow(before,id);
+    if(type=="move"){
+        const auto at=command.value("startMs").toInteger(-1);
+        if(command.size()!=3||at<0||!independentVideo(before,targetRow)||at==targetRow.value("startMs").toInteger())return {};
+        auto expected=before;
+        auto rows=before.value("clips").toArray();
+        qsizetype index=-1;
+        for(qsizetype i=0;i<rows.size();++i)if(rows.at(i).toObject().value("id")==id){if(index>=0)return {};index=i;}
+        if(index<0)return {};
+        auto moved=targetRow;moved["startMs"]=at;rows.replace(index,moved);
+        expected["clips"]=rows;
+        // Native placement can ripple a neighbour or move a linked caption.
+        // This request only admits a position delta on the selected row.
+        return ScopeEvidence::semanticHash(expected)==ScopeEvidence::semanticHash(after)?ScopeEvidence::semanticHash(after):QString{};
+    }
     if(type=="remove"){
         if(command.size()!=2||!removalTarget(before,targetRow))return {};
         auto expected=before;auto rows=expected.value("clips").toArray();qsizetype index=-1;

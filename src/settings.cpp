@@ -1121,6 +1121,9 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
         for (const auto &url : urls) {
             const QFileInfo file(url.toLocalFile());
             require(file.isFile(), "参考文件不存在");
+            if (useForCloning)
+                require(!QStringList{"text","subtitle","image"}.contains(pathKind(file.filePath())),
+                        "请选择包含清晰人声的音频或视频文件");
             const auto path = file.canonicalFilePath();
             if (!seen.contains(path)) paths.append(path);
             seen.insert(path);

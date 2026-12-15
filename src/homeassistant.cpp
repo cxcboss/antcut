@@ -4,7 +4,7 @@
 #include "core/exportselection.h"
 #include "core/managercontext.h"
 #include "core/projectnaming.h"
-#include "core/sourceanalysis.h"
+#include "core/diagnostics.h"
 #include "studio.h"
 #include "homescope.h"
 #include <QFutureWatcher>
@@ -34,8 +34,10 @@ const QString managementRules = QStringLiteral(
     "你是剪辑蚁首页的项目助手。只输出 JSON 对象 reply 和 commands。"
     "本轮范围已经由本机确定；只能按当前 prompt 和 authorizedActions 安排已授权的操作。"
     "videos 只含本轮输入编号，focusProjects 只含当前已确认的项目 ID。不能查询其它项目、旧消息、记忆或本机路径。"
-    "delegateEdits 可省略 videos/projects 或使用本轮完整编号集合，不能添加目标；不能扩充剪辑要求。"
-    "learnStyle 仅在 authorizedActions 明确包含时学习当前参考，可给新风格名称，不可修改另一个已保存风格。"
+    "commands 是对象数组。按 authorizedActions 顺序，每项只写一个 type 字段，值为该操作的英文原名。"
+    R"(例如剪辑时输出 {"reply":"安排剪辑","commands":[{"type":"delegateEdits"}]}。)"
+    R"(学习时输出 {"reply":"学习样片","commands":[{"type":"learnStyle"}]}。)"
+    "项目、素材、风格名称和完整要求由本机绑定，不要返回参数、编号、指令或目标。"
     "不返回 lookups、memoryUpdates 或其它管理指令。不预报成功。");
 
 QString capture(const QString &text, const QString &expression) {
@@ -167,14 +169,17 @@ QJsonObject localPlan(const QJsonObject &job, const QJsonObject &library, bool h
     return {{"reply", reply}, {"commands", QJsonArray{}}};
 }
 
-QJsonArray namedRecords(const QJsonArray &rows) {
-    QJsonArray safe;
-    for (const auto &entry : rows) {
-        const auto row = entry.toObject();
-        if (row["trashedAt"].toString().isEmpty())
-            safe.append(QJsonObject{{"id", row["id"]}, {"name", row["name"]}});
-    }
-    return safe;
+QString homeHelp(const QString &prompt) {
+    const auto text = prompt.trimmed();
+    static const QRegularExpression removeHelp(QStringLiteral(
+        R"(^(?:(?:先)?(?:不要|别)删除这个项目[，,]只告诉我怎么操作|(?:请问|告诉我)?(?:如何|怎么)(?:删除|恢复)(?:这个|一个)?项目)[。？！!?]?$)"));
+    if (removeHelp.match(text).hasMatch())
+        return QStringLiteral("在项目卡片的菜单中选「移到最近删除」。想找回时，打开「最近删除」，在项目菜单中选「恢复项目」。本轮没有改动项目。");
+    if (HomeScope::full(text, QStringLiteral(R"((?:如何|怎么)学习(?:视频|样片)?(?:的)?(?:剪辑)?风格[。？！!?]?)")))
+        return QStringLiteral("把参考视频拖进对话，发送“学习这个视频的风格，保存为「我的风格」”。学习完成后，可在剪辑助手里选择这个风格。");
+    if (text == "你能做什么" || text == "你能做什么？" || text == "你可以做什么？")
+        return QStringLiteral("我可以查项目、改名、收藏、移动项目，也能学习样片或安排剪辑。把项目拖进来，试试“把这个项目剪得紧凑一点，不要导出”。");
+    return {};
 }
 
 // Local user-facing readbacks never become provider context. Report actual
@@ -212,7 +217,8 @@ QString localRecordReply(const Store &store,const HomeScope::Read &intent,const 
             if(records.isEmpty())detail<<QStringLiteral("没有已保存的画面分析");
             else detail<<QStringLiteral("有%1条已保存的画面记录；未重新核对原片，不能据此确认当前内容。").arg(records.size());
         }
-        if(intent.projectNames&&detail.isEmpty()) lines<<project.value("name").toString();
+        if(intent.projectNames&&detail.isEmpty()) lines<< (project.value("name").toString()+
+            (intent.libraryList&&project.value("favorite").toBool()?QStringLiteral("（已收藏）"):QString{}));
         else lines<<project.value("name").toString()+QStringLiteral(" · ")+detail.join(QStringLiteral("；"));
     }
     if(lines.isEmpty())return QStringLiteral("没有相关项目。");
@@ -326,6 +332,12 @@ void Studio::planHomeJob(QJsonObject job) {
     }
 
     const auto prompt = job["prompt"].toString();
+    const auto help=homeHelp(prompt);
+    if(!help.isEmpty()){
+        job["reply"]=help;
+        Diagnostics::record("home.help",{{"jobId",Diagnostics::id(id)},{"result","answered"}});
+        finishJob(job);return;
+    }
     if(job.value("homeScopeAtSend").toObject().contains("localDirectoryBatch")){
         if(!HomeDirectoryBatch::managerCurrent(db,job)){
             completeDialogue(job,QStringLiteral("目录素材已变化或范围不明。"),true);return;
@@ -372,7 +384,7 @@ void Studio::planHomeJob(QJsonObject job) {
     const auto nativeRead=HomeScope::read(prompt,focus);
     if(nativeRead.history||nativeRead.visual||nativeRead.projectNames){
         QJsonArray selected=focus;
-        if(HomeScope::allNormal(prompt)){
+        if(nativeRead.libraryList||HomeScope::allNormal(prompt)){
             selected={};
             for(auto v:projects)if(v.toObject().value("trashedAt").toString().isEmpty())selected.append(v);
         }else if(selected.isEmpty()){
@@ -484,42 +496,28 @@ void Studio::planHomeJob(QJsonObject job) {
     auto connection = connectionConfig(job["connectionId"].toString());
     connection["model"] = job["requestedModel"];
     connection["sessionId"] = id;
-    QJsonArray videos;
-    int index = 0;
-    for (const auto &value : job["sourcePaths"].toArray())
-        videos.append(QJsonObject{{"index", ++index}, {"name", QFileInfo(value.toString()).fileName()}});
-    bool targets = !videos.isEmpty() || !dialogue.projects.isEmpty();
+    bool targets = !job["sourcePaths"].toArray().isEmpty() || !dialogue.projects.isEmpty();
     for (const auto &value : job["attachments"].toArray()) {
         const auto item = value.toObject();
         const auto kind = item["kind"];
         targets = targets || kind == "audio" || kind == "image" || kind == "subtitle";
     }
-    QJsonArray projectList;
-    for (const auto &entry : projects) {
-        const auto row = entry.toObject();
-        projectList.append(QJsonObject{{"id", row["id"]}, {"name", row["name"]},
-                                      {"folderId", row["folderId"]}, {"assetCount", row["assetCount"]},
-                                      {"trashed", !row["trashedAt"].toString().isEmpty()}});
+    // The local resolver needs only the named destination or a recent
+    // output. Do not rebuild unrelated project, model and style inventories.
+    QJsonObject library;
+    if (containsAny(prompt, {"移到","移入","移至","放到"}))
+        library["folders"]=db.list("folders");
+    if (containsAny(prompt, {"导出","成品","输出"}) &&
+        containsAny(prompt, {"改名","重命名","移动","移到","移动到","移至"})) {
+        QJsonArray outputs;
+        for (const auto &entry : exportTasks()) {
+            const auto item = entry.toMap();
+            if (item["status"] != "completed") continue;
+            outputs.append(QJsonObject{{"id",item["id"].toString()},{"name",QFileInfo(item["path"].toString()).fileName()}});
+            if (outputs.size()==40) break;
+        }
+        library["exports"]=outputs;
     }
-    const QSettings appearance(directory + "/appearance.ini", QSettings::IniFormat);
-    const QJsonObject settings{{"previewQuality", previewQuality()}, {"speechMode", speechMode()},
-        {"projectSort", projectSortMode()}, {"appearance", appearance.value("Appearance/mode", "system").toString()},
-        {"autoMemory", autoMemory()}, {"hasCustomOutputDirectory", !outputDirectory().isEmpty()},
-        {"managerConnectionId", managerConnectionId()}, {"managerModel", chatModel(managerConnectionId(), true)},
-        {"defaultEditorConnectionId", prefs["activeConnectionId"]}, {"activeStyleId", activeStyleId()}};
-    QJsonArray outputs;
-    for (const auto &entry : exportTasks()) {
-        const auto item = QJsonObject::fromVariantMap(entry.toMap());
-        if (item["status"] != "completed") continue;
-        outputs.append(QJsonObject{{"id", item["id"]}, {"name", QFileInfo(item["path"].toString()).fileName()},
-                                   {"projectId", item["projectId"]}});
-        if (outputs.size() == 40) break;
-    }
-    const QJsonObject library{{"projects", projectList}, {"folders", namedRecords(db.list("folders"))},
-                              {"styles", namedRecords(db.list("styles"))},
-                              {"connections", namedRecords(db.list("connections"))},
-                              {"exports", outputs},
-                              {"savedAnalyses", db.count(SourceAnalysis::dataSpace)}, {"settings", settings}};
     const auto native=localPlan(job,library,targets);
     auto expected=native.value("commands").toArray();
     // A route explicitly named by the owner is resolved from the local
@@ -553,6 +551,7 @@ void Studio::planHomeJob(QJsonObject job) {
     if(!permitted){
         // Existing selection/carry logic is local; do not send a full
         // transcript just to let a model guess the next operation.
+        Diagnostics::record("home.plan",{{"jobId",Diagnostics::id(id)},{"result","needs_input"},{"reason","unclear_scope"}});
         completeDialogue(job,native.value("reply").toString(QStringLiteral("请明确本轮项目操作。")),true);return;
     }
     if(!focus.isEmpty()&&focus.size()>1&&!HomeScope::explicitPlural(prompt,job.value("attachments").toArray())){
@@ -601,6 +600,7 @@ void Studio::planHomeJob(QJsonObject job) {
         }
         job["model"]=connection["model"];job["connectionName"]=connection["name"];
         job["reply"]=QString{}; // candidate wording is not evidence of success
+        Diagnostics::record("home.plan",{{"jobId",Diagnostics::id(id)},{"result","accepted"},{"remote",remote},{"count",commands.size()}});
         job["commands"]=commands;job["homeAcceptedCommands"]=commands;
         job["stage"]="execute";job["phase"]="执行已确认项目操作";
         updateJob(job);queueAdvance(id);
@@ -1087,11 +1087,11 @@ bool Studio::executeHomeCommand(const QJsonObject &job, const QJsonObject &comma
                     db.put("styles", learned["id"].toString(), learned);
                     auto state = db.get("jobs", id);
                     state["lastLearnedStyleId"] = learned["id"];
+                    state["reply"] = "已保存风格「" + learned["name"].toString() + "」。" + result["notice"].toString();
                     db.put("jobs", id, state);
                     db.markApplied(step);
                 });
                 emit settingsChanged();
-                say("home", "已保存风格「" + learned["name"].toString() + "」。" + result["notice"].toString());
                 done();
             }, [this, id, epoch](const QString &stage) {
                 if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;

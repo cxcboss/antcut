@@ -2,10 +2,10 @@ import QtQuick
 
 // Observes the lifetime of an EXISTING overlay for the opt-in normal draft
 // presenter. This never opens/closes the observed control or changes ESC.
-Connections {
+QtObject {
     id: root
-    enabled: typeof studio !== "undefined" && !!studio && studio.normalRoleUiEnabled === true
-    ignoreUnknownSignals: true
+    property QtObject target: null
+    property bool enabled: typeof studio !== "undefined" && !!studio && studio.normalRoleUiEnabled === true
     property bool nativeDialog: false
     property var popupScope: null
     property var registeredScope: null
@@ -24,14 +24,18 @@ Connections {
 
     // Qt Quick Popup remains occupying its lane until actual closed,
     // independent of visible becoming false during an exit transition.
-    function onAboutToShow() { if (!root.nativeDialog) root.held = true }
-    function onClosed() { if (!root.nativeDialog) root.held = false }
-    // QtQuick.Dialogs native File/FolderDialog completes on accepted or
-    // rejected, not arbitrary visible=false. These hosts close via those
-    // user actions; no application-local popup behavior is replaced.
-    function onVisibleChanged() {
-        if (root.nativeDialog && root.target.visible) root.held = true
+    readonly property Connections observer: Connections {
+        target: root.enabled ? root.target : null
+        ignoreUnknownSignals: true
+        function onAboutToShow() { if (!root.nativeDialog) root.held = true }
+        function onClosed() { if (!root.nativeDialog) root.held = false }
+        // QtQuick.Dialogs native File/FolderDialog completes on accepted or
+        // rejected, not arbitrary visible=false. These hosts close via those
+        // user actions; no application-local popup behavior is replaced.
+        function onVisibleChanged() {
+            if (root.nativeDialog && root.target.visible) root.held = true
+        }
+        function onAccepted() { if (root.nativeDialog) root.held = false }
+        function onRejected() { if (root.nativeDialog) root.held = false }
     }
-    function onAccepted() { if (root.nativeDialog) root.held = false }
-    function onRejected() { if (root.nativeDialog) root.held = false }
 }

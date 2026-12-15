@@ -2615,7 +2615,7 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
             {"beforeSemanticHash",beforeHash},{"exactResultHash",afterHash}}};
         j["commands"]=QJsonArray{executable};j["index"]=0;j["singleTargetOutcome"]=1;
         j["singleTargetRevision"]=doc["revision"];j["requiresTimelineEdit"]=true;j["wantsExport"]=false;
-        j["expectedOutcomeEffects"]=QJsonArray{cmd["type"]=="split"?"timeline":cmd["type"]=="volume"?"sound":cmd["type"]=="setFade"?"fade":cmd["type"]=="subtitle"?"caption":cmd["type"]=="remove"?"remove":"trim"};
+        j["expectedOutcomeEffects"]=QJsonArray{(cmd["type"]=="split"||cmd["type"]=="move")?"timeline":cmd["type"]=="volume"?"sound":cmd["type"]=="setFade"?"fade":cmd["type"]=="subtitle"?"caption":cmd["type"]=="remove"?"remove":"trim"};
         j["stage"]="execute";j["phase"]=QStringLiteral("准备执行");j["progress"]=0.42;
         j["sourceStudy"]=false;j["sceneNarration"]=false;j["autoName"]=false;j["adviceOnly"]=false;
         j["editGuardVersion"]=1;j["verifiedEditing"]=false; // exact native parity is the completion authority
@@ -5095,14 +5095,18 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
                 lines << QStringLiteral("编排送达未确认：%1 条。").arg(unconfirmedDelivery);
         } else
             for (auto v : list) {
-                auto r = v.toObject();
+                const auto r = v.toObject();
                 if (!r["trashedAt"].toString().isEmpty())
                     continue;
-                lines << r["name"].toString(r["text"].toString(r["label"].toString()));
+                lines << r.value("name").toString(r.value("text").toString(r.value("label").toString()));
                 if (lines.size() >= 25)
                     break;
             }
-        say(scopeId, lines.isEmpty() ? "当前没有相关记录。" : lines.join('\n'));
+        const auto reply=lines.isEmpty() ? QStringLiteral("当前没有相关记录。") : lines.join('\n');
+        if(j["manager"].toBool()){
+            j["reply"]=reply;
+            updateJob(j);
+        }else say(scopeId,reply);
         mark();
         return;
     }
@@ -5110,6 +5114,11 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         QString created;
         db.transaction([&] {
             created = createDocument(cmd["name"].toString());
+            if (j["manager"].toBool()) {
+                auto state=db.get("jobs",id);
+                state["reply"]="已新建「" + db.get("projects",created)["name"].toString() + "」。";
+                db.put("jobs",id,state);
+            }
             if (pid.isEmpty() && !j["manager"].toBool()) {
                 auto next = db.get("jobs", id);
                 next["projectId"] = created;
@@ -5119,7 +5128,7 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
             db.markApplied(step);
         });
         emit libraryChanged();
-        say(scopeId, "已新建「" + db.get("projects", created)["name"].toString() + "」。");
+        if (!j["manager"].toBool()) say(scopeId, "已新建「" + db.get("projects", created)["name"].toString() + "」。");
         done();
         return;
     }

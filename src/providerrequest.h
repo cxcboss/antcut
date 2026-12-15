@@ -358,33 +358,7 @@ inline QJsonObject styleForPurpose(const QJsonObject&supplied,const QString&p,bo
     }
     return clean;
 }
-// An explicit present library selection has two independently visible
-// pieces: a current-project bin lookup and placing a chosen video/shot on
-// the current timeline. Unknown prose is never a general source permit.
-inline QString librarySelectionPurpose(const QString&p){
-    const auto turn=ClauseCertificate::classify(p);
-    if(!turn.complete)return {};
-    for(const auto &span:turn.spans){
-        if(span.act==ClauseCertificate::Act::GlobalHold||span.act==ClauseCertificate::Act::Deferred)return {};
-        if(span.act==ClauseCertificate::Act::LocalHold&&containsAny(ClauseCertificate::masked(p,span),{"素材库","原片","时间线","选材","镜头","放入","添加"}))return {};
-    }
-    static const QString source=QStringLiteral(R"((?:(?:帮我|给我|直接|请)\s*)*(?:从|在)(?:(?:当前|本工程|本项目)(?:的)?)?素材库(?:中|里)?(?:找出|找|挑选|筛选|选出|选择|挑|选|筛)(?:可用的?|合适的?|一个|一段|一条|一些|几段|几个|能用的?){0,3}(?:视频片段|视频素材|可用视频|原片|视频|镜头|片段))");
-    static const QString place=QStringLiteral(R"((?:放(?:到|进|入)|添加(?:到|至)|加入|插入)(?:当前|本工程|本项目)?(?:时间线|主轨)(?:上)?)");
-    static const QRegularExpression lookup("^"+source+"$");
-    static const QRegularExpression combined("^"+source+"(?:并|再|然后)?"+place+"$");
-    static const QRegularExpression select(QStringLiteral(R"(^(?:(?:再|然后|并|并且|接着|请|帮我)\s*)*(?:选|挑|截取|挑选|选择|抽取)(?:一个|一段|一条|合适的?|可用的?)?(?:视频片段|镜头|片段|视频|原片)(?:并|再|然后)?)")+place+"$");
-    const auto eligible=[](ClauseCertificate::Act a){return a==ClauseCertificate::Act::Unknown||a==ClauseCertificate::Act::EditNow;};
-    for(qsizetype n=0;n<turn.spans.size();++n){
-        const auto span=turn.spans[n];
-        if(!eligible(span.act))continue;
-        const auto text=ClauseCertificate::speechHead(ClauseCertificate::masked(p,span));
-        if(combined.match(text).hasMatch())return text;
-        if(!lookup.match(text).hasMatch()||n+1>=turn.spans.size()||!eligible(turn.spans[n+1].act))continue;
-        const auto next=ClauseCertificate::speechHead(ClauseCertificate::masked(p,turn.spans[n+1]));
-        if(select.match(next).hasMatch())return text+"；"+next;
-    }
-    return {};
-}
+using TurnExecutionContract::librarySelectionPurpose;
 inline bool explicitLibrarySelection(const QString&p){return !librarySelectionPurpose(p).isEmpty();}
 inline QString currentPurpose(const QString&p,bool actionsOnly=false){
     QStringList parts;
@@ -1121,7 +1095,7 @@ inline Result project(const QJsonObject&r,const Context&ctx){
         const auto binding=ctx.job.value("scopeAtSend").toObject();
         const auto exactCommand=binding.value("exactLegacyPlan").toObject().value("command").toObject();
         const bool exactFinite=ctx.currentBinding&&!receiptRepair&&!legacyRebuild&&
-            (exactCommand.value("type")=="trim"||exactCommand.value("type")=="split"||exactCommand.value("type")=="volume"||exactCommand.value("type")=="setFade"||exactCommand.value("type")=="subtitle"||exactCommand.value("type")=="remove")&&
+            (exactCommand.value("type")=="move"||exactCommand.value("type")=="trim"||exactCommand.value("type")=="split"||exactCommand.value("type")=="volume"||exactCommand.value("type")=="setFade"||exactCommand.value("type")=="subtitle"||exactCommand.value("type")=="remove")&&
             LegacyScoped::beforeMatches(binding,actual,p)&&
             !ScopeEvidence::referenceRow(actual,exactCommand.value("clipId").toString()).isEmpty();
         if(exactFinite){

@@ -441,6 +441,7 @@ class InspectorTest final : public QObject {
     }
     Q_INVOKABLE QString configureStyleCloud() {
         styleCloud = std::make_unique<SampleEndpoint>();
+        styleCloud->videoCaptions = fixtureCaptions;
         styleCloud->outlineRatio = 4. / 540;
         styleCloud->example = "Now paint the leaf。我们在公园散步。";
         const QString id = "sample-style-cloud";
@@ -450,11 +451,12 @@ class InspectorTest final : public QObject {
             qFatal("Could not configure reference model fixture");
         return id;
     }
+    const QStringList fixtureCaptions{"First cut the paper", "Now paint the leaf", "Then add a green stem",
+                                      "Show the finished craft"};
     Q_INVOKABLE QUrl captionedVideo() {
         const QString result = sandbox.filePath("风格样片.mp4");
         if (QFileInfo::exists(result)) return QUrl::fromLocalFile(result);
-        const QStringList captions{"First cut the paper", "Now paint the leaf", "Then add a green stem",
-                                   "Show the finished craft"};
+        const auto &captions = fixtureCaptions;
         for (qsizetype i = 0; i < captions.size(); ++i) {
             QImage frame(960, 540, QImage::Format_RGB32);
             frame.fill(QColor("#292b45"));

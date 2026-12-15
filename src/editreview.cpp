@@ -146,7 +146,7 @@ void Studio::configureEditReview(QJsonObject &job, const QJsonArray &commands, i
 bool Studio::prepareRequestedEditReview(QJsonObject &job) {
     if (job["projectId"].toString().isEmpty() || job["analysisOnly"].toBool() || job["manager"].toBool()) return false;
     static const QRegularExpression direct(QStringLiteral(
-        R"(^(?:(?:请|帮我|再|先)\s*)*(?:复检|检查|自检|复查|审片)(?:一下|一下这个|一下这条)?(?:成片|视频|剪辑|项目|时间线)?(?:[，、,并且\s]*(?:并)?修复(?:中间的|时间线的)?(?:黑屏|黑场|空白|空隙))?[。！!？?]?$)"));
+        R"(^(?:(?:请|帮我|再|先)\s*)*(?:复检|检查|自检|复查|审片)(?:一下|一下这个|一下这条)?(?:成片|视频|剪辑|项目|时间线)?(?:[，、,并且\s]*(?:并)?修复(?:中间的|时间线的)?(?:黑屏|黑场|空白|空隙|片尾越界|片尾多余素材))?[。！!？?]?$)"));
     auto prompt = job["prompt"].toString().trimmed();
     static const QRegularExpression replaceVoice(QStringLiteral(R"([，,、；;]\s*(?:把)?(?:换掉系统配音|系统配音换成当前风格)[。！!]?$)"));
     const auto replacement = replaceVoice.match(prompt);
@@ -175,7 +175,9 @@ bool Studio::prepareRequestedEditReview(QJsonObject &job) {
     job["wantsExport"] = false;
     job["commands"] = readings;
     job["reviewPass"] = readings.isEmpty() ? "final" : "picture";
-    job["editReview"] = QJsonObject{{"requested", true}, {"expert", prompt.contains("审片")}, {"continuous", prompt.contains("修复")},
+    const bool tailOnly = prompt.contains("片尾");
+    job["editReview"] = QJsonObject{{"requested", true}, {"expert", prompt.contains("审片")},
+                                    {"continuous", prompt.contains("修复") && !tailOnly}, {"trimTail", tailOnly},
                                     {"preflightIndex", -1}, {"originalGaps", QJsonArray{}}};
     job["stage"] = "review";
     job["phase"] = readings.isEmpty() ? "正在复检成片" : "配音前检查画面";
@@ -236,7 +238,10 @@ void Studio::reviewEdit(QJsonObject job) {
     const auto id = job["id"].toString(), pid = job["projectId"].toString();
     const auto pass = job["reviewPass"].toString();
     const bool final = pass == "final";
+    const bool requested = review.value("requested").toBool();
     const bool repair = review["continuous"].toBool();
+    // A direct review only authorizes its named repair, even on the local path.
+    const bool trimTail = !requested || review.value("trimTail").toBool();
     auto document = db.get("documents", pid);
     auto gaps = Edit::videoGaps(document);
     QStringList issues;
@@ -244,7 +249,6 @@ void Studio::reviewEdit(QJsonObject job) {
     // Online technical review receives only enabled track clocks and local
     // pair ordinals. A model may select repairs, never supply native commands.
     const bool locked = job.contains("singleVisionAtSend");
-    const bool requested = review.value("requested").toBool();
     const bool eligible = final && !flashOriginRequired(job) && job.value("scope")==pid &&
         !job.value("scopeBoundSteps").isArray() && !job.value("typedIntentKey").isString() &&
         !job.value("creativeIntentKey").isString() && !job.value("manager").toBool() &&
@@ -297,12 +301,12 @@ void Studio::reviewEdit(QJsonObject job) {
             if(voice.isEmpty()||ambiguous.contains(it.key()))continue;
             const auto target=caption.value("id").toString();
             if((voice.value("startMs")!=caption.value("startMs")||voice.value("durationMs")!=caption.value("durationMs")) &&
-               (!manual.contains(target) || (requested && repair)))
+               !manual.contains(target))
                 sync.append(QJsonObject{{"clipId",target},{"startMs",voice.value("startMs")},{"durationMs",voice.value("durationMs")}});
         }
         if (!locked && repair && !review.value("preserve").toBool() && !gaps.isEmpty()) allowed.append("closeGaps");
-        if (!locked && repair && !sync.isEmpty()) allowed.append("syncCaptions");
-        if (!locked && repair && tail && (!protectedTail || requested)) allowed.append("trimTail");
+        if (!locked && !requested && repair && !sync.isEmpty()) allowed.append("syncCaptions");
+        if (!locked && trimTail && (requested || repair) && tail && (!protectedTail || requested)) allowed.append("trimTail");
         if (rows.size()>512) {failJob(id,"复检片段过多，请分段检查");return;}
         const QJsonObject timing{{"rows",rows},{"allowed",allowed},{"pictureEndMs",end},{"gaps",savedGaps(document)}};
         const auto epoch=epochs.value(id);
@@ -344,7 +348,12 @@ void Studio::reviewEdit(QJsonObject job) {
                         }
                         require(edit(pid,"subtitle",args,"AI",id,step),"字幕未改变");
                     }else if(repairs.contains("trimTail")){
-                        require(edit(pid,"trimFilmTail",{},"AI",id,step),"片尾未改变");
+                        auto draft=db.get("documents",pid);
+                        const int adjusted=Edit::trimFilmTail(draft);
+                        require(adjusted>0 && edit(pid,"trimFilmTail",{},"AI",id,step),"片尾未改变");
+                        state["tailClipsAdjusted"]=state.value("tailClipsAdjusted").toInt()+adjusted;
+                        Diagnostics::record("editor_review.tail_checked",{{"jobId",Diagnostics::id(id)},
+                            {"pictureEndMs",Edit::filmEnd(draft)},{"clipCount",adjusted},{"result","corrected"}});
                     }else{
                         require(edit(pid,"closeVideoGaps",{},"AI",id,step),"空白未改变");
                     }
@@ -382,7 +391,7 @@ void Studio::reviewEdit(QJsonObject job) {
     }
     if (final) {
         auto corrected = document;
-        const auto adjusted = audited ? 0 : Edit::trimFilmTail(corrected);
+        const auto adjusted = audited || !trimTail ? 0 : Edit::trimFilmTail(corrected);
         if (adjusted > 0) {
             try {
                 if (edit(pid, "trimFilmTail", {}, "AI", id, id + "/review-tail/" + QString::number(document["revision"].toInteger())))
@@ -488,6 +497,17 @@ void Studio::reviewEdit(QJsonObject job) {
         updateJob(job);
         failJob(id, QString("复检发现问题，草稿已保留。%1").arg(review["report"].toString()));
         return;
+    }
+    if (final && requested && (repair || trimTail) && job.value("commands").toArray().isEmpty()) {
+        // Direct repairs are Studio transactions, not commands from the planner.
+        // Verify the saved result, including an already-correct repeat request.
+        auto saved = db.get("documents", pid);
+        if (ranges.isEmpty() || ScopeEvidence::snapshotHash(saved) != ScopeEvidence::snapshotHash(document) ||
+            (repair && !Edit::videoGaps(saved).isEmpty()) || (trimTail && Edit::trimFilmTail(saved) != 0)) {
+            failJob(id, "复检后的时间线仍需核对，请重新检查");
+            return;
+        }
+        job["outcomeVerified"] = true;
     }
     job.remove("reviewPass");
     job["stage"] = "execute";

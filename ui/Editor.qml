@@ -108,7 +108,9 @@ Item {
         assistantVisible = !assistantVisible
         layoutSettings.setValue("aiDock/visible", assistantVisible)
         layoutSettings.sync()
-        if (assistantVisible) Qt.callLater(() => assistantPane.focusDraft())
+        if (assistantVisible) Qt.callLater(() => {
+            if (root.visible && root.assistantVisible && !root.modalOpen) assistantPane.focusDraft()
+        })
     }
     property bool ready: false
     property string observedProject: ""
@@ -697,13 +699,29 @@ Item {
         }
         Item {
             id: assistantDock
-            visible: root.assistantVisible
+            objectName: "assistantDock"
+            // Keep SplitView geometry stable until exit finishes. Only the
+            // contents move, so no per-frame timeline layout or settings writes.
+            property real reveal: root.assistantVisible ? 1 : 0
+            visible: root.assistantVisible || reveal > 0
+            enabled: root.assistantVisible
+            clip: reveal < 1
+            Behavior on reveal {
+                enabled: root.ready && root.visible && !Theme.reduceMotion
+                NumberAnimation {
+                    duration: root.assistantVisible ? 250 : 165
+                    easing.type: Easing.BezierSpline
+                    easing.bezierCurve: root.assistantVisible ? [0.22, 1, 0.36, 1, 1, 1] : [0.4, 0, 1, 1, 1, 1]
+                }
+            }
             SplitView.minimumWidth: Math.min(178, outer.width * .20)
             SplitView.maximumWidth: Math.max(SplitView.minimumWidth,
                 Math.min(outer.width * .40, outer.width - workArea.SplitView.minimumWidth - 8))
             Chat {
                 id: assistantPane
                 anchors.fill: parent
+                opacity: assistantDock.reveal
+                transform: Translate { x: (1 - assistantDock.reveal) * 22 }
                 host: root.host
                 projectChat: true
                 ordinaryAllScopeAvailable: root.binSelection.length === 0

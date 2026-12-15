@@ -151,10 +151,18 @@ inline bool readLead(const QString&p){
 inline QString projectTarget(const QJsonArray&focus);
 inline QString ownerHead(const QString&s);
 inline bool full(const QString&s,const QString&pattern);
-struct Read {bool history=false,visual=false,projectNames=false,freshVisual=false;};
+struct Read {bool history=false,visual=false,projectNames=false,freshVisual=false,libraryList=false;};
 inline Read read(const QString&p,const QJsonArray&focus={}){
     const auto turn=ClauseCertificate::classify(p);
-    if(!turn.complete||turn.spans.size()!=1)return {};
+    if(!turn.complete)return {};
+    // Library-wide reads require an explicit inventory question. A follow-up
+    // about the selected project must stay limited to that selection.
+    static const QRegularExpression inventory(QStringLiteral(
+        R"(^(?:请|帮我)?(?:列出|查看|告诉我|看看)?(?:我|当前|项目库里)?(?:都)?有哪些(?:项目|草稿)(?:[，,]?(?:并)?(?:告诉我|标出|标注)(?:哪个|哪些)?(?:是|已|已经)?收藏(?:的|了)?)?[。？！!?]?$)"));
+    if(inventory.match(p.trimmed()).hasMatch()){
+        Read r;r.projectNames=true;r.libraryList=true;return r;
+    }
+    if(turn.spans.size()!=1)return {};
     const auto span=turn.spans.first();const auto raw=ClauseCertificate::text(p,span);
     using A=ClauseCertificate::Act;
     if(span.act!=A::QueryNow&&span.act!=A::Unknown)return {};
@@ -216,9 +224,12 @@ inline bool root(const QString&raw,const QString&type,const QJsonArray&focus){
     const auto action=QStringLiteral(R"((?:(?:剪辑|剪|编辑|处理|混剪|裁剪|制作)(?:一下|一遍|好)?|(?:剪|制作|做)成(?:一条|一个)?(?:完整|连贯)?(?:短片|视频|成片)|(?:生成|添加|加)字幕|(?:添加|加|生成)旁白|配音))");
     const auto brief=QStringLiteral(R"((?:(?:剪|制作|做)成(?:一条|一个)?(?:完整|连贯)?(?:短片|视频|成片)|剪好|剪辑好))");
     const auto style=QStringLiteral(R"((?:(?:用|使用|按|按照|照|依照|根据)(?:[\p{L}\p{N} _.-]{1,30}风格|儿童解说|儿童手工|儿童手作|参考样片的风格|选定风格|所选风格)\s*)?)");
-    if(type=="delegateEdits")
-        return full(t,QStringLiteral(R"((?:第[0-9一二三四五六七八九十两]+组(?:请|也)?\s*)?(?:分别|一起|合并|统一)?\s*)")+style+
+    if(type=="delegateEdits"){
+        const auto request=QStringLiteral(R"((?:(?:安排|让|交给|请)(?:AI)?剪辑助手(?:来|帮我)?)?)");
+        if(full(t,request+QStringLiteral("(?:把|将)")+target+QStringLiteral(R"(剪得(?:更|再)?(?:紧凑|流畅|快)(?:一点|一些|点))")))return true;
+        return full(t,request+QStringLiteral(R"((?:第[0-9一二三四五六七八九十两]+组(?:请|也)?\s*)?(?:分别|一起|合并|统一)?\s*)")+style+
             QStringLiteral("(?:")+action+target+QStringLiteral("?|(?:把|将)")+target+QStringLiteral("(?:")+action+QStringLiteral("|")+brief+QStringLiteral(")|")+brief+QStringLiteral(")"));
+    }
     if(type=="learnStyle")return full(t,QStringLiteral(R"((?:学习|提炼|提取)(?:一下)?(?:这个|这段|这些|这几个|当前|所选|参考)?(?:参考)?(?:视频|样片|风格|剪辑风格)(?:的)?(?:剪辑)?(?:风格)?(?:并保存)?|学习这个参考视频的风格)"));
     if(type=="openProject")return full(t,QStringLiteral("打开")+project);
     if(type=="favorite")return full(t,QStringLiteral("(?:收藏|取消收藏)")+project+QStringLiteral("(?:起来)?|(?:把|将)")+project+QStringLiteral("(?:收藏起来|收藏|取消收藏)"));
@@ -251,12 +262,17 @@ inline bool desired(const QString&p,const QString&type,const QJsonArray&focus={}
         return turn.spans.size()==1||full(ownerHead(ClauseCertificate::text(p,turn.spans.last())),
             QStringLiteral("(?:文件名用|文件名为|命名格式用|命名格式为)")+ownerLiteral());
     }
-    bool found=false;
+    bool found=false,named=false;
     for(auto span:turn.spans){
         const auto raw=ClauseCertificate::text(p,span);
         // A protection is not a second edit. Do not allow arbitrary
         // deferred/topic/query/unknown clauses to piggyback on a root.
-        if(found&&type=="delegateEdits"&&knownProtection(raw))continue;
+        if(found&&type=="delegateEdits"&&(knownProtection(raw)||
+            full(ownerHead(raw),QStringLiteral(R"(保留开头|(?:时长)?控制在(?:大约|约)?[0-9一二三四五六七八九十百两]{1,4}秒(?:左右)?)"))))continue;
+        if(found&&type=="learnStyle"&&!named&&full(ownerHead(raw),
+             QStringLiteral("(?:并)?(?:保存为|命名为|取名为)")+ownerLiteral())){
+            named=true;continue;
+        }
         if(found&&type=="manageExport"&&full(ownerHead(raw),QStringLiteral("(?:改名为|重命名为)")+ownerLiteral()))continue;
         if(found)return false;
         const bool cancellation=type=="favorite"&&ownerHead(raw).contains("取消收藏");

@@ -56,6 +56,10 @@ inline Kind inspect(const QString&prompt){
             (head?ClauseCertificate::generalDiscussionSyntax(raw):
              (abstractOptions(raw)||(span.act==A::QueryNow&&observation.kind==ObservationNeed::Kind::Help)));
         if(abstract){answer=true;continue;}
+        // “只解释” limits the answer. It cannot independently request a
+        // consultation, media access or a write.
+        if(!quoted&&span.act==A::QueryNow&&
+           (s=="只解释"||s=="只说明"||s=="仅解释"||s=="只回答")){global=true;continue;}
         if(head){wrapper=true;ambiguous=true;continue;}
         if(span.act==A::GlobalHold){global=true;other|=protectionCarriesSource(s);continue;}
         if(span.act==A::Deferred){other|=!neutralDeferred(raw);continue;}

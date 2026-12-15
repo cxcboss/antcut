@@ -96,6 +96,33 @@ inline bool unboundLengthSpeech(const QString&prompt,const ClauseCertificate::Tu
         R"(^(?:(?:帮我|替我|给我)\s*)?(?:调整|修改)(?:当前|现有)?(?:主画面|视频|画面)(?:的)?(?:时长|长度)(?:一下)?$)"));
     return length.match(text).hasMatch();
 }
+// An explicit present library selection has two independently visible
+// pieces: a current-project bin lookup and placing a chosen video/shot on
+// the current timeline. Unknown prose is never a general source permit.
+inline QString librarySelectionPurpose(const QString&p){
+    const auto turn=ClauseCertificate::classify(p);
+    if(!turn.complete)return {};
+    for(const auto &span:turn.spans){
+        if(span.act==ClauseCertificate::Act::GlobalHold||span.act==ClauseCertificate::Act::Deferred)return {};
+        if(span.act==ClauseCertificate::Act::LocalHold&&containsAny(ClauseCertificate::masked(p,span),{"素材库","原片","时间线","选材","镜头","放入","添加"}))return {};
+    }
+    static const QString source=QStringLiteral(R"((?:(?:帮我|给我|直接|请)\s*)*(?:从|在)(?:(?:当前|本工程|本项目)(?:的)?)?素材库(?:中|里)?(?:找出|找|挑选|筛选|选出|选择|挑|选|筛)(?:可用的?|合适的?|一个|一段|一条|一些|几段|几个|能用的?){0,3}(?:视频片段|视频素材|可用视频|原片|视频|镜头|片段))");
+    static const QString place=QStringLiteral(R"((?:放(?:到|进|入)|添加(?:到|至)|加入|插入)(?:当前|本工程|本项目)?(?:时间线|主轨)(?:上)?)");
+    static const QRegularExpression lookup("^"+source+"$");
+    static const QRegularExpression combined("^"+source+"(?:并|再|然后)?"+place+"$");
+    static const QRegularExpression select(QStringLiteral(R"(^(?:(?:再|然后|并|并且|接着|请|帮我)\s*)*(?:选|挑|截取|挑选|选择|抽取)(?:一个|一段|一条|合适的?|可用的?)?(?:视频片段|镜头|片段|视频|原片)(?:并|再|然后)?)")+place+"$");
+    const auto eligible=[](ClauseCertificate::Act a){return a==ClauseCertificate::Act::Unknown||a==ClauseCertificate::Act::EditNow;};
+    for(qsizetype n=0;n<turn.spans.size();++n){
+        const auto span=turn.spans[n];
+        if(!eligible(span.act))continue;
+        const auto text=ClauseCertificate::speechHead(ClauseCertificate::masked(p,span));
+        if(combined.match(text).hasMatch())return text;
+        if(!lookup.match(text).hasMatch()||n+1>=turn.spans.size()||!eligible(turn.spans[n+1].act))continue;
+        const auto next=ClauseCertificate::speechHead(ClauseCertificate::masked(p,turn.spans[n+1]));
+        if(select.match(next).hasMatch())return text+"；"+next;
+    }
+    return {};
+}
 inline Turn inspect(const QString&prompt) {
     using A=ClauseCertificate::Act;
     Turn out;
@@ -105,6 +132,16 @@ inline Turn inspect(const QString&prompt) {
     if(EditRequest::exportOnly(prompt))return out;
     const auto clauses=ClauseCertificate::classify(prompt);
     if(!clauses.complete)return out;
+    // A fully consumed bin selection and placement is an edit. Restrict
+    // this to the exact one- or two-clause instruction, with no extra text.
+    if(clauses.spans.size()<=2){
+        const auto bin=librarySelectionPurpose(prompt);
+        if(!bin.isEmpty()){
+            QStringList parts;
+            for(const auto&span:clauses.spans)parts<<ClauseCertificate::speechHead(ClauseCertificate::masked(prompt,span));
+            if(parts.join("；")==bin){out.kind=Kind::Edit;out.currentActions=bin;return out;}
+        }
+    }
     // The complete directional speech grammar is independent of the edit
     // projector. Cross-check the existing finite trim interpretation before
     // changing Other into an Edit; no such marker for an ambiguous clause.

@@ -4,6 +4,7 @@
 #include "chat_routing.cpp"
 #undef main
 #include <iostream>
+#include "core/edits.h"
 
 namespace {
 void waitFor(const std::function<bool()>&ready){
@@ -71,6 +72,16 @@ void actual(){
     j=answer(trimJob,QJsonArray{QJsonObject{{"type","trim"},{"clipId",trimAlias},{"inMs",1000},{"durationMs",2000}}});
     current=db.get("documents",pid);
     require(j.value("status")=="completed"&&ScopeEvidence::referenceRow(current,cid).value("inMs")==1000&&ScopeEvidence::referenceRow(current,cid).value("durationMs")==2000&&ScopeEvidence::referenceRow(current,peerId)==peer&&db.hasRoundEdits(pid,trimJob),"actual lawful trim and receipt");
+    studio.perform("subtitle",{{"text","手工保留"},{"startMs",100},{"durationMs",700}});
+    const auto manual=db.get("documents",pid);
+    const auto [tailJob,tailAlias]=send("保留我手动加的字幕不动，把最后一段视频的结尾再剪短一秒。");
+    j=answer(tailJob,QJsonArray{QJsonObject{{"type","trim"},{"clipId",tailAlias},{"inMs",0},{"durationMs",2000}}});
+    auto expected=manual;
+    Edit::apply(expected,"trim",{{"clipId",peerId},{"inMs",0},{"durationMs",2000}});
+    require(j.value("status")=="completed"&&db.get("documents",pid)["clips"]==expected["clips"],
+            "manual subtitle or previous shot changed during continuation: "+j.value("status").toString()+j.value("error").toString());
+    studio.undo();
+    require(db.get("documents",pid)["clips"]==manual["clips"],"handoff undo");
     // Actual fresh HTTP negative turns, using distinct legitimate owner
     // requests. Never approve raw/previous/foreign opaque references or
     // extra nested identity-bearing fields, even when intent would otherwise

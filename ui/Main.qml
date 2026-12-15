@@ -43,6 +43,8 @@ ApplicationWindow {
     onVisibleProjectIdChanged: {
         ++binImportWorkspaceGeneration
         if (visibleProjectId) studio.projectWorkspaceReady(visibleProjectId)
+        if (keepWorkspace && !Theme.reduceMotion && (visibleProjectId || !editing))
+            workspaceEntrance.restart()
     }
     property bool keepWorkspace: false
     FrameAnimation {
@@ -716,6 +718,26 @@ ApplicationWindow {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.margins: 8
+            id: workspaceSurface
+            property real progress: 1
+            opacity: 0.80 + progress * 0.20
+            transform: Translate { y: (1 - workspaceSurface.progress) * (app.editing ? 7 : -5) }
+            NumberAnimation {
+                id: workspaceEntrance
+                target: workspaceSurface
+                property: "progress"
+                from: 0
+                to: 1
+                duration: 230
+                easing.type: Easing.BezierSpline
+                easing.bezierCurve: [0.22, 1, 0.36, 1, 1, 1]
+            }
+            Connections {
+                target: Theme
+                function onReduceMotionChanged() {
+                    if (Theme.reduceMotion) workspaceEntrance.complete()
+                }
+            }
             Library {
                 id: projectLibrary
                 objectName: "projectLibrary"

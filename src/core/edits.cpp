@@ -1491,11 +1491,12 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             place(clips, c, start(c));
             label = QStringLiteral("修剪片段");
         } else if (type == "move") {
-            const bool fromPrimary = c["track"] == "video" && c["videoLane"].toString().isEmpty();
-            const auto oldLane = c["videoLane"].toString();
+            const auto oldLane = c.value("videoLane").toString();
+            const bool fromPrimary = c["track"] == "video" && oldLane.isEmpty();
             assignLane(c, clips, args);
-            const bool toPrimary = c["track"] == "video" && c["videoLane"].toString().isEmpty();
-            const bool changedLane = oldLane != c["videoLane"].toString();
+            const auto newLane = c.value("videoLane").toString();
+            const bool toPrimary = c["track"] == "video" && newLane.isEmpty();
+            const bool changedLane = oldLane != newLane;
             if (toPrimary && args["magnetic"].toBool() && args.contains("startMs")) {
                 const auto at = number(args, "startMs");
                 auto ordered = videos(clips);

@@ -77,7 +77,7 @@ static void testRequestIntent() {
         const bool local=model=="local";
         if (!local) {
             require(s.saveConnection({{"id","synthetic"},{"name","Local test"},{"model",model},
-                  {"endpoint",endpoint.url()},{"kind","api"},{"vision",true},{"visionModel",model}}),s.error());
+                  {"endpoint",scenario=="honest"?endpoint.url().section('?',0,0):endpoint.url()},{"kind","api"},{"vision",true},{"visionModel",model}}),s.error());
             s.setActiveConnectionId("synthetic");
         } else s.setActiveConnectionId("local");
         s.importUrls(urls);
@@ -86,10 +86,15 @@ static void testRequestIntent() {
         const auto initialRevision=s.project()["revision"].toLongLong();
         s.setSelectedClipId(before.first().toMap()["id"].toString());
         require(s.send(request),s.error());
-        bool planned=false, wasCancelled=false;
+        const auto terminal=[&]{
+            const auto status=lastJob(s)["status"].toString();
+            return !s.busy()&&QStringList{"completed","cancelled","failed","awaiting_input"}.contains(status);
+        };
+        bool wasCancelled=false;
         int plans=0;
         if (!local) for(int i=0;i<20;++i) {
-            awaitCondition(s,[&]{return endpoint.pending || (planned&&!s.busy()&&!s.jobs().isEmpty());});
+            try {awaitCondition(s,[&]{return endpoint.pending || terminal();});}
+            catch(const std::exception&e){require(false,request+" "+scenario+" "+QString::fromUtf8(e.what()));}
             if(!endpoint.pending)break;
             if(!endpoint.lastPlan["prompt"].isString() && endpoint.imageCount>0) {
                 QJsonArray descriptions,segments;
@@ -99,7 +104,11 @@ static void testRequestIntent() {
                 endpoint.answer(3,0,QString::fromUtf8(QJsonDocument(QJsonObject{{"descriptions",descriptions},{"segments",segments}}).toJson(QJsonDocument::Compact)));
                 continue;
             }
-            planned=true;
+            if(scenario=="honest"){
+                require(endpoint.imageCount==0&&!endpoint.lastPlan.contains("project"),"consultation exposed media");
+                endpoint.answer(3,0,R"({"version":1,"disposition":"answer","advice":"选中要调整的视频片段，在属性面板中调整速度。"})");
+                continue;
+            }
             if (endpoint.lastPlan["executionMode"]=="verify") {
                 endpoint.answer(3,0,R"({"reply":"仅说明","commands":[],"completionCheck":{"status":"informational","summary":"未修改"}})");
                 continue;
@@ -115,7 +124,14 @@ static void testRequestIntent() {
                 s.cancelJob(lastJob(s)["id"].toString());endpoint.pending=nullptr;wasCancelled=true;continue;
             }
             const auto trim=QJsonObject{{"type","trim"},{"clipId","C2"},{"inMs",200},{"durationMs",1000}};
-            const auto del=QJsonObject{{"type","remove"},{"clipId","C3"}};
+            const auto rows=endpoint.lastPlan["project"].toObject()["clips"].toArray();
+            QString removalRef="C3";
+            if(scenario=="remove"){
+                require(rows.size()==1,"removal must expose only the requested clip");
+                removalRef=rows.first().toObject()["editRef"].toString();
+                require(removalRef.startsWith("C")&&removalRef.size()==33,"expected opaque removal reference");
+            }
+            const auto del=QJsonObject{{"type","remove"},{"clipId",removalRef}};
             QJsonArray commands;
             if(scenario=="remove"||scenario=="wrong-advice") commands.append(del);
             if(scenario=="partial") {commands.append(trim);commands.append(del);}
@@ -123,7 +139,7 @@ static void testRequestIntent() {
             if(scenario=="repair" && plans>1) commands.append(trim);
             if(scenario=="same-action") commands.append(QJsonObject{{"type","trim"},{"clipId","C2"},{"inMs",0},{"durationMs",2000}});
             const auto reply=scenario=="clarify" ? QStringLiteral("请问是缩短哪一段？")
-                                                : QStringLiteral("本地回放回复");
+                             : QStringLiteral("本地回放回复");
             endpoint.answer(3,0,QString::fromUtf8(QJsonDocument(QJsonObject{{"reply",reply},{"commands",commands}}).toJson(QJsonDocument::Compact)));
             if(scenario=="partial") {
                 awaitCondition(s,[&]{return s.timelineClips()!=before || !s.busy();});
@@ -131,9 +147,8 @@ static void testRequestIntent() {
                 s.cancelJob(lastJob(s)["id"].toString());wasCancelled=true;
             }
         }
-        awaitCondition(s,[&]{return !s.jobs().isEmpty() && !s.busy();});
+        awaitCondition(s,terminal);
         const auto head=lastJob(s);const auto now=s.timelineClips();
-        std::fprintf(stderr,"REQUEST_DIAG %s / %s / %s\n",request.toUtf8().constData(),scenario.toUtf8().constData(),head["status"].toString().toUtf8().constData());
         const auto id=s.project()["id"].toString();
         Store check(sandbox.path());
         const auto doc=check.get("documents",id);
@@ -147,6 +162,9 @@ static void testRequestIntent() {
         } else if(!mutate) {
             require(now==before && doc["revision"].toInteger()==initialRevision && head["outputPath"].toString().isEmpty(),label+" changed draft");
             if(scenario=="honest"||local) require(head["status"]=="completed",label+" expected read-only answer");
+            else if(scenario=="same-action"){
+                require(head["status"]=="awaiting_input"&&plans==0,label+" must ask which previous clip");
+            }
             else if(wasCancelled) require(head["status"]=="cancelled",label);
             else if(scenario=="clarify") {
                 // A genuine concrete question is its own neutral terminal, not

@@ -11,6 +11,7 @@ public:
     QList<QJsonObject> captionRequests, studyRequests;
 
     bool reject = false;
+    QStringList videoCaptions;
     double outlineRatio = .012;
     QString example = QStringLiteral("小纸船出发");
     SampleEndpoint() {
@@ -38,9 +39,12 @@ public:
                 }
                 const QStringList lines{"小纸船出发", "沿着水面漂", "最后靠岸"};
                 QJsonArray captions;
-                for (int i = 0; i < 3; ++i) {
+                const auto frames=QJsonDocument::fromJson(input.toUtf8()).object()["frames"].toArray();
+                for (int i = 0; i < (videoCaptions.isEmpty() ? 3 : frames.size()); ++i) {
+                    const auto line=videoCaptions.isEmpty()?lines.at(i):
+                        videoCaptions.value(frames.at(i).toObject()["atMs"].toInt()/2000);
                     captions.append(QJsonObject{
-                        {"frame", i}, {"text", lines.at(i)}, {"lineCount", 1}, {"role", "dialogue"}, {"direction", "horizontal"},
+                        {"frame", i}, {"text", line}, {"lineCount", 1}, {"role", "dialogue"}, {"direction", "horizontal"},
                         {"box", QJsonObject{{"left", .47}, {"right", .85}, {"top", .73}, {"bottom", .81}}},
                         {"color", "#ffe063"}, {"outlineColor", "#783566"}, {"outlineEnabled", true},
                         {"outlineWidthRatio", outlineRatio}});

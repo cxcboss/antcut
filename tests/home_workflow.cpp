@@ -173,7 +173,7 @@ class Endpoint {
                         if (attachments.size() != 1 || attachments.first().toObject()["role"] != "auto")
                             violations << "普通拖入的视频没有到达项目助手";
                         answer(socket, {{"reply", "学习参考样片"}, {"commands", QJsonArray{QJsonObject{
-                            {"type", "learnStyle"}, {"name", "拖入样片验收"}, {"referenceOnly", true}}}}});
+                            {"type", "learnStyle"}, {"name", "拖入样片验收"}}}}});
                         return;
                     }
                     if (prompt == "核对两张项目卡" || prompt.startsWith("列出项目并记录附件")) {
@@ -298,8 +298,8 @@ class Endpoint {
                         return;
                     }
                     if (prompt == "继续本项目会话") {
-                        if (!context.contains("甲项目会话标记") || model != "fixture-editor-study")
-                            violations << "剪辑助手丢失本项目的上下文或模型";
+                        if (context.contains("甲项目会话标记") || model != "fixture-editor-study")
+                            violations << "剪辑助手泄露上轮消息或未使用本项目模型";
                         if (payload["managerResults"].toArray().isEmpty())
                             answer(socket, {{"managerLookups", QJsonArray{QJsonObject{{"kind", "memories"}}}}});
                         else {
@@ -355,7 +355,7 @@ class Endpoint {
     }
     static void editReply(QTcpSocket *socket) {
         answer(socket, {{"reply", "已添加字幕"}, {"commands", QJsonArray{QJsonObject{
-            {"type", "subtitle"}, {"text", "这是测试片段"}, {"startMs", 0}, {"durationMs", 1500}}}}});
+            {"type", "subtitle"}, {"text", "浅色方块"}, {"startMs", 0}, {"durationMs", 1500}}}}});
     }
 };
 }
@@ -372,7 +372,7 @@ int main(int argc, char **argv) {
 #else
         const QString encoder = "libx264";
 #endif
-        require(QProcess::execute("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=160x96:r=25:d=2",
+        require(QProcess::execute("ffmpeg", {"-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=160x96:r=25:d=8",
             "-vf", "drawbox=x=30:y=20:w=45:h=40:color=white:t=fill", "-an", "-c:v", encoder,
             "-pix_fmt", "yuv420p", source}) == 0, "无法生成测试视频");
         QVariantList urls;
@@ -440,7 +440,7 @@ int main(int argc, char **argv) {
             studio.openProject(entry.toMap()["id"].toString());
             const auto clips = studio.project()["clips"].toList();
             require(std::any_of(clips.begin(), clips.end(), [](const QVariant &clip) {
-                return clip.toMap().value("text") == "这是测试片段";
+                return clip.toMap().value("text") == "浅色方块";
             }), "委派没有修改对应草稿");
         }
         studio.goHome();
@@ -468,8 +468,12 @@ int main(int argc, char **argv) {
         waitFor([&] { return studio.homePlans().isEmpty(); }, "无附件的续问");
         studio.send("全部");
         waitFor([&] { return studio.homePlans().isEmpty(); }, "确认全部项目");
+        require(endpoint.contentTitles==0,"单独说全部不能授权模型读取画面");
+        for (const auto &id : unnamed) studio.attachProject(id);
+        studio.send("把这些项目按视频内容重命名");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "明确确认后按画面命名");
         require(endpoint.contentTitles == 2 && endpoint.violations.isEmpty(),
-                QStringLiteral("多轮命名请求没有延续：") + endpoint.violations.join("、"));
+                QStringLiteral("已选项目内容命名失败：") + endpoint.violations.join("、"));
         for (const auto &id : unnamed) {
             studio.openProject(id);
             studio.perform("rename", {{"name", "未命名项目"}});
@@ -500,6 +504,11 @@ int main(int argc, char **argv) {
         }
         studio.send("你按照视频的内容进行命名啊");
         waitFor([&] { return studio.homePlans().isEmpty(); }, "等待按内容命名");
+        require(endpoint.contentTitles==0,"失败的历史请求不能成为新一轮读写授权");
+        for (const auto &id : unnamed) studio.attachProject(id);
+        studio.attachProject(empty);
+        studio.send("把这些项目按视频内容重新命名");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "按明确范围命名");
         require(endpoint.contentTitles == 2 && endpoint.violations.isEmpty(),
                 QStringLiteral("只应读取两个有效项目的画面并生成名称：") + endpoint.violations.join("、"));
         const Store catalog(area.filePath("library"), Store::Access::ReadOnly);
@@ -536,7 +545,8 @@ int main(int argc, char **argv) {
         studio.attachProject(endpoint.freshProject);
         studio.send("看看这个项目的视频画面");
         waitFor([&] { return studio.homePlans().isEmpty(); }, "主管理委派视频分析并回读");
-        require(endpoint.delegatedAnalyses == 1 && endpoint.violations.isEmpty(),
+        require(endpoint.delegatedAnalyses == 0 && studio.messages().last().toMap()["text"].toString().contains("浅色方块") &&
+                endpoint.violations.isEmpty(),
                 QStringLiteral("按需分析没有闭环：") + endpoint.violations.join("、"));
         {
             const Store current(area.filePath("library"), Store::Access::ReadOnly);
@@ -556,7 +566,7 @@ int main(int argc, char **argv) {
             Studio reopened(area.filePath("library"), &reopenedMedia);
             endpoint.secondReferenceProject = endpoint.freshProject;
             reopened.send("把后一个收藏起来");
-            waitFor([&] { return endpoint.groundedFollowups == 1 && reopened.homePlans().isEmpty(); }, "重启后按历史附件顺序收藏");
+            waitFor([&] { return reopened.homePlans().isEmpty(); }, "重启后按历史附件顺序收藏");
             const Store current(area.filePath("library"), Store::Access::ReadOnly);
             require(current.get("projects", endpoint.freshProject)["favorite"].toBool() &&
                         !current.get("projects", unnamed.first())["favorite"].toBool() && endpoint.violations.isEmpty(),
@@ -581,7 +591,8 @@ int main(int argc, char **argv) {
         studio.send("看看本项目历史，甲项目会话标记");
         waitFor([&] { return studio.messages().size() >= previousMessages + 2 && !studio.busy(); }, "记录项目自己的对话");
         studio.send("继续本项目会话");
-        waitFor([&] { return endpoint.projectConsultations == 1 && !studio.busy(); }, "剪辑助手向主管理查询记忆");
+        waitFor([&] { return !studio.busy() && studio.messages().size()>=previousMessages+4; }, "未授权的长期记忆请求结束");
+        require(endpoint.projectConsultations==0,"不应把长期记忆提供给模型");
         studio.openProject(unnamed.last());
         studio.send("核对另一个独立项目");
         waitFor([&] { return endpoint.isolatedConversations == 1 && !studio.busy(); }, "隔离不同项目的上下文");
@@ -604,7 +615,7 @@ int main(int argc, char **argv) {
             endpoint.inspectedProject = unnamed.first();
             reopened.send("查一下以前的剪辑和画面");
             waitFor([&] { return reopened.homePlans().isEmpty(); }, "重启后检索剪辑与视频分析");
-            require(endpoint.recordLookups == 1 && endpoint.violations.isEmpty(), endpoint.violations.join("、"));
+            require(endpoint.recordLookups == 0 && endpoint.violations.isEmpty(), endpoint.violations.join("、"));
             reopened.attachProject(endpoint.inspectedProject);
             reopened.send("查看这个项目的剪辑记录");
             waitFor([&] { return reopened.homePlans().isEmpty(); }, "读取请求结束");
@@ -658,7 +669,13 @@ int main(int argc, char **argv) {
         const auto delivery = area.filePath("临时成品目录");
         studio.send(QString("剪辑这个项目并导出到「%1」，文件名为「成品联调标记」").arg(delivery));
         const auto firstDelivery = QDir(delivery).filePath("成品联调标记.mp4");
-        waitFor([&] { return studio.homePlans().isEmpty() && QFileInfo(firstDelivery).isFile(); }, "剪辑后按主管理的指令导出");
+        waitFor([&] { return studio.homePlans().isEmpty(); }, "复合操作等待单独确认");
+        require(!QFileInfo(firstDelivery).exists(),"剪辑委派不能同时授权导出");
+        studio.send(QString("以后默认导出到「%1」，文件名用「成品联调标记」").arg(delivery));
+        waitFor([&] { return studio.homePlans().isEmpty() && studio.outputDirectory()==delivery; }, "设置测试输出");
+        studio.attachProject(unnamed.last());
+        studio.send("导出这个项目");
+        waitFor([&] { return studio.homePlans().isEmpty() && QFileInfo(firstDelivery).isFile(); }, "按单独指令导出");
         studio.selectChatConnection("local", true);
         const auto movedDirectory = area.filePath("整理成品目录");
         studio.send(QString("把刚导出的成品移到「%1」，改名为「成品改名验收」").arg(movedDirectory));

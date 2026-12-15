@@ -70,11 +70,11 @@ int main(int argc,char**argv){
         check(!p.value("project").toObject().contains("name")&&!p.contains("analysis"),"deferred project name not current disclosure");
         request["prompt"]="按照选定风格剪辑视频。";ctx.sealedCreative=true;ctx.sourceAuthorized=true;
         request["creativeAuthority"]=true;request["sourceStudy"]=true;
-        request["style"]=QJsonObject{{"name","Chosen style"},{"writing","User selected style"},{"referenceAudio","/tmp/SENTINEL_reference"}};
+        request["style"]=QJsonObject{{"name","Chosen style"},{"pace","Chosen pace"},{"writing","User selected style"},{"referenceAudio","/tmp/SENTINEL_reference"}};
         p=unpack(ProviderRequest::project(request,ctx));
         check(p.value("analysis").toArray().size()==1&&serial(p).contains("Allowed observed frame")&&!serial(p).contains("SENTINEL_unused_content")&&
             !serial(p).contains("SENTINEL_out_of_range")&&!serial(p).contains("SENTINEL_ASR_candidate"),"only current authorized source interval");
-        check(serial(p).contains("User selected style")&&!serial(p).contains("SENTINEL_reference"),"selected style bounded projection");
+        check(serial(p).contains("Chosen pace")&&!serial(p).contains("User selected style")&&!serial(p).contains("SENTINEL_reference"),"selected style bounded projection");
         ctx.authorizedRanges["b"]=foreign;
         request["prompt"]="按照选定风格剪辑视频，字幕写成“素材库”。";
         p=unpack(ProviderRequest::project(request,ctx));

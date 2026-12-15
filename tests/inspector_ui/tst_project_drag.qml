@@ -85,6 +85,35 @@ Item {
                 inspectorFixture.setEditJobStatus(jobId, pid, "")
             }
         }
+        function test_assistantToggleAndSwitch() {
+            studio.newProject("侧栏开合 A")
+            const first = studio.projectId
+            const dock = item("assistantDock")
+            const button = item("toggleAssistantDock")
+            app.requestActivate()
+            tryCompare(button, "visible", true)
+            waitForPolish(app.contentItem)
+            verify(waitForRendering(button))
+            if (!dock.enabled) mouseClick(button)
+            tryCompare(dock, "reveal", 1)
+            const width = dock.width
+            mouseClick(button)
+            compare(dock.enabled, false)
+            mouseClick(button)
+            tryCompare(dock, "reveal", 1)
+            compare(dock.enabled, true)
+            mouseClick(button)
+            tryCompare(dock, "visible", false)
+            studio.newProject("侧栏开合 B")
+            verify(first !== studio.projectId)
+            mouseClick(button)
+            studio.openProject(first)
+            tryCompare(dock, "reveal", 1)
+            tryCompare(dock, "width", width)
+            studio.goHome()
+            tryCompare(item("projectLibrary"), "visible", true)
+            compare(dock.visible, false)
+        }
         function test_editorModelSettingsAndFastReturn() {
             const library = item("projectLibrary")
             studio.newProject("模型设置与返回验收")

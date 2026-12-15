@@ -173,6 +173,16 @@ void ordinary(){
         require(favorite.value("status")=="completed"&&db.get("projects",a).value("favorite").toBool()&&ep.raw.isEmpty()&&
             db.get("documents",b)==baseB&&db.get("documents",c)==baseC,"actual owner-selected favorite");
         const auto favoriteSnap=db.get("documents",a);
+        s.saveStyle({{"id","list-sample"},{"name","回放风格"},{"pace","不要把节奏当名称"}});
+        auto styles=send(s,db,"列出所有剪辑风格");
+        require(styles["reply"].toString().contains("回放风格")&&!styles["reply"].toString().contains("不要把节奏当名称")&&ep.raw.isEmpty(),"list style names only");
+        auto inventory=send(s,db,"列出我有哪些项目，告诉我哪个已收藏。");
+        require(inventory["reply"].toString().contains("A_SELECTED（已收藏）")&&
+                !inventory["reply"].toString().contains("B_PRIVATE_PEER（已收藏）"),"favorite readback");
+        s.attachProject(a);
+        auto help=send(s,db,"先别删除这个项目，只告诉我怎么操作。");
+        require(help["reply"].toString().contains("恢复项目")&&help["status"]=="completed"&&
+                db.get("documents",a)==favoriteSnap&&ep.raw.isEmpty(),"help must not trash project or call model");
         const QStringList noAction{
             QStringLiteral("请告诉我“剪辑”是什么意思"),
             QStringLiteral("如果以后决定，就把这个项目改名为「FUTURE_TITLE」"),
@@ -404,6 +414,12 @@ void unit(){
     for(const auto&text:{QStringLiteral("请告诉我“剪辑”是什么意思"),QStringLiteral("如果以后决定，剪辑这个项目"),
         QStringLiteral("剪辑这个项目，同时执行其他事项"),QStringLiteral("我只是比较剪辑方案")})
         require(!HomeScope::desired(text,"delegateEdits"),QStringLiteral("fully consumed action constraint: ")+text);
+    require(HomeScope::read("列出我有哪些项目，告诉我哪个已收藏。").libraryList&&
+            !HomeScope::read("列出我有哪些项目，再删除一个").libraryList,"bounded inventory");
+    require(HomeScope::desired("学习这个视频的风格，保存为「车库节拍」","learnStyle")&&
+            !HomeScope::desired("学习这个视频的风格，保存为「节拍」，再删除项目","learnStyle"),"named reference only");
+    require(HomeScope::desired("请安排剪辑助手把这个项目剪得更紧凑一点，保留开头，控制在大约十秒，不要导出。","delegateEdits")&&
+            !HomeScope::desired("请安排剪辑助手把这个项目剪得更紧凑一点，再导出","delegateEdits"),"delegated pace only");
     require(HomeScope::desired(QStringLiteral("第一组请用儿童解说风格剪辑这三个视频，不要导出。"),"delegateEdits"),"explicit old-style batch grammar");
     require(HomeScope::desired(QStringLiteral("请把这个项目移到「分类」"),"moveProject"),"exact local folder action");
 }
