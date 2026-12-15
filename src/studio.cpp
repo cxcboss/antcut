@@ -1,4 +1,7 @@
 #include "selectionintentproposal.h"
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include "media/stickers.h"
 #include "sourceunderstandingplanproof.h"
 #include "recognizedcreativehost.h"
 #include "finiteartifact.h"
@@ -12,6 +15,7 @@
 #include "directionalfreshproof.h"
 #include "finitesourcefresh.h"
 #include "typedintent.h"
+#include "typedproposalproof.h"
 #include "scopeevidence.h"
 #include "legacyscoped.h"
 #include "selectedvoicegain.h"
@@ -102,10 +106,14 @@ QJsonArray withoutPreviewProxyFields(const QJsonValue &value) {
     return rows;
 }
 QVariantList newest(QJsonArray arr, const QString &field) {
-    QVariantList v = arr.toVariantList();
-    std::stable_sort(v.begin(), v.end(), [&](const QVariant &a, const QVariant &b) {
-        return a.toMap().value(field).toString() > b.toMap().value(field).toString();
-    });
+    QList<QPair<QString,qsizetype>> order;
+    order.reserve(arr.size());
+    for (qsizetype i=0; i<arr.size(); ++i)
+        order.append({arr.at(i).toObject().value(field).toString(),i});
+    std::stable_sort(order.begin(),order.end(),[](const auto &a,const auto &b){return a.first>b.first;});
+    QVariantList v;
+    v.reserve(order.size());
+    for (const auto &entry:order) v.append(arr.at(entry.second).toVariant());
     return v;
 }
 bool timelineAssetKind(const QString &kind) {
@@ -139,6 +147,10 @@ QJsonArray dropSubtitleCues(const QString &path, const QString &kind) {
 } // namespace
 Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     : QObject(parent), directory(path), db(path), media(m) {
+    const auto invalidateTail = [this] { resetTailPreview(); };
+    connect(this, &Studio::selectionChanged, this, invalidateTail);
+    connect(this, &Studio::projectChanged, this, invalidateTail);
+    connect(this, &Studio::busyChanged, this, invalidateTail);
     observeReducedMotion(this, [this](bool value) {
         if (value == reducedMotion) return;
         reducedMotion = value;
@@ -361,8 +373,22 @@ QVariantList Studio::projects() const {
 QVariantList Studio::folders() const {
     return db.list("folders").toVariantList();
 }
-QVariantMap Studio::projectLibraryState() const {
-    return {{"projects", projects()}, {"folders", folders()}};
+QVariantMap Studio::projectLibraryState(QString previous) const {
+    auto heads = db.list("projects");
+    const auto groups = db.list("folders");
+    // An open-only touch changes ordering only in the recently opened view.
+    // Reuse the existing delegates when all visible data is unchanged.
+    const bool opened = projectSortMode()=="opened";
+    QCryptographicHash digest(QCryptographicHash::Sha256);
+    for (const auto &entry : std::as_const(heads)) {
+        auto head = entry.toObject();
+        if (!opened) head.remove("openedAt");
+        digest.addData(QJsonDocument(head).toJson(QJsonDocument::Compact));
+    }
+    digest.addData(QJsonDocument(groups).toJson(QJsonDocument::Compact));
+    const auto stamp = QString::fromLatin1(digest.result().toHex());
+    if (previous == stamp) return {};
+    return {{"projects",newest(heads,"updatedAt")},{"folders",groups.toVariantList()},{"stamp",stamp}};
 }
 QString Studio::projectSortMode() const {
     return projectOrdering["mode"].toString("modified");
@@ -758,6 +784,7 @@ void Studio::clearError() {
     emit feedbackChanged();
 }
 void Studio::setDraft(const QString &text) {
+    if (!pendingTail.request.isEmpty() && pendingTail.request != text) resetTailPreview();
     selectedPlanDraftChanging(text);
     revokeNormalDraftIntentOnDraftChange(text);
     const auto id = scope();
@@ -1202,8 +1229,165 @@ QJsonObject Studio::flashOriginParent(const QString &project) const {
     });
 }
 
+namespace {
+// LegacyScoped verifies the native trim's explicit null speed and span.
+// Keep those receipts intact. Only the local preview path preserves the
+// original implicit 1x representation, checking every other field below.
+QString applyTailCommand(QJsonObject &doc, const QJsonObject &args) {
+    const auto original = doc.value("clips").toArray();
+    const auto label = Edit::apply(doc, "trim", args);
+    auto clips = doc.value("clips").toArray();
+    for (int i = 0; i < clips.size() && i < original.size(); ++i) {
+        const auto before = original.at(i).toObject();
+        if (before.value("id") != args.value("clipId")) continue;
+        auto after = clips.at(i).toObject();
+        if (after.value("id") == before.value("id") && after.value("sourceDurationMs") == args.value("durationMs")) {
+            if (!before.contains("speed") && after.value("speed").isNull()) after.remove("speed");
+            if (!before.contains("sourceDurationMs")) after.remove("sourceDurationMs");
+            clips[i] = after;
+            doc["clips"] = clips;
+        }
+        break;
+    }
+    return label;
+}
+
+QJsonObject tailAsset(const QJsonObject &doc, const QString &assetId) {
+    QJsonObject asset;
+    for (const auto &row : doc.value("assets").toArray()) {
+        if (row.toObject().value("id") != assetId) continue;
+        require(asset.isEmpty(), "素材引用重复");
+        asset = row.toObject();
+    }
+    require(!assetId.isEmpty() && asset.value("kind") == "video" && asset.value("hasAudio") == false &&
+            !asset.value("motion").isObject() && !asset.value("missing").toBool(), "请选择独立无声视频");
+    return asset;
+}
+}
+
+void Studio::verifyTail(const TailPreview &p, const QJsonObject &live) {
+    if (!p.request.isEmpty()) {
+        require(draft() == p.request && attachments().isEmpty() && !selectedPlanActive() &&
+                !db.get("paused", projectId()).value("value").toBool(), "预览已失效，请重新预览");
+        for (const auto &entry : db.activeJobHeads()) {
+            const auto job = entry.toObject();
+            if (job.value("projectId") == projectId() || job.value("scope") == projectId())
+                require(job.value("status") != "queued" && job.value("status") != "running", "请先完成当前任务");
+        }
+    }
+    require(!shuttingDown && p.session == selectedHistorySession && !p.clipId.isEmpty() &&
+            clipSelection == p.selection && projectId() == live.value("id") &&
+            sameEditBasis(p.before, live) && sameEditBasis(manualEditDocument, live) &&
+            savedEditProject(db, live) && !busy() && !isLocked(projectId()) &&
+            db.undoEntries(projectId(), false, false) == p.tip, "预览已失效，请重新预览");
+    for (const auto &row : live.value("clips").toArray()) {
+        const auto c = row.toObject();
+        if (c.value("id") != p.clipId) continue;
+        const auto a = tailAsset(live, c.value("assetId").toString());
+        require(!p.stamp.isEmpty() && ProposalSourceProof::nativeFileStamp(a.value("path").toString()) == p.stamp,
+                "原片已变化或不可用");
+        return;
+    }
+    require(false, "片段已失效");
+}
+
+void Studio::resetTailPreview() {
+    if (pendingTail.token.isEmpty()) return;
+    pendingTail = {};
+    emit tailPreviewReset();
+}
+
+QVariantMap Studio::previewTailTrim(int shortenMs) {
+    return prepareTailTrim(shortenMs, {}, {});
+}
+
+QVariantMap Studio::prepareTailTrim(int shortenMs, const QString &target, const QString &request) {
+    resetTailPreview();
+    QVariantMap result;
+    safe([&] {
+        require(!target.isEmpty() || clipSelection.size() == 1, "请选择一个片段");
+        TailPreview p;
+        p.selection = clipSelection;
+        p.request = request;
+        p.clipId = target.isEmpty() ? clipSelection.first() : target;
+        p.session = selectedHistorySession;
+        p.before = db.get("documents", projectId());
+        p.tip = db.undoEntries(projectId(), false, false);
+        auto clips = p.before.value("clips").toArray();
+        int index = -1;
+        for (int i = 0; i < clips.size(); ++i) {
+            if (clips.at(i).toObject().value("id") != p.clipId) continue;
+            require(index < 0, "片段引用重复");
+            index = i;
+        }
+        require(index >= 0, "片段已失效");
+        auto c = clips.at(index).toObject();
+        require(c.value("track") == "video" && !c.value("disabled").toBool() &&
+                !c.value("audioDetached").toBool() && c.value("pairId").toString().isEmpty() &&
+                c.value("videoLane").toString().isEmpty() && (!c.contains("speed") || c.value("speed").isNull() || c.value("speed") == 1),
+                "请选择原速独立主轨片段");
+        for (const auto &row : clips) {
+            const auto other = row.toObject();
+            const auto transition = other.value("transition").toObject();
+            require(transition.isEmpty() || (other.value("id") != p.clipId &&
+                    transition.value("fromClipId") != p.clipId), "片段含转场");
+        }
+        const auto asset = tailAsset(p.before, c.value("assetId").toString());
+        p.stamp = ProposalSourceProof::nativeFileStamp(asset.value("path").toString());
+        verifyTail(p, p.before);
+        const auto duration = c.value("durationMs").toInteger(-1);
+        const auto start = c.value("startMs").toInteger(-1);
+        const auto in = c.value("inMs").toInteger(-1);
+        require(shortenMs > 0 && shortenMs < duration && start >= 0 && in >= 0 &&
+                asset.value("durationMs").toInteger(-1) - duration >= in &&
+                (!c.contains("sourceDurationMs") || c.value("sourceDurationMs") == duration),
+                "请核对缩短时长和原片范围");
+        const auto length = duration - shortenMs;
+        p.args = {{"clipId", p.clipId}, {"durationMs", length}};
+        c["durationMs"] = length;
+        if (c.contains("sourceDurationMs")) c["sourceDurationMs"] = length;
+        clips[index] = c;
+        p.expected = p.before;
+        p.expected["clips"] = clips;
+        auto trial = p.before;
+        applyTailCommand(trial, p.args);
+        require(trial == p.expected, "修剪会影响其他设置");
+        p.token = newId();
+        pendingTail = p;
+        result = {{"token", p.token}, {"start", start}, {"source", in}, {"before", duration}, {"after", length}};
+    });
+    Diagnostics::record("edit.tail_preview", {{"result", result.isEmpty() ? "rejected" : "ready"},
+                         {"reason", result.isEmpty() ? Diagnostics::errorCode(errorText) : QString{}}});
+    return result;
+}
+
+void Studio::cancelTailTrim(const QString &token) {
+    if (token.isEmpty() || pendingTail.token != token) return;
+    resetTailPreview();
+    Diagnostics::record("edit.tail_cancelled", {});
+}
+
+bool Studio::applyTailTrim(const QString &token) {
+    bool saved = false;
+    safe([&] {
+        require(!token.isEmpty() && pendingTail.token == token, "预览已失效，请重新预览");
+        const auto p = std::exchange(pendingTail, TailPreview{});
+        const auto id = projectId();
+        verifyTail(p, db.get("documents", id));
+        saved = edit(id, "trim", p.args, "用户", {}, {}, {}, {}, &p);
+        if (saved && !p.request.isEmpty()) {
+            if (selectedHistorySession == p.session && projectId() == id && draft() == p.request)
+                setDraft({});
+            emit conversationChanged();
+        }
+    });
+    Diagnostics::record("edit.tail_apply", {{"result", saved ? "saved" : "rejected"},
+                         {"reason", saved ? QString{} : Diagnostics::errorCode(errorText)}});
+    return saved;
+}
+
 bool Studio::edit(const QString &id, const QString &type, QJsonObject args, const QString &actor,
-                  const QString &round, const QString &step,const QJsonObject &typedReceipt,const QJsonObject &scopedAuthorization) {
+                  const QString &round, const QString &step,const QJsonObject &typedReceipt,const QJsonObject &scopedAuthorization, const TailPreview *tail) {
     const auto editSession = selectedHistorySession;
     const bool manual = actor == "用户";
     // Asset jobs first check their original source/path at completion. They
@@ -1378,6 +1562,8 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
     }else if (type == "trimFilmTail" && actor == "AI") {
         Edit::trimFilmTail(after);
         label = QStringLiteral("清理画面结束后的片段");
+    } else if (tail) {
+        label = applyTailCommand(after, args);
     } else {
         label = Edit::applyTimelineAction(after, type, args);
         if (label.isEmpty())
@@ -1426,6 +1612,10 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
             return;
         }
         const auto live = db.get("documents", id);
+        if (tail) {
+            verifyTail(*tail, live);
+            require(useView && type == "trim" && sameEditBasis(tail->expected, after), "修剪结果与预览不符");
+        }
         require(manual ? sameEditBasis(before, live) : before == live, "草稿已变化，请重开后重试");
         if (useView) {
             require(viewCurrent() && sameEditBasis(view, live), "草稿已变化，请重开后重试");
@@ -1539,12 +1729,44 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
             require(after.value("id") == id, "草稿标识不一致");
             db.saveDocument(after);
             db.record(id, actor, label, round, patch);
+            if (actor=="AI" && (type=="addSticker" || type=="createGraphic" || type=="setSticker") &&
+                !after.value("internalTimelineDraft").toBool()) {
+                for (const auto &v : after.value("clips").toArray()) {
+                    const auto c = v.toObject();
+                    if (c.value("track")!="sticker") continue;
+                    if (type=="setSticker" ? c.value("id")!=args.value("clipId") :
+                        indexOfId(before.value("clips").toArray(),c.value("id").toString())>=0) continue;
+                    const auto art = Sticker::find(c.value("stickerId").toString());
+                    if (!art) continue;
+                    QJsonObject design;
+                    for (auto k : {"stickerId","stickerText","stickerColor","stickerTextColor","stickerBackgroundColor",
+                            "stickerOpacity","stickerTextOpacity","stickerBackgroundOpacity","stickerRotation","stickerMotion","stickerMotionMs","stickerScale",
+                            "stickerWidth","stickerHeight","stickerRadius","stickerPadding","stickerFontSize","graphic"})
+                        if (c.contains(k)) design[k]=c.value(k);
+                    const auto key="preset-"+ScopeEvidence::snapshotHash(design);
+                    const auto name=c.value("stickerText").toString(c.value("graphic").toObject().value("title").toString());
+                    db.put("stickerPresets",key,{{"id",key},{"name",name.isEmpty()?QString::fromUtf8(art->name):name},
+                        {"category","我的贴纸"},{"keywords","AI 花字 "+QString::fromUtf8(art->name)},
+                        {"animated",Sticker::animated(c)},{"design",design}});
+                }
+            }
             if (manual) {
                 manualCommitTip = db.undoEntries(id, false, false);
                 const auto row = manualCommitTip.isEmpty() ? QJsonObject{} : manualCommitTip.first().toObject();
                 require(previousSeq >= 0 && editSeq(manualCommitTip) > previousSeq &&
                         row.value("patch").toArray() == patch && row.value("label") == label &&
                         db.get("documents", id) == after && savedEditProject(db, after), "保存记录核对失败");
+            }
+            if (tail && !tail->request.isEmpty()) {
+                const auto message = newId();
+                recordMessage(id, {{"id", message}, {"role","user"}, {"text",tail->request},
+                                   {"localEvidenceOnly",true}, {"status","done"}});
+                const auto length = tail->args.value("durationMs").toInteger();
+                recordMessage(id, {{"role","assistant"}, {"replyTo",message}, {"status","done"},
+                                   {"localEvidenceOnly",true},
+                                   {"text",QStringLiteral("已将镜头缩短至 %1 秒，其他内容未改动。")
+                                           .arg(length / 1000.0, 0, 'f', 3)}});
+                db.erase("draftText",id);
             }
             // The applied-step index is transactional and already crash safe.
             // A receipt is specific to the job step and project, never another
@@ -1717,6 +1939,8 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
     freshObject.reset();
     if (!patch.isEmpty()) {
         persisted = true;
+        if (actor=="AI" && (type=="addSticker" || type=="createGraphic" || type=="setSticker"))
+            emit stickerPresetsChanged();
         Diagnostics::record("edit.saved", {{"projectId", Diagnostics::id(id)}, {"jobId", Diagnostics::id(round)},
                              {"command", type}, {"actor", actor == "AI" ? "ai" : "user"}, {"revision", after["revision"]}});
         if (manual) {

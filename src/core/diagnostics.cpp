@@ -151,6 +151,16 @@ QString errorCode(const QString &message) {
     QStringView reason(message);
     constexpr QStringView planPrefix(u"方案校验未通过 · ");
     if (reason.startsWith(planPrefix)) reason = reason.sliced(planPrefix.size());
+    if (reason.startsWith(u"请明确单个镜头") || reason.startsWith(u"请输入整数毫秒")) return "trim_request_unclear";
+    if (reason.startsWith(u"找不到指定主轨") || reason.startsWith(u"请核对主轨") ||
+        reason.startsWith(u"请选择一个主轨")) return "trim_target_unavailable";
+    if (reason.startsWith(u"请单独发送修剪")) return "trim_request_context";
+    if (reason.startsWith(u"预览已失效")) return "preview_expired";
+    if (reason.startsWith(u"请核对缩短时长")) return "trim_out_of_bounds";
+    if (reason.startsWith(u"修剪会影响") || reason.startsWith(u"片段含转场") ||
+        reason.startsWith(u"修剪结果与预览")) return "trim_conflict";
+    if (reason.startsWith(u"原片已变化或不可用")) return "trim_source_changed";
+    if (reason.startsWith(u"请选择独立无声") || reason.startsWith(u"请选择原速独立")) return "trim_unsupported";
     if (reason.startsWith(u"连续剪辑超出原片时长")) return "source_out_of_bounds";
     if (reason.startsWith(u"主轨重复使用了同一原片区间")) return "repeated_source_range";
     if (reason.startsWith(u"选区包含无效或重复")) return "invalid_edit_selection";

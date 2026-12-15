@@ -535,7 +535,9 @@ bool addSticker(QStringList &graph, QString &picture, ExportInputs &inputs, cons
     const auto endFrame = firstFrameAtOrAfter(endOf(clip), fps);
     if (firstFrame >= endFrame) return true;
     const int period = Sticker::periodMs(clip);
-    const int cycleFrames = qMax(1, period * fps / 1000);
+    // Non-looping entrances hold the last frame via overlay repeatlast.
+    const int cycleFrames = clip.value("stickerMotion").toInt()>=2
+        ? 2 + qBound(100,clip.value("stickerMotionMs").toInt(600),3000)*fps/1000 : qMax(1, period * fps / 1000);
     const int count = int(qMin<qint64>(endFrame - firstFrame, cycleFrames));
     const auto prefix = "sticker-" + QString::number(inputs.count) + "-";
     QImage frame(crop.size(), QImage::Format_ARGB32_Premultiplied);

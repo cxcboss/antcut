@@ -410,10 +410,19 @@ int main() {
     auto stickerBefore = stickerDoc;
     Edit::apply(stickerDoc, "setSticker", {{"clipId", sticker["id"]}, {"stickerX", .2}, {"stickerY", .8},
                  {"stickerScale", 1.6}, {"stickerRotation", -25}, {"stickerColor", "#228866"},
-                 {"stickerText", "可编辑"}, {"durationMs", 2100}});
+                 {"stickerText", "可编辑"}, {"stickerPadding", 17}, {"stickerWidth", 150}, {"durationMs", 2100}});
     const auto styledSticker = stickerDoc["clips"].toArray().first().toObject();
+    CHECK(styledSticker["stickerAutoSize"] == true && styledSticker["stickerPadding"] == 17 && styledSticker["stickerWidth"] == 150);
     CHECK(styledSticker["stickerText"] == "可编辑" && styledSticker["stickerColor"] == "#228866" &&
           styledSticker["stickerScale"] == 1.6 && styledSticker["stickerRotation"] == -25);
+    for (auto args : {QJsonObject{{"stickerMotion",7}},QJsonObject{{"stickerMotionMs",0}},
+                      QJsonObject{{"stickerText",QString(33,'a')}},QJsonObject{{"stickerWidth",999}}}) {
+        args["clipId"]=sticker["id"];
+        bool rejected=false;
+        try { Edit::apply(stickerDoc,"setSticker",args); }
+        catch(const std::exception &) { rejected=true; }
+        CHECK(rejected && stickerDoc["clips"].toArray().first().toObject()==styledSticker);
+    }
     auto stickerPatch = Edit::diff(stickerBefore, stickerDoc);
     CHECK(Edit::replay(stickerDoc, stickerPatch, true) == 0 && stickerDoc == stickerBefore);
     CHECK(Edit::replay(stickerDoc, stickerPatch, false) == 0 &&

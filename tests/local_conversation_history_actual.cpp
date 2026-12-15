@@ -157,8 +157,11 @@ void actual(){
                 !c.rawBody.contains("PRIVACY_")&&!c.rawBody.contains("localConversationHistory")&&!c.rawBody.contains("dialogue-terminal")&&
                 !c.rawBody.contains(peer.toUtf8())&&!c.rawBody.contains(target.toUtf8()),"new independent finite POST carries no raw local or foreign history");
             const auto clips=c.context.value("project").toObject().value("clips").toArray();
-            require(clips.size()==1&&clips.first().toObject().value("id")==first,"actual finite scope");
-            alias=clips.first().toObject().value("editRef").toString(first);held=sock;
+            require(clips.size()==1&&!c.rawBody.contains(first.toUtf8())&&
+                    clips.first().toObject().value("id")==clips.first().toObject().value("editRef")&&
+                    clips.first().toObject().value("startMs")==ScopeEvidence::referenceRow(initial,first).value("startMs"),
+                    "actual finite scope");
+            alias=clips.first().toObject().value("editRef").toString();require(!alias.isEmpty(),"finite alias");held=sock;
         };
         require(s.send(action),s.error());
         waitFor([&]{return held||!ep.error.isEmpty()||terminal(jobFor(db,pid,action));},"held independent action");

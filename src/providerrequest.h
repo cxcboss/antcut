@@ -33,6 +33,7 @@ struct Context {
     bool ownerProjectVerified=false; // callers must supply host-local verification
     QJsonObject selectedStyleScope; // independently validated private current-timeline proof
     QJsonObject homeBatchStyleScope; // supplied by actual parent/child native proof, not worker data
+    QJsonObject manualFields; // host-only index, never serialize its native keys
 };
 struct Result { QJsonObject envelope; QString error; explicit operator bool() const{return error.isEmpty()&&!envelope.isEmpty();} };
 
@@ -96,7 +97,7 @@ inline QJsonObject command(const QJsonObject&o){
         "inMs","outMs","endMs","durationMs","atMs","gain","volume","ripple","speed","enabled","disabled","text","caption","name","kind",
         "query","clear","fadeInMs","fadeOutMs","audioFadeInMs","audioFadeOutMs","removeFillers","keep","prioritizeDialogue","audioTimbre",
         "fit","mode","preset","brightness","contrast","saturation","opacity","rotation","scale","offsetX","offsetY","flipX","flipY",
-        "width","height","fps","stickerX","stickerY","stickerScale","stickerText","stickerTextColor","stickerBackgroundColor",
+        "width","height","fps","stickerX","stickerY","stickerWidth","stickerHeight","stickerPadding","stickerFontSize","stickerRadius","stickerMotion","stickerMotionMs","stickerScale","stickerText","stickerTextColor","stickerBackgroundColor",
         "stickerBackgroundOpacity","stickerTextOpacity","stickerOpacity","rateWPM","voice","sourceDurationMs","audioDetached",
         "transitionId","rightClipId","transitionDurationMs","position","duration","scope","replace","start","end","label",
         "volumeDb","intensity","stickerColor","stickerRotation","temperature","tint","highlights","shadows","whites","blacks","sharpness","vignette",
@@ -116,7 +117,7 @@ inline QJsonObject clip(const QJsonObject&o,bool content,bool detail=true){
     auto r=fields(o,{"id","editRef","assetId","track","videoLane","videoLaneOrder","startMs","inMs","durationMs","volume","disabled",
         "speed","sourceDurationMs","fadeInMs","fadeOutMs","audioFadeInMs","audioFadeOutMs","audioDetached","autoReadingMs",
         "mixDb","audioTimbre","separatedFrom","audioStem","libraryAudioKind","opacity","rotation","fit","scale","offsetX","offsetY",
-        "flipX","flipY","paragraphVoiceId","voiceClipId","captionClipId","stickerId","stickerX","stickerY","stickerScale",
+        "flipX","flipY","paragraphVoiceId","voiceClipId","captionClipId","stickerId","stickerX","stickerY","stickerWidth","stickerHeight","stickerPadding","stickerFontSize","stickerRadius","stickerMotion","stickerMotionMs","stickerScale",
         "stickerTextColor","stickerBackgroundColor","stickerBackgroundOpacity","stickerTextOpacity","stickerOpacity",
         "voicePreset","styleId","captionStyleId","transitionId","transitionDurationMs","scaleX","scaleY","positionX","positionY",
         "temperature","tint","saturation","brightness","contrast","highlights","shadows","whites","blacks","sharpness","vignette",
@@ -321,7 +322,7 @@ inline bool componentAction(const QString&masked){
     // Only a current imperative with a concrete component, optionally
     // its named timeline position. This never authorizes a native write.
     static const QRegularExpression component(QStringLiteral(
-        R"(^(?:(?:帮我|给我|直接|请)\s*)*(?:(?:给|在)(?:时间线开头|时间线结尾|开头|结尾|片头|片尾|当前片段|这段|所选片段)(?:上|处|位置)?\s*)?(?:加(?:上|个|一个|一张|一点|一行|一段)?|添加|新增|插入|生成|放(?:个|一个|一张)?)(?:[^，。！？?]{0,30})?(?:字幕|旁白|配音|贴纸|音效|配乐|转场|标记|动画|图形)(?:[了吧啊]|一下)?$)"));
+        R"(^(?:(?:帮我|给我|直接|请)\s*)*(?:(?:给|在)(?:时间线开头|时间线结尾|开头|结尾|片头|片尾|当前片段|这段|所选片段)(?:上|处|位置)?\s*)?(?:加(?:上|个|一个|一张|一点|一行|一段)?|添加|新增|插入|生成|放(?:个|一个|一张)?)(?:[^，。！？?]{0,30})?(?:字幕|旁白|配音|贴纸|花字|音效|配乐|转场|标记|动画|图形)(?:[了吧啊]|一下)?$)"));
     return component.match(text).hasMatch();
 }
 inline QJsonObject styleForPurpose(const QJsonObject&supplied,const QString&p,bool scopeVerified){
@@ -434,7 +435,7 @@ inline QJsonObject library(const QJsonObject&in,const QString&prompt,bool produc
     if(wants({"音效","声音效果","提示音"}))if(in.value("generatedSounds").isArray())out["generatedSounds"]=rows(in.value("generatedSounds"),[](QJsonObject v){
         return fields(v,{"id","name","title","kind","description","durationMs","category","scene"},256);
     },64);
-    if(wants({"贴纸","图形","标记","动画"}))if(in.value("stickers").isArray())out["stickers"]=rows(in.value("stickers"),[](QJsonObject v){
+    if(wants({"贴纸","花字","图形","标记","动画"}))if(in.value("stickers").isArray())out["stickers"]=rows(in.value("stickers"),[](QJsonObject v){
         return fields(v,{"id","name","editableText"},256);
     },128);
     if(wants({"转场","过渡","衔接"}))if(in.value("transitions").isArray())out["transitions"]=rows(in.value("transitions"),[](QJsonObject v){
@@ -920,6 +921,31 @@ inline Result project(const QJsonObject&r,const Context&ctx){
             return bad("目标项目范围待核对。");
     }
     if(!doc.isEmpty()&&(!actual.isEmpty()&&doc.value("id")!=actual.value("id")))return bad("当前项目范围待核对。");
+    // Only a direct handoff gets an anonymous timeline. No footage,
+    // caption text, native references or permission to execute operations.
+    static const QRegularExpression handoff(QStringLiteral(
+        R"(^(?:我(?:已经|刚刚|刚)?(?:手动)?(?:改过|剪过|剪完|改完|剪好|改好)|(?:人工|手动)(?:修改|剪辑)(?:过|完)?)(?:了)?(?:开头|结尾|视频|片子|字幕|时间线)?(?:了)?[，,。 ]*(?:保留(?:开头|结尾|字幕|切点)(?:和字幕)?[，,。 ]*)?(?:请|帮我|你)?(?:后面|接下来)?(?:接着剪|继续剪|再剪|接手剪)(?:辑)?(?:一下|紧凑一点|快一点|得紧凑一点)?[。！!]?$)"));
+    if (!ctx.manualFields.isEmpty() && ctx.job.value("requiresTimelineEdit")==true &&
+        ctx.job.value("scope")==actual.value("id") && ctx.job.value("projectId")==actual.value("id") &&
+        ctx.job.value("prompt")==p && ctx.job.value("attachments").toArray().isEmpty() &&
+        !ctx.job.value("homeBatchStyleProof").isObject() && handoff.match(p.trimmed()).hasMatch()) {
+        QJsonArray summary;
+        for (const auto &v : actual.value("clips").toArray()) {
+            const auto row = v.toObject();
+            if (row.value("disabled").toBool() ||
+                !QStringList{"video","subtitle","audio","voice"}.contains(row.value("track").toString())) continue;
+            if (summary.size() >= 128) { summary = {}; break; }
+            QJsonObject item{{"track",row.value("track")}};
+            for (auto field : {"startMs","durationMs","inMs"})
+                if (row.value(field).isDouble()) item[field] = row.value(field);
+            const auto names = ctx.manualFields.value(row.value("id").toString()).toArray();
+            if (!names.isEmpty()) item["manualFields"] = names;
+            summary.append(item);
+        }
+        if (summary.isEmpty()) return bad("请指定要继续剪的片段。");
+        return envelope({{"prompt",p},{"executionMode","plan"},{"requiresTimelineEdit",false},
+                         {"project",QJsonObject{{"manualTimeline",summary}}}});
+    }
     // A delegated style batch has a different actual owner and imported
     // source certificate. Never widen it to the direct project/style path.
     const bool delegated=ctx.job.contains("homeBatchStyleProof")||
@@ -1308,10 +1334,16 @@ inline Result project(const QJsonObject&r,const Context&ctx){
                     c.value("disabled").toBool()||c.value("opacity").toDouble(1)<=0||
                     !wholeSources.contains(c.value("assetId").toString())))continue;
                 if(((receiptRepair||narrowFinite)&&!ids.contains(cid))||(!actual.isEmpty()&&ScopeEvidence::referenceRow(actual,cid).isEmpty()))continue;
-                const bool text=!whole&&!narrowFinite&&((receiptRepair&&ids.contains(cid))||(ids.contains(cid)&&containsAny(purpose,{"字幕","旁白","配音","贴纸","图形","文字","动效","文案","朗读"}))||
+                const bool text=!whole&&!narrowFinite&&((receiptRepair&&ids.contains(cid))||(ids.contains(cid)&&containsAny(purpose,{"字幕","旁白","配音","贴纸","花字","图形","文字","动效","文案","朗读"}))||
                     (production&&!binSelection&&!scope.scoped&&!c.value("disabled").toBool())||(presentQuery&&readsCaption&&ids.isEmpty()&&c.value("track")=="subtitle"));
                 if(wholeSelectedStyle)clips.append(fields(c,{"id","editRef","assetId","track","startMs","inMs","durationMs","sourceDurationMs","speed"}));
-                else clips.append(clip(c,text,ids.contains(cid)||production||verify||metadataQuery));
+                else {
+                    auto projected = clip(c,text,ids.contains(cid)||production||verify||metadataQuery);
+                    const auto manual = ctx.manualFields.value(cid).toArray();
+                    if (!manual.isEmpty() && (action || narrowFinite) && !verify && !receiptRepair)
+                        projected["manualFields"] = manual;
+                    clips.append(projected);
+                }
             }
             for(auto v:doc.value("assets").toArray()){
                 const auto a=v.toObject();const auto aid=a.value("id").toString(),name=a.value("name").toString();

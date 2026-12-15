@@ -457,6 +457,13 @@ Panel {
                             onEdited: n => root.change("trim", "durationMs", Math.round(n * 1000))
                         }
                     }
+                    TailTrim {
+                        Layout.fillWidth: true
+                        durationMs: root.clip.durationMs || 0
+                        visible: !root.multiple && !root.selectedCut && root.kind === "silentVideo" &&
+                                 root.asset.hasAudio === false && !root.asset.motion && !root.clip.disabled &&
+                                 !root.clip.videoLane && !root.clip.audioDetached && (root.clip.speed ?? 1) === 1
+                    }
                     SectionHead {
                         title: "位置大小"
                         canReset: true

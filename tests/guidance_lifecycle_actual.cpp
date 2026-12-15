@@ -4,6 +4,7 @@
 #include "provider_rebuild_actual.cpp"
 #undef main
 #include "guidancelifecycle.h"
+#include "editplan.h"
 
 namespace {
 void saveWire(const QString&name,const Capture&capture){
@@ -40,6 +41,38 @@ void runCase(const QString&mode){
         studio.importUrls({QUrl::fromLocalFile(red),QUrl::fromLocalFile(blue)});
         waitFor([&]{return studio.timelineClips().size()==2&&!studio.busy();},"actual guide source import");
     }
+    if (mode=="handoff" || mode=="handoff_commands") {
+        const auto clip = studio.timelineClips().first().toMap()["id"].toString();
+        studio.perform("trim",{{"clipId",clip},{"durationMs",1800}});
+        studio.perform("subtitle",{{"text","PRIVATE_SUBTITLE"},{"startMs",100},{"durationMs",500}});
+        studio.goHome();
+        studio.openProject(pid);
+        const auto before = db.get("documents",pid);
+        const QString prompt="我改过开头了，保留开头和字幕，后面再剪紧凑一点";
+        const QString question="保留开头的1.8秒，第二段准备保留多长？";
+        a.received=[&](const Capture &c,QTcpSocket *sock) {
+            const auto timeline=c.context.value("project").toObject().value("manualTimeline").toArray();
+            require(timeline.size()==3 && !c.rawBody.contains("PRIVATE_SUBTITLE") &&
+                    !c.rawBody.contains(clip.toUtf8()) && !c.rawBody.contains(pid.toUtf8()) &&
+                    !containsPrivate(c.context) && c.images.isEmpty(),"anonymous handoff");
+            bool trimmed=false;
+            for (auto v:timeline) {
+                const auto row=v.toObject();
+                require(!row.contains("id") && !row.contains("text") && !row.contains("assetId"),"timing only");
+                if (row.value("durationMs")==1800 && row.value("manualFields").toArray().contains("durationMs")) trimmed=true;
+            }
+            require(trimmed,"current manual timing");
+            QJsonArray commands;
+            if(mode=="handoff_commands") commands.append(QJsonObject{{"type","closeVideoGaps"}});
+            Loopback::answer(sock,{{"reply",question},{"commands",commands}});
+        };
+        require(studio.send(prompt),studio.error());
+        waitFor([&]{return !studio.busy() && !a.posts.isEmpty();},"handoff response");
+        require(a.error.isEmpty() && a.posts.size()==1 && db.get("documents",pid)==before &&
+                (studio.messages().last().toMap()["text"]==question)==(mode=="handoff"),
+                "handoff overview is read-only and rejects commands");
+        return;
+    }
     const auto baseline=db.get("documents",pid);const auto hash=ScopeEvidence::snapshotHash(baseline);
     const auto rows=baseline.value("clips").toArray();
     const auto first=rows.isEmpty()?QString():rows.at(0).toObject().value("id").toString(),
@@ -54,7 +87,12 @@ void runCase(const QString&mode){
             "exact initial A guidance owner");
         saveWire(mode+"-A.json",c);heldA=s;
         for(auto v:c.context.value("project").toObject().value("clips").toArray()){
-            const auto row=v.toObject();if(row.value("id")==first)oldAlias=row.value("editRef").toString(first);
+            const auto row=v.toObject();
+            if (!rows.isEmpty() && row.value("startMs")==rows.first().toObject().value("startMs")) {
+                require(!c.rawBody.contains(first.toUtf8()) && row.value("id")==row.value("editRef"),"A uses scoped alias");
+                require(row.value("manualFields").toArray().contains("created"),"manual import flag on exact target");
+                oldAlias=row.value("editRef").toString();
+            }
         }
     };
     b.received=[&](const Capture&c,QTcpSocket*s){
@@ -63,7 +101,10 @@ void runCase(const QString&mode){
         require(c.context.value("prompt")==guideOwner&&c.images.isEmpty()&&!containsPrivate(c.context)&&
             !c.rawBody.contains(oldOwner.toUtf8())&&!c.rawBody.contains(first.toUtf8())&&!c.rawBody.contains(peer.toUtf8())&&
             !c.rawBody.contains("detachedGuidance")&&!c.rawBody.contains("PRIVACY_OLD_HISTORY")&&
-            !c.context.contains("guidance")&&target.size()==1&&target.first().toObject().value("id")==second,
+            !c.context.contains("guidance")&&target.size()==1&&
+            !c.rawBody.contains(second.toUtf8())&&target.first().toObject().value("id")==target.first().toObject().value("editRef")&&
+            target.first().toObject().value("startMs")==rows.at(1).toObject().value("startMs")&&
+            target.first().toObject().value("durationMs")==rows.at(1).toObject().value("durationMs"),
             "B uses new independent owner, exact other intended clip only; no old scope/history/linkage");
         require(!heldB,"bounded B request");
         newAlias=target.first().toObject().value("editRef").toString(second);
@@ -220,6 +261,9 @@ int main(int argc,char**argv){
     for(auto flag:{"ANTCUT_TYPED_INTENT_ENABLE","ANTCUT_STRUCTURED_INTENT_ENABLE","ANTCUT_CREATIVE_DRAFT_ENABLE",
         "ANTCUT_OWNER_ROUTE_ENABLE","ANTCUT_CLAUSE_AUTHORITY_ENABLE","ANTCUT_READ_EVIDENCE_SELECTION_ENABLE","ANTCUT_OBSERVATION_NECESSITY_ENABLE"})
         qputenv(flag,"0");
-    try{for(const auto&mode:QStringList{"blank","positive","valid_A","stale","wrong_scope","wrong_scope_valid_A","attachment","foreign","cancel","stale_B","late_B"})runCase(mode);return 0;}
+    try{
+        require(!EditPlan::continuous("可以，把后面这两段接起来，保留开头和字幕。") &&
+                 EditPlan::continuous("把整片接起来"), "local join must not ripple earlier gaps");
+        for(const auto&mode:QStringList{"handoff","handoff_commands","blank","positive","valid_A","stale","wrong_scope","wrong_scope_valid_A","attachment","foreign","cancel","stale_B","late_B"})runCase(mode);return 0;}
     catch(const std::exception&e){std::cerr<<"guidance lifecycle actual: "<<e.what()<<"\n";return 1;}
 }

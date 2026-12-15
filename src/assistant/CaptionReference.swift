@@ -1,5 +1,6 @@
 import AVFoundation
 import ImageIO
+import Vision
 
 private struct CaptionColor: Hashable {
   var r: Int
@@ -271,15 +272,34 @@ func referenceCaptionLook(_ asset: AVURLAsset, pictures: [ReferencePicture], can
   let sourceHeight = abs(source.height), shortEdge = min(abs(source.width), sourceHeight)
   guard shortEdge > 0 else { return ([:], []) }
   var found = [CaptionObservation]()
+  var recognized = [Int: [VNRecognizedTextObservation]]()
+  // Cloud coordinates can be in the wrong part of the frame. Match the
+  // suggested line against the same sampled pixels before measuring ink.
+  func locate(_ index: Int, _ line: String) -> CGRect? {
+    if recognized[index] == nil {
+      let request = VNRecognizeTextRequest()
+      request.recognitionLevel = .accurate
+      request.recognitionLanguages = ["zh-Hans", "en-US"]
+      try? VNImageRequestHandler(data:pictures[index].bytes,options:[:]).perform([request])
+      recognized[index] = request.results ?? []
+    }
+    let key = captionTextKey(line)
+    let matches = (recognized[index] ?? []).filter { observation in
+      guard let text = observation.topCandidates(1).first, text.confidence >= 0.4 else { return false }
+      let actual = captionTextKey(text.string)
+      return actual.count >= 2 && (key.count <= 3 ? key == actual : sameCaptionText(key,actual))
+    }
+    return matches.count == 1 ? matches[0].boundingBox : nil
+  }
   for row in candidates.prefix(48) {
     guard let index = row["frame"] as? Int, pictures.indices.contains(index),
       ["dialogue", "narration"].contains(str(row, "role")), str(row, "direction") != "vertical",
       let box = row["box"] as? Obj, let left = box["left"] as? Double, let right = box["right"] as? Double,
       let top = box["top"] as? Double, let bottom = box["bottom"] as? Double,
       left >= 0, top >= 0, right <= 1, bottom <= 1, left < right, top < bottom else { continue }
-    let bounds = CGRect(x: left, y: 1 - bottom, width: right - left, height: bottom - top)
     let line = String(str(row, "text").trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
-    guard captionTextKey(line).count >= 2, bounds.height >= 0.009, bounds.height <= 0.18,
+    guard captionTextKey(line).count >= 2, let bounds = locate(index,line),
+      bounds.height >= 0.009, bounds.height <= 0.18,
       bounds.width >= 0.055, bounds.width * abs(source.width) >= 1.7 * bounds.height * sourceHeight else { continue }
     found.append(CaptionObservation(line: line, bounds: bounds, sample: index, confidence: 1))
   }

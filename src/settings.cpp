@@ -564,6 +564,36 @@ bool Studio::saveChatModels(const QString &id, const QStringList &models) {
     });
     return saved;
 }
+void Studio::previewModels(int token, QString id, QString endpoint, QString key) {
+    const auto finish = [this,token](QJsonObject result, QString error) {
+        QStringList models;
+        if (error.isEmpty()) {
+            for (const auto &v : result.value("models").toArray()) {
+                const auto name = v.toString().trimmed();
+                if (!name.isEmpty() && name.size()<=256 && !name.contains(QChar::LineFeed) && !name.contains(QChar::CarriageReturn))
+                    models.append(name);
+            }
+            models.removeDuplicates();
+        }
+        Diagnostics::record("connection.catalog_preview", {{"result", models.isEmpty()?"unavailable":"ready"},
+            {"count",models.size()},{"reason",models.isEmpty()?"catalog_unavailable":"none"}});
+        emit modelsPreviewed(token,models);
+    };
+    try {
+        endpoint=endpoint.trimmed();
+        require(connectionEndpointError(endpoint).isEmpty(),"服务地址无效");
+        const auto prior=db.get("connections",id);
+        require(!prior.value("singleVisionModel").toBool(),"此连接已锁定");
+        key=key.trimmed();
+        if (key.isEmpty() && prior.value("hasKey").toBool()) {
+            require(prior.value("kind")=="api" && prior.value("endpoint")==endpoint,"请重新填写密钥");
+            key=connectionConfig(id).value("apiKey").toString();
+        }
+        const QJsonObject cfg{{"kind","api"},{"endpoint",endpoint},{"apiKey",key}};
+        launchWorker("catalogPreview/"+newId(), {{"op","models"},{"connection",cfg},{"detectVision",false}},finish);
+    } catch (const std::exception &) { finish({},"unavailable"); }
+}
+
 void Studio::refreshChatModels(const QString &id) {
     safe([&] {
         if (db.get("connections",id).value("singleVisionModel")==true) return;

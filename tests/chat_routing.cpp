@@ -449,18 +449,19 @@ int main(int argc, char **argv) {
             require(!guide.isEmpty(), "未排入引导");
             studio.steer(guide);
             studio.setActiveConnectionId("second");
+            const auto previousRequests = second.models.size();
             first.answer(13,3);
-            awaitCondition(studio, [&] { return second.pending; });
-            require(second.models.last() == "model-manual", "引导未使用新连接");
-            second.answer(17,7);
-            awaitCondition(studio, [&] { return studio.usage().size() == 5 && !studio.busy(); });
-            bool billedGuide = false;
-            for (const auto &item : studio.usage()) {
-                auto row = item.toMap();
-                if (row["operation"] == "guidance")
-                    billedGuide = row["connectionId"] == "second" && row["cached"] == 7;
+            // Empty projects ask for media locally. The positive routing and
+            // billing case with real clips lives in guidance_lifecycle_actual.
+            awaitCondition(studio, [&] { return studio.usage().size() == 4 && !studio.busy(); });
+            require(!second.pending && second.models.size() == previousRequests && studio.timelineClips().isEmpty(),
+                    "空工程引导不应再次计费或修改时间线");
+            bool localQuestion = false;
+            for (const auto &item : studio.messages()) {
+                const auto row = item.toMap();
+                if (row["role"]=="assistant" && row["text"].toString().contains("请先导入")) localQuestion=true;
             }
-            require(billedGuide, "引导用量计入错误连接");
+            require(localQuestion, "空工程未提示导入素材");
 
             const QString source = directory.filePath("trim-test.mp4");
             require(QProcess::execute("ffmpeg", {"-v", "error", "-f", "lavfi", "-i", "color=blue:s=160x90:d=3",

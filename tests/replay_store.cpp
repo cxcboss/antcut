@@ -76,6 +76,31 @@ int main(int argc, char **argv) {
         check(marker.open(QIODevice::WriteOnly), "marker");
         marker.write(id.toUtf8());
         marker.close();
+        {
+            QTemporaryDir separate;
+            check(separate.isValid(), "handoff fixture");
+            Store db(separate.path());
+            const auto original = sample(), human = changeText(original,5,"PRIVATE_MANUAL");
+            const auto ai = changeText(human,5,"AI");
+            db.saveDocument(human);
+            db.record(id,"用户","私人操作名","",Edit::diff(original,human));
+            const QJsonObject expected{{"5",QJsonArray{"text"}}};
+            check(db.manualClipFields(human)==expected,"only field names, no content");
+            db.record(id,"AI","replace","r",Edit::diff(human,ai));
+            db.saveDocument(ai);
+            check(db.manualClipFields(ai).isEmpty(),"newer AI writer");
+            replayStored(db,false);
+            check(db.manualClipFields(db.get("documents",id))==expected,"undo AI restores human marker");
+            replayStored(db,false);
+            check(db.manualClipFields(db.get("documents",id)).isEmpty(),"undo manual removes marker");
+            replayStored(db,true);
+            check(db.manualClipFields(db.get("documents",id))==expected,"redo manual restores marker");
+            replayStored(db,false);
+            const auto branch=changeText(original,6,"PRIVATE_NEW");
+            db.record(id,"用户","branch","",Edit::diff(original,branch));
+            db.saveDocument(branch);
+            check(db.manualClipFields(branch)==QJsonObject{{"6",QJsonArray{"text"}}},"retired branch excluded");
+        }
         auto before = sample(), after = before;
         for (int i = 0; i < 64; i++)
             after = changeText(after, i,

@@ -579,8 +579,8 @@ func checkedPlan(_ reply: Obj, _ r: Obj, geometryOnly:Bool=false) throws -> Obj 
             generated || ["graphic", "graphicPatch", "graphicPoint"].allSatisfy({ cleaned[$0] == nil })
       else { throw Failure("找不到贴纸或缺少具体的贴纸修改") }
       if let title = c["stickerText"] as? String,
-         template?["editableText"] as? Bool != true || title.unicodeScalars.count > 16 || title.contains(where: \.isNewline) {
-        throw Failure("贴纸文字必须使用支持文字的模板并保持一行，最多 16 个字")
+         template?["editableText"] as? Bool != true || title.unicodeScalars.count > 32 || title.contains(where: \.isNewline) {
+        throw Failure("贴纸文字必须使用支持文字的模板并保持一行，最多 32 个字")
       }
 
     }

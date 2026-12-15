@@ -28,6 +28,7 @@ RowLayout {
         refreshCatalog()
         refreshProjectJobs()
     }
+    onSortModeChanged: if (browsingProjects && sortMode === "opened") refreshCatalog()
     onTrashChanged: if (browsingProjects) refreshProjectJobs()
     Connections {
         target: studio
@@ -36,7 +37,9 @@ RowLayout {
         function onJobsChanged() { root.refreshProjectJobs() }
     }
     function refreshCatalog() {
-        const {projects, folders} = studio.projectLibraryState()
+        const snapshot = studio.projectLibraryState(catalog.stamp || "")
+        if (!snapshot.stamp) return
+        const {projects, folders} = snapshot
         const byId = new Map()
         const counts = new Map()
         const names = new Map()
@@ -46,7 +49,7 @@ RowLayout {
                 counts.set(project.folderId, (counts.get(project.folderId) || 0) + 1)
         }
         for (const folder of folders) names.set(folder.id, folder.name)
-        catalog = {projects, folders, byId, folderCounts: counts, folderNames: names}
+        catalog = {projects, folders, byId, folderCounts: counts, folderNames: names, stamp: snapshot.stamp}
     }
     function refreshProjectJobs() {
         projectJobStates = trash ? ({}) : studio.projectJobStates()

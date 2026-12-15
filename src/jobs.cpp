@@ -307,6 +307,8 @@ QString Studio::selectedPlanDraftHint(const QString &project, const QString &tex
 bool Studio::send(const QString &input) {
     if(selectedPlanActive())return false;
     ordinaryWholeChatScopeClarified=false;
+    // A preview is not a submitted job. Keep the composer intact until confirmation.
+    if (handleTailRequest(input)) return false;
     QElapsedTimer timer;
     timer.start();
     bool accepted = false;

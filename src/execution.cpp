@@ -1731,6 +1731,7 @@ void Studio::planJob(QJsonObject j) {
     requestLog["requiresTimelineEdit"] = j["requiresTimelineEdit"].toBool();
     requestLog["hasFeedback"] = j["planFeedback"].isString() || recovering;
     Diagnostics::record("plan.requested", requestLog);
+    QString manualSnapshot;
     std::shared_ptr<ProviderOpaqueFinite::Grant> finiteGrant;
     std::shared_ptr<ProviderOpaqueWhole::Grant> wholeGrant;
     std::shared_ptr<ProviderTurnAliasCodec::Codec> genericAliasGrant;
@@ -1799,7 +1800,12 @@ void Studio::planJob(QJsonObject j) {
             if(proof.isEmpty()||ref.isEmpty()){failJob(id,"批量剪辑原片待核对。");return;}
             homeBatch={{"proof",proof},{"observation",ref}};
         }
-        const ProviderRequest::Context providerContext{j,actual,safeRanges,sealedCreative,currentBinding,sourceAuthorized,rebuildInputs,musicOwner,currentWhole,ProjectRoute::jobValid(db,j),currentStyle,homeBatch};
+        ProviderRequest::Context providerContext{j,actual,safeRanges,sealedCreative,currentBinding,sourceAuthorized,rebuildInputs,musicOwner,currentWhole,ProjectRoute::jobValid(db,j),currentStyle,homeBatch};
+        if (genericTurn && !dialogue && !checking && !recovering && !guiding && !legacyRebuild &&
+            providerContext.ownerProjectVerified && scope()==pid && j.value("scope")==pid &&
+            j.value("requiresTimelineEdit")==true && actual.value("id")==pid &&
+            !actual.value("internalTimelineDraft").toBool() && !actual.value("clips").toArray().isEmpty())
+            providerContext.manualFields = db.manualClipFields(actual);
         ProviderRequest::Result projected;
         const bool exactOpaque=binding.value("exactLegacyRequired").toBool()&&!j.contains("typedIntentKey")&&!j.contains("creativeIntentKey");
         if(ProviderDirectionalAlias::enabled()&&directional){
@@ -1986,6 +1992,16 @@ void Studio::planJob(QJsonObject j) {
                 return;
             }
         }
+        if (!providerContext.manualFields.isEmpty()) {
+            const auto wire = QJsonDocument::fromJson(projected.envelope.value("payloadJson").toString().toUtf8()).object();
+            const auto project = wire.value("project").toObject();
+            const bool manualOverview = project.contains("manualTimeline");
+            if (manualOverview) manualSnapshot = ScopeEvidence::snapshotHash(actual);
+            const auto rows = project.value(manualOverview ? "manualTimeline" : "clips").toArray();
+            int count = 0;
+            for (const auto &v : rows) if (v.toObject().contains("manualFields")) ++count;
+            Diagnostics::record("plan.manual_context", {{"jobId",id},{"clipCount",count},{"overview",manualOverview}});
+        }
         if(dialogue){
             // The helper sees the same bounded query projection before any
             // raw reply handling; no ambient native planning context needed.
@@ -2004,7 +2020,7 @@ void Studio::planJob(QJsonObject j) {
         req=CreativeAuthority::providerRequest(req);
     }
     const bool detachedGuide=j.value("detachedGuidance").isObject();
-    launchWorker(id, req, [this, id, epoch, guiding, checking, route, doc, context,retryPlanHash,pid,dialogue,detachedGuide,finiteGrant,wholeGrant,genericAliasGrant,genericAliasAuthority,readAliasGrant,directionalAliasGrant,directionalAliasCert](QJsonObject result, QString err) {
+    launchWorker(id, req, [this, id, epoch, guiding, checking, route, doc, context,retryPlanHash,pid,dialogue,detachedGuide,manualSnapshot,finiteGrant,wholeGrant,genericAliasGrant,genericAliasAuthority,readAliasGrant,directionalAliasGrant,directionalAliasCert](QJsonObject result, QString err) {
         logUsage(result, route, checking ? "completion_check" : (guiding||detachedGuide) ? "guidance" : "plan");
         const bool protocolRejected = recordPlanChecks(context, result["planChecks"].toArray());
         if (epochs.value(id) != epoch || !activeJobs.contains(id))
@@ -2026,6 +2042,21 @@ void Studio::planJob(QJsonObject j) {
         if(detachedGuide&&!db.hasRoundEdits(pid,id)&&
            !GuidanceLifecycle::detachedCurrent(db,job,db.get("documents",pid))){
             completeDialogue(job,QStringLiteral("引导范围已变化，请重新发起。"),true);return;
+        }
+        if (!manualSnapshot.isEmpty()) {
+            // An anonymous overview is never a grant to execute commands.
+            const auto question = result.value("reply").toString().trimmed();
+            const bool current = scope()==pid && activeConnectionId()==job.value("connectionId").toString() &&
+                ScopeEvidence::snapshotHash(db.get("documents",pid))==manualSnapshot;
+            const bool usable = current && err.isEmpty() && !protocolRejected &&
+                result.value("commands").isArray() && result.value("commands").toArray().isEmpty() &&
+                !question.isEmpty() && question.size()<=600 && !ProviderRequest::privateText(question) &&
+                !containsAny(question,{"已修改草稿","已保存修改","已替你剪好","已导出","剪辑已完成","已删除"}) &&
+                (question.endsWith("？") || question.endsWith("?"));
+            Diagnostics::record("plan.manual_clarification", {{"jobId",id},{"accepted",usable},
+                {"reason",usable ? "ok" : current ? "invalid_reply" : "draft_changed"}});
+            completeDialogue(job, usable ? question : QStringLiteral("未修改草稿。请指定要继续剪的镜头和保留时长。"),true);
+            return;
         }
         if(job["providerPlanProjected"].toBool()&&ProviderRebuild::pending(job)&&
            ProviderRebuild::current(db,job,db.get("documents",pid)).isEmpty()){
@@ -3942,6 +3973,10 @@ void Studio::acceptCommands(QJsonObject j, const QJsonObject &reply, bool guidin
     }
     if(scopedBound) {j.remove("reply");j.remove("planSummary");j.remove("suggestedProjectName");}
     if(creative){j["reply"]="正在处理隔离草稿，尚未应用。";j.remove("suggestedProjectName");}
+#ifdef Q_OS_MACOS
+    if (j.contains("singleVisionAtSend") && !flashOriginRequired(j))
+        j["editReview"]=QJsonObject{{"preflightIndex",-1},{"done",false},{"continuous",true}};
+#endif
     if (!j.contains("singleVisionAtSend") && !localManagement && !terminalTarget && !scopedBound) configureEditReview(j, next, index);
     if (guiding) {
         auto accepted = j["acceptedGuides"].toArray();
@@ -7239,6 +7274,45 @@ void Studio::retryJob(const QString &id) {
     safe([&] {
         require(!selectedPlanReserved(id),"请重新发起本批编排");
         auto j = db.get("jobs", id);
+        const bool audit = j.value("stage")=="review" && j.value("auditSnapshot").isString();
+        if ((j.contains("singleVisionAtSend") || audit) &&
+            (j.value("status")=="failed" || j.value("status")=="paused")) {
+            const auto pid=j.value("projectId").toString(),mid=j.value("messageId").toString();
+            const auto doc=db.get("documents",pid), owner=db.get("chat/"+pid,mid);
+            const auto cid=j.value("connectionId").toString();
+            const auto model=j.value("requestedModel").toString();
+            require(!flashOriginRequired(j) && !activeJobs.contains(id) && !workers.contains(id) &&
+                    !pid.isEmpty() && scope()==pid && j.value("scope")==pid && !doc.isEmpty() &&
+                    j.value("id")==id && owner.value("role")=="user" && owner.value("text")==j.value("prompt") &&
+                    ProjectRoute::jobValid(db,j) && activeConnectionId()==cid &&
+                    !model.isEmpty() && db.get("connections",cid).value("model")==model,
+                    "请核对原项目和模型后重试");
+            const auto messages=db.latestMessages(pid,32);
+            QString latest;
+            for(qsizetype i=messages.size();i>0;--i){
+                const auto m=messages.at(i-1).toObject();
+                if(m.value("role")=="user"){latest=m.value("id").toString();break;}
+            }
+            require(latest==mid,"已有更新指令，请基于当前稿继续");
+            if(audit){
+                require(!j.value("auditSnapshot").toString().isEmpty() &&
+                    ScopeEvidence::snapshotHash(doc)==j.value("auditSnapshot") &&
+                    j.value("reviewPass")=="final","草稿已变化，请重新复检");
+            }else{
+                require(!db.hasRoundEdits(pid,id) && doc.value("clips").toArray().isEmpty() &&
+                    j.value("commands").toArray().isEmpty() && j.value("index").toInt()==0 &&
+                    QStringList{"prepare","analyze","plan"}.contains(j.value("stage").toString()) &&
+                    !ProviderWholeScope::current(db,j,doc).isEmpty() &&
+                    owner.value("singleVisionAtSend")==j.value("singleVisionAtSend"),
+                    "首剪内容已变化，请核对草稿");
+            }
+            j["status"]="queued";j["phase"]=audit?"继续在线复检":"继续上次剪辑";
+            for(auto k:{"error","outcomeNotVerified","outcomePartial","transientPlanRetries","interruptedRevision"})j.remove(k);
+            db.erase("paused",pid);
+            setMessageStatus(pid,mid,"running");updateJob(j);
+            Diagnostics::record("job.retry_checkpoint",{{"jobId",id},{"stage",j.value("stage")}});
+            pump();return;
+        }
         require(!j.contains("singleVisionAtSend"),"请重新发起画面剪辑。");
         const auto voiceScope=j.value("scope").toString();
         require(!SelectedVoiceGain::reserved(db,voiceScope,j,db.get("chat/"+voiceScope,j.value("messageId").toString())),
@@ -7514,6 +7588,15 @@ void Studio::resumeAfterOpen() {
                 job["status"]="failed";job["outcomeNotVerified"]=true;job["outcomePartial"]=saved;job["wantsExport"]=false;
                 job.remove("outcomeVerified");job["phase"]=saved?QStringLiteral("草稿已保存，待核对"):QStringLiteral("请重新发起片段修改");
                 updateJob(job);setMessageStatus(job.value("scope").toString(),job.value("messageId").toString(),"stopped");
+            }
+            // Online in-flight work needs an explicit retry after relaunch.
+            // Keep the stage and the committed timeline, never replay an edit.
+            if (job.value("stage")=="review" && job.value("auditSnapshot").isString() &&
+                (job.value("status")=="running" || job.value("status")=="queued") && !activeJobs.contains(id)) {
+                job=db.get("jobs",id);
+                job["status"]="failed";job["phase"]="在线复检已中断";
+                job["error"]="请重试复检";updateJob(job);
+                setMessageStatus(job.value("scope").toString(),job.value("messageId").toString(),"error");
             }
             if((db.get("jobs",id).contains("singleVisionAtSend")&&QStringList{"pending","queued","running","paused","awaiting_input","awaiting_confirmation"}.contains(job.value("status").toString()))||
                ((job.contains("mixedCompositionVersion")||SourceUnderstandingPlanProof::marked(db,job))&&(job.value("status")=="running"||job.value("status")=="queued"))){

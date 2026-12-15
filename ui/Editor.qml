@@ -218,10 +218,17 @@ Item {
             if (media.hoverPositionMs >= 0 && root.pinnedAsset.id) root.clearSourcePreview()
         }
     }
+    function stickerDesign(templateId) {
+        return (studio.stickerPresets || []).find(p => p.id === templateId)?.design || {stickerId: templateId}
+    }
     function insertSticker(templateId, at, placement) {
         if (interactionLocked || studio.busy) return
         const count = (studio.project.clips || []).length
-        studio.perform("addSticker", Object.assign(placement || ({}), {stickerId: templateId, startMs: at}))
+        const fields = Object.assign({}, stickerDesign(templateId), placement || {}, {startMs: at})
+        if (fields.stickerId === "generated" && fields.graphic) {
+            delete fields.stickerId
+            studio.perform("createGraphic", fields)
+        } else studio.perform("addSticker", fields)
         const clips = studio.project.clips || []
         if (clips.length === count + 1) {
             studio.selectedClipId = clips[clips.length - 1].id
@@ -746,7 +753,7 @@ Item {
                 visible: assetDrag.draggedStickerId !== ""
                 width: 30
                 height: parent.height
-                sticker: ({stickerId: assetDrag.draggedStickerId})
+                sticker: root.stickerDesign(assetDrag.draggedStickerId)
             }
             LabelText {
                 id: draggedName

@@ -239,7 +239,7 @@ inline QJsonObject metadata(const QJsonObject&c,const QJsonObject&a,const QSet<Q
         for(auto k:{"transcribedFrom","pairId"})if(allowed.contains(c[k].toString()))addId(out,c,{k});
     }else if(track=="sticker"){
         addId(out,c,{"stickerId"});addText(out,c,{"stickerText"},512);
-        addNumeric(out,c,{"stickerX","stickerY","stickerScale","stickerRotation","stickerTextOpacity",
+        addNumeric(out,c,{"stickerX","stickerY","stickerWidth","stickerHeight","stickerPadding","stickerFontSize","stickerRadius","stickerMotion","stickerMotionMs","stickerScale","stickerRotation","stickerTextOpacity",
             "stickerBackgroundOpacity","stickerOpacity"});
         addColor(out,c,{"stickerColor","stickerTextColor","stickerBackgroundColor"});
         if(c["graphic"].isObject())out["graphicConfigured"]=true;

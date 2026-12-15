@@ -22,7 +22,7 @@ inline Kind classify(QString text, bool hasMaterial) {
     static const QRegularExpression proposal(QStringLiteral(R"(^(?:(?:如果|假如|假设).*(?:删|剪|换|改)|.*(?:之前|刚才|上次)(?:已经)?剪得|只看|.*(?:给我|向我|帮我|提个|提几个).*(?:建议|方案|演示方法))[\s\S]*$)"));
     static const QRegularExpression ordinalAction(QStringLiteral(R"((?:^|帮我|给我|直接|请)(?:删除|删掉|移除|剪短|缩短|剪长|延长)(?:第[零一二两三四五六七八九十百0-9]+(?:个|段)|选中|当前|这[一段个些]))"));
     static const QRegularExpression directive(QStringLiteral(
-        R"((?:剪给.{1,12}看|(?:只|请|帮我|给我)?加(?:一行|一条|个|上)?[^，。！？]{0,10}字幕|剪[快慢]点|画面(?:再|更)?生动一点|整片(?:再|更)?紧凑一点|把节奏变[快慢]|(?:请|帮我)加一点淡[入出]|剪得|剪紧|剪松|剪短|剪长|剪一下|剪一[版段条]|帮我剪|给我剪|来剪|剪辑(?:一下|视频|片段)|(?:按|照|依照).{0,24}风格.{0,6}剪|(?:变|调|改)(?:成|为|到).{0,10}(?:倍速|速度|秒|帧)|(?:再|稍微|稍稍|节奏|动作|速度).{0,5}(?:快|慢|短|长)[一点些]|(?:把|将|给|让|只把|就).{0,35}(?:加速|减速|缩短|延长|加.{0,6}字幕|删掉|删除|静音|移除|改成|改为|剪|挪|调低|调高|调亮|换成)|(?:开头|结尾|镜头|片段|节奏).{0,12}(?:向[前后]挪|缩短|延长|加速|减速)|(?:请|直接|麻烦|先|帮我|^)(?:修剪|裁剪|分割|删掉|删除|添加|加上|修改|调整|加速|减速|缩短|延长|静音|切掉|去掉|移除|替换|压缩).{0,35}(?:视频|片段|镜头|字幕|配音|旁白|音轨|贴纸|转场|时间线|秒|帧)|\b(?:trim|shorten|split|speed up|slow down|remove|delete|add subtitles?)(?:\s+(?:it|this|that|the|my|clip|shot|to|video)|$)))"),
+        R"((?:(?:添加|新增|制作|创建|生成)[^，。！？]{0,24}(?:贴纸|花字)|剪给.{1,12}看|(?:只|请|帮我|给我)?加(?:一行|一条|个|上)?[^，。！？]{0,10}字幕|剪[快慢]点|画面(?:再|更)?生动一点|整片(?:再|更)?紧凑一点|把节奏变[快慢]|(?:请|帮我)加一点淡[入出]|剪得|剪紧|剪松|剪短|剪长|剪一下|剪一[版段条]|帮我剪|给我剪|来剪|剪辑(?:一下|视频|片段)|(?:按|照|依照).{0,24}风格.{0,6}剪|(?:变|调|改)(?:成|为|到).{0,10}(?:倍速|速度|秒|帧)|(?:再|稍微|稍稍|节奏|动作|速度).{0,5}(?:快|慢|短|长)[一点些]|(?:把|将|给|让|只把|就).{0,35}(?:加速|减速|缩短|延长|加.{0,6}字幕|删掉|删除|静音|移除|改成|改为|剪|挪|调低|调高|调亮|换成)|(?:开头|结尾|镜头|片段|节奏).{0,12}(?:向[前后]挪|缩短|延长|加速|减速)|(?:请|直接|麻烦|先|帮我|^)(?:修剪|裁剪|分割|删掉|删除|添加|加上|修改|调整|加速|减速|缩短|延长|静音|切掉|去掉|移除|替换|压缩).{0,35}(?:视频|片段|镜头|字幕|配音|旁白|音轨|贴纸|转场|时间线|秒|帧)|\b(?:trim|shorten|split|speed up|slow down|remove|delete|add subtitles?)(?:\s+(?:it|this|that|the|my|clip|shot|to|video)|$)))"),
         QRegularExpression::CaseInsensitiveOption);
     Q_ASSERT(literal.isValid() && separator.isValid() && onlyAnswer.isValid() &&
              question.isValid() && forbidden.isValid() && directive.isValid() && proposal.isValid() && ordinalAction.isValid());
@@ -40,7 +40,8 @@ inline Kind classify(QString text, bool hasMaterial) {
     for (const auto &part : clauses) {
         const auto clause = part.trimmed();
         static const QRegularExpression scoped(QStringLiteral(R"(^(?:其他|其它|其余|别的|只是.{0,6}不|字幕|长度|转场|音乐|旁白|片尾|开头|音轨|背景音乐))"));
-        if (scopedExport.match(clause).hasMatch()) { scopedConstraint = true; continue; }
+        static const QRegularExpression preserveSticker(QStringLiteral(R"(^(?:不要|别|不用)(?:动|改动?|修改|调整)(?:已有|现有|原有|之前)的?(?:贴纸|花字)$)"));
+        if (scopedExport.match(clause).hasMatch() || preserveSticker.match(clause).hasMatch()) { scopedConstraint = true; continue; }
         if (globalHold.match(clause).hasMatch()) { prohibit = true; continue; }
         if (onlyAnswer.match(clause).hasMatch() && !scoped.match(clause).hasMatch()) { prohibit = true; continue; }
         // "能不能帮我删掉…" asks for action; "能否删除/是否支持删除" asks about capability.

@@ -1,4 +1,5 @@
 #include "core/diagnostics.h"
+#include "core/edits.h"
 #include "media/mediaengine.h"
 #include "media/motiongraphics.h"
 #include "studio.h"
@@ -405,6 +406,17 @@ class InspectorTest final : public QObject {
             store.put("jobHeads", jobId, job);
         }
         emit studio->jobsChanged();
+    }
+    Q_INVOKABLE QString createDenseTimeline() {
+        Store store(sandbox.path());
+        auto doc = Edit::newDocument("密集时间线");
+        QJsonArray clips;
+        for (int i=0;i<600;++i)
+            clips.append(QJsonObject{{"track","subtitle"},{"id",QString("cue-%1").arg(i)},
+                {"text","合成字幕"},{"startMs",i*2000},{"durationMs",1800},{"inMs",0}});
+        doc["clips"]=clips;
+        store.transaction([&]{store.saveDocument(doc);});
+        return doc["id"].toString();
     }
     Q_INVOKABLE void seedChatStartupHistory(int count, const QString &scope = QStringLiteral("home")) {
         Store store(sandbox.path());

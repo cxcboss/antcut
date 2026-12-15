@@ -1,4 +1,5 @@
 #include "stickers.h"
+#include "../third_party/aheasing/easing.h"
 #include "generatedgraphics.h"
 
 #include <QColor>
@@ -30,6 +31,11 @@ constexpr T templates[] = {
     {"smile", "微笑", "表情", "开心 笑脸 smile emoji", "#ffc83c", nullptr, T::Smile},
     {"wink", "眨眼", "表情", "俏皮 眨眼 wink emoji", "#f8b843", nullptr, T::Wink},
     {"surprise", "惊讶", "表情", "吃惊 wow emoji", "#fed060", nullptr, T::Surprise},
+    {"mint-callout", "薄荷对白", "文字", "聊天 对话 气泡", "#88efd1", "等等我", T::Bubble},
+    {"lemon-punch", "高亮花字", "文字", "重点 花字 弹跳", "#efff63", "就是现在", T::Tag, T::Pop},
+    {"ice-label", "冷蓝标记", "文字", "标签 章节 信息", "#9ddcff", "第一站", T::Banner},
+    {"peach-note", "蜜桃手记", "文字", "贴条 心情 花字", "#ffb6ad", "今日份", T::Tag},
+    {"lilac-say", "轻语", "文字", "对白 气泡 漂浮", "#d9caff", "听我说", T::Bubble, T::Drift},
     {"tag-note", "便签", "文字", "标题 标签 备注 note label", "#ffd86f", "记一下", T::Tag},
     {"bubble", "消息气泡", "文字", "对白 对话 说话 bubble", "#a6d6ff", "看这里", T::Bubble},
     {"banner", "标题条", "文字", "横幅 标题 banner", "#bbafff", "今日份", T::Banner},
@@ -69,6 +75,65 @@ QPainterPath star(int points, qreal outer, qreal inner) {
     }
     path.closeSubpath();
     return path;
+}
+
+struct Typeset {
+    QFont font;
+    QString text;
+    QRectF box;
+    qreal pad, radius;
+};
+
+Typeset typeset(const QJsonObject &c,const T &art) {
+    const auto text=c.value("stickerText").toString(QString::fromUtf8(art.text));
+    QFont font;
+    font.setWeight(QFont::Black);
+    font.setPixelSize(100);
+    const auto metrics=QFontMetricsF(font);
+    const auto pad=c.value("stickerPadding").toDouble(12);
+    const auto size=c.value("stickerFontSize").toDouble(21);
+    const auto extra=art.shape==T::Banner?10.:0.;
+    const auto width=qBound(54.,qMax(c.value("stickerWidth").toDouble(72),
+        metrics.horizontalAdvance(text)*size/100.+2*pad+extra),320.);
+    const auto height=qMax(c.value("stickerHeight").toDouble(44),size*1.35+pad);
+    const auto fit=(width-2*pad-extra)*100./qMax(1.,metrics.horizontalAdvance(text));
+    font.setPixelSize(qMax(1,qFloor(qMin(size,fit))));
+    return {font,text,QRectF(-width/2,-height/2,width,height),pad,
+            qMin(height/2,c.value("stickerRadius").toDouble(art.shape==T::Bubble?21:9))};
+}
+
+void drawLettering(QPainter &p,const Typeset &layout,const T &art,QColor fill,QColor ink) {
+    auto box=layout.box;
+    QPainterPath path;
+    path.addRoundedRect(box,layout.radius,layout.radius);
+    if(art.shape==T::Bubble){
+        QPainterPath tail;
+        const auto x=box.left()+box.width()*.32;
+        tail.addPolygon(QPolygonF{{x-6,box.bottom()-5},{x-9,box.bottom()+9},{x+9,box.bottom()-5}});
+        tail.closeSubpath();
+        path=path.united(tail);
+    }
+    auto edge=ink;
+    edge.setAlphaF(fill.alphaF()*.9);
+    p.setPen(Qt::NoPen);
+    if(art.shape==T::Tag) p.fillPath(path.translated(2,3),edge);
+    p.fillPath(path,fill);
+    if(art.shape==T::Banner){
+        p.setBrush(edge);
+        p.drawRoundedRect(QRectF(box.left()+layout.pad,box.top()+box.height()*.27,4,box.height()*.46),2,2);
+        box.setLeft(box.left()+10);
+    }
+    p.setFont(layout.font);
+    p.setPen(ink);
+    p.drawText(box,Qt::AlignCenter|Qt::TextSingleLine,layout.text);
+}
+
+QSizeF artworkSize(const QJsonObject &c) {
+    if (c.value("stickerId")=="generated") return GeneratedGraphics::bounds(c.value("graphic").toObject()).size();
+    const auto art=Sticker::find(c.value("stickerId").toString());
+    if(!art || !art->text || !c.value("stickerAutoSize").toBool())return {100,100};
+    const auto box=typeset(c,*art).box;
+    return box.size()+QSizeF(6,art->shape==T::Bubble?20:8);
 }
 
 void drawText(QPainter &painter, const QString &text, const QRectF &area, const QColor &color) {
@@ -232,11 +297,13 @@ void drawArt(QPainter &p, const T &art, const QColor &ink, const QString &text, 
 
 class StickerArt : public QQuickPaintedItem {
     Q_OBJECT
+    Q_PROPERTY(QSizeF contentSize READ contentSize NOTIFY stickerChanged)
     Q_PROPERTY(QVariantMap sticker READ sticker WRITE setSticker NOTIFY stickerChanged)
     Q_PROPERTY(int elapsedMs READ elapsedMs WRITE setElapsedMs NOTIFY elapsedMsChanged)
     Q_PROPERTY(bool thumbnail READ thumbnail WRITE setThumbnail NOTIFY thumbnailChanged)
 public:
     explicit StickerArt(QQuickItem *parent = nullptr) : QQuickPaintedItem(parent) { setAntialiasing(true); }
+    QSizeF contentSize() const {return artworkSize(QJsonObject::fromVariantMap(data));}
     QVariantMap sticker() const { return data; }
     int elapsedMs() const { return time; }
     bool thumbnail() const { return small; }
@@ -263,8 +330,10 @@ public:
         if (small) {
             draw["stickerX"] = .5;
             draw["stickerY"] = .5;
-            draw["stickerScale"] = 2.75;
-            draw["durationMs"] = 2000;
+            draw["stickerAutoSize"] = true;
+            const auto extent=artworkSize(draw);
+            draw["stickerScale"] = qMin(2.75, 275./qMax(extent.width(),extent.height()));
+            draw["durationMs"] = 4000;
         }
         Sticker::paint(*painter, draw, QSize(qRound(width()), qRound(height())), draw["startMs"].toInteger() + time);
     }
@@ -298,17 +367,25 @@ QVariantList Sticker::catalog() {
 }
 
 int Sticker::periodMs(const QJsonObject &clip) {
+    if (clip.value("stickerMotion").toInt()) return 0;
     const auto art = find(clip["stickerId"].toString());
     return art && art->motion != T::Still ? 1000 : 0;
 }
 
-bool Sticker::animated(const QJsonObject &clip) { return periodMs(clip) != 0; }
+bool Sticker::animated(const QJsonObject &clip) { return clip.value("stickerMotion").toInt() >= 2 || periodMs(clip) != 0; }
 
 QRect Sticker::bounds(const QJsonObject &clip, QSize canvas) {
     if (canvas.isEmpty() || !find(clip["stickerId"].toString())) return {};
-    const qreal radius = animated(clip) ? 67 : 50;
-    const auto content = clip["stickerId"] == "generated" ? GeneratedGraphics::bounds(clip["graphic"].toObject())
-                                                         : QRectF(-radius, -radius, radius * 2, radius * 2);
+    const auto size=artworkSize(clip);
+    const qreal radius = animated(clip) ? qMax(67.,.61*std::hypot(size.width(),size.height())+10.) : 50;
+    const auto flat=QRectF(-size.width()/2,-size.height()/2,size.width(),size.height());
+    auto content = clip["stickerId"] == "generated" ? GeneratedGraphics::bounds(clip["graphic"].toObject())
+                                                         : animated(clip) ? QRectF(-radius, -radius, radius * 2, radius * 2) : flat;
+    if (clip.value("stickerMotion").toInt() >= 2) {
+        content = clip["stickerId"] == "generated" ? GeneratedGraphics::bounds(clip["graphic"].toObject()) : flat;
+        if (clip.value("stickerMotion")==2) content.adjust(-content.width()*.21,-content.height()*.21,content.width()*.21,content.height()*.21);
+        if (clip.value("stickerMotion")==4) content.adjust(0,0,0,32);
+    }
     return placement(clip, canvas).mapRect(content)
         .adjusted(-2, -2, 2, 2).toAlignedRect().intersected(QRect(QPoint(), canvas));
 }
@@ -320,7 +397,29 @@ static void paintArtwork(QPainter &painter, const QJsonObject &clip, QSize canva
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing);
     painter.setWorldTransform(placement(clip, canvas), true);
-    switch (art->motion) {
+    const int motion = clip.value("stickerMotion").toInt();
+    double growthProgress = 1;
+    if (motion >= 2) {
+        const auto duration = qBound(100,clip.value("stickerMotionMs").toInt(600),3000);
+        const double t = qBound(0.,(elapsed + clip.value("inMs").toInteger()) / double(duration),1.);
+        const auto ease = CubicEaseOut(t);
+        if (motion == 2 || motion == 3) {
+            const auto factor = .25 + .75 * (motion == 2 ? ElasticEaseOut(t) : BounceEaseOut(t));
+            painter.scale(factor,factor);
+        } else if (motion == 4) {
+            painter.translate(0,32*(1-ease));
+            painter.setOpacity(painter.opacity()*ease);
+        } else {
+            const auto kind = clip.value("graphic").toObject().value("kind").toString();
+            if (motion == 6 && (kind=="progress" || kind=="bar" || kind=="line" || kind=="donut"))
+                growthProgress = ease;
+            else if (t<1) {
+                const auto size = clip["stickerId"]=="generated" ? GeneratedGraphics::bounds(clip["graphic"].toObject()).size() : artworkSize(clip);
+                painter.setClipRect(QRectF(-size.width()/2,-size.height()/2,size.width()*ease,size.height()),Qt::IntersectClip);
+            }
+        }
+    }
+    switch (motion ? T::Still : art->motion) {
     case T::Pop: {
         const auto growth = 1 + .17 * std::sin(phase);
         painter.scale(growth, growth);
@@ -349,7 +448,7 @@ static void paintArtwork(QPainter &painter, const QJsonObject &clip, QSize canva
         break;
     }
     if (clip["stickerId"] == "generated") {
-        GeneratedGraphics::paint(painter, clip, ink);
+        GeneratedGraphics::paint(painter, clip, ink, growthProgress);
     } else {
         QColor background = ink;
         if (art->text) {
@@ -358,7 +457,9 @@ static void paintArtwork(QPainter &painter, const QJsonObject &clip, QSize canva
         }
         QColor textColor(clip["stickerTextColor"].toString("#18262d"));
         textColor.setAlphaF(clip["stickerTextOpacity"].toDouble(1));
-        drawArt(painter, *art, background, clip["stickerText"].toString(QString::fromUtf8(art->text)), textColor);
+        if (art->text && clip.value("stickerAutoSize").toBool())
+            drawLettering(painter,typeset(clip,*art),*art,background,textColor);
+        else drawArt(painter, *art, background, clip["stickerText"].toString(QString::fromUtf8(art->text)), textColor);
     }
     painter.restore();
 }

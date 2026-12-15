@@ -397,7 +397,15 @@ inline Purpose emptyCreativePurpose(const QString&prompt){
     if(!exclusions.isEmpty())ast.values["excludedLabels"]=exclusions;
     return {Source::CurrentImported,ast.nodes,ast.values,false};
 }
+// A direct editing imperative with no format, length or style constraints.
+// Only the locked first-cut route can bind it to an empty project below.
+inline bool briefFirstCut(const QString &prompt) {
+    static const QRegularExpression direct(QStringLiteral(
+        R"(^(?:请|麻烦你)?(?:帮我|给我|替我)?(?:把这些素材|把这些视频|把素材)?(?:剪辑|剪)(?:一下|一版|一条|个片子)[。！!]?$)"));
+    return direct.match(prompt.trimmed()).hasMatch();
+}
 inline Purpose purpose(const QString&prompt){
+    if (briefFirstCut(prompt)) return purposeV1(QStringLiteral("剪一条短片"));
     const auto v1=purposeV1(prompt);
     const auto v2=emptyCreativePurpose(prompt);
     if(v2.valid()&&v2.constraints.value("binGeometry").isObject())return v2;
@@ -1064,6 +1072,13 @@ inline QJsonObject authorizedSources(const Purpose&parsed,const QJsonObject&doc,
 }
 inline QJsonObject freeze(const Store&db,const QString&pid,const QJsonObject&owner,const QJsonObject&doc){
     const auto turn=owner.value("id").toString(),text=owner.value("text").toString();
+    if (briefFirstCut(text)) {
+        const auto connection = db.get("connections",owner.value("connectionId").toString());
+        if (connection.value("singleVisionModel") != true || !doc.value("clips").isArray() ||
+            !doc.value("clips").toArray().isEmpty() || !owner.value("attachments").toArray().isEmpty() ||
+            !owner.value("selectedClipIds").toArray().isEmpty() || owner.contains("retryBinding") ||
+            owner.contains("projectRouteRawText")) return {};
+    }
     const auto parsed=purposeForOwner(owner,doc);const auto head=db.get("projects",pid);
     if(!parsed.valid()||turn.isEmpty()||pid.isEmpty()||doc.value("id")!=pid||owner.value("role")!="user"||
        doc.value("internalTimelineDraft").toBool()||!doc.value("revision").isDouble()||

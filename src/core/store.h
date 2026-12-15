@@ -53,6 +53,7 @@ class Store {
     void discardTimelineDraft(const QString &id);
     void record(const QString &project, const QString &actor, const QString &label, const QString &round,
                 const QJsonArray &patch);
+    QJsonObject manualClipFields(const QJsonObject &document) const;
     QJsonArray history(const QString &project, int limit = 80, bool includeChanges = false,
                        const QString &actor = {}, int offset = 0) const;
     QJsonArray undoEntries(const QString &project, bool redo, bool round) const;

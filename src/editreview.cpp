@@ -5,6 +5,8 @@
 #include "core/diagnostics.h"
 #include "core/managercontext.h"
 #include "editplan.h"
+#include "projectroute.h"
+#include "scopeevidence.h"
 #include "derivedaudioauthority.h"
 #include "creativeauthority.h"
 #include "providerwholescope.h"
@@ -238,7 +240,134 @@ void Studio::reviewEdit(QJsonObject job) {
     auto document = db.get("documents", pid);
     auto gaps = Edit::videoGaps(document);
     QStringList issues;
-    if (repair && !gaps.isEmpty()) {
+#ifdef Q_OS_MACOS
+    // Online technical review receives only enabled track clocks and local
+    // pair ordinals. A model may select repairs, never supply native commands.
+    const bool locked = job.contains("singleVisionAtSend");
+    const bool requested = review.value("requested").toBool();
+    const bool eligible = final && !flashOriginRequired(job) && job.value("scope")==pid &&
+        !job.value("scopeBoundSteps").isArray() && !job.value("typedIntentKey").isString() &&
+        !job.value("creativeIntentKey").isString() && !job.value("manager").toBool() &&
+        (locked || requested || (repair && review.value("expert").toBool()));
+    const auto connectionId = job.value("connectionId").toString();
+    const auto auditHash = eligible ? ScopeEvidence::snapshotHash(document) : QString{};
+    if (eligible && (auditHash.isEmpty() || (job.contains("auditSnapshot") && job.value("auditSnapshot")!=auditHash))) {
+        failJob(id,"复检期间草稿已变化，请重新发起复检");return;
+    }
+    if (eligible && job.value("timingAuditVerified").toString()!=auditHash && db.get("connections",connectionId).value("kind")=="api" &&
+        !Edit::videoTimelineRanges(document).isEmpty()) {
+        const auto hash = auditHash;
+        const auto connection = connectionConfig(connectionId);
+        if (scope()!=pid || activeConnectionId()!=connectionId || !ProjectRoute::jobValid(db,job) ||
+            (!job.value("requestedModel").toString().isEmpty() && connection.value("model")!=job.value("requestedModel"))) {
+            failJob(id,"请切回原项目和模型再复检");return;
+        }
+        const auto end = Edit::videoTimelineRanges(document).last().second;
+        QJsonArray rows, allowed;
+        QHash<QString,int> pairs;
+        QHash<QString,QJsonObject> voices, captions;
+        QSet<QString> ambiguous;
+        bool tail=false;
+        const auto manual = db.manualClipFields(document);
+        bool protectedTail=false;
+        for (auto v : document.value("clips").toArray()) {
+            const auto c=v.toObject();
+            if(c.value("disabled").toBool()) continue;
+            const auto track=c.value("track").toString();
+            const auto start=c.value("startMs").toInteger(), length=c.value("durationMs").toInteger();
+            if(!QStringList{"video","audio","voice","subtitle","sticker"}.contains(track)) continue;
+            QJsonObject row{{"track",track},{"startMs",start},{"durationMs",length}};
+            const auto pair=c.value("pairId").toString();
+            if(!pair.isEmpty() && (track=="voice" || track=="subtitle")){
+                if(!pairs.contains(pair)) pairs.insert(pair,pairs.size()+1);
+                row["pair"]=pairs.value(pair);
+                auto &index=track=="voice"?voices:captions;
+                if(index.contains(pair))ambiguous.insert(pair);
+                index.insert(pair,c);
+            }
+            if(start+length>end){
+                tail=true;
+                protectedTail |= manual.contains(c.value("id").toString());
+            }
+            rows.append(row);
+        }
+        QJsonArray sync;
+        for(auto it=captions.cbegin();it!=captions.cend();++it){
+            const auto voice=voices.value(it.key()),caption=it.value();
+            if(voice.isEmpty()||ambiguous.contains(it.key()))continue;
+            const auto target=caption.value("id").toString();
+            if((voice.value("startMs")!=caption.value("startMs")||voice.value("durationMs")!=caption.value("durationMs")) &&
+               (!manual.contains(target) || (requested && repair)))
+                sync.append(QJsonObject{{"clipId",target},{"startMs",voice.value("startMs")},{"durationMs",voice.value("durationMs")}});
+        }
+        if (!locked && repair && !review.value("preserve").toBool() && !gaps.isEmpty()) allowed.append("closeGaps");
+        if (!locked && repair && !sync.isEmpty()) allowed.append("syncCaptions");
+        if (!locked && repair && tail && (!protectedTail || requested)) allowed.append("trimTail");
+        if (rows.size()>512) {failJob(id,"复检片段过多，请分段检查");return;}
+        const QJsonObject timing{{"rows",rows},{"allowed",allowed},{"pictureEndMs",end},{"gaps",savedGaps(document)}};
+        const auto epoch=epochs.value(id);
+        const auto round=review.value("auditRound").toInt();
+        job["auditSnapshot"]=hash;job["phase"]="在线检查时间线";updateJob(job);
+        Diagnostics::record("editor_review.audit_started",{{"jobId",id},{"clipCount",rows.size()},{"round",round}});
+        launchWorker(id,{{"op","reviewEditor"},{"scope","timingAudit"},{"timeline",timing},{"connection",connection}},
+            [this,id,pid,epoch,hash,connectionId,allowed,sync,round,locked](QJsonObject result,QString error){
+            if(epochs.value(id)!=epoch || !activeJobs.contains(id))return;
+            auto currentJob=db.get("jobs",id);
+            logUsage(result,currentJob,"review");
+            const auto reject=[&](const QString &reason){
+                Diagnostics::record("editor_review.audit_failed",{{"jobId",id},{"round",round},{"reason",reason}});
+                failJob(id,"在线复检未完成，请重试");
+            };
+            if(scope()!=pid || activeConnectionId()!=connectionId || !ProjectRoute::jobValid(db,currentJob) ||
+               currentJob.value("stage")!="review" || ScopeEvidence::snapshotHash(db.get("documents",pid))!=hash){
+                reject("draft_changed");return;
+            }
+            const auto repairs=result.value("repairs").toArray();
+            if(!error.isEmpty() || !result.value("repairs").isArray() || repairs.size()!=allowed.size()){
+                reject(error.isEmpty()?"assessment_mismatch":"worker_failed");return;
+            }
+            for(auto v:allowed)if(!repairs.contains(v)){reject("missing_repair");return;}
+            auto state=currentJob.value("editReview").toObject();
+            if(!repairs.isEmpty()){
+                if(locked || round>=3){reject("repair_limit");return;}
+                const auto step=id+"/audit/"+hash;
+                try {
+                    if(repairs.contains("syncCaptions")){
+                        const auto args=sync.first().toObject();
+                        const auto original=db.get("documents",pid);
+                        auto shadow=original;
+                        Edit::apply(shadow,"subtitle",args);
+                        for(auto p:Edit::diff(original,shadow)){
+                            const auto change=p.toObject();
+                            require(change.value("id")==args.value("clipId") && change.value("space")=="clips" &&
+                                QStringList{"startMs","durationMs","autoReadingMs"}.contains(change.value("field").toString()),"字幕会影响其他片段");
+                        }
+                        require(edit(pid,"subtitle",args,"AI",id,step),"字幕未改变");
+                    }else if(repairs.contains("trimTail")){
+                        require(edit(pid,"trimFilmTail",{},"AI",id,step),"片尾未改变");
+                    }else{
+                        require(edit(pid,"closeVideoGaps",{},"AI",id,step),"空白未改变");
+                    }
+                } catch(const std::exception &){reject("edit_conflict");return;}
+                state["auditRound"]=round+1;
+                currentJob["editReview"]=state;
+                currentJob["auditSnapshot"]=ScopeEvidence::snapshotHash(db.get("documents",pid));
+                updateJob(currentJob);
+                Diagnostics::record("editor_review.audit_repaired",{{"jobId",id},{"round",round}});
+                queueAdvance(id,35);return;
+            }
+            Diagnostics::record("editor_review.audit_finished",{{"jobId",id},{"round",round}});
+            currentJob.remove("auditSnapshot");
+            currentJob["timingAuditVerified"]=hash;
+            updateJob(currentJob);
+            reviewEdit(currentJob);
+        });
+        return;
+    }
+#endif
+    const bool audited = !job.value("timingAuditVerified").toString().isEmpty() &&
+        job.value("timingAuditVerified").toString()==ScopeEvidence::snapshotHash(document);
+    if (!audited && repair && !gaps.isEmpty()) {
         const auto step = id + "/review-close/" + pass + "/" + QString::number(document["revision"].toInteger());
         qint64 removed = 0;
         for (const auto &[from, to] : std::as_const(gaps)) removed += to - from;
@@ -253,7 +382,7 @@ void Studio::reviewEdit(QJsonObject job) {
     }
     if (final) {
         auto corrected = document;
-        const auto adjusted = Edit::trimFilmTail(corrected);
+        const auto adjusted = audited ? 0 : Edit::trimFilmTail(corrected);
         if (adjusted > 0) {
             try {
                 if (edit(pid, "trimFilmTail", {}, "AI", id, id + "/review-tail/" + QString::number(document["revision"].toInteger())))
@@ -317,6 +446,7 @@ void Studio::reviewEdit(QJsonObject job) {
     if (maximum > 0 && (measured < minimum || measured > maximum))
         issues << QString("实际时长 %1，超出目标 %2 至 %3").arg(seconds(measured), seconds(minimum), seconds(maximum));
     QStringList report{QString("时间线时长 %1").arg(seconds(duration))};
+    if (audited) report << QStringLiteral("已在线复检时间线");
     if (review["closedMs"].toInteger() > 0) report << QString("已收拢 %1 无画面空白").arg(seconds(review["closedMs"].toInteger()));
     if (review["tailClipsAdjusted"].toInt() > 0)
         report << QString("已清理 %1 个越过画面终点的片段").arg(review["tailClipsAdjusted"].toInt());

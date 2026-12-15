@@ -863,7 +863,7 @@ Item {
                             id: "global",
                             name: "所有项目"
                         }
-                    ].concat(studio.projects.filter(p => !p.trashedAt))
+                    ].concat(root.section === "本地记忆" && root.visible ? studio.projects.filter(p => !p.trashedAt) : [])
                     Layout.fillWidth: true
                 }
                 GridLayout {

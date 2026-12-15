@@ -331,6 +331,16 @@ Item {
                 tryCompare(editor, "visible", true)
                 const kind = findVisible(editor.contentItem, "connectionKind")
                 const entries = kind.model.join(",")
+                verify(kind.model.includes("OpenAI"))
+                kind.currentIndex = kind.model.indexOf("OpenAI")
+                kind.activated(kind.currentIndex)
+                compare(findVisible(editor.contentItem, "managerName").text, "OpenAI")
+                verify(findVisible(editor.contentItem, "refreshConnectionModels").enabled)
+                verify(studio.saveConnection({id:"fixture-openai-name", kind:"api", provider:"openai",
+                    endpoint:"http://127.0.0.1:1/v1", name:"我的连接", visionAuto:false}))
+                kind.activated(kind.currentIndex)
+                compare(findVisible(editor.contentItem, "managerName").text, "OpenAI 2")
+                studio.deleteConnection("fixture-openai-name")
                 verify(entries.includes("小米 MiMo · 按量 API") && entries.includes("小米 MiMo · Token 套餐") &&
                        entries.includes("OpenCode Console / Zen") && entries.includes("OpenCode Go") && entries.includes("DeepSeek"))
                 kind.currentIndex = kind.model.indexOf("OpenCode Go")

@@ -415,6 +415,52 @@ bool Store::hasActiveAIRoundEdits(const QString&projectId,const QString&roundId,
     qsizetype actual=0;while(q.next()){if(q.str(0)!="AI"||q.number(1)!=0||q.number(2)!=0||++actual>count)return false;}
     return actual==count;
 }
+// A derived view of the existing undo journal, never a second source of truth.
+// Keys remain local. Only fixed field names may accompany an authorized clip.
+QJsonObject Store::manualClipFields(const QJsonObject &document) const {
+    const auto project = document.value("id").toString();
+    QHash<QString, QJsonObject> current;
+    for (const auto &v : document.value("clips").toArray()) {
+        const auto row = v.toObject();
+        const auto id = row.value("id").toString();
+        if (id.isEmpty() || current.contains(id)) return {};
+        current.insert(id, row);
+    }
+    if (project.isEmpty() || current.isEmpty()) return {};
+    static const QSet<QString> allowed{"startMs","durationMs","sourceDurationMs","inMs","speed",
+        "volume","fadeInMs","fadeOutMs","disabled","text","opacity","fontSize","color",
+        "transition","scale","rotation","offsetX","offsetY","audioDetached"};
+    QJsonObject result;
+    QHash<QString, QSet<QString>> seen;
+    Query q(db, "SELECT actor,patch FROM edits WHERE project=? AND undone=0 AND retired=0 ORDER BY seq DESC");
+    q.bind(1, project);
+    while (!current.isEmpty() && q.next()) {
+        const bool manual = q.str(0) == "用户";
+        const auto patch = q.data(1).array();
+        for (auto it = patch.constEnd(); it != patch.constBegin();) {
+            const auto change = (*--it).toObject();
+            if (change.value("space") != "clips") continue;
+            const auto id = change.value("id").toString();
+            if (!current.contains(id)) continue;
+            const auto field = change.value("field").toString();
+            const auto after = change.value("after");
+            if (field.isEmpty()) {
+                // Stop at the current incarnation, even for a reused identifier.
+                current.remove(id);
+                if (!manual || after.toObject().value("id") != id) continue;
+            } else {
+                if (!allowed.contains(field) || seen[id].contains(field)) continue;
+                seen[id].insert(field);
+                if (!manual || current.value(id).value(field) != after) continue;
+            }
+            auto names = result.value(id).toArray();
+            names.append(field.isEmpty() ? QStringLiteral("created") : field);
+            result[id] = names;
+        }
+    }
+    return result;
+}
+
 QJsonArray Store::history(const QString &id, int limit, bool includeChanges, const QString &actor, int offset) const {
     const QByteArray fields = includeChanges ? "seq,actor,label,roundid,created,undone,patch"
                                              : "seq,actor,label,roundid,created,undone";
@@ -915,7 +961,7 @@ bool linkedHistoryCaption(const QJsonObject &row) {
     return false;
 }
 struct HistoryFences {
-    QSet<QString> life, text, captionTime;
+    QSet<QString> life, text, captionTime, volume;
     bool video=false;
     void observe(const QJsonObject &p,const ClipRows &clips) {
         if (p.value("space")!="clips") { video=true; return; }
@@ -928,6 +974,7 @@ struct HistoryFences {
                 p.value("after").toObject().value("track")=="video" || field=="track") video=true;
             return;
         }
+        if (field=="volume" || field=="audioDetached" || field=="disabled" || p.contains("replayOverlap")) volume.insert(id);
         if (field=="text") text.insert(id);
         if (captionTimeField(field) || field=="disabled") captionTime.insert(id);
         if (row.value("track")!="subtitle" &&
@@ -966,7 +1013,7 @@ struct HistoryEffect {
     qsizetype conflicts=0; // retained entries whose direct current side also differed
 };
 
-// Only isolate independently editable subtitle fields and video clock groups
+// Isolate independently editable subtitle fields, gain and video clock groups
 // in a history with later writers. Unknown membership refuses the whole command.
 HistoryEffect guardedHistoryEffect(const HistoryRow &target,const QList<qsizetype> &prior,
         const QJsonObject &shadow,const HistoryFences &later,bool reverse) {
@@ -988,6 +1035,15 @@ HistoryEffect guardedHistoryEffect(const HistoryRow &target,const QList<qsizetyp
         if (row.value("track")=="video" && (mappingField(key) || videoSeamField(key))) {
             if (later.life.contains(id) || !safeVideoClock(row,assets) || videoSeamField(key) ||
                 p.contains("replayOverlap")) blockVideo=true;
+        } else if (row.value("track")=="video" && key=="volume" && !p.contains("replayOverlap")) {
+            // A previous undo on a different clip must not block a standalone
+            // gain edit. Never overwrite a subsequent writer, even at equal gain.
+            for (const auto *side : {"before","after"}) {
+                const auto gain = p.value(side).toDouble(-1);
+                historyRequire(std::isfinite(gain) && gain >= 0 && gain <= 4, unsupportedHistory);
+            }
+            historyRequire(safeVideoClock(row,assets) && !row.value("audioDetached").toBool() &&
+                assets.value(row.value("assetId").toString()).value("hasAudio")==true,unsupportedHistory);
         } else if (row.value("track")=="subtitle" && captionTimeField(key) && !p.contains("replayOverlap")) {
             if (later.life.contains(id) || later.captionTime.contains(id) || !safeCaptionClock(row) ||
                 (later.text.contains(id) && (key=="autoReadingMs" || row.value("autoReadingMs").isDouble())))
@@ -1009,7 +1065,7 @@ HistoryEffect guardedHistoryEffect(const HistoryRow &target,const QList<qsizetyp
         const auto id=p.value("id").toString(), key=p.value("field").toString();
         const auto row=clips.value(id);
         const bool video=row.value("track")=="video";
-        const bool skip=later.life.contains(id) || (video ? blockVideo :
+        const bool skip=later.life.contains(id) || (key=="volume" ? later.volume.contains(id) : video ? blockVideo :
             key=="text" ? later.text.contains(id) : blockedCaptionTime.contains(id));
         if (skip) {
             if (row.value(key)!=p.value(expected)) ++out.conflicts;

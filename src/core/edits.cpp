@@ -1140,11 +1140,23 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         const auto artwork = Sticker::find(sticker["stickerId"].toString());
         if (!artwork)
             fail(QStringLiteral("找不到贴纸模板"));
+        if (artwork->text && (adding || args.contains("stickerText"))) sticker["stickerAutoSize"]=true;
+        auto layoutField = [&](const char *key, double low, double high) {
+            if (!args.contains(key)) return;
+            if (!artwork->text) fail(QStringLiteral("请选择花字贴纸"));
+            sticker[key] = bounded(args,key,low,high);
+            sticker["stickerAutoSize"]=true;
+        };
+        layoutField("stickerWidth",54,320);
+        layoutField("stickerHeight",28,140);
+        layoutField("stickerPadding",4,24);
+        layoutField("stickerFontSize",10,48);
+        layoutField("stickerRadius",0,32);
         if (args.contains("stickerText")) {
             const auto value = args["stickerText"].toString();
-            if (!artwork->text || !args["stickerText"].isString() || value.toUcs4().size() > 16 ||
+            if (!artwork->text || !args["stickerText"].isString() || value.toUcs4().size() > 32 ||
                 value.contains('\n') || value.contains('\r'))
-                fail(QStringLiteral("请输入一行、最多 16 个字的贴纸文字"));
+                fail(QStringLiteral("请输入一行、最多 32 个字的贴纸文字"));
             sticker["stickerText"] = value.trimmed();
         }
         for (const auto field : {"stickerColor", "stickerTextColor", "stickerBackgroundColor"}) {
@@ -1158,6 +1170,13 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
         for (const auto field : {"stickerX", "stickerY", "stickerOpacity", "stickerTextOpacity", "stickerBackgroundOpacity"})
             if (args.contains(field))
                 sticker[field] = bounded(args, field, 0, 1);
+        if (args.contains("stickerMotion") || args.contains("stickerMotionMs")) {
+            const auto motion=number(args,"stickerMotion",sticker.value("stickerMotion").toInt());
+            const auto duration=number(args,"stickerMotionMs",sticker.value("stickerMotionMs").toInt(600));
+            if (motion>6 || duration<100 || duration>3000) fail(QStringLiteral("贴纸入场动效或时长无效"));
+            sticker["stickerMotion"]=motion;
+            sticker["stickerMotionMs"]=duration;
+        }
         if (args.contains("stickerScale"))
             sticker["stickerScale"] = bounded(args, "stickerScale", .1, 4);
         if (args.contains("stickerRotation"))

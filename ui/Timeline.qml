@@ -92,7 +92,11 @@ Panel {
         studio.setClipSelection(ids, selection || ids[0] || "")
         selectionAnchor = studio.selectedClipId
     }
-    property real zoom: 1
+    function initialZoom() {
+        const count = clipLayout.byId.size
+        return count > 160 ? Math.min(32, Math.ceil(count / 40)) : 1
+    }
+    property real zoom: initialZoom()
     property bool blade: false
     property alias magnetic: preferences.magnetic
     property alias snapping: preferences.snapping
@@ -130,7 +134,7 @@ Panel {
     Component.onDestruction: if (ownsHoverFrame && media) media.clearHoverPreview()
 
     function resetProjectView() {
-        zoom = 1
+        zoom = initialZoom()
         blade = false
         selectionAnchor = ""
         focusedCut = null
@@ -1203,9 +1207,16 @@ Panel {
                                     PauseAnimation { duration: Theme.reduceMotion ? 490 : 190 }
                                     NumberAnimation { target: editFlash; property: "opacity"; to: 0; duration: Theme.reduceMotion ? 0 : 250 }
                                 }
-                                function syncClips() {
-                                    const project = studio.project
-                                    const projectId = project.id || ""
+                                // Keep adjacent clips mounted while scrolling between viewport-sized pages.
+                                readonly property int page: Math.floor(trackScroll.contentX / Math.max(320,trackScroll.width))
+                                readonly property real windowScale: root.scale
+                                readonly property real viewportWidth: trackScroll.width
+                                property bool windowed: false
+                                onPageChanged: if (windowed) syncClips(true)
+                                onWindowScaleChanged: if (windowed) syncClips(true)
+                                onViewportWidthChanged: if (windowed) syncClips(true)
+                                function syncClips(scrolling = false) {
+                                    const projectId = studio.projectId || ""
                                     const switched = shownProject !== projectId
                                     if (switched) {
                                         flashMotion.stop()
@@ -1217,11 +1228,17 @@ Panel {
                                         blocks.clear()
                                         shownProject = projectId
                                     }
-                                    const animate = !switched && !Theme.reduceMotion
+                                    const animate = !scrolling && !switched && !Theme.reduceMotion
                                     const animateNew = animate && studio.busy && !["subtitle", "voice"].includes(lane.trackType)
                                     const alive = new Set()
                                     const members = root.clipLayout.tracks.get(lane.trackType)?.get(lane.laneId) || []
+                                    windowed = members.length > 96
+                                    const scale = switched ? root.rulerWidth / root.span * root.initialZoom() / root.zoom : root.scale
+                                    const span = Math.max(320, trackScroll.width) / Math.max(.000001,scale)
+                                    const from = (page-0.5)*span, until = (page+2.5)*span
                                     for (const clip of members) {
+                                        if (windowed && (clip.startMs > until || clip.startMs+clip.durationMs < from)
+                                                && clip.id !== root.selection && !blocks.get(clip.id)?.moving) continue
                                         alive.add(clip.id)
                                         let block = blocks.get(clip.id)
                                         if (!block) {

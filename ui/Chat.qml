@@ -18,7 +18,10 @@ Panel {
     onNormalRoleCompetingOverlayChanged: {
         if (studio.normalRoleUiEnabled === true && normalRoleCompetingOverlay) discardPendingNormalReview()
     }
-    onVisibleChanged: if (studio.normalRoleUiEnabled === true && !visible) discardPendingNormalReview()
+    onVisibleChanged: {
+        if (!visible && tailReview?.proposal) tailReview.reset()
+        if (studio.normalRoleUiEnabled === true && !visible) discardPendingNormalReview()
+    }
     NormalRolePopupFence { id: normalOrdinaryDraft; target: ordinaryDraftLoader.item }
     readonly property bool legacyDraftModalOpen: ordinaryDraftLoader.item?.visible === true || readOnlyIntentLoader.item?.visible === true
     readonly property bool ordinaryDraftModalOpen: legacyDraftModalOpen || selectedPlanModalOpen
@@ -89,6 +92,9 @@ Panel {
     readonly property alias resultAnchor: assistantIcon
     property bool projectChat: host.editing
     readonly property bool activeScope: projectChat === host.editing
+    readonly property var latestProjectJob: projectChat && activeScope
+        ? studio.jobs.find(j => j.projectId === scopeKey && j.scope === scopeKey && !j.manager && !j.batch) : null
+    readonly property bool canRetryJob: latestProjectJob?.status === "failed" && !studio.busy && !pausedJob.id && !hasQueuedMessages
     property var pausedJob: studio.activeJobsView.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
     property string scopeKey: studio.projectId || "home"
     // Restore the small draft synchronously for the new scope. History can
@@ -133,6 +139,11 @@ Panel {
     ListModel { id: messageRows }
     Connections {
         target: studio
+        function onTailRequestReady(proposal) {
+            if (!root.projectChat || !root.submitting || !root.scopeReady || !root.visible) return
+            tailReview.goal = draft.text
+            tailReview.proposal = proposal
+        }
         function onProjectChanged() {
             if (root.projectChat) root.proposalRevisionTick++
         }
@@ -1114,6 +1125,24 @@ Panel {
                 }
             }
         }
+        TailTrim {
+            id: tailReview
+            objectName: root.projectChat ? "chatTailTrim" : ""
+            property string goal: ""
+            chat: true
+            durationMs: 0
+            visible: !!proposal && root.projectChat && root.activeScope
+            enabled: !draft.inputMethodComposing && !root.selectedPlanBlockedByEditor &&
+                     !root.ordinaryDraftModalOpen && root.scopeReady && !studio.busy
+            Layout.alignment: Qt.AlignHCenter
+            Layout.preferredWidth: root.columnWidth
+            Layout.minimumWidth: 0
+            onApplied: {
+                if (root.scopeReady && draft.text === goal && studio.draft() === "") draft.clear()
+                root.refreshMessages()
+                conversation.showLatest()
+            }
+        }
         Rectangle {
             Layout.alignment: Qt.AlignHCenter
             Layout.preferredWidth: root.columnWidth
@@ -1145,6 +1174,7 @@ Panel {
                         // rebuilding TextActions' native editable menu entries.
                         enabled: root.scopeReady
                         onTextChanged: {
+                            if (tailReview?.proposal) tailReview.reset()
                             root.mentionDismissed = false
                             styleSuggestions.choice = 0
                             if (root.scopeReady && !root.restoringDraft) studio.setDraft(text)
@@ -1284,7 +1314,7 @@ Panel {
                     onClicked: root.requestSelectedPlan()
                 }
                 RowLayout {
-                    visible: studio.busy || !!root.pausedJob.id || root.hasQueuedMessages || root.queuePaused
+                    visible: studio.busy || !!root.pausedJob.id || root.hasQueuedMessages || root.queuePaused || root.canRetryJob
                     Layout.fillWidth: true
                     spacing: 4
                     Item { Layout.fillWidth: true }
@@ -1299,6 +1329,13 @@ Panel {
                             if (editing) root.stopRequested()
                             else studio.stopTask()
                         }
+                    }
+                    ActionButton {
+                        visible: root.canRetryJob
+                        objectName: visible ? "retryChatJob-" + root.latestProjectJob.messageId : ""
+                        text: "重试"
+                        implicitHeight: Theme.controlSm
+                        onClicked: if (root.canRetryJob) studio.retryJob(root.latestProjectJob.id)
                     }
                     ActionButton {
                         visible: !studio.busy && !!root.pausedJob.id

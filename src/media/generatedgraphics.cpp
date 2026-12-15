@@ -128,7 +128,7 @@ QRectF bounds(const QJsonObject &spec) {
     return {-139, -91, 278, 182};
 }
 
-void paint(QPainter &painter, const QJsonObject &clip, const QColor &accent) {
+void paint(QPainter &painter, const QJsonObject &clip, const QColor &accent, double progress) {
     const auto spec = clip["graphic"].toObject();
     const auto kind = spec["kind"].toString(), title = spec["title"].toString(), detail = spec["detail"].toString();
     const auto box = bounds(spec);
@@ -167,7 +167,7 @@ void paint(QPainter &painter, const QJsonObject &clip, const QColor &accent) {
             painter.setBrush(QColor("#384b5d"));
             painter.drawRoundedRect(QRectF(-98, 30, 196, 6), 3, 3);
             painter.setBrush(accent);
-            painter.drawRoundedRect(QRectF(-98, 30, 196 * amount / 100, 6), 3, 3);
+            painter.drawRoundedRect(QRectF(-98, 30, 196 * amount * progress / 100, 6), 3, 3);
         } else if (!detail.isEmpty()) line(painter, {-98, 23, 205, 16}, detail, 12, secondary);
         return;
     }
@@ -192,8 +192,8 @@ void paint(QPainter &painter, const QJsonObject &clip, const QColor &accent) {
             const auto point = rows.at(i).toObject();
             const auto sweep = 360 * point["value"].toDouble() / total;
             painter.setPen(QPen(tone(i), 13));
-            painter.drawArc(QRectF(-115, -38, 85, 85), qRound(angle * 16), qRound(-sweep * 16));
-            angle -= sweep;
+            painter.drawArc(QRectF(-115, -38, 85, 85), qRound(angle * 16), qRound(-sweep * progress * 16));
+            angle -= sweep * progress;
             painter.setPen(Qt::NoPen);
             painter.setBrush(tone(i));
             painter.drawEllipse(QPointF(-4, -43 + i * 19), 3, 3);
@@ -214,7 +214,7 @@ void paint(QPainter &painter, const QJsonObject &clip, const QColor &accent) {
         const auto row = rows.at(i).toObject();
         const auto amount = row["value"].toDouble();
         const auto x = plot.left() + width * (i + .5);
-        const auto point = QPointF(x, y(amount));
+        const auto point = QPointF(x, y(amount * progress));
         if (i == 0) path.moveTo(point);
         else path.lineTo(point);
         points.append(point);

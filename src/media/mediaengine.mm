@@ -119,11 +119,28 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
 @interface AntStickerLayer : NSObject {
 @public
     QJsonObject clip;
+    QSize settledSize;
 }
 @property(nonatomic, strong) CIImage *still;
 @property(nonatomic) BOOL animated;
 @end
 @implementation AntStickerLayer
+// Cache only the settled frame of one-shot entrances. Keep the exact render
+// dimensions so scrubbing or changing preview scale never resamples text.
+- (CIImage *)animatedImageAt:(qint64)time canvas:(QSize)size {
+    const auto elapsed = time - clip.value("startMs").toInteger();
+    if (clip.value("stickerMotion").toInt()<2 ||
+        elapsed + clip.value("inMs").toInteger() < clip.value("stickerMotionMs").toInt(600))
+        return stickerImage(clip,size,time);
+    if (elapsed < 0 || elapsed >= clip.value("durationMs").toInteger()) return nil;
+    @synchronized(self) {
+        if (!self.still || size!=settledSize) {
+            self.still=stickerImage(clip,size,time);
+            settledSize=size;
+        }
+        return self.still;
+    }
+}
 @end
 
 // All instruction data is immutable by the time AVFoundation hands it to the compositor.
@@ -323,7 +340,7 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
             const auto previewScale = CGAffineTransformMakeScale(canvas.size.width / instruction.projectSize.width,
                                                                   canvas.size.height / instruction.projectSize.height);
             for (AntStickerLayer *sticker in instruction.stickers) {
-                CIImage *layer = sticker.animated ? stickerImage(sticker->clip, size, time)
+                CIImage *layer = sticker.animated ? [sticker animatedImageAt:time canvas:size]
                                                   : [sticker.still imageByApplyingTransform:previewScale];
                 if (layer)
                     result = [layer imageByCompositingOverImage:result];

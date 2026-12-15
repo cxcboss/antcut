@@ -21,7 +21,7 @@ ColumnLayout {
 
     readonly property var matches: {
         const words = search.text.toLowerCase().trim().split(/\s+/).filter(Boolean)
-        return StickerCatalog.templates.filter(art => {
+        return StickerCatalog.templates.concat(studio.stickerPresets || []).filter(art => {
             const terms = (art.name + " " + art.category + " " + art.keywords).toLowerCase()
             return (category === "全部" || art.category === category)
                 && (!animatedOnly || art.animated)
@@ -44,7 +44,7 @@ ColumnLayout {
             objectName: "stickerCategory"
             Layout.fillWidth: true
             Accessible.name: "贴纸分类"
-            model: ["全部", "装饰", "标注", "表情", "文字"]
+            model: ["全部", "装饰", "标注", "表情", "文字", "我的贴纸"]
             currentIndex: model.indexOf(root.category)
             onActivated: index => root.category = model[index]
         }
@@ -96,13 +96,16 @@ ColumnLayout {
                 anchors.margins: 2
                 width: parent.width
                 height: 55
-                sticker: ({stickerId: card.modelData.id})
-                elapsedMs: 120
-                NumberAnimation on elapsedMs {
-                    running: card.modelData.animated && (card.hovered || card.visualFocus) && !Theme.reduceMotion
+                sticker: card.modelData.design || ({stickerId: card.modelData.id})
+                property int playhead: 0
+                readonly property bool playing: card.modelData.animated && (card.hovered || card.visualFocus) && !Theme.reduceMotion
+                readonly property int entrance: sticker.stickerMotion >= 2 ? (sticker.stickerMotionMs || 600) : 0
+                elapsedMs: playing ? playhead : (entrance || 120)
+                NumberAnimation on playhead {
+                    running: sample.playing
                     from: 0
-                    to: 1000
-                    duration: 1000
+                    to: sample.entrance ? sample.entrance + 550 : 1000
+                    duration: to
                     loops: Animation.Infinite
                 }
             }

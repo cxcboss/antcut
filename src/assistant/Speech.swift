@@ -127,7 +127,11 @@ private struct LearningRecognizer {
 
   init(cache: URL) throws {
     let environment = ProcessInfo.processInfo.environment
-    model = whisperModelURL()
+    let bundled = Bundle.main.executableURL?.deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("Resources/models/ggml-small-q5_1.bin")
+    if environment["ANT_WHISPER_MODEL"] == nil, let bundled, fm.fileExists(atPath: bundled.path) {
+      model = bundled
+    } else { model = whisperModelURL() }
     guard fm.fileExists(atPath: model.path) else { throw Failure("缺少本地 Whisper 语音模型") }
     cli = try binary(environment["ANT_WHISPER_CLI"] ?? "whisper-cli")
     let signature = try [model, cli].map { file -> String in
@@ -135,7 +139,7 @@ private struct LearningRecognizer {
       return "\(file.path)|\(values.fileSize ?? 0)|\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)"
     }.joined(separator: "\n")
     let fingerprint = SHA256.hash(data: Data(signature.utf8)).map { String(format: "%02x", $0) }.joined()
-    self.cache = cache.appendingPathComponent("speech-windows-v2-timed").appendingPathComponent(fingerprint)
+    self.cache = cache.appendingPathComponent("speech-windows-v3-timed").appendingPathComponent(fingerprint)
     try fm.createDirectory(at: self.cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
   }
 
@@ -158,7 +162,7 @@ private struct LearningRecognizer {
     guard decoded > 0 else { throw Failure("无有效语音区间") }
     // Keep actual decoder timestamps. -nt reported the whole padded window
     // even for a short sentence and contaminated pace/style learning.
-    _ = try run(cli.path, ["-m", model.path, "-f", wave.path, "-l", "auto", "-oj", "-of", output.path], supervise: true)
+    _ = try run(cli.path, ["-m", model.path, "-f", wave.path, "-l", "auto", "-nf", "-nth", "0.45", "-oj", "-of", output.path], supervise: true)
     let result = try object(Data(contentsOf: output.appendingPathExtension("json")))
     guard let items = result["transcription"] as? [Obj] else { throw Failure("缺少带时间码的本地转写结果") }
     let cues: [Obj] = items.compactMap { item in
@@ -286,7 +290,7 @@ func learn(_ r: Obj) throws -> Obj {
   guard !dims.isEmpty, dims.isSubset(of: ["writing", "pace", "voice", "caption", "scene"]) else {
     throw Failure("请选择要学习的风格维度")
   }
-  let cloudDims = dims.subtracting(["voice"])
+  var cloudDims = dims.subtracting(["voice"])
   let kind = str(connection, "kind")
   if !cloudDims.isEmpty {
     guard ["api", "gemini", "codex"].contains(kind), connection["builtInVision"] as? Bool != true else {
@@ -335,8 +339,57 @@ func learn(_ r: Obj) throws -> Obj {
   var suggestedVoiceName = ""
   var voiceText = ""
   let voiceLimit = cloudDims.isEmpty ? 90000 : 12000
-  let voiceWindow = ranges.first.map { $0.lowerBound..<min($0.upperBound, $0.lowerBound + voiceLimit) }
-  if let voiceWindow {
+  var voiceWindow = ranges.first.map { $0.lowerBound..<min($0.upperBound, $0.lowerBound + voiceLimit) }
+  // A video soundtrack is not evidence of narration. Only locally
+  // recognized, time-bounded speech can qualify a video for voice reuse.
+  var narration = [Obj]()
+  if hasVideo && hasAudio && !dims.isDisjoint(with: ["voice","writing","pace","scene"]) {
+    report("transcribe")
+    do {
+      let recognizer = try LearningRecognizer(cache: dir)
+      var remaining = 90000
+      for range in ranges {
+        var start = range.lowerBound
+        while start < range.upperBound && remaining > 0 {
+          let end = min(range.upperBound, start + min(remaining, 30000))
+          let cues = try recognizer.read(file, temp: temp, window: start..<end)
+          narration += cues.filter { cue in
+            let line = str(cue,"text")
+            let letters = line.filter { $0.isLetter || $0.isNumber }
+            return cue["uncertain"] as? Bool != true && letters.count >= 2 &&
+              Set(letters).count >= 2 && line.range(of: #"^\s*[\[(（【♪♫]"#, options:.regularExpression) == nil &&
+              num(cue,"endMs") - num(cue,"startMs") >= 250
+          }
+          speech.windowsRead += 1
+          remaining -= end - start
+          start = end
+        }
+      }
+      if ranges.reduce(0, { $0 + $1.count }) > 90000 { notices.append("本地转写限前 90 秒") }
+    } catch { notices.append("本地转写未完成，未识别的部分仅参考画面") }
+    let words = narration.map { str($0,"text") }.joined()
+    let spokenMs = narration.reduce(0) { $0 + num($1,"endMs") - num($1,"startMs") }
+    if Set(words.filter { $0.isLetter }).count < 5 || spokenMs < 1500 || words.count * 1000 < spokenMs { narration = [] }
+    if text.isEmpty && !narration.isEmpty {
+      speech.cues = narration
+      speech.source = "localAsr"
+      text = narration.map { str($0,"text") }.joined(separator: "\n")
+    }
+    if let first = narration.first, let range = ranges.first(where: { $0.contains(num(first,"startMs")) }) {
+      let start = num(first,"startMs")
+      let usable = narration.filter { num($0,"startMs") >= start && num($0,"endMs") <= min(range.upperBound,start+voiceLimit) }
+      if let last = usable.last {
+        voiceWindow = start..<num(last,"endMs")
+        voiceText = usable.map { str($0,"text") }.joined(separator: "\n")
+      } else { voiceWindow = nil }
+    } else { voiceWindow = nil }
+  }
+  if hasVideo && text.isEmpty && cloudDims.contains("writing") {
+    if cloudDims.count == 1 { throw Failure("未识别到可学习的旁白，请提供同名字幕或文稿") }
+    cloudDims.remove("writing")
+    notices.append("没有可核对的文稿，跳过文案学习")
+  }
+  if let voiceWindow, voiceText.isEmpty {
     voiceText = speech.cues.filter { num($0, "startMs") >= voiceWindow.lowerBound && num($0, "endMs") <= voiceWindow.upperBound }
       .map { str($0, "text") }.joined(separator: "\n")
     if voiceText.isEmpty && scope == nil && voiceWindow == ranges.first { voiceText = text }
@@ -348,7 +401,7 @@ func learn(_ r: Obj) throws -> Obj {
     var soundWindows = [Range<Int>]()
     let knownAudio = (kind == "gemini" && !str(connection, "apiKey").isEmpty)
       || connection["audioInput"] as? Bool == true || str(connection, "model").lowercased().contains("audio")
-    if hasAudio && text.isEmpty {
+    if !hasVideo && hasAudio && text.isEmpty {
       if pictures.isEmpty {
         var remaining = 72000
         for range in ranges where remaining > 0 {
@@ -358,7 +411,7 @@ func learn(_ r: Obj) throws -> Obj {
         }
       } else if knownAudio { soundWindows = pictures.map(\.speechWindow) }
     }
-    if hasAudio, dims.contains("voice"), voiceText.isEmpty, let voiceWindow, kind != "codex" {
+    if !hasVideo, hasAudio, dims.contains("voice"), voiceText.isEmpty, let voiceWindow, kind != "codex" {
       soundWindows.append(voiceWindow)
     }
     let windows = mergedReferenceRanges(soundWindows)
@@ -397,9 +450,11 @@ func learn(_ r: Obj) throws -> Obj {
       let (study, candidates, name, counts) = try referenceStudy(r, dimensions: cloudDims, pictures: pictures,
         text: text, speech: speech, audio: sound, previous: previous)
       addLearningUsage(counts, to: &usage)
+      ref["hasAudio"] = hasAudio
+      ref["hasNarration"] = !narration.isEmpty
       ref["study"] = study
       style["referenceStudy"] = study
-      if dims.contains("writing") {
+      if cloudDims.contains("writing") {
         style["writing"] = (study["writingRules"] as? [String] ?? []).joined(separator: "\n")
         if let example = study["writingExample"] as? String { style["learnedWritingExample"] = example }
       }
@@ -429,7 +484,7 @@ func learn(_ r: Obj) throws -> Obj {
   var learnedVoice = false
   if dims.contains("voice") {
     do {
-      guard hasAudio, let window = voiceWindow else { throw Failure("克隆音色需要带有清晰单人人声的录音或视频") }
+      guard hasAudio, let window = voiceWindow else { throw Failure("未识别到清晰旁白，未保存音色") }
       let wave = dir.appendingPathComponent("reference-\(window.lowerBound)-\(window.upperBound).wav")
       if !fm.fileExists(atPath: wave.path) {
         let extracted = temp.appendingPathComponent("reference.wav")

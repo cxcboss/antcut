@@ -44,6 +44,24 @@ Item {
             mouseMove(app.contentItem, x, y, 30, Qt.LeftButton)
             tryCompare(item("libraryDragPreview"), "visible", true)
         }
+        function test_denseTimelineScrollAndReturn() {
+            const pid = inspectorFixture.createDenseTimeline()
+            studio.openProjectFromLibrary(pid)
+            tryCompare(studio, "projectId", pid)
+            const viewport = item("timelineTrackScroll")
+            const pane = item("timelinePane")
+            tryVerify(() => !!pane.clipItem("cue-0"))
+            verify(!pane.clipItem("cue-599"))
+            compare(studio.timelineClips.length, 600)
+            viewport.contentX = Math.min(viewport.contentWidth - viewport.width, 1198000 * pane.scale - viewport.width / 2)
+            tryVerify(() => !!pane.clipItem("cue-599"))
+            verify(!pane.clipItem("cue-0"))
+            pane.changeZoom(1)
+            tryVerify(() => !!pane.clipItem("cue-0") && !!pane.clipItem("cue-599"))
+            studio.goHome()
+            tryCompare(studio, "projectId", "")
+            verify(studio.projects.some(p => p.id === pid))
+        }
         function test_editorJobStatusInLibrary() {
             studio.newProject("剪辑状态验收")
             const pid = studio.project.id

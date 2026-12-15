@@ -81,6 +81,18 @@ int main(){
         QJsonObject owner{{"id","turn"},{"role","user"},{"text","按照选择的风格剪辑视频"},
             {"styleId","chosen-style"},{"connectionId","local"},{"wholeSelectedStyleConfig",style}};
         db.put("projects","local-project",QJsonObject{{"id","local-project"},{"revision",1}});
+        const QJsonObject brief{{"id","brief"},{"role","user"},{"text","帮我剪一下"},{"connectionId","visual"}};
+        for (const auto &negative : {"先别帮我剪一下","帮我剪一下并导出","帮我剪一下另一个项目","字幕写成帮我剪一下","如果帮我剪一下呢"})
+            require(!ProviderWholeScope::briefFirstCut(negative),"ambiguous owner does not grant first cut");
+        require(ProviderWholeScope::freeze(db,"local-project",brief,empty).isEmpty(),"ordinary connection not opted in");
+        db.put("connections","visual",{{"id","visual"},{"singleVisionModel",true}});
+        const auto bounded=ProviderWholeScope::freeze(db,"local-project",brief,empty);
+        require(bounded.value("sourcePolicy")=="current_imported" && bounded.value("constraints").toObject().value("noExport")==true &&
+                bounded.value("sources").toObject().size()==1,"brief first cut on current import only");
+        auto occupied=empty;occupied["clips"]=before.value("clips");
+        require(ProviderWholeScope::freeze(db,"local-project",brief,occupied).isEmpty(),"never replace existing timeline");
+        auto attached=brief;attached["attachments"]=QJsonArray{asset};
+        require(ProviderWholeScope::freeze(db,"local-project",attached,empty).isEmpty(),"no attachment expansion");
         const auto proof=ProviderWholeScope::freeze(db,"local-project",owner,empty);
         require(!proof.isEmpty()&&proof.value("sources").toObject().size()==1,"durable sole source proof");
         auto wrongOwner=owner;wrongOwner["styleId"]="none";

@@ -101,6 +101,8 @@ inline Dispatch prepare(const QJsonObject &request,const ProviderRequest::Contex
     c["track"]=row.value("track");
     for(auto k:{"startMs","inMs","durationMs","sourceDurationMs","speed","volume","fadeInMs","fadeOutMs"})
         if(row.value(k).isDouble()&&std::isfinite(row.value(k).toDouble()))c[k]=row.value(k);
+    const auto manual = ctx.manualFields.value(cid).toArray();
+    if (!manual.isEmpty()) c["manualFields"] = manual;
     c["id"]=alias;c["editRef"]=alias;if(!aAlias.isEmpty())c["assetId"]=aAlias;
     const QJsonObject project{{"id",randomAlias(QChar('P'))},{"clips",QJsonArray{c}},{"assets",assets}};
     const QJsonObject payload{{"prompt",owner},{"project",project},{"executionMode","plan"},{"requiresTimelineEdit",true}};

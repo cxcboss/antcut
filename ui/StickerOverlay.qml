@@ -84,12 +84,17 @@ Item {
             stickerScale: root.nextScale, stickerRotation: root.nextAngle
         }) : ({})
     }
+    StickerArt {
+        id: metrics
+        visible: false
+        sticker: root.sticker
+    }
     Rectangle {
         id: guide
         x: root.centerX - width / 2
         y: root.centerY - height / 2
-        width: root.side
-        height: root.side
+        width: root.side * metrics.contentSize.width / 100
+        height: root.side * metrics.contentSize.height / 100
         rotation: root.angle
         color: "transparent"
         border.color: Theme.focus

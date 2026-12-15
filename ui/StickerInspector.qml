@@ -38,6 +38,13 @@ ColumnLayout {
         switch (key) {
         case "stickerX": case "stickerY": return .5
         case "stickerScale": case "stickerOpacity": case "stickerTextOpacity": return 1
+        case "stickerMotion": return 0
+        case "stickerMotionMs": return 600
+        case "stickerWidth": return 72
+        case "stickerHeight": return 44
+        case "stickerPadding": return 12
+        case "stickerFontSize": return 21
+        case "stickerRadius": return ["bubble","bounce-bubble","mint-callout","lilac-say"].includes(clip.stickerId) ? 21 : 9
         case "stickerRotation": return 0
         case "durationMs": return 2200
         case "stickerColor": return generated ? "#65d9c1" : (templateFor(clip).color || "#ffffff")
@@ -111,7 +118,7 @@ ColumnLayout {
     }
     TextProperty {
         visible: root.allTemplateText
-        caption: "贴纸文字"; fieldName: "stickerText"; limit: 16
+        caption: "贴纸文字"; fieldName: "stickerText"; limit: 32
         readValue: c => root.valueOf(c, "stickerText")
         onAcceptedValue: value => root.change("stickerText", value)
     }
@@ -124,7 +131,7 @@ ColumnLayout {
     }
     TextProperty {
         visible: root.allText && !root.allGenerated && !root.allTemplateText
-        caption: "贴纸文字"; fieldName: "sharedStickerText"; limit: 16
+        caption: "贴纸文字"; fieldName: "sharedStickerText"; limit: 32
         allowEmpty: root.every(c => !c.graphic || ["arrow", "highlight"].includes(c.graphic.kind))
         readValue: c => c.graphic ? c.graphic.title : root.valueOf(c, "stickerText")
         onAcceptedValue: value => root.applyToEach(c => c.graphic ? {graphicPatch: {title: value}} : {stickerText: value})
@@ -210,6 +217,18 @@ ColumnLayout {
         visible: root.every(c => !root.templateFor(c).editableText)
         caption: root.allGenerated ? "强调色" : "贴纸颜色"; field: "stickerColor"
     }
+    RowLayout {
+        Layout.fillWidth: true
+        LabelText { text: "入场动效"; Layout.fillWidth: true }
+        AntComboBox {
+            objectName: "stickerMotionChoice"
+            normalRolePopupOwner: root.normalRolePopupOwner
+            Accessible.name: "入场动效"
+            model: ["模板默认", "静止", "弹性放大", "回弹", "向上滑入", "横向揭示", "数据增长"]
+            currentIndex: root.mixed(c => root.valueOf(c,"stickerMotion")) ? -1 : root.valueOf(root.sticker,"stickerMotion")
+            onActivated: index => root.change("stickerMotion", index)
+        }
+    }
     ColorProperty { visible: root.allText; caption: "文字颜色"; field: "stickerTextColor" }
     ColorProperty { visible: root.allPanels; caption: "背景颜色"; field: "stickerBackgroundColor" }
 
@@ -217,6 +236,12 @@ ColumnLayout {
         model: [
             {key: "stickerTextOpacity", label: "文字不透明度", min: 0, max: 100, unit: "%", factor: 100},
             {key: "stickerBackgroundOpacity", label: "背景不透明度", min: 0, max: 100, unit: "%", factor: 100},
+            {key: "stickerMotionMs", label: "入场时长", min: 100, max: 3000, unit: "ms", factor: 1},
+            {key: "stickerWidth", label: "最小宽度", min: 54, max: 320, unit: "", factor: 1, lettering: true},
+            {key: "stickerHeight", label: "最小高度", min: 28, max: 140, unit: "", factor: 1, lettering: true},
+            {key: "stickerPadding", label: "内边距", min: 4, max: 24, unit: "", factor: 1, lettering: true},
+            {key: "stickerFontSize", label: "字号", min: 10, max: 48, unit: "", factor: 1, lettering: true},
+            {key: "stickerRadius", label: "圆角", min: 0, max: 32, unit: "", factor: 1, lettering: true},
             {key: "stickerOpacity", label: "整体不透明度", min: 0, max: 100, unit: "%", factor: 100},
             {key: "stickerX", label: "水平位置", min: 0, max: 100, unit: "%", factor: 100},
             {key: "stickerY", label: "垂直位置", min: 0, max: 100, unit: "%", factor: 100},
@@ -227,7 +252,7 @@ ColumnLayout {
         RowLayout {
             id: numberRow
             required property var modelData
-            visible: modelData.key === "stickerTextOpacity" ? root.allText
+            visible: modelData.key === "stickerMotionMs" ? root.every(c => c.stickerMotion >= 2) : modelData.lettering ? root.allTemplateText : modelData.key === "stickerTextOpacity" ? root.allText
                    : modelData.key === "stickerBackgroundOpacity" ? root.allPanels : true
             Layout.fillWidth: true
             LabelText { text: numberRow.modelData.label; Layout.fillWidth: true }

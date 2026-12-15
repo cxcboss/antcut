@@ -133,6 +133,15 @@ Item {
             field.text = "稍后见"
             keyClick(Qt.Key_Return)
             tryCompare(sticker(added.id), "stickerText", "稍后见")
+            verify(sticker(added.id).stickerAutoSize)
+            item("sticker-stickerRadius").edited(12)
+            item("sticker-stickerPadding").edited(18)
+            compare(sticker(added.id).stickerRadius, 12)
+            compare(sticker(added.id).stickerPadding, 18)
+            item("stickerMotionChoice").activated(4)
+            item("sticker-stickerMotionMs").edited(450)
+            compare(sticker(added.id).stickerMotion, 4)
+            compare(sticker(added.id).stickerMotionMs, 450)
             const handle = item("stickerMoveHandle")
             tryVerify(() => handle.visible)
             const stage = item("stickerCanvasOverlay")
@@ -169,6 +178,8 @@ Item {
             studio.openProject(projectId)
             compare(sticker(added.id).stickerText, "稍后见")
             compare(sticker(added.id).stickerX, moved.stickerX)
+            compare(sticker(added.id).stickerMotionMs, 450)
+            compare(sticker(added.id).stickerPadding, 18)
         }
 
         function test_dragCreatesOneAnimatedClipAtDropPoint() {

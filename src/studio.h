@@ -81,6 +81,7 @@ class Studio : public QObject {
     Q_PROPERTY(QVariantList timelineClips READ timelineClips NOTIFY timelineClipsChanged)
     Q_PROPERTY(QVariantList exportTasks READ exportTasks NOTIFY exportsChanged)
     Q_PROPERTY(QVariantList homePlans READ homePlans NOTIFY jobsChanged)
+    Q_PROPERTY(QVariantList stickerPresets READ stickerPresets NOTIFY stickerPresetsChanged)
     Q_PROPERTY(QVariantList styles READ styles NOTIFY settingsChanged)
     Q_PROPERTY(QVariantMap referenceTasks READ referenceTasks NOTIFY referenceTasksChanged)
     Q_PROPERTY(QVariantMap stemTasks READ stemTasks NOTIFY stemTasksChanged)
@@ -127,7 +128,7 @@ class Studio : public QObject {
     ~Studio() override;
     QVariantList projects() const;
     QVariantList folders() const;
-    Q_INVOKABLE QVariantMap projectLibraryState() const;
+    Q_INVOKABLE QVariantMap projectLibraryState(QString previous = {}) const;
     QString projectSortMode() const;
     QStringList manualProjectOrder() const;
     QVariantMap project() const;
@@ -174,6 +175,7 @@ class Studio : public QObject {
     QVariantList timelineClips() const;
     QVariantList exportTasks() const;
     QVariantList homePlans() const;
+    QVariantList stickerPresets() const { return db.list("stickerPresets").toVariantList(); }
     QVariantList styles() const;
     QVariantMap referenceTasks() const { return referenceStates; }
     QVariantMap stemTasks() const { return stemStates; }
@@ -238,6 +240,9 @@ class Studio : public QObject {
     Q_INVOKABLE void goHome();
     Q_INVOKABLE void reviseMotionGraphics(const QStringList &clipIds, const QVariantMap &design);
     Q_INVOKABLE void reviseMotionGraphic(const QString &clipId, const QVariantMap &design);
+    Q_INVOKABLE QVariantMap previewTailTrim(int shortenMs);
+    Q_INVOKABLE bool applyTailTrim(const QString &token);
+    Q_INVOKABLE void cancelTailTrim(const QString &token);
     Q_INVOKABLE void perform(const QString &type, const QVariantMap &args);
     Q_INVOKABLE void copyTimeline(bool cut, bool attributes, bool ripple = false);
     Q_INVOKABLE void pasteTimeline(bool attributes);
@@ -409,6 +414,7 @@ class Studio : public QObject {
     Q_PROPERTY(QStringList testingConnections READ testingConnections NOTIFY modelCatalogChanged)
     QStringList loadingModelConnections() const;
     QStringList testingConnections() const;
+    Q_INVOKABLE void previewModels(int token, QString id, QString endpoint, QString key);
     Q_INVOKABLE void refreshChatModels(const QString &id);
     Q_INVOKABLE bool chooseChatModel(const QString &id, const QString &model);
     Q_INVOKABLE void selectChatConnection(const QString &id, bool management);
@@ -492,9 +498,11 @@ class Studio : public QObject {
     void exportsChanged();
     void selectedPlanChanged();
     void conversationChanged();
+    void stickerPresetsChanged();
     void settingsChanged();
     void usageChanged();
     void usageReportReady(int requestId, QVariantMap report);
+    void modelsPreviewed(int token, QStringList models);
     void modelCatalogChanged();
     void appearanceRequested(QString mode);
     void updateCheckRequested();
@@ -519,6 +527,8 @@ class Studio : public QObject {
 #endif
     void reduceMotionChanged();
     void panelChanged();
+    void tailRequestReady(const QVariantMap &proposal);
+    void tailPreviewReset();
     void selectionChanged();
 
   private:
@@ -809,9 +819,21 @@ class Studio : public QObject {
     QJsonObject assistantExecution(const QJsonObject &job) const;
     void guardManual() const;
     bool isLocked(const QString &projectId) const;
+    struct TailPreview {
+        QString token, clipId, stamp, request;
+        QStringList selection;
+        quint64 session = 0;
+        QJsonObject before, expected, args;
+        QJsonArray tip;
+    };
+    TailPreview pendingTail;
+    bool handleTailRequest(const QString &input);
+    QVariantMap prepareTailTrim(int shortenMs, const QString &target, const QString &request);
+    void resetTailPreview();
+    void verifyTail(const TailPreview &preview, const QJsonObject &live);
     bool edit(const QString &id, const QString &type, QJsonObject args, const QString &actor = "用户",
               const QString &round = {}, const QString &step = {}, const QJsonObject &typedReceipt = {},
-              const QJsonObject &scopedAuthorization = {});
+              const QJsonObject &scopedAuthorization = {}, const TailPreview *tail = nullptr);
     void assetCommand(const QString &projectId, const QString &type, const QJsonObject &args,
                       const QJsonObject &job = {}, const QString &step = {}, std::function<void()> done = {});
     void recycleCommand(const QJsonObject &job, const QJsonObject &cmd, const QString &step);

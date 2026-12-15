@@ -18,6 +18,7 @@ AntDialog {
     readonly property bool testing: studio.testingConnections.includes(record.id)
     readonly property var providers: [
         {id:"generic", kind:"api", name:"通用 API · Chat Completions"},
+        {id:"openai", kind:"api", name:"OpenAI", endpoint:"https://api.openai.com/v1"},
         {id:"mimo", kind:"api", name:"小米 MiMo · 按量 API", endpoint:"https://api.xiaomimimo.com/v1", model:"mimo-v2.6-pro"},
         {id:"mimo-token", kind:"api", name:"小米 MiMo · Token 套餐", endpoint:"https://token-plan-cn.xiaomimimo.com/v1", model:"mimo-v2.6-flash"},
         {id:"opencode", kind:"api", name:"OpenCode Console / Zen", endpoint:"https://opencode.ai/inference/openai/v1", model:""},
@@ -44,17 +45,51 @@ AntDialog {
                                                               && (storedSingleVision ? record.hasKey : secret.text.trim().length > 0)))
                                      && (kind !== "azure" || (endpoint.text.trim().length > 0 && (secret.text.length > 0 || record.hasKey)))
 
+    property int catalogToken: 0
+    property var options: []
+    property bool fetching: false
+    property bool catalogFailed: false
+    property bool automaticModel: false
+    function defaultName(p) {
+        const base = p.id === "generic" ? "通用 API" : p.name
+        const rows = studio.connections.filter(c => c.id !== record.id)
+        const used = new Set(rows.map(c => c.name))
+        let index = 1 + rows.filter(c => c.provider === p.id).length
+        let text = index === 1 ? base : base + " " + index
+        while (used.has(text)) text = base + " " + (++index)
+        return text
+    }
+    function invalidateCatalog() {
+        debounce.stop()
+        if (automaticModel) modelInput.clear()
+        automaticModel = false
+        ++catalogToken
+        fetching = false
+        catalogFailed = false
+        options = []
+    }
+    function refresh() {
+        debounce.stop()
+        if (!visible || useSingleVision || kind !== "api" || addressError || !endpoint.text.trim()) return
+        fetching = true
+        catalogFailed = false
+        studio.previewModels(++catalogToken, record.id || "", endpoint.text.trim(), secret.text.trim())
+    }
+    Timer { id: debounce; interval: 850; onTriggered: sheet.refresh() }
+    onUseSingleVisionChanged: invalidateCatalog()
     function edit(row) {
+        invalidateCatalog()
         record = row || {}
         singleVision.checked = false
         const tokenHost = /^https:\/\/token-plan-(cn|sgp|ams)\.xiaomimimo\.com(?:[:/]|$)/i
         const preset = record.kind === "api" && tokenHost.test(record.endpoint || "") ? "mimo-token" : record.provider
         const known = providers.findIndex(p => p.id === preset && p.kind === record.kind)
         type.currentIndex = known < 0 ? Math.max(0, providers.findIndex(p => p.kind === (record.kind || "api"))) : known
-        nameInput.text = record.name || ""
-        endpoint.text = record.endpoint || ""
+        nameInput.text = record.name || defaultName(provider)
+        endpoint.text = provider.id === "openai" ? provider.endpoint : (record.endpoint || "")
         modelInput.text = record.model || ""
         secret.clear()
+        options = record.models || []
         cli.text = record.cliPath || ""
         saveError = ""
         scroll.contentY = 0
@@ -75,6 +110,8 @@ AntDialog {
         if (usesAddress && secret.text.length) value.apiKey = secret.text
         if (studio.saveConnection(value)) {
             record = studio.connections.find(c => c.id === savedId) || record
+            automaticModel = false
+            invalidateCatalog()
             secret.clear()
             saveError = ""
             if (closeSheet) accept()
@@ -85,12 +122,24 @@ AntDialog {
     }
     Connections {
         target: studio
+        function onModelsPreviewed(token, models) {
+            if (sheet.catalogToken !== token || !sheet.visible) return
+            sheet.fetching = false
+            sheet.catalogFailed = !models.length
+            if (!models.length) return
+            sheet.options = models
+            if (!modelInput.text.trim()) {
+                sheet.automaticModel = true
+                modelInput.text = models.find(m => /^gpt-.*luna$/i.test(m)) ||
+                                  models.find(m => /^gpt-[0-9.]+$/i.test(m)) || models[0]
+            }
+        }
         function onConnectionSaved(id) {
             if (sheet.visible) sheet.savedId = id
         }
     }
-    onClosed: secret.clear()
-    onOpened: if (!record.id) nameInput.forceActiveFocus()
+    onClosed: { invalidateCatalog(); secret.clear() }
+    onOpened: if (!record.id) type.forceActiveFocus()
 
     component Caption: LabelText {
         color: Theme.secondary
@@ -115,18 +164,19 @@ AntDialog {
                 columnSpacing: 12
                 rowSpacing: 11
                 Layout.fillWidth: true
-                Caption { text: "连接方式" }
+                Caption { text: "服务厂商" }
                 AntComboBox {
                     id: type
                     objectName: "connectionKind"
                     Layout.fillWidth: true
                     enabled: !sheet.storedSingleVision && sheet.record.id !== "codex-official" && sheet.record.id !== "azure-speech"
-                    Accessible.name: "连接方式"
+                    Accessible.name: "服务厂商"
                     model: sheet.providers.map(p => p.name)
                     onActivated: index => {
                         singleVision.checked = false
                         const provider = sheet.providers[index]
-                        nameInput.text = provider.id === "generic" ? "" : provider.name
+                        sheet.invalidateCatalog()
+                        nameInput.text = sheet.defaultName(provider)
                         endpoint.text = provider.endpoint || ""
                         modelInput.text = provider.model || ""
                         secret.clear()
@@ -134,23 +184,18 @@ AntDialog {
                         if (provider.endpoint) secret.forceActiveFocus()
                     }
                 }
-                Caption { text: "连接名称" }
-                AntField {
-                    id: nameInput
-                    objectName: "managerName"
-                    Layout.fillWidth: true
-                    Accessible.name: "连接名称"
-                    readOnly: sheet.record.id === "codex-official"
-                    placeholderText: "在模型列表中显示的名称"
-                }
-                Caption { visible: sheet.usesAddress; text: "服务地址" }
+                Caption { visible: endpoint.visible; text: "服务地址" }
                 AntField {
                     id: endpoint
                     objectName: "connectionEndpoint"
                     Layout.fillWidth: true
-                    visible: sheet.usesAddress
+                    visible: sheet.usesAddress && sheet.provider.id !== "openai"
                     Accessible.name: "服务地址"
-                    readOnly: sheet.storedSingleVision
+                    readOnly: sheet.storedSingleVision || sheet.provider.id === "openai"
+                    onTextEdited: {
+                        sheet.invalidateCatalog()
+                        if (secret.text.length) secret.clear()
+                    }
                     placeholderText: sheet.kind === "fish" ? "https://api.fish.audio" : sheet.kind === "azure" ? "https://eastasia.tts.speech.microsoft.com" : "基础地址或完整的 /chat/completions 地址"
                 }
                 Item { visible: !!sheet.addressError; implicitHeight: 1 }
@@ -162,16 +207,6 @@ AntDialog {
                     color: Theme.danger
                     font.pixelSize: 12
                 }
-                Caption { text: "默认模型"; visible: !sheet.voiceService }
-                AntField {
-                    id: modelInput
-                    objectName: "connectionModel"
-                    Layout.fillWidth: true
-                    visible: !sheet.voiceService
-                    Accessible.name: "模型 ID"
-                    readOnly: sheet.storedSingleVision
-                    placeholderText: sheet.kind === "api" ? "可留空以获取服务模型目录" : "使用官方工具的默认模型"
-                }
                 Caption { text: "API Key"; visible: sheet.usesAddress }
                 AntField {
                     id: secret
@@ -181,8 +216,69 @@ AntDialog {
                     Accessible.name: "API Key"
                     readOnly: sheet.storedSingleVision
                     echoMode: TextInput.Password
+                    onTextEdited: {
+                        sheet.invalidateCatalog()
+                        if (text.trim() && sheet.kind === "api" && !sheet.useSingleVision) debounce.restart()
+                    }
+                    onAccepted: if (!sheet.fetching) sheet.refresh()
                     placeholderText: sheet.record.hasKey ? "已保存，留空沿用"
                         : sheet.provider.id === "mimo-token" ? "套餐密钥（tp- 或 ttp-）" : "服务需要鉴权时填写"
+                }
+                Caption { text: "连接名称" }
+                AntField {
+                    id: nameInput
+                    objectName: "managerName"
+                    Layout.fillWidth: true
+                    Accessible.name: "连接名称"
+                    readOnly: sheet.record.id === "codex-official"
+                    placeholderText: "在模型列表中显示的名称"
+                }
+                Caption { text: "默认模型"; visible: !sheet.voiceService }
+                RowLayout {
+                    visible: !sheet.voiceService
+                    Layout.fillWidth: true
+                    spacing: 6
+                    AntField {
+                        id: modelInput
+                        objectName: "connectionModel"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 80
+                        Accessible.name: "模型 ID"
+                        onTextEdited: sheet.automaticModel = false
+                        readOnly: sheet.storedSingleVision
+                        placeholderText: sheet.kind === "api" ? "自动获取或手动填写模型 ID" : "使用官方工具的默认模型"
+                    }
+                    ActionButton {
+                        objectName: "refreshConnectionModels"
+                        visible: sheet.kind === "api" && !sheet.useSingleVision
+                        enabled: !sheet.fetching && !sheet.addressError && !!endpoint.text.trim()
+                        text: sheet.fetching ? "获取中…" : "刷新"
+                        Accessible.name: "刷新模型列表"
+                        onClicked: sheet.refresh()
+                    }
+                }
+                Caption { text: "可用模型"; visible: choices.visible }
+                AntComboBox {
+                    id: choices
+                    objectName: "apiModelChoices"
+                    visible: sheet.kind === "api" && !sheet.useSingleVision && sheet.options.length > 0
+                    Layout.fillWidth: true
+                    Accessible.name: "可用模型"
+                    model: sheet.options
+                    currentIndex: sheet.options.indexOf(modelInput.text)
+                    displayText: currentIndex < 0 ? "选择模型" : currentText
+                    onActivated: index => {
+                        sheet.automaticModel = false
+                        modelInput.text = sheet.options[index]
+                    }
+                }
+                Item { visible: sheet.catalogFailed; implicitHeight: 1 }
+                LabelText {
+                    visible: sheet.catalogFailed
+                    Layout.fillWidth: true
+                    color: Theme.secondary
+                    text: "未获取到模型，请检查密钥和地址，或手动填写模型 ID。"
+                    wrapMode: Text.Wrap
                 }
                 Caption { visible: !sheet.usesAddress; text: "CLI 路径" }
                 AntField {

@@ -164,6 +164,19 @@ def main():
                       "status": result.get("completionCheck", {}).get("status")})
         return result, seen
 
+    if args.kind == "swift":
+        reply = {"reply": "请确认范围", "commands": []}
+        project = dict(BASE["project"], clips=[])
+        _, first = run("picture-first-cut", [reply], extra={
+            "executionMode": "plan", "prompt": "帮我剪个节奏快一点的短视频",
+            "project": project, "analysis": [{"assetId": "synthetic-a"}]})
+        _, follow = run("picture-follow-up", [reply], extra={
+            "executionMode": "plan", "prompt": "把后面剪紧凑一点"})
+        assert first and "每次切换带来新信息" in first[0]["system"]
+        assert follow and "手动留白和字幕时码" in follow[0]["system"]
+        assert "每次切换带来新信息" not in follow[0]["system"]
+        assert "手动留白和字幕时码" not in first[0]["system"]
+
     for mode in ("missing", "tampered", "forbidden", "private-prompt"):
         denied, seen = execute(executable, args.kind, [completion("passed", [])], extra={"prompt":"字幕写成 /synthetic/private.mp4"} if mode=="private-prompt" else None,
                                envelope=mode!="missing", corrupt=mode=="tampered", forbidden=mode=="forbidden")

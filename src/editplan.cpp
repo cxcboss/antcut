@@ -507,6 +507,11 @@ QJsonArray preferNamedMusic(const QJsonArray &commands, const QJsonObject &music
 }
 
 bool continuous(const QString &intent) {
+    // A local join does not authorize the review pass to ripple every gap.
+    static const QRegularExpression localJoin(QStringLiteral(
+        R"((?:前面|后面|末尾|最后|这|那|选中|指定)(?:的)?(?:这|那)?(?:两|二|三|2|3)(?:段|个镜头|个片段)[^。！？；]{0,12}(?:接起来|接在一起|紧接|无缝衔接))"));
+    if (localJoin.match(intent).hasMatch() && !containsAny(intent, {"全部空白","所有空隙","全部空隙","整片无缝"}))
+        return false;
     return !keepsTiming(intent) && (montage(intent) || durationGoal(intent).second > 0 || containsAny(intent, {
         "把视频剪好", "无黑屏", "不要黑屏", "不要黑场", "不要空白", "不要留空白", "无缝衔接",
         "紧接", "连续短片", "连续成片", "接起来", "接在一起", "收拢空白", "去掉空白", "修复黑屏"}));
