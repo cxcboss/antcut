@@ -910,6 +910,17 @@ bool priorNativeReplays(const QJsonObject &at,const QList<HistoryRow> &universe,
         if (r.seq>=beforeSeq) continue;
         if (r.seq<earliest) break;
         const auto witness=known.constFind(r.seq);
+        // A new edit after undo retires the old redo branch. Prove that
+        // branch from the exact fork on a disposable copy. It must never
+        // advance the active history or become eligible for redo again.
+        if (r.retired && r.undone) {
+            auto fork=copy;
+            if (++vertices>exactNeighborLimit || r.order<=0 || r.order>=orderCeiling ||
+                witness==known.constEnd() || !witness->native ||
+                historyShape(fork)!=witness->shape || !historyReplayExact(fork,r.patch,false)) return false;
+            orderCeiling=r.order;
+            continue;
+        }
         // No jumping around an interposed manual writer, even if a later
         // native replay or two text edits happened to leave the same bytes.
         if (++vertices>exactNeighborLimit || r.undone || r.retired || r.order<=0 || r.order>=orderCeiling ||

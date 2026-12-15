@@ -121,11 +121,14 @@ void runRemove(){
         const QString remoteOwner="把第一条字幕移除，其他内容保持原样";
         ep.received=[&](const Capture&c,QTcpSocket*sock){
             const auto proj=c.context.value("project").toObject();const auto rows=proj.value("clips").toArray();
-            require(c.context.value("prompt")==remoteOwner&&c.images.isEmpty()&&rows.size()==1&&rows.first().toObject().value("id")==caption&&
+            const auto row=rows.first().toObject();
+            const auto alias=row.value("editRef").toString();
+            require(alias.size()==33&&alias.startsWith("C")&&row.value("id")==alias&&
+                row.value("track")=="subtitle"&&!c.rawBody.contains(caption.toUtf8()),"opaque caption alias only");
+            require(c.context.value("prompt")==remoteOwner&&c.images.isEmpty()&&rows.size()==1&&
                 proj.value("assets").toArray().isEmpty()&&!containsPrivate(c.context)&&!c.rawBody.contains("PRIVATE_CAPTION_TEXT")&&
                 !c.rawBody.contains("PRIVATE_MARKER")&&!c.rawBody.contains(middle.toUtf8())&&!c.rawBody.contains("removalBeforeRow"),"minimal actual remote removal scope");
-            const auto alias=rows.first().toObject().value("editRef").toString(caption);
-            Loopback::answer(sock,{{"reply","candidate"},{"commands",QJsonArray{QJsonObject{{"type","remove"},{"clipId",alias},{"ripple",false}}}}});
+            Loopback::answer(sock,{{"reply","candidate"},{"commands",QJsonArray{QJsonObject{{"type","remove"},{"clipId",alias}}}}});
         };
         j=removeTurn(s,db,pid,remoteOwner);const auto noCaption=db.get("documents",pid);proof(db,j,current,noCaption,caption);
         require(ep.posts.size()==1&&ep.error.isEmpty(),"actual remote caption single POST");
