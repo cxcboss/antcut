@@ -1,6 +1,6 @@
 # 剪辑蚁构建与验收交接
 
-适用快照：**0.8.8，Mac Build 46**。先复现本地编译与离线建稿。编译、手剪和下面的最小测试不需要账户、密钥或在线模型。
+版本与构建号见 [CMakeLists.txt](../../CMakeLists.txt)。先复现本地编译与离线建稿。编译、手剪和下面的最小测试不需要账户、密钥或在线模型。
 
 ## 已实际验证到哪一步
 
@@ -27,7 +27,7 @@ cmake --build "$MAC_BUILD" --target AntCut --parallel 4
 
 产物是 `$MAC_BUILD/剪辑蚁.app`。这是开发构建，运行依赖本机的 Qt，尚不是含齐可分发插件、FFmpeg 和语音资源的包。
 
-完整本地包入口为 `scripts/build-mac.sh` 的 `--package`。它部署 Qt、复制资源、临时签名，并可能替换**该检出目录**下已有的 `剪辑蚁.app`，只在专用检出使用。`--release-zip` 只是生成本地 ZIP 的模式。本仓不能单独提供完整包使用的 FFmpeg：`ANTCUT_MAC_MEDIA_RUNTIME` 必须指向已核验、非链接的本地供给目录；`src/assistant/package_mac_media.py` 按 `PINS` 检查 `ffmpeg`、`ffprobe`、源码归档/签名及许可证/出处。不要用 PATH 上另一版工具或旧供给脚本替代。完整包另需 Whisper、说话人组件、Node/语音适配器和 HyperFrames 浏览器运行时；依赖未缓存时，脚本会拉取公共依赖。供给缺失或校验失败就留在开发构建，不跳过校验。
+完整本地包入口为 `scripts/build-mac.sh` 的 `--package`。它部署 Qt、复制资源、临时签名，并可能替换**该检出目录**下已有的 `剪辑蚁.app`，只在专用检出使用。`--release-zip` 只是生成本地 ZIP 的模式。默认从 `~/Library/Caches/AntCutSDK/ffmpeg-9.0.3-arm64` 读取已核验的本地组件，可用 `ANTCUT_MAC_MEDIA_RUNTIME` 指定其他非链接目录。编译前和入包时，`src/assistant/package_mac_media.py` 按 Xcode 27.2 或 27.3 的整套校验值检查 `ffmpeg`、`ffprobe`、源码归档/签名及许可证/出处。不要用 PATH 上另一版工具或旧供给脚本替代。完整包另需 Whisper、说话人组件、Node/语音适配器和 HyperFrames 浏览器运行时；依赖未缓存时，脚本会拉取公共依赖。供给缺失或校验失败就留在开发构建，不跳过校验。
 
 ## 2. Windows：先编出 x64 Release
 

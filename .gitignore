@@ -23,3 +23,16 @@
 __pycache__/
 *.pyc
 *.log
+
+# Local application data and in-source CMake / CTest output
+connection-keys/
+*.sqlite3-journal
+/CMakeCache.txt
+/CMakeFiles/
+/Testing/
+/cmake_install.cmake
+/CTestTestfile.cmake
+/compile_commands.json
+/.ninja_deps
+/.ninja_log
+/build.ninja
