@@ -152,7 +152,11 @@ void Studio::cancelCaptions(const QString &clipId) {
     }
     if (process) {
         process->kill();
+#ifdef Q_OS_MAC
+        if (!process->running()) process->deleteLater();
+#else
         if (process->state() == QProcess::NotRunning) process->deleteLater();
+#endif
     }
     finishTranscription(clipId, "cancelled", "已取消本地字幕识别");
 }
@@ -171,22 +175,26 @@ void Studio::launchTranscriptionProcess(const QString &projectId, const QString 
 #else
     const auto &launchArgs = arguments;
 #endif
-    auto *process = new QProcess(this);
-#ifdef Q_OS_WIN
+    // macOS can lose Qt's process-wide SIGCHLD handler after other media work.
+    // Use the same PID-based completion and cancellation as the assistant.
+    auto *process = new AssistantProcess(this);
+#ifndef Q_OS_MAC
     if (!workDir.isEmpty()) process->setWorkingDirectory(workDir);
+    process->setStandardOutputFile(QProcess::nullDevice());
 #endif
     transcriptionProcess = process;
-    process->setStandardOutputFile(QProcess::nullDevice());
     auto stderrTail = std::make_shared<QByteArray>();
     const auto readErrors = [process, stderrTail] {
         stderrTail->append(process->readAllStandardError());
         if (stderrTail->size() > 8192) stderrTail->remove(0, stderrTail->size() - 8192);
     };
-    connect(process, &QProcess::readyReadStandardError, this, readErrors);
+    connect(process, &AssistantProcess::readyReadStandardError, this, readErrors);
     const auto done = [this, process, clipId, readErrors, stderrTail, completed = std::move(completed)](const QString &error) {
         process->deleteLater();
         if (transcriptionProcess != process) return;
         transcriptionProcess.clear();
+        Diagnostics::record("caption.tool", {{"result", error.isEmpty() ? "completed" : "failed"},
+            {"reason", error.isEmpty() ? QString() : Diagnostics::errorCode(error)}});
         readErrors();
         try {
             completed(error, *stderrTail);
@@ -197,10 +205,16 @@ void Studio::launchTranscriptionProcess(const QString &projectId, const QString 
             finishTranscription(clipId, "failed", QString::fromUtf8(exception.what()));
         }
     };
+#ifdef Q_OS_MAC
+    connect(process, &AssistantProcess::failedToStart, this, [done](const QString &) {
+        done(QStringLiteral("无法启动本地工具"));
+    });
+#else
     connect(process, &QProcess::errorOccurred, this, [done](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) done(QStringLiteral("无法启动本地工具"));
     });
-    connect(process, &QProcess::finished, this, [done](int code, QProcess::ExitStatus status) {
+#endif
+    connect(process, &AssistantProcess::finished, this, [done](int code, QProcess::ExitStatus status) {
         done(code == 0 && status == QProcess::NormalExit ? QString() : QStringLiteral("本地工具处理失败"));
     });
     connect(this, &Studio::projectChanged, process, [this, process, projectId, clipId] {
@@ -209,7 +223,12 @@ void Studio::launchTranscriptionProcess(const QString &projectId, const QString 
             (clipId != timelineTask && indexOfId(current["clips"].toArray(), clipId) < 0)) cancelCaptions(clipId);
     });
     QTimer::singleShot(0, process, [this, process, program, launchArgs] {
-        if (transcriptionProcess == process) process->start(program, launchArgs);
+        if (transcriptionProcess != process) return;
+#ifdef Q_OS_MAC
+        process->start(program, QProcessEnvironment::systemEnvironment(), {}, launchArgs);
+#else
+        process->start(program, launchArgs);
+#endif
     });
 }
 

@@ -677,7 +677,7 @@ class Studio : public QObject {
     qint64 beatDraftEpoch = 0;
     void beatDraftIssue(const QString &reason, const QString &message);
     QString activeTranscriptionClip;
-    QPointer<QProcess> transcriptionProcess;
+    QPointer<AssistantProcess> transcriptionProcess;
     QPointer<QFutureWatcherBase> transcriptionPostprocess;
     struct CaptionRun;
     void startCaptions(const QString &key, bool wholeTimeline, bool review = false);

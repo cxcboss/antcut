@@ -417,7 +417,15 @@ int main(int argc, char **argv) {
                 studio.managerModelChoices().value("fixture") == "fixture-manager", "模型选择未分开");
         studio.attachUrls(urls.mid(0, 3));
         studio.send("第一组请用儿童解说风格剪辑这三个视频，不要导出。");
-        waitFor([&] { return endpoint.pendingEdits.size() >= 2; }, "首批进入两条剪辑计划");
+        try {
+            waitFor([&] { return endpoint.pendingEdits.size() >= 2; }, "首批进入两条剪辑计划");
+        } catch (...) {
+            qWarning() << "Batch scheduling: threads" << QThread::idealThreadCount()
+                       << "limit" << studio.filmParallel() << "projects" << studio.projects().size()
+                       << "managers" << endpoint.managers.size() << "vision" << endpoint.visionBatches
+                       << "pending" << endpoint.pendingEdits.size() << "plans" << studio.homePlans().size();
+            throw;
+        }
         studio.attachUrls(urls.mid(3));
         studio.send("第二组也照儿童解说剪辑，不要导出。");
         waitFor([&] { return endpoint.managers.size() >= 2 && studio.projects().size() == 5; },

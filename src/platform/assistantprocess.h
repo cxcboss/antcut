@@ -14,7 +14,9 @@ class AssistantProcess final : public QObject {
     explicit AssistantProcess(QObject *parent);
     ~AssistantProcess() override;
 
-    void start(const QString &program, const QProcessEnvironment &environment, const QByteArray &request);
+    void start(const QString &program, const QProcessEnvironment &environment, const QByteArray &request,
+               const QStringList &arguments = {});
+    bool running() const { return pid > 0; }
     void terminate();
     void kill();
     QByteArray readAllStandardOutput();

@@ -1,5 +1,6 @@
 #include "common.h"
 #include "core/edits.h"
+#include "core/diagnostics.h"
 #include "media/audiotiming.h"
 #include "media/mediaengine.h"
 #include "studio.h"
@@ -12,6 +13,10 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <cstdio>
+#ifdef Q_OS_MAC
+#include <csignal>
+#include <QScopeGuard>
+#endif
 
 namespace {
 void writeTestAudio(const QString &path, bool silent = false) {
@@ -175,6 +180,7 @@ int main(int argc, char **argv) {
         }
         QTemporaryDir temp;
         require(temp.isValid(), "无法创建测试目录");
+        Diagnostics::Session logs(temp.filePath("logs"));
         const auto path = temp.filePath("测 试音频.wav");
         writeTestAudio(path);
         const auto silentPath = temp.filePath("静音.wav");
@@ -291,9 +297,19 @@ int main(int argc, char **argv) {
         require(studio.project().value("clips") == originalClips, "口播文稿编辑应一次撤销");
 
         qputenv("ANT_TRANSCRIPTION_TEST_MODE", "success");
-        studio.generateTimelineCaptions();
-        require(waitForTask(studio, "@timeline", "succeeded").value("captionCount") == 4,
-                "全片应仅识别两个有效声音片段");
+        {
+#ifdef Q_OS_MAC
+            // Another loaded framework may have replaced the Qt child signal handler.
+            struct sigaction prior{}, reset{};
+            reset.sa_handler = SIG_DFL;
+            sigemptyset(&reset.sa_mask);
+            require(sigaction(SIGCHLD, &reset, &prior) == 0, "无法模拟子进程信号被接管");
+            const auto restore = qScopeGuard([&] { sigaction(SIGCHLD, &prior, nullptr); });
+#endif
+            studio.generateTimelineCaptions();
+            require(waitForTask(studio, "@timeline", "succeeded").value("captionCount") == 4,
+                    "全片应仅识别两个有效声音片段");
+        }
         require(recognized(studio, source).size() == 2 && recognized(studio, other).size() == 2 &&
                 recognized(studio, other).first().toMap().value("startMs") == 6000, "全片口播字幕定位错误");
         studio.undo();
@@ -342,6 +358,20 @@ int main(int argc, char **argv) {
             require(recognized(studio, source) == regenerated, "识别未得可用结果时必须保留旧字幕");
             studio.clearError();
         }
+        bool loggedSuccess = false, loggedFailure = false;
+        const QDir logDirectory(Diagnostics::activeDirectory());
+        for (const auto &name : logDirectory.entryList({"AntCut-*.log"}, QDir::Files)) {
+            QFile file(logDirectory.filePath(name));
+            require(file.open(QIODevice::ReadOnly), "无法打开字幕日志");
+            while (!file.atEnd()) {
+                const auto row = QJsonDocument::fromJson(file.readLine()).object();
+                if (row.value("event") != "caption.tool") continue;
+                const auto data = row.value("data").toObject();
+                loggedSuccess |= data.value("result") == "completed";
+                loggedFailure |= data.value("result") == "failed" && !data.value("reason").toString().isEmpty();
+            }
+        }
+        require(loggedSuccess && loggedFailure, "缺少字幕工具完成或失败记录");
         invoke(studio, "generateCaptions", noTrack);
         waitForTask(studio, noTrack, "failed");
         require(recognized(studio, noTrack).isEmpty(), "无音轨片段不得添加字幕");

@@ -28,7 +28,8 @@ bool configurePipe(const Pipe &pipe, int parentSide) {
            fcntl(pipe.fds[parentSide], F_SETFL, O_NONBLOCK) == 0;
 }
 
-int spawnAssistant(QByteArray path, const QProcessEnvironment &environment, int in, int out, int err, pid_t &pid) {
+int spawnAssistant(QByteArray path, const QProcessEnvironment &environment, const QStringList &arguments,
+                   int in, int out, int err, pid_t &pid) {
     QList<QByteArray> variables;
     for (const auto &entry : environment.toStringList())
         variables.append(entry.toUtf8());
@@ -36,7 +37,13 @@ int spawnAssistant(QByteArray path, const QProcessEnvironment &environment, int 
     for (auto &entry : variables)
         env.append(entry.data());
     env.append(nullptr);
-    char *args[] = {path.data(), nullptr};
+    QList<QByteArray> encoded;
+    for (const auto &argument : arguments)
+        encoded.append(argument.toUtf8());
+    QList<char *> args{path.data()};
+    for (auto &argument : encoded)
+        args.append(argument.data());
+    args.append(nullptr);
 
     posix_spawn_file_actions_t files;
     int result = posix_spawn_file_actions_init(&files);
@@ -48,7 +55,7 @@ int spawnAssistant(QByteArray path, const QProcessEnvironment &environment, int 
         if (!result) result = posix_spawn_file_actions_adddup2(&files, in, STDIN_FILENO);
         if (!result) result = posix_spawn_file_actions_adddup2(&files, out, STDOUT_FILENO);
         if (!result) result = posix_spawn_file_actions_adddup2(&files, err, STDERR_FILENO);
-        if (!result) result = posix_spawn(&pid, path.constData(), &files, &attributes, args, env.data());
+        if (!result) result = posix_spawn(&pid, path.constData(), &files, &attributes, args.data(), env.data());
         posix_spawnattr_destroy(&attributes);
     }
     posix_spawn_file_actions_destroy(&files);
@@ -76,7 +83,8 @@ void AssistantProcess::Channel::close() {
     ::close(std::exchange(fd, -1));
 }
 
-void AssistantProcess::start(const QString &program, const QProcessEnvironment &environment, const QByteArray &request) {
+void AssistantProcess::start(const QString &program, const QProcessEnvironment &environment, const QByteArray &request,
+                             const QStringList &arguments) {
     Pipe stdinPipe, stdoutPipe, stderrPipe;
     int noSignal = 1;
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, stdinPipe.fds) != 0 ||
@@ -87,7 +95,7 @@ void AssistantProcess::start(const QString &program, const QProcessEnvironment &
         return;
     }
     pid_t child = 0;
-    const int error = spawnAssistant(QFile::encodeName(program), environment,
+    const int error = spawnAssistant(QFile::encodeName(program), environment, arguments,
                                      stdinPipe.fds[0], stdoutPipe.fds[1], stderrPipe.fds[1], child);
     if (error) {
         emit failedToStart(QString::fromLocal8Bit(strerror(error)));

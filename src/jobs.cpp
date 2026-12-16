@@ -88,6 +88,17 @@ bool requestsTimelineRebuild(const QString &text) {
     return clear.match(text).hasMatch() && recut.match(text).hasMatch() &&
         !containsAny(text, {"不要清空", "不用清空", "别清空", "不清空", "保留旧时间线", "保留原时间线"});
 }
+// Keep a second project moving on four-core desktops when a batch is
+// waiting for a remote plan. Larger machines retain the three-thread budget.
+constexpr int editCapacity(int threads, quint64 memory) {
+    const int minimum = threads >= 4 && memory >= (quint64(8) << 30) ? 2 : 1;
+    return qBound(minimum, threads / 3, memory >= (quint64(16) << 30) ? 4 : 2);
+}
+static_assert(editCapacity(4, quint64(16) << 30) == 2);
+static_assert(editCapacity(2, quint64(16) << 30) == 1);
+static_assert(editCapacity(4, quint64(4) << 30) == 1);
+static_assert(editCapacity(12, quint64(16) << 30) == 4);
+
 quint64 physicalMemoryBytes() {
 #ifdef Q_OS_MACOS
     quint64 bytes = 0;
@@ -2798,7 +2809,7 @@ void Studio::pump() {
                 continue;
             if(start(j))managing = managing || j["stage"] != "awaitAnalysis";
         }
-        const int capacity = qBound(1, QThread::idealThreadCount()/3, physicalMemoryBytes() >= (quint64(16)<<30) ? 4 : 2);
+        const int capacity = editCapacity(QThread::idealThreadCount(), physicalMemoryBytes());
         while (editing < qMin(capacity,filmParallel())) {
             auto next = waiting.end();
             for (auto it = waiting.begin(); it != waiting.end(); ++it) {
