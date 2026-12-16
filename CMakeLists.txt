@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
-project(AntCut VERSION 0.8.9 LANGUAGES CXX)
-set(ANT_BUNDLE_BUILD 47)
+project(AntCut VERSION 0.8.10 LANGUAGES CXX)
+set(ANT_BUNDLE_BUILD 48)
 option(ANTCUT_RUST_TIMELINE "Use Rust for the validated timeline overlap scan" OFF)
 option(ANTCUT_TARGET_PILOT "Enable the Rust local single-clip target pilot" OFF)
 option(ANTCUT_TYPED_INTENT_PILOT "Developer-only typed intent host validation pilot" OFF)
