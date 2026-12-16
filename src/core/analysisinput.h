@@ -33,13 +33,17 @@ inline QJsonObject analysisSampling(const QJsonArray &ranges, int sourceEdge, in
     const int spacing = constrained ? 6000 : shortClip ? 2500 : 4000;
     const int budget = libraryScan ? (constrained ? 3 : 5) : (constrained ? 12 : 20);
     QList<int> counts(ranges.size(), 1);
-    if (titleScan && ranges.size() == 1) {
+    // The editor's cached observations also feed later project naming.
+    // Cover the beginning, middle and end of a short cut on low-core hosts.
+    const bool threePartScan = ranges.size() == 1 &&
+        (titleScan || (constrained && !libraryScan && shortClip && duration >= 6000));
+    if (threePartScan) {
         const auto range = ranges.first().toObject();
         const auto span = range["endMs"].toInteger() - range["startMs"].toInteger();
         counts[0] = span >= 1400 ? 3 : span >= 700 ? 2 : 1;
     }
     // Give every retained interval a frame, then distribute remaining samples over the largest gaps.
-    for (auto total = titleScan && ranges.size() == 1 ? counts.first() : ranges.size(); total < budget; ++total) {
+    for (auto total = threePartScan ? counts.first() : ranges.size(); total < budget; ++total) {
         qint64 widest = spacing;
         qsizetype which = -1;
         for (qsizetype i = 0; i < ranges.size(); ++i) {

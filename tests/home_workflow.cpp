@@ -1,4 +1,5 @@
 #include "common.h"
+#include "core/analysisinput.h"
 #include "core/connectionkeys.h"
 #include "core/managercontext.h"
 #include "media/mediaengine.h"
@@ -144,7 +145,8 @@ class Endpoint {
                     if (model != "fixture-manager" || shots.size() < 3 ||
                         shots.first().toObject()["timeMs"].toInteger() >= shots.last().toObject()["timeMs"].toInteger() ||
                         !system.contains("开头、中段和结尾") || !client.toString().contains("浅色方块"))
-                        violations << "命名模型没有收到按成片时间排列的画面证据";
+                        violations << QString("命名模型没有收到按成片时间排列的画面证据，画面数 %1，含主体 %2")
+                            .arg(shots.size()).arg(client.toString().contains("浅色方块"));
                     ++contentTitles;
                     answer(socket, {{"reply", ""}, {"commands", QJsonArray{
                         QJsonObject{{"type", "renameProject"}, {"name", returnSceneDescription
@@ -365,6 +367,11 @@ int main(int argc, char **argv) {
     try {
         QTemporaryDir area;
         require(area.isValid(), "无法创建临时资料库");
+        const QJsonArray eightSeconds{QJsonObject{{"startMs",0},{"endMs",8000}}};
+        const auto lowCore = analysisSampling(eightSeconds,160,4,quint64(16)<<30);
+        require(lowCore["samples"].toArray().size()==3 && lowCore["workers"]==1 &&
+                lowCore["samples"]==analysisSampling(eightSeconds,160,4,quint64(16)<<30,false,true)["samples"],
+                "四核剪辑采样未覆盖后续命名需要的开头、中段和结尾");
         verifyProjectGrounding(area.filePath("project-grounding"));
         const auto source = area.filePath("合成片段.mp4");
 #ifdef Q_OS_WIN

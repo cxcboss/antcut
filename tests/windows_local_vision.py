@@ -22,8 +22,9 @@ def main(worker, check_ollama=False):
         sampling = dict(samples=[dict(**interval, sampleMs=(start + end) // 2)], maxEdge=640)
         reply = invoke("analyze", path, assetKind=kind, sourceRanges=[interval], sampling=sampling)
         assert reply["usage"]["remoteRequests"] == 0, reply
+        assert reply["analysis"]["source"] == "FFmpeg + SqueezeNet + Tesseract", reply
         segment, = reply["analysis"]["segments"]
-        assert start <= segment["sampleMs"] < end and "Tesseract" in segment["visualProvider"], segment
+        assert start <= segment["sampleMs"] < end and "visualProvider" not in segment, segment
         return segment
 
     # The clock face is drawn from simple geometric primitives; it contains no name or object label.
@@ -41,6 +42,7 @@ def main(worker, check_ollama=False):
                        sampling=dict(samples=[dict(**scope, sampleMs=2500)], maxEdge=640),
                        connection=dict(kind="local", vision=True, visionModel="qwen3-vl:2b",
                                        visionEndpoint="http://127.0.0.1:11438/v1"))
+        assert reply["analysis"]["source"] == "FFmpeg + SqueezeNet + Tesseract", reply
         segment, = reply["analysis"]["segments"]
         assert segment["description"] and segment["visualProvider"] == "qwen3-vl:2b", reply
         assert reply["usage"]["output"] > 0 and reply["usage"]["remoteRequests"] == 0, reply
