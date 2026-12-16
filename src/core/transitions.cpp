@@ -11,7 +11,8 @@ struct Preset {
     qint64 duration;
 };
 const QList<Preset> &presets() {
-    static const QList<Preset> values{
+    static const QList<Preset> values=[] {
+        QList<Preset> rows{
         {Kind::Dissolve, "dissolve", "叠化", "基础", "柔和过渡、时间经过、收尾", 340},
         {Kind::BlackDip, "black-dip", "淡黑", "基础", "段落结束、场景换章", 440},
         {Kind::WhiteFlash, "white-flash", "白闪", "光效", "短促强调、踩点、动作变化", 180},
@@ -22,7 +23,18 @@ const QList<Preset> &presets() {
         {Kind::WhipUp, "whip-up", "向上甩镜", "镜头", "竖屏场景切换、向上运动", 250},
         {Kind::WhipDown, "whip-down", "向下甩镜", "镜头", "竖屏场景切换、向下运动", 250},
         {Kind::CameraMove, "camera-move", "自定义运镜", "镜头", "按两个镜头的运动方向设计平移和推拉", 320}
-    };
+        };
+        const QStringList basics{"柔光","墨色","雾白","金晕","蓝调","暮色","晨曦","琥珀","深海","茶绿","暖灰","樱粉","月白","紫夜","银幕","透光","暖闪"};
+        for(int i=0;i<basics.size();++i)
+            rows.append({Kind::Graphic,"tone-"+QString::number(i),basics[i],"基础","色调呼吸、场景分隔",i==16?220:400});
+        const QStringList moves{"左上","右上","左下","右下","向左","向右","向上","向下","中心"};
+        for (int i=0;i<18;++i)
+            rows.append({Kind::Glide,"glide-"+QString::number(i),moves[i%9]+(i<9?"轻推":"急拉"),"镜头","保持运动方向，主体衔接",i<9?390:240});
+        const QStringList masks{"暖帘","圆窗","菱形","光圈","百叶","横帘","斜切","反斜切","左右开幕","上下开幕","棋盘","错落方格","波浪","扇面","星芒","折扇","胶片","快门","双圆","花瓣","水滴","书页","窗格","斜纹","印章"};
+        for(int i=0;i<masks.size();++i)
+            rows.append({Kind::Graphic,"mask-"+QString::number(i),masks[i],"创意","造型遮罩、主题换场",i==0?680:460});
+        return rows;
+    }();
     return values;
 }
 const Preset *find(const QString &id) {
@@ -85,6 +97,8 @@ QList<Cut> cuts(const QJsonObject &document) {
             const auto duration = qMin(maxDuration(cut, preset->kind), saved["durationMs"].toInteger());
             if (duration >= minimum(document)) {
                 cut.kind = preset->kind;
+                cut.presetId=preset->id;
+                cut.tint=saved["tint"].toString();
                 cut.duration = duration;
                 if (preset->kind == Kind::CameraMove) cut.camera = customMotion(saved["motion"].toObject());
             }
@@ -97,7 +111,7 @@ QList<Cut> cuts(const QJsonObject &document) {
 QJsonArray cutRows(const QJsonObject &doc) {
     QJsonArray result;
     for (const auto &cut : cuts(doc)) {
-        const auto preset = find(cut.kind);
+        const auto preset = find(cut.presetId);
         QJsonObject row{{"atMs", cut.at}, {"leftClipId", cut.leftId}, {"rightClipId", cut.rightId},
                                   {"transitionId", preset ? preset->id : QString()},
                                   {"name", preset ? preset->name : QString()}, {"durationMs", cut.duration},
@@ -164,6 +178,10 @@ QString apply(QJsonObject &doc, const QJsonObject &args) {
         require(requested > 0 && requested <= 1500, "转场时长无效");
         QJsonObject transition{{"id", preset->id}, {"fromClipId", chosen->leftId},
                                {"durationMs", std::clamp(requested, minimum(doc), limit)}};
+        if (preset->kind==Kind::Graphic && preset->id.startsWith("mask-")) {
+            const auto tint=args.value("tint").toString(clip.value("transition").toObject()["tint"].toString());
+            if(tint.contains(QRegularExpression("^#[0-9a-fA-F]{6}$")))transition["tint"]=tint;
+        }
         if (preset->kind == Kind::CameraMove) {
             const auto settings = args.contains("motion") ? args["motion"] :
                 clip.value("transition").toObject().value("motion");
@@ -203,6 +221,12 @@ QJsonArray renderClips(const QJsonObject &document, const QList<Cut> &list) {
         assets.insert(asset["id"].toString(), asset);
     }
     for (const auto &cut : list) {
+        if(cut.kind==Kind::Graphic) {
+            // Generated layers live only in the render graph, below manual annotations.
+            rendered.prepend(QJsonObject{{"track","sticker"},{"id","__cut/"+cut.rightId},
+                {"stickerId","__cut"},{"mask",cut.presetId},{"tint",cut.tint},{"videoLaneOrder",-1},
+                {"startMs",cut.at-cut.before()},{"durationMs",cut.duration}});
+        }
         if (cut.kind != Kind::Dissolve) continue;
         auto outgoing = rendered.at(indexOfId(rendered, cut.leftId)).toObject();
         const auto asset = assets.value(outgoing["assetId"].toString());
@@ -229,6 +253,13 @@ QJsonArray renderClips(const QJsonObject &document, const QList<Cut> &list) {
 
 Motion motion(const Cut &cut, bool outgoing) {
     switch (cut.kind) {
+    case Kind::Glide: {
+        static constexpr int dx[]={-1,1,-1,1,-1,1,0,0,0},dy[]={-1,-1,1,1,0,0,-1,1,0};
+        const auto i=qBound(0,cut.presetId.mid(6).toInt(),17);
+        const double z=i<9?(outgoing?.17:.08):(outgoing?.18:.48);
+        const double shift=(outgoing?1:-1)*z*.45;
+        return {z,shift*dx[i%9],shift*dy[i%9]};
+    }
     case Kind::ZoomIn: return {outgoing ? .28 : .12, 0, 0};
     case Kind::ZoomOut: return {outgoing ? .12 : .30, 0, 0};
     case Kind::WhipLeft: return {.28, outgoing ? -.13 : .13, 0};

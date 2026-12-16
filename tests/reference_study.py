@@ -75,7 +75,14 @@ def check(executables, folder):
             if isinstance(content, list):
                 payload = json.loads(content[0]["text"])
                 frames = payload["frames"]
-                assert len(frames) == len(content) - 1 and str(video) not in content[0]["text"]
+                assert str(video) not in content[0]["text"]
+                sheets = payload.get("sheets", [])
+                if sheets:
+                    assert len(content) - 1 == len(sheets) <= 12
+                    assert [i for sheet in sheets for i in sheet["frameIndices"]] == list(range(len(frames)))
+                    assert frames[0]["atMs"] <= 1300 and frames[-1]["atMs"] >= 238000
+                else:
+                    assert len(frames) == len(content) - 1
                 for part in content[1:]:
                     assert base64.b64decode(part["image_url"]["url"].split(",", 1)[1]).startswith(b"\xff\xd8")
                 if packet["model"] == "fixture-study":
@@ -88,8 +95,9 @@ def check(executables, folder):
                           "examples": [{"frame": 0, "scene": "色块", "line": "编造的台词",
                                         "reason": "先设观察目标", "edit": "保留揭晓"}]}
                 if packet["model"].startswith("fixture-long"):
+                    with_speech = [frame for frame in frames if frame.get("spokenCues")]
                     answer["examples"] = [{"frame": frame["frame"], "scene": "色块", "reason": "观察"}
-                                          for frame in frames]
+                                          for frame in (with_speech or frames)[:6]]
             else:
                 assert packet["model"] == "fixture-plan"
                 style = json.loads(content)["style"]
@@ -132,21 +140,30 @@ def check(executables, folder):
                 scoped = run(executable, **learning, connection=dict(route, model="fixture-scoped"),
                              sourceRangesByPath={str(video): [{"startMs": 3900, "endMs": 5400}]})
                 assert 3900 <= scoped["style"]["referenceStudy"]["examples"][0]["atMs"] < 5400
-                run(executable, op="plan", connection=dict(route, model="fixture-plan"),
-                    prompt="按这个风格处理当前素材", project={"clips": [], "assets": []}, style=style)
+                plan = {"prompt": "按这个风格处理当前素材", "project": {"clips": [], "assets": []},
+                        "style": {"referenceStudy": {"editingRules": profile["editingRules"]}}}
+                data = json.dumps(plan, ensure_ascii=False, separators=(",", ":"))
+                run(executable, op="plan", connection=dict(route, model="fixture-plan"), **plan,
+                    providerEnvelope={"version": 1, "payloadJson": data, "sha256": hashlib.sha256(data.encode()).hexdigest()})
                 request = dict(learning, path=str(long_video), paths=[str(long_video)],
                                connection=dict(route, model="fixture-long"))
                 # Without a transcript, a visual study may only claim evidence from its frames.
-                # The old fake local Whisper must never supply captions to this cloud request.
+                # The failing recognizer and a stale cached cue must never supply invented captions.
                 subtitle = long_video.with_suffix(".srt")
                 subtitle.unlink(missing_ok=True)
                 log = Path(long_env["ANT_TEST_WHISPER_LOG"])
                 log.unlink(missing_ok=True)
                 visual = run(executable, env=long_env, **request)["style"]["referenceStudy"]
-                assert visual["sampledFrames"] == 12 and visual["matchedFrames"] == 0, visual
+                native = "visualScanMs" in visual.get("rhythm", {})
+                expected = 36 if native else 12
+                assert visual["sampledFrames"] == expected and visual["matchedFrames"] == 0, visual
                 assert not visual["timedSpeech"] and visual["speechSource"] != "localAsr", visual
                 assert all(not row.get("line") for row in visual["examples"]), visual
-                assert not log.exists(), "Cloud learning invoked local ASR"
+                if native:
+                    assert visual["speechWindowsRead"] == 0 and visual["speechScannedMs"] == 0, visual
+                    log.unlink(missing_ok=True)
+                else:
+                    assert not log.exists(), "Cloud learning invoked local ASR"
 
                 def stamp(ms):
                     return f"00:{ms // 60000:02}:{ms // 1000 % 60:02},{ms % 1000:03}"
@@ -155,7 +172,7 @@ def check(executables, folder):
                     f"{i + 1}\n{stamp(9500 + i * 20000)} --> {stamp(10500 + i * 20000)}\n" +
                     ("(upbeat music)" if i == 11 else f"Tone {i}") for i in range(12)), encoding="utf8")
                 complete = run(executable, env=long_env, **request)["style"]["referenceStudy"]
-                assert complete["matchedFrames"] == 11 and complete["sampledFrames"] == 12, complete
+                assert complete["matchedFrames"] == 11 and complete["sampledFrames"] == expected, complete
                 assert complete["matchedExamples"] == 6 and complete["speechSource"] == "timedSubtitle", complete
                 assert [item["line"] for item in complete["examples"]] == [f"Tone {i}" for i in range(6)], complete
                 clipped = run(executable, env=long_env, **request, sourceRangesByPath={str(long_video): [

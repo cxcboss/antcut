@@ -1,4 +1,5 @@
 #include "selectionintentproposal.h"
+#include "filmboard.h"
 #include <QCryptographicHash>
 #include <QJsonDocument>
 #include "media/stickers.h"
@@ -204,10 +205,12 @@ Studio::Studio(const QString &path, MediaEngine *m, QObject *parent)
     jobProgressTimer.setSingleShot(true);
     jobProgressTimer.setInterval(80);
     connect(&jobProgressTimer, &QTimer::timeout, this, &Studio::jobsChanged);
-    connect(this, &Studio::jobsChanged, this, [this] {
+    connect(this, &Studio::jobsChanged, this, [this, lastManual = false]() mutable {
         jobProgressTimer.stop();
         const auto value = busy();
-        if (value != lastBusy) {
+        const bool manual = value && runningFilm(projectId());
+        if (value != lastBusy || manual != lastManual) {
+            lastManual = manual;
             lastBusy = value;
             emit busyChanged();
         }
@@ -1071,7 +1074,7 @@ bool Studio::busy() const {
 }
 void Studio::guardManual() const {
     require(scope() != "home", "请先打开草稿");
-    require(!isLocked(scope()), "AI 正在修改草稿，可以先停止本轮");
+    require(!isLocked(scope()) || runningFilm(scope()), "AI 正在修改草稿，可以先停止本轮");
 }
 // Shared readback of immutable receipt/job ownership. Neither the reply nor
 // a saved bit alone counts; callers also check the actual Store history.
@@ -1617,9 +1620,16 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
             require(useView && type == "trim" && sameEditBasis(tail->expected, after), "修剪结果与预览不符");
         }
         require(manual ? sameEditBasis(before, live) : before == live, "草稿已变化，请重开后重试");
+        if(job.value("filmVersion")==1) {
+            const auto active=db.get("jobs",round);
+            require(FilmBoard::fresh(active,live),"素材已变化，请重新关联");
+            require(activeJobs.contains(round)&&active.value("status")=="running"&&active.value("stage")=="execute"&&
+                active.value("projectId")==id&&active.value("filmRevision")==live.value("revision")&&
+                active.value("index")==job.value("index")&&!active.value("filmReplan").toBool(),"时间线已变化，请继续剪辑");
+        }
         if (useView) {
             require(viewCurrent() && sameEditBasis(view, live), "草稿已变化，请重开后重试");
-            require(!isLocked(id), "AI 正在修改草稿，可以先停止本轮");
+            require(!isLocked(id) || runningFilm(id), "AI 正在修改草稿，可以先停止本轮");
         }
         if (manual) after.insert("openedAt", live.value("openedAt"));
         const auto previousSeq = manual && !patch.isEmpty() ? editSeq(db.history(id, 1)) : 0;
@@ -1729,6 +1739,8 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
             require(after.value("id") == id, "草稿标识不一致");
             db.saveDocument(after);
             db.record(id, actor, label, round, patch);
+            if (manual && autoMemory() && FilmBoard::rememberAppearance(db,after,patch))
+                QTimer::singleShot(0,this,&Studio::settingsChanged);
             if (actor=="AI" && (type=="addSticker" || type=="createGraphic" || type=="setSticker") &&
                 !after.value("internalTimelineDraft").toBool()) {
                 for (const auto &v : after.value("clips").toArray()) {
@@ -1740,7 +1752,7 @@ bool Studio::edit(const QString &id, const QString &type, QJsonObject args, cons
                     if (!art) continue;
                     QJsonObject design;
                     for (auto k : {"stickerId","stickerText","stickerColor","stickerTextColor","stickerBackgroundColor",
-                            "stickerOpacity","stickerTextOpacity","stickerBackgroundOpacity","stickerRotation","stickerMotion","stickerMotionMs","stickerScale",
+                            "stickerOpacity","stickerTextOpacity","stickerBackgroundOpacity","stickerRotation","stickerMotion","stickerMotif","stickerExit","stickerExitMode","stickerMotionMs","stickerScale",
                             "stickerWidth","stickerHeight","stickerRadius","stickerPadding","stickerFontSize","graphic"})
                         if (c.contains(k)) design[k]=c.value(k);
                     const auto key="preset-"+ScopeEvidence::snapshotHash(design);
@@ -2106,7 +2118,7 @@ void Studio::perform(const QString &type, const QVariantMap &input) {
         }
         QString id = a["projectId"].toString(current.value("id").toString());
         require(!id.isEmpty(), "请先选择一个项目");
-        require(!isLocked(id), "AI 正在修改这个项目，可以先停止任务");
+        require(!isLocked(id) || (id==scope()&&runningFilm(id)&&!QStringList{"trashProject","relinkAsset","makeProxy","moveProject","restoreProject"}.contains(type)), "AI 正在修改这个项目，可以先停止任务");
         if (type == "makeProxy" || type == "relinkAsset") {
             assetCommand(id, type, a);
             return;
@@ -2535,4 +2547,87 @@ void Studio::say(const QString &s, const QString &text, const QJsonObject &job) 
         recordMessage(s, message);
     }
     emit conversationChanged();
+}
+
+QVariantList Studio::sessionBatches() const {
+    QJsonArray rows;
+    for (const auto &id : sessionBatchJobs) {
+        const auto job = db.get("jobHeads",id);
+        if (!job.value("batchId").toString().isEmpty()) rows.append(job);
+    }
+    return newest(rows,"createdAt");
+}
+
+void Studio::expireTrash() {
+    safe([&] {
+        QStringList expired;
+        const auto cutoff = QDateTime::currentDateTimeUtc().addDays(-7);
+        for (const auto &value : db.list("projects")) {
+            const auto head = value.toObject();
+            const auto date = QDateTime::fromString(head.value("trashedAt").toString(), Qt::ISODateWithMs);
+            if (date.isValid() && date <= cutoff) expired.append(head.value("id").toString());
+        }
+        if (!expired.isEmpty()) changeLibraryProjects("expire",expired);
+    });
+}
+
+bool Studio::changeLibraryProjects(const QString &operation, const QStringList &ids) {
+    bool success = false;
+    safe([&] {
+        const bool automatic = operation == "expire";
+        const bool purge = automatic || operation == "purge";
+        const bool restore = operation == "restoreProject";
+        const bool favorite = operation == "favorite" || operation == "unfavorite";
+        require((automatic || projectId().isEmpty()) && !ids.isEmpty() && (purge || restore || favorite || operation=="trashProject"),
+                "项目操作无效");
+        QSet<QString> blocked, changed;
+        for (const auto &value : db.activeJobHeads()) {
+            const auto job = value.toObject();
+            if (job["status"] != "paused") blocked.insert(job["projectId"].toString());
+        }
+        blocked.insert(projectId());
+        blocked.insert(db.get("app","manualExport")["document"].toObject()["id"].toString());
+        const auto cutoff = QDateTime::currentDateTimeUtc().addDays(-7);
+        db.transaction([&] {
+            for (const auto &id : ids) {
+                if (changed.contains(id)) continue;
+                if (automatic && blocked.contains(id)) continue;
+                require(!id.isEmpty() && !blocked.contains(id),"项目仍有任务在执行");
+                const auto before = db.get("documents",id);
+                const auto head = db.get("projects",id);
+                const auto trashed = before.value("trashedAt").toString();
+                require(before["id"]==id && head["id"]==id && head["trashedAt"]==before["trashedAt"] &&
+                        !trashed.isEmpty()==(restore || purge),"项目状态已变化");
+                if (purge) {
+                    const auto when = QDateTime::fromString(trashed, Qt::ISODateWithMs);
+                    if (automatic && (!when.isValid() || when>cutoff)) continue;
+                    db.purgeTrashedProject(id);
+                } else {
+                    auto after = before;
+                    const auto label = Edit::apply(after, favorite ? QStringLiteral("favorite") : operation,
+                                                   {{"enabled",operation=="favorite"}});
+                    const auto patch = Edit::diff(before,after);
+                    if (patch.isEmpty()) continue;
+                    after["updatedAt"]=nowISO();
+                    after["revision"]=nextEditRevision(before);
+                    db.saveDocument(after);
+                    db.record(id,"用户",label,{},patch);
+                }
+                changed.insert(id);
+            }
+        });
+        success = true;
+        if (changed.isEmpty()) return;
+        if (purge) {
+            for (const auto &id : changed) pendingDrafts.remove(id);
+            emit conversationChanged();
+            emit jobsChanged();
+            emit settingsChanged();
+        }
+        emit libraryChanged();
+        Diagnostics::record("library.projects_changed",{{"operation",operation},{"count",changed.size()}});
+    });
+    if (!success) Diagnostics::record("library.change_failed",{{"reason","selection_unavailable"},{"count",ids.size()}},
+                                      Diagnostics::Level::Warning);
+    return success;
 }

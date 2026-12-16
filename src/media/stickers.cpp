@@ -1,3 +1,5 @@
+#include <QJsonArray>
+#include "cutart.h"
 #include "stickers.h"
 #include "../third_party/aheasing/easing.h"
 #include "generatedgraphics.h"
@@ -16,6 +18,24 @@
 
 namespace {
 using T = Sticker::Template;
+// Vector templates share editable text layout and inherit the project palette.
+#define DESIGN(id, title, sample, bg) \
+    {"label-" id, title "花印", "标注", "物品 标签 花印", bg, sample, T::Tag,T::Still,true}, \
+    {"pin-" id, title "定位", "标注", "物品 标签 定位", bg, sample, T::Banner,T::Still,true}, \
+    {"tag-" id, title "票签", "标注", "物品 标签 票签", bg, sample, T::Bubble,T::Still,true}, \
+    {"stat-" id, title "编号", "信息", "数据 编号 介绍", bg, sample, T::Tag,T::Still,true}, \
+    {"step-" id, title "步骤", "信息", "介绍 步骤", bg, sample, T::Banner,T::Still,true}, \
+    {"info-" id, title "提示", "信息", "说明 提示", bg, sample, T::Bubble,T::Still,true}, \
+    {"type-" id, title "揭幕", "文字", "花字 标题", bg, sample, T::Tag,T::Still,true}, \
+    {"rise-" id, title "上浮", "文字", "花字 标题", bg, sample, T::Banner,T::Still,true}, \
+    {"snap-" id, title "弹出", "文字", "花字 标题", bg, sample, T::Bubble,T::Still,true}, \
+    {"slide-" id, title "滑入", "文字", "花字 标题", bg, sample, T::Tag,T::Still,true},
+#define ACCENTS(id, title, shape, bg) \
+    {"popart-" id, title "弹动", "装饰", "动感", bg, nullptr, T::shape, T::Pop}, \
+    {"glow-" id, title "闪烁", "装饰", "闪烁", bg, nullptr, T::shape, T::Twinkle}, \
+    {"lift-" id, title "跳动", "装饰", "活泼", bg, nullptr, T::shape, T::Bounce}, \
+    {"float-" id, title "漂移", "装饰", "轻柔", bg, nullptr, T::shape, T::Drift}, \
+    {"beat-" id, title "律动", "装饰", "节拍", bg, nullptr, T::shape, T::Pulse},
 constexpr T templates[] = {
     {"star", "星星", "装饰", "收藏 奖励 star", "#ffc83c", nullptr, T::Star},
     {"sparkles", "闪光", "装饰", "亮点 闪亮 sparkle", "#f8ad36", nullptr, T::Spark},
@@ -50,8 +70,34 @@ constexpr T templates[] = {
     {"pulse-heart", "心跳", "表情", "爱心 点赞 heart 动态", "#fa667f", nullptr, T::Heart, T::Pulse},
     {"pop-smile", "弹跳笑脸", "表情", "开心 emoji 动态", "#ffc83c", nullptr, T::Smile, T::Pop},
     {"bounce-bubble", "弹出消息", "文字", "对话 标签 bubble 动态", "#a6d6ff", "有消息", T::Bubble, T::Pop},
-    {"drift-banner", "浮动标题", "文字", "横幅 标签 banner 动态", "#bbafff", "新发现", T::Banner, T::Drift}
+    {"drift-banner", "浮动标题", "文字", "横幅 标签 banner 动态", "#bbafff", "新发现", T::Banner, T::Drift},
+    DESIGN("sakura","樱色","今日推荐","#fff1db")
+    DESIGN("jade","青玉","新品","#b9ead9")
+    DESIGN("sand","麦芽","看这里","#ffdf96")
+    DESIGN("sky","晴空","下一站","#d3ecff")
+    DESIGN("plum","紫藤","小提示","#e3d7fa")
+    DESIGN("snow","雪白","特写","#fffdfa")
+    DESIGN("melon","蜜桃","人气款","#ffbba6")
+    DESIGN("mint","薄荷","实测","#cff8dc")
+    DESIGN("stone","银灰","细节","#d2d9dd")
+    DESIGN("lemon","柠黄","重点","#ffe968")
+    ACCENTS("star","星光",Star,"#ffbb33")
+    ACCENTS("spark","火花",Spark,"#ff8e51")
+    ACCENTS("heart","爱心",Heart,"#ff6264")
+    ACCENTS("cloud","白云",Cloud,"#dbeeff")
+    ACCENTS("sun","太阳",Sun,"#ffbc4c")
+    ACCENTS("check","打勾",Check,"#48cf99")
+    ACCENTS("flower","花朵",Flower,"#ff7eae")
+    ACCENTS("ring","重点圈",Ring,"#fa575c")
+    ACCENTS("pin","图钉",Pointer,"#8874ee")
+    ACCENTS("arrow","箭头",Arrow,"#52a1f5")
 };
+#undef DESIGN
+#undef ACCENTS
+
+bool designed(const T &art) {
+    return art.text && art.designed;
+}
 
 QTransform placement(const QJsonObject &clip, QSize canvas) {
     const qreal proportion = .26 * std::min(canvas.width(), canvas.height()) / 100.;
@@ -92,7 +138,7 @@ Typeset typeset(const QJsonObject &c,const T &art) {
     const auto metrics=QFontMetricsF(font);
     const auto pad=c.value("stickerPadding").toDouble(12);
     const auto size=c.value("stickerFontSize").toDouble(21);
-    const auto extra=art.shape==T::Banner?10.:0.;
+    const auto extra=designed(art)?38.:art.shape==T::Banner?10.:0.;
     const auto width=qBound(54.,qMax(c.value("stickerWidth").toDouble(72),
         metrics.horizontalAdvance(text)*size/100.+2*pad+extra),320.);
     const auto height=qMax(c.value("stickerHeight").toDouble(44),size*1.35+pad);
@@ -102,10 +148,39 @@ Typeset typeset(const QJsonObject &c,const T &art) {
             qMin(height/2,c.value("stickerRadius").toDouble(art.shape==T::Bubble?21:9))};
 }
 
-void drawLettering(QPainter &p,const Typeset &layout,const T &art,QColor fill,QColor ink) {
+void drawLettering(QPainter &p,const Typeset &layout,const T &art,QColor fill,QColor ink,const QJsonObject &clip) {
     auto box=layout.box;
     QPainterPath path;
     path.addRoundedRect(box,layout.radius,layout.radius);
+    if(designed(art)){
+        const auto family=QString::fromLatin1(art.id).section('-',0,0);
+        QColor accent(clip["stickerColor"].toString("#981f35"));
+        if(std::abs(accent.lightnessF()-fill.lightnessF())<.32)accent=ink;
+        accent.setAlphaF(fill.alphaF());
+        p.fillPath(path.translated(0,2),QColor(0,0,0,54));p.fillPath(path,fill);
+        p.setPen(QPen(accent,1));p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(box.adjusted(2,2,-2,-2),layout.radius*.8,layout.radius*.8);
+        const QPointF a(box.left()+22,box.center().y());
+        const auto motif=clip["stickerMotif"].toArray();
+        if(motif.size()>=3){
+            QPolygonF shape;
+            for(auto value:motif){
+                auto pt=value.toObject();
+                shape<<a+QPointF((pt["x"].toDouble()-.5)*24,(pt["y"].toDouble()-.5)*24);
+            }
+            p.setBrush(accent);p.drawPolygon(shape);
+        }else if(family=="label")CutArt::blossom(p,a,13,accent);
+        else if(family=="pin"){p.drawEllipse(a,10,10);p.setBrush(accent);p.drawEllipse(a,4,4);}
+        else if(family=="tag"){p.setBrush(accent);p.drawPolygon(QPolygonF{a+QPointF(-10,0),a+QPointF(0,-10),a+QPointF(10,0),a+QPointF(0,10)});}
+        else if(family=="stat"||family=="step"||family=="info"){
+            auto font=layout.font;font.setPixelSize(17);p.setFont(font);
+            p.drawText(QRectF(a.x()-14,-14,28,28),Qt::AlignCenter,family=="stat"?"#":family=="step"?"»":"i");
+        }else {
+            p.setPen(QPen(accent,3));for(int i=-1;i<=1;i++)p.drawLine(a+QPointF(i*6-2,8),a+QPointF(i*6+2,-8));
+        }
+        box.setLeft(box.left()+36);
+        p.setFont(layout.font);p.setPen(ink);p.drawText(box,Qt::AlignCenter|Qt::TextSingleLine,layout.text);return;
+    }
     if(art.shape==T::Bubble){
         QPainterPath tail;
         const auto x=box.left()+box.width()*.32;
@@ -362,11 +437,14 @@ QVariantList Sticker::catalog() {
         entries.append(QVariantMap{{"id", QString::fromLatin1(art.id)}, {"name", QString::fromUtf8(art.name)},
                                    {"category", QString::fromUtf8(art.category)}, {"keywords", QString::fromUtf8(art.keywords)},
                                    {"color", QString::fromLatin1(art.color)}, {"text", QString::fromUtf8(art.text)},
-                                   {"animated", art.motion != T::Still}, {"editableText", art.text != nullptr}});
+                                   {"autoExit",designed(art)},{"animated", art.motion != T::Still || designed(art)}, {"editableText", art.text != nullptr}});
     return entries;
 }
 
 int Sticker::periodMs(const QJsonObject &clip) {
+    if(clip["stickerId"]=="__cut" || clip["stickerExit"].toBool()) return clip["durationMs"].toInt();
+    const auto preset=find(clip["stickerId"].toString());
+    if(preset && designed(*preset) && !clip["stickerMotion"].toInt())return clip["durationMs"].toInt();
     if (clip.value("stickerMotion").toInt()) return 0;
     const auto art = find(clip["stickerId"].toString());
     return art && art->motion != T::Still ? 1000 : 0;
@@ -375,6 +453,7 @@ int Sticker::periodMs(const QJsonObject &clip) {
 bool Sticker::animated(const QJsonObject &clip) { return clip.value("stickerMotion").toInt() >= 2 || periodMs(clip) != 0; }
 
 QRect Sticker::bounds(const QJsonObject &clip, QSize canvas) {
+    if(clip["stickerId"]=="__cut") return QRect(QPoint(),canvas);
     if (canvas.isEmpty() || !find(clip["stickerId"].toString())) return {};
     const auto size=artworkSize(clip);
     const qreal radius = animated(clip) ? qMax(67.,.61*std::hypot(size.width(),size.height())+10.) : 50;
@@ -386,8 +465,13 @@ QRect Sticker::bounds(const QJsonObject &clip, QSize canvas) {
         if (clip.value("stickerMotion")==2) content.adjust(-content.width()*.21,-content.height()*.21,content.width()*.21,content.height()*.21);
         if (clip.value("stickerMotion")==4) content.adjust(0,0,0,32);
     }
-    return placement(clip, canvas).mapRect(content)
-        .adjusted(-2, -2, 2, 2).toAlignedRect().intersected(QRect(QPoint(), canvas));
+    if(clip["stickerExitMode"]==3)content.adjust(0,-24,0,0);
+    auto box=placement(clip, canvas).mapRect(content);
+    for(auto v:clip["anchors"].toArray()){
+        const auto pt=v.toObject();
+        box|=QRectF(pt["x"].toDouble()*canvas.width()-24,pt["y"].toDouble()*canvas.height()-24,48,48);
+    }
+    return box.adjusted(-2, -2, 2, 2).toAlignedRect().intersected(QRect(QPoint(), canvas));
 }
 
 static void paintArtwork(QPainter &painter, const QJsonObject &clip, QSize canvas, qint64 elapsed, const T *art) {
@@ -396,8 +480,31 @@ static void paintArtwork(QPainter &painter, const QJsonObject &clip, QSize canva
     const qreal phase = phaseMs * (2 * std::numbers::pi / 1000);
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing);
+    const auto anchors=clip["anchors"].toArray();
+    if(!anchors.isEmpty()){
+        const double at=double(elapsed)/qMax<qint64>(1,clip["durationMs"].toInteger())*(anchors.size()-1);
+        auto point=[&](int index){auto a=anchors.at(index).toObject();return QPointF(a["x"].toDouble()*canvas.width(),a["y"].toDouble()*canvas.height());};
+        const int i=int(at);
+        const auto target=point(i)*(1-at+i)+point(qMin(i+1,int(anchors.size()-1)))*(at-i);
+        const auto tip=target+(placement(clip,canvas).map(QPointF())-target)*CubicEaseOut(qMin(1.,elapsed/200.));
+        double r=qBound(2.,qMin(canvas.width(),canvas.height())*.011,15.);
+        for(int j=0;j<2;++j){
+            auto color=j?ink:QColor("#fffdf4");
+            painter.setPen(QPen(color,r*(j?.23:.55)));painter.setBrush(color);
+            painter.drawLine(target,tip);painter.drawEllipse(target,r,r);r*=.68;
+        }
+    }
     painter.setWorldTransform(placement(clip, canvas), true);
-    const int motion = clip.value("stickerMotion").toInt();
+    const auto length=clip["durationMs"].toInteger();
+    const double out=std::pow(qBound(0.,1-(length-elapsed)/qMax(1.,qMin(220.,length*.24)),1.),3);
+    if(clip["stickerExitMode"]==2)painter.scale(1-.65*out,1-.65*out);
+    if(clip["stickerExitMode"]==3)painter.translate(0,-24*out);
+    int motion = clip.value("stickerMotion").toInt();
+    if(!motion && designed(*art)){
+        auto key=QString::fromLatin1(art->id);
+        motion=key.startsWith("snap-")?2:key.startsWith("type-")?5:4;
+        if(key.startsWith("slide-"))painter.translate(-18*std::pow(1-qMin(1.,elapsed/280.),3),0);
+    }
     double growthProgress = 1;
     if (motion >= 2) {
         const auto duration = qBound(100,clip.value("stickerMotionMs").toInt(600),3000);
@@ -458,7 +565,7 @@ static void paintArtwork(QPainter &painter, const QJsonObject &clip, QSize canva
         QColor textColor(clip["stickerTextColor"].toString("#18262d"));
         textColor.setAlphaF(clip["stickerTextOpacity"].toDouble(1));
         if (art->text && clip.value("stickerAutoSize").toBool())
-            drawLettering(painter,typeset(clip,*art),*art,background,textColor);
+            drawLettering(painter,typeset(clip,*art),*art,background,textColor,clip);
         else drawArt(painter, *art, background, clip["stickerText"].toString(QString::fromUtf8(art->text)), textColor);
     }
     painter.restore();
@@ -467,7 +574,14 @@ static void paintArtwork(QPainter &painter, const QJsonObject &clip, QSize canva
 void Sticker::paint(QPainter &painter, const QJsonObject &clip, QSize canvas, qint64 timelineMs) {
     const auto art = find(clip["stickerId"].toString());
     const auto elapsed = timelineMs - clip["startMs"].toInteger();
-    const qreal opacity = clip["stickerOpacity"].toDouble(1);
+    const auto length=clip["durationMs"].toInteger();
+    if(clip["stickerId"]=="__cut"&&elapsed>=0&&elapsed<length){CutArt::paint(painter,clip,canvas,elapsed);return;}
+    qreal opacity = clip["stickerOpacity"].toDouble(1);
+    if(art && (clip["stickerExit"].toBool() || (designed(*art)&&!clip["stickerMotion"].toInt()&&!clip.contains("stickerExitMode"))) && length>0){
+        const auto fade=qMin(220.,length*.24);
+        opacity*=CubicEaseOut(qBound(0.,(length-elapsed)/fade,1.));
+        opacity*=qBound(0.,elapsed/qMin(90.,fade),1.);
+    }
     if (!art || elapsed < 0 || elapsed >= clip["durationMs"].toInteger() || clip["disabled"].toBool() || opacity <= 0)
         return;
     if (opacity >= 1) {

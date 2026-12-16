@@ -17,7 +17,7 @@ QJsonObject rowAt(const QJsonObject &d,int n){return d["clips"].toArray().at(n).
 QJsonObject turn(Studio &s,Store &db,const QString &pid,const QString &prompt,Endpoint *ep=nullptr,QJsonArray command={}){
     need(s.send(prompt),"send failed: "+prompt);
     if(ep){need(waitUntil([&]{return ep->pending!=nullptr||terminal(find(db,pid,prompt));}),"API plan missing");
-        if(ep->pending)ep->answer(8,0,QString::fromUtf8(QJsonDocument(QJsonObject{{"reply","fixture"},{"commands",command}}).toJson(QJsonDocument::Compact)));}
+        if(ep->pending)ep->answer(8,0,QString::fromUtf8(QJsonDocument(QJsonObject{{"reply","fixture"},{"commands",ep->scopedReply(command,"C4")}}).toJson(QJsonDocument::Compact)));}
     need(waitUntil([&]{return terminal(find(db,pid,prompt));}),"job timeout: "+prompt);
     const auto j=find(db,pid,prompt);
     std::cout<<prompt.toStdString()<<" => "<<j["status"].toString().toStdString()<<" "<<j["error"].toString().toStdString()<<std::endl;

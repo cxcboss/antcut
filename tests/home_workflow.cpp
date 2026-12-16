@@ -312,8 +312,8 @@ class Endpoint {
                         return;
                     }
                     if (prompt == "核对另一个独立项目") {
-                        if (model != "fixture-editor" || context.contains("甲项目会话标记"))
-                            violations << "项目之间共享了各自的模型或历史";
+                        if (model != "fixture-editor-study" || context.contains("甲项目会话标记"))
+                            violations << "剪辑台未沿用所选模型或泄露其他项目历史";
                         ++isolatedConversations;
                         answer(socket, {{"reply", "这是独立的项目会话"}, {"commands", QJsonArray{}}});
                         return;
@@ -643,9 +643,13 @@ int main(int argc, char **argv) {
         require(studio.draft().isEmpty(), "API Key 被保存进未发消息");
         studio.send(paste);
         waitFor([&] { return studio.homePlans().isEmpty(); }, "验证并添加 API");
-        const auto added = studio.managerConnectionId();
-        require(endpoint.verifiedCredentials == 1 && added != "fixture" && studio.activeConnectionId() == "fixture",
-                "API 配置未验证、未新增连接，或意外切换了剪辑助手");
+        QString added;
+        for(const auto &entry:studio.connections()){
+            const auto c=entry.toMap();
+            if(c["model"]=="fixture-link")added=c["id"].toString();
+        }
+        require(endpoint.verifiedCredentials == 1 && !added.isEmpty() && studio.managerConnectionId()=="fixture" && studio.activeConnectionId() == "fixture",
+                "API 配置未验证、未新增连接，或意外切换了助手模型");
         require(!QJsonDocument::fromVariant(studio.messages()).toJson().contains(Endpoint::testKey),
                 "API Key 出现在聊天记录中");
         {

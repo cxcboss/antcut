@@ -1335,6 +1335,8 @@ inline Result project(const QJsonObject&r,const Context&ctx){
                 if(whole){
                     if(wholeSources.contains(aid)&&observed.contains(aid)){
                         auto row=fields(a,{"id","editRef","kind","durationMs","inTimeline","width","height","fps","hasAudio","analysisStatus"});
+                        if(ctx.wholeScope.value("constraints").toObject().value("emptyBinStarter")==true)
+                            row["durationMs"]=wholeSources.value(aid).toObject().value("ranges").toArray().at(0).toObject().value("endMs");
                         row["sourceAvailable"]=true;assets.append(row);continue;
                     }
                     if(wholeSources.contains(aid)&&!wholeSources.value(aid).toObject().value("available").toBool()){

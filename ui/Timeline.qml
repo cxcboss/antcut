@@ -118,7 +118,7 @@ Panel {
     }
     property real scale: rulerWidth / span
     readonly property real hoverTimeMs: previewHover.hovered && !previewPress.active && !timelinePinch.active
-        && !interactionLocked && !studio.busy && !media.preparingTimeline && media.durationMs > 0
+        && !interactionLocked && !studio.editBlocked && !media.preparingTimeline && media.durationMs > 0
         ? Math.min(timeAt(previewHover.point.position.x), Math.max(0, media.durationMs - 2)) : -1
     readonly property real previewTimeMs: media.playing ? -1 : hoverTimeMs
     property bool ownsHoverFrame: false
@@ -243,7 +243,7 @@ Panel {
         return Math.min(media.durationMs, root.timeAt(viewportX))
     }
     function startRange(viewportX) {
-        if (root.interactionLocked || studio.busy || media.durationMs <= 0) return
+        if (root.interactionLocked || studio.editBlocked || media.durationMs <= 0) return
         rangeFrom = previewRange(viewportX)
         rangeTo = rangeFrom
     }
@@ -261,7 +261,7 @@ Panel {
         return hasWorkRange && time >= (workRange.inMs || 0) && time <= (workRange.outMs ?? media.durationMs)
     }
     function showExportMenu(area, x, y) {
-        if (!hasWorkRange || root.interactionLocked || studio.busy) return
+        if (!hasWorkRange || root.interactionLocked || studio.editBlocked) return
         contextRange = workRange
         const point = area.mapToItem(rangeMenu.parent, x, y)
         rangeMenu.popup(point.x, point.y)
@@ -339,7 +339,7 @@ Panel {
             const companionId = companion?.id || ""
             root.showResult(companionId ? "人声已到配音轨 · 背景声已到原声轨" :
                             label + " · " + (info.track === "voice" ? "配音轨" : "原声轨"))
-            const follow = root.selection === source && !studio.busy
+            const follow = root.selection === source && !studio.editBlocked
             Qt.callLater(function() {
                 if (projectId !== studio.project.id || !(studio.project.clips || []).some(c => c.id === result)) return
                 const target = root.clipItem(result)
@@ -421,7 +421,7 @@ Panel {
             text: "分离音频"
             shortcutText: Qt.platform.os === "osx" ? "⌘⌥S" : "Ctrl+Alt+S"
             visible: root.canDetach
-            enabled: !studio.busy
+            enabled: !studio.editBlocked
             onTriggered: studio.perform("detachAudio", {clipId: root.selection})
         }
         MenuSeparator { visible: root.canDetach }
@@ -642,7 +642,7 @@ Panel {
             ActionButton {
                 text: "标记"
                 hint: "在播放头添加标记 (M)"
-                enabled: !studio.busy && !media.preparingTimeline && media.durationMs > 0
+                enabled: !studio.editBlocked && !media.preparingTimeline && media.durationMs > 0
                 onClicked: studio.perform("addMarker", {atMs: media.positionMs})
             }
             ActionButton {
@@ -773,7 +773,7 @@ Panel {
                                 plain: true
                                 implicitWidth: Theme.controlSm
                                 implicitHeight: Theme.controlSm
-                                enabled: !root.interactionLocked && !studio.busy
+                                enabled: !root.interactionLocked && !studio.editBlocked
                                 onClicked: root.toggleTrack(trackType, laneId, shown)
                             }
                             LabelText {
@@ -814,7 +814,7 @@ Panel {
                     parent: trackScroll
                     anchors.fill: parent
                     z: 5
-                    enabled: !root.interactionLocked && !studio.busy
+                    enabled: !root.interactionLocked && !studio.editBlocked
                     readonly property string targetTrack: drag.source?.draggedStickerId ? "sticker" : drag.source?.draggedAssetTrack || ""
                     function atY(y) {
                         const index = Math.floor((y + trackScroll.contentY - 24) / root.laneHeight)
@@ -1115,7 +1115,7 @@ Panel {
                             }
                         }
                         onPositionChanged: m => {
-                            if (!(pressedButtons & Qt.LeftButton) || root.interactionLocked || studio.busy) return
+                            if (!(pressedButtons & Qt.LeftButton) || root.interactionLocked || studio.editBlocked) return
                             if (selectingClips) marquee.dragTo(mapToItem(trackCanvas, m.x, m.y))
                             else root.updateRange(mapToItem(trackScroll, m.x, m.y).x)
                         }
@@ -1164,7 +1164,7 @@ Panel {
                                         x: modelData.atMs * root.scale - width / 2
                                         anchors.verticalCenter: parent.verticalCenter
                                         z: 6
-                                        enabled: !root.blade && !root.interactionLocked && !studio.busy
+                                        enabled: !root.blade && !root.interactionLocked && !studio.editBlocked
                                         hoverEnabled: true
                                         Accessible.name: modelData.name + "转场，" + root.host.formatTimecode(modelData.atMs)
                                         ToolTip.visible: hovered
@@ -1523,7 +1523,7 @@ Panel {
                                                 if (selectingRange) { root.startRange(point.x); return }
                                                 if (selectingClips) { marquee.begin(mapToItem(trackCanvas, m.x, m.y), true); return }
                                                 root.selectOne(block.modelData.id)
-                                                if (contextual && !studio.busy) {
+                                                if (contextual && !studio.editBlocked) {
                                                     if (root.showsRangeAt(root.timeAt(point.x))) root.showExportMenu(clipGrip, m.x, m.y)
                                                     else {
                                                         const pos = mapToItem(clipMenu.parent, m.x, m.y)
@@ -1532,7 +1532,7 @@ Panel {
                                                 }
                                             }
                                             onPositionChanged: m => {
-                                                if (!pressed || contextual || root.blade || studio.busy) return
+                                                if (!pressed || contextual || root.blade || studio.editBlocked) return
                                                 const point = mapToItem(trackScroll, m.x, m.y)
                                                 if (selectingRange) { root.updateRange(point.x); return }
                                                 if (selectingClips) { marquee.dragTo(mapToItem(trackCanvas, m.x, m.y)); return }
@@ -1557,7 +1557,7 @@ Panel {
                                                 const vertical = Math.abs(point.y - initialY) >= 14
                                                 block.shift = 0
                                                 root.trackMoveY = -1
-                                                if (studio.busy) return
+                                                if (studio.editBlocked) return
                                                 if (root.blade) {
                                                     const step = (studio.project.fps || 30) / 1000
                                                     const at = Math.round(Math.round((block.modelData.startMs + m.x / root.scale) * step) / step)

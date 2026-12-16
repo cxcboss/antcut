@@ -44,7 +44,7 @@ ColumnLayout {
             objectName: "stickerCategory"
             Layout.fillWidth: true
             Accessible.name: "贴纸分类"
-            model: ["全部", "装饰", "标注", "表情", "文字", "我的贴纸"]
+            model: ["全部", "装饰", "标注", "表情", "文字", "信息", "我的贴纸"]
             currentIndex: model.indexOf(root.category)
             onActivated: index => root.category = model[index]
         }

@@ -84,6 +84,11 @@ ColumnLayout {
         options: [{label:"靠左",value:"left"}, {label:"居中",value:"center"}, {label:"靠右",value:"right"}]
     }
     Choice {
+        visible: root.designs.length > 0 && root.designs.every(d => d.mode === "overlay")
+        key: "verticalPlacement"; caption: "位置"; fallback: "bottom"
+        options: [{label:"上方",value:"top"}, {label:"下方",value:"bottom"}]
+    }
+    Choice {
         key: "animation"; caption: "入场动画"; fallback: "rise"
         options: [{label:"上移",value:"rise"}, {label:"擦入",value:"wipe"}, {label:"逐项出现",value:"step"}]
     }

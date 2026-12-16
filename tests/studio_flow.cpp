@@ -393,6 +393,9 @@ int main(int argc, char **argv) {
         preserved[path] = {digest(path), QFileInfo(path).lastModified()};
       }
       studio.resumeAfterOpen();
+      check(matching(matching(studio.jobs(), "batchId", batch),"status","paused").size()==5-finished.size(),
+            "重启后未完成的批次应等待用户继续");
+      studio.resumeBatch(batch);
       waitFor(
           studio, "五条成片导出",
           [&] {

@@ -137,6 +137,7 @@ int main(int argc,char**argv){
             MediaEngine media;Studio s(library,&media);s.resumeAfterOpen();s.setOutputDirectory(output);
             attach(s,base.filePath("sources"));require(s.send(draft),"send draft");
             wait([&]{const auto found=jobs(db,draft,false);return found.size()==2&&terminal(found[0])&&terminal(found[1]);},"draft jobs");
+            require(s.sessionBatches().size()==2 && s.sessionExports().isEmpty(),"session batch must contain only the two draft jobs");
             QSet<QString> paths;for(const auto&j:jobs(db,draft,false)){checkDraft(db,j,"收纳完成",true,false,output);paths.insert(j.value("sourcePath").toString());saved=j;}
             require(paths==QSet<QString>{QFileInfo(a).canonicalFilePath(),QFileInfo(b).canonicalFilePath()}&&QDir(output).entryList({"*.mp4"},QDir::Files).isEmpty(),"scope and no output");
             // Read genuine journal and actively prove copied/forged receipt not sufficient.

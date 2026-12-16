@@ -670,12 +670,14 @@ inline bool selectedStyleCommand(const QJsonObject&spec,const QJsonObject&comman
     const auto type=command.value("type").toString();
     if(spec.value("emptyBinStarter")==true){
         const auto segments=command.value("segments").toArray();
-        if(type!="assembleVideo"||segments.size()!=1)return false;
-        const auto shot=segments.first().toObject();
-        if(shot.value("assetId")!=spec.value("emptyBinAssetId")||!shot.value("inMs").isDouble()||
-           !shot.value("durationMs").isDouble())return false;
-        for(auto it=shot.constBegin();it!=shot.constEnd();++it)
-            if(!QStringList{"assetId","inMs","durationMs"}.contains(it.key()))return false;
+        if(type!="assembleVideo"||segments.isEmpty()||segments.size()>150)return false;
+        for(const auto &segment:segments){
+            const auto shot=segment.toObject();
+            if(shot.value("assetId")!=spec.value("emptyBinAssetId")||shot.value("inMs").toInteger(-1)<0||
+               shot.value("durationMs").toInteger(-1)<=0)return false;
+            for(auto it=shot.constBegin();it!=shot.constEnd();++it)
+                if(!QStringList{"assetId","inMs","durationMs"}.contains(it.key()))return false;
+        }
         return true;
     }
     static const QSet<QString> visual{"assembleVideo","closeVideoGaps","trim","trimLeft","trimRight",

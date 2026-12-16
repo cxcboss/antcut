@@ -150,6 +150,7 @@ void Studio::saveExportTasks(const QJsonObject &document, const QJsonArray &part
         job["createdAt"] = nowISO();
         db.put("jobs", id, job);
         db.put("jobHeads", id, jobSummary(job));
+        sessionJobExports.insert(id);
     }
 }
 
@@ -239,6 +240,7 @@ void Studio::prepareExportJob(QJsonObject job) {
     db.transaction([&] {
         db.put("jobs", id, job);
         db.put("jobHeads", id, jobSummary(job));
+        sessionJobExports.insert(id);
         saveExportTasks(doc, parts, {{"scope", job["scope"]}, {"messageId", job["messageId"]},
                                     {"exportParentJobId",id},{"homeManagerId", job["homeManagerId"]}});
     });
@@ -247,7 +249,23 @@ void Studio::prepareExportJob(QJsonObject job) {
 }
 
 QVariantList Studio::exportTasks() const {
-    auto rows = db.manualExportRows();
+    return exportRows(false);
+}
+
+QVariantList Studio::sessionExports() const {
+    return exportRows(true);
+}
+
+QVariantList Studio::exportRows(bool sessionOnly) const {
+    QJsonArray rows, heads;
+    if (sessionOnly) {
+        for (const auto &id : sessionManualExports)
+            if (auto row = db.manualExportRecord(id); row && !row->isEmpty()) rows.append(*row);
+        for (const auto &id : sessionJobExports) heads.append(db.get("jobHeads", id));
+    } else {
+        rows = db.manualExportRows();
+        heads = db.list("jobHeads");
+    }
     const auto markerBody = db.manualExportMarkerBody();
     const auto currentId = markerBody ? QJsonDocument::fromJson(*markerBody).object().value("id").toString() : QString{};
     for (qsizetype i = 0; i < rows.size(); ++i) {
@@ -264,7 +282,7 @@ QVariantList Studio::exportTasks() const {
         }
         rows.replace(i, row);
     }
-    for (const auto &entry : db.list("jobHeads")) {
+    for (const auto &entry : std::as_const(heads)) {
         const auto job = entry.toObject();
         if (job["stage"] != "export")
             continue;
@@ -431,6 +449,7 @@ void Studio::exportTo(const QUrl &url) {
             db.put("exports", id, row);
             db.put("app", "manualExport", marker);
         });
+        sessionManualExports.insert(id);
 #ifdef Q_OS_MACOS
         if (approval)
             prepareManualSavedOutput(run, document, *approval);
@@ -472,7 +491,9 @@ void Studio::beginManualExport(const std::shared_ptr<ManualExportRun> &run) {
                                readable ? QString{} : QStringLiteral("待恢复的导出位置已有文件"));
             return;
         }
-        feedback("正在恢复上次导出");
+        Diagnostics::record("export.interrupted", {{"exportId", Diagnostics::id(id)}, {"projectId", Diagnostics::id(snapshot["id"])}});
+        finishManualExport(run, {}, QStringLiteral("上次导出已中断，请手动重新导出"));
+        return;
     } else {
         Diagnostics::record("export.started", {{"exportId", id}, {"projectId", Diagnostics::id(snapshot["id"])},
                             {"width", snapshot["width"].toInt()}, {"height", snapshot["height"].toInt()},

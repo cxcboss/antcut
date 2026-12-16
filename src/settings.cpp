@@ -1,4 +1,5 @@
 #include "common.h"
+#include "stylenames.h"
 #include "core/edits.h"
 #include "core/connectionkeys.h"
 #include "core/diagnostics.h"
@@ -477,7 +478,12 @@ bool Studio::chooseChatModel(const QString &id, const QString &model) {
     return selectChatModel(id, model, false);
 }
 bool Studio::selectChatModel(const QString &id, const QString &model, bool management) {
-    return configureChatModel(id, model, management, current["id"].toString());
+    // Direct picker choices follow the user across projects. The project
+    // assistant can still explicitly configure a single project by ID.
+    const bool ok = configureChatModel(id, model, management, {});
+    Diagnostics::record("connection.chat_choice", {{"management",management},{"result",ok?"saved":"failed"},
+        {"reason",ok?"none":"choice_rejected"}});
+    return ok;
 }
 bool Studio::configureChatModel(const QString &id, const QString &model, bool management, const QString &projectId) {
     bool saved = false;
@@ -488,7 +494,7 @@ bool Studio::configureChatModel(const QString &id, const QString &model, bool ma
         require(kind == "api" || kind == "codex" || kind == "gemini" || kind == "local", "这个连接不能作为助手模型");
         require(next.size() <= 256 && (kind != "api" || !next.isEmpty()), "请输入有效的模型 ID");
         require(connection.value("singleVisionModel")!=true || next==lockedVisionId(connection), "此连接的模型已锁定");
-        const bool delegatedRouteChanged=!management&&projectId==current.value("id").toString()&&
+        const bool delegatedRouteChanged=!management&&(projectId.isEmpty()||projectId==current.value("id").toString())&&
             (id!=activeConnectionId()||next!=chatModel(id,false,projectId));
         auto recent = connection["recentModels"].toVariant().toStringList();
         for (const auto &name : {chatModel(id, management, projectId), next}) {
@@ -509,6 +515,9 @@ bool Studio::configureChatModel(const QString &id, const QString &model, bool ma
             routes[projectId] = route;
             updated["editorProjectRoutes"] = routes;
         } else {
+            // Legacy UI selections were pinned to individual projects. A
+            // newer manual choice takes precedence over those old defaults.
+            if (!management && projectId.isEmpty()) updated.remove("editorProjectRoutes");
             auto choices = updated[key].toObject();
             if (kind != "local") choices[id] = next;
             updated[key] = choices;
@@ -921,6 +930,7 @@ void Studio::saveStyle(const QVariantMap &map) {
             id = newId();
         auto s = db.get("styles", id);
         const bool newStyle = s.isEmpty();
+        const auto previous = s;
         const QString oldVoiceName = voiceOption(s["voicePreset"].toString()).value("name").toString();
         const bool automaticName = s["voice"].toString().isEmpty() || s["voice"].toString() == oldVoiceName;
         for (auto i = a.begin(); i != a.end(); ++i)
@@ -945,7 +955,9 @@ void Studio::saveStyle(const QVariantMap &map) {
                 (!a.contains("voice") || s["voice"] == oldVoiceName || s["voice"].toString().isEmpty()))
                 s["voice"] = option.value("name").toString();
         }
-        require(!s["name"].toString().trimmed().isEmpty(), "请输入风格名称");
+        s["name"]=s["name"].toString().trimmed();
+        require(!s["name"].toString().isEmpty(), "请输入风格名称");
+        if (!newStyle && a.contains("name")) s.remove("pendingStyleName");
         if (a.contains("captionStyle")) {
             const auto caption = a["captionStyle"].toObject();
             const auto size = caption["fontSize"].toInt();
@@ -966,11 +978,30 @@ void Studio::saveStyle(const QVariantMap &map) {
                          QStringList{"top", "center", "bottom"}.contains(caption["verticalAlign"].toString())),
                     "请选择有效的字幕字号、颜色和位置");
         }
+        if (!newStyle) {
+            auto manual = previous.value("manualStyleFields").toArray();
+            auto mark = [&](const QString &field) { if (!manual.contains(field)) manual.append(field); };
+            for (auto k : {"writing", "pace", "learnedWritingExample", "editNotes", "voice", "voicePreset", "voiceStyleId", "ttsConnectionId"})
+                if (a.contains(k) && previous.value(k) != s.value(k)) mark(k);
+            if (a.contains("captionStyle")) {
+                const auto old = previous.value("captionStyle").toObject(), now = a["captionStyle"].toObject();
+                for (auto k : old.keys() + now.keys()) if (old.value(k) != now.value(k)) {
+                    mark("caption." + k);
+                    if (k == "fontSize") mark("caption.fontSizeRatio");
+                    if (k == "outlineWidth") mark("caption.outlineWidthRatio");
+                }
+            }
+            s["manualStyleFields"] = manual;
+        }
         s["id"] = id;
         s["version"] = s["version"].toInt() + 1;
         s["updatedAt"] = nowISO();
-        db.put("styles", id, s);
+        db.transaction([&] {
+            if(newStyle || s["name"]!=previous["name"]) StyleNames::Catalog(db,id).validate(s["name"].toString());
+            db.put("styles", id, s);
+        });
         emit settingsChanged();
+        Diagnostics::record("style.saved",{{"created",newStyle}});
         feedback("风格已保存");
     });
 }
@@ -978,6 +1009,7 @@ void Studio::deleteStyle(const QString &id) {
     safe([&] {
         require(id != "plain" && !db.get("styles", id)["builtIn"].toBool(), "内置风格可以编辑");
         db.erase("styles", id);
+        Diagnostics::record("style.deleted");
         if (referenceStates.remove(id))
             emit referenceTasksChanged();
         if (activeStyleId() == id) {
@@ -1083,7 +1115,11 @@ QString Studio::learnNewStyleFiles(const QString &name, const QList<QUrl> &urls,
         require(!dimensions.isEmpty(), "请选择学习维度");
         if (!voiceOnly(dimensions)) learningConnection(connectionId, model, needsVisualReference(urls));
         const QString id = newId();
-        saveStyle({{"id", id}, {"name", name.trimmed().isEmpty() ? file.completeBaseName() : name.trimmed()}});
+        const auto title=name.trimmed();
+        if(title.isEmpty())
+            saveStyle({{"id",id},{"name",StyleNames::Catalog(db).unique("新学风格")},{"pendingStyleName",true}});
+        else
+            saveStyle({{"id",id},{"name",title}});
         if (db.get("styles", id).isEmpty())
             return;
         created = id;
@@ -1108,6 +1144,7 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
         emit referenceTasksChanged();
     };
     auto fail = [this, id, taskId, update](const QString &error) {
+        Diagnostics::record("style.study",{{"taskId",taskId},{"result","failed"},{"reason",Diagnostics::errorCode(error)}},Diagnostics::Level::Warning);
         if (referenceStates.value(id).toMap().value("taskId") == taskId)
             update("failed", error, 0);
         failure(error);
@@ -1139,6 +1176,7 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
         if (!connection.isEmpty()) {
             request["connection"] = connection;
             request["requireOnlineStudy"] = true;
+            request["existingStyleNames"] = StyleNames::existing(db,style);
             route = {{"id", taskId}, {"connectionId", connection["id"]}, {"connectionName", connection["name"]},
                      {"model", connection["model"]}};
         }
@@ -1170,8 +1208,33 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
                                  learned["version"] = style["version"].toInt() + 1;
                                  learned["updatedAt"] = nowISO();
                                  if (useForCloning || res["learnedVoice"].toBool()) registerLearnedVoice(learned);
+                                 const auto manual = style.value("manualStyleFields").toArray();
+                                 auto look = learned.value("captionStyle").toObject();
+                                 for (const auto &entry : manual) {
+                                     const auto k = entry.toString();
+                                     if (k.startsWith("caption.")) {
+                                         const auto key = k.mid(8);
+                                         look.insert(key, style.value("captionStyle").toObject().value(key));
+                                     } else if (!useForCloning || !k.startsWith("voice")) {
+                                         learned.insert(k, style.value(k));
+                                     }
+                                 }
+                                 if (!manual.isEmpty()) {
+                                     learned["manualStyleFields"] = manual;
+                                     learned["captionStyle"] = look;
+                                     Diagnostics::record("style.kept_adjustments", {{"count",manual.size()}});
+                                 }
+                                 StyleNames::finish(db,style,learned);
                                  db.put("styles", id, learned);
                              });
+                             const auto study=learned["referenceStudy"].toObject();
+                             const auto rhythm=study["rhythm"].toObject();
+                             Diagnostics::record("style.study",{{"taskId",taskId},{"result","saved"},
+                                 {"frames",study["sampledFrames"].toInt()},{"matchedFrames",study["matchedFrames"].toInt()},
+                                 {"captionLines",study["captionLines"].toInt()},{"speechWindows",study["speechWindowsRead"].toInt()},
+                                 {"speechRetries",study["speechRetries"].toInt()},{"plannedWindows",study["speechWindowsPlanned"].toInt()},{"visualScanMs",rhythm["visualScanMs"].toInteger()},
+                                 {"speechScannedMs",study["speechScannedMs"].toInteger()},{"strongChanges",rhythm["strongChanges"].toInt()}});
+
                          } catch (const StoreError &e) {
                              fail("保存失败 · " + QString::fromUtf8(e.what()));
                              return;
@@ -1200,9 +1263,16 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
                              {"ocr", {"正在识别画面文字", 32}}, {"text", {"正在读取参考文案", 32}},
                              {"transcribe", {"正在转写参考人声", 46}}, {"analyze", {"正在分析参考特征", 62}},
                              {"profile", {"正在提取说话人音色", 76}}, {"study", {"模型正在对照画面和台词", 84}},
+                             {"measure", {"正在核对字幕位置、颜色和描边", 88}},
                              {"combine", {"正在整合参考特征", 90}}};
                          const auto entry = stages.constFind(stage);
                          const auto task = referenceStates.value(id).toMap();
+                         if (stage.startsWith("speech") && task.value("taskId")==taskId && task.value("status")=="running"){
+                             bool ok=false;
+                             const int percent=stage.mid(6).toInt(&ok);
+                             if(ok && percent>0 && percent<=100 && task.value("progress").toInt()<=61)
+                                 update("running",QString("正在转写参考人声 · %1%").arg(percent),46+percent*15/100);
+                         }
                          if (entry != stages.cend() && task.value("taskId") == taskId &&
                              task.value("status") == "running" && entry->second > task.value("progress").toInt())
                              update("running", entry->first, entry->second);
@@ -1249,6 +1319,8 @@ void Studio::remember(QString text, QString sc, QString source, QString id) {
     m["text"] = text;
     m["scope"] = sc;
     m["source"] = source.isEmpty() ? "用户编辑" : source;
+    // A user-edited preference is free text from this point on.
+    m.remove("filmField");m.remove("filmValue");m.remove("filmContext");
     m["updatedAt"] = nowISO();
     m["topic"] = topic;
     db.put("memory", id, m);

@@ -111,6 +111,10 @@ int main(int argc,char **argv){
         MediaEngine media;Studio s(root,&media);Store db(root);
         auto pid=proof["pid"].toString(),jid=proof["jid"].toString(),sid=proof["sid"].toString(),mode=proof["mode"].toString();
         s.openProject(pid);s.resumeAfterOpen();
+        need(db.get("jobs",jid)["status"]=="paused"&&
+             ScopeEvidence::snapshotHash(db.get("documents",pid))==ScopeEvidence::snapshotHash(proof["expected"].toObject()),
+             "reopen must not play back the interrupted edit");
+        s.retryJob(jid);
         need(waitFor([&]{return terminal(db.get("jobs",jid));}),"cold recovery not terminal");
         const auto j=db.get("jobs",jid);
         need(ScopeEvidence::snapshotHash(db.get("documents",pid))==ScopeEvidence::snapshotHash(proof["expected"].toObject()),"cold replay changed project");
@@ -219,7 +223,9 @@ int main(int argc,char **argv){
     {
         Fixture f(startFixture("queued"),paths);const auto first=f.start("请问这个项目有几个视频？");f.waitPlan();
         need(f.studio.send(QString::fromUtf8(request)),"queue second scope");const auto changed=f.changeOutside(false,true);
-        f.ep.answer(0,0,R"({"reply":"有三个视频","commands":[]})");f.done(first);
+        f.ep.answer(0,0,R"({"reply":"有三个视频","commands":[]})");
+        need(waitFor([&]{return f.db.get("jobs",first)["status"]=="awaiting_input";}),
+             "read invalidated by reorder should ask for clarification");
         QString second;need(waitFor([&]{second=findJob(f.db,f.pid,QString::fromUtf8(request));return !second.isEmpty()&&terminal(f.db.get("jobs",second));}),"queued stale request did not stop");
         need(f.db.get("jobs",second)["status"]=="failed"&&f.db.get("documents",f.pid)==changed&&f.ep.models.size()==1,"queued stale request rebound or queried model");
         report.append(QJsonObject{{"mode","queued_reorder"},{"status","failed"},{"onlyFirstProvider",true}});
@@ -248,10 +254,12 @@ int main(int argc,char **argv){
         // the next relative instruction may not silently rebind it.
         f.studio.perform("trim",{{"clipId",aid},{"inMs",0},{"durationMs",1300}});
         const auto changed=f.db.get("documents",f.pid);
-        auto stale=f.start("再短一些");f.waitPlan();
-        f.ep.answer(0,0,R"({"reply":"旧参考","commands":[{"type":"trim","clipId":"C1","inMs":0,"durationMs":900}]})");
-        const auto result=f.done(stale);
-        need(result["status"]=="failed"&&f.db.get("documents",f.pid)==changed,"stale historical row was rebound");
+        const auto calls=f.ep.models.size();
+        auto stale=f.start("再短一些");
+        need(waitFor([&]{return f.ep.pending||f.db.get("jobs",stale)["status"]=="awaiting_input";}),
+             "stale anchor should ask which clip to edit");
+        need(!f.ep.pending&&f.ep.models.size()==calls&&f.db.get("documents",f.pid)==changed&&
+             !f.db.hasRoundEdits(f.pid,stale),"stale historical row was rebound or sent to the provider");
         report.append(QJsonObject{{"mode","directional_verified_followup"},{"status","completed_then_stale_refused"},{"manualUnrelatedPreserved",true}});
     }
     for(auto mode:QStringList{"old-schema","old-ack","saved","saved-drift"}){

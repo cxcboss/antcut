@@ -5,6 +5,7 @@ import QtQuick.Layouts
 
 ApplicationWindow {
     id: app
+    property var styleSnapshot: studio.styleSnapshot()
     width: 1370
     height: 850
     minimumWidth: 950
@@ -17,6 +18,7 @@ ApplicationWindow {
     palette: Theme.controlsPalette
     Connections {
         target: studio
+        function onSettingsChanged() { app.styleSnapshot = studio.styleSnapshot() }
         function onAppearanceRequested(mode) { Theme.mode = mode }
         function onUpdateCheckRequested() { if (app.updateService) app.updateService.check() }
         function onProjectViewPrepared(id) {
@@ -294,13 +296,17 @@ ApplicationWindow {
         title: "选择学习样片"
         fileMode: FileDialog.OpenFiles
         nameFilters: ["视频、音频和文案 (*.mp4 *.mov *.m4v *.mkv *.webm *.mp3 *.wav *.m4a *.aiff *.srt *.vtt *.txt *.md)", "所有文件 (*)"]
-        onAccepted: {
-            if (app.learnId) studio.learnStyleFiles(app.learnId, selectedFiles, app.learnDimensions, app.learnConnectionId, app.learnModel)
-            else {
-                const style = studio.learnNewStyleFiles(app.learnName, selectedFiles, app.learnDimensions, app.learnConnectionId, app.learnModel)
-                if (style) managerPanel?.revealStyle(style)
-            }
+        onAccepted: app.startStyleLearning(selectedFiles)
+    }
+    function startStyleLearning(files) {
+        if (!files.length) return ""
+        if (learnId) {
+            studio.learnStyleFiles(learnId, files, learnDimensions, learnConnectionId, learnModel)
+            return learnId
         }
+        const id = studio.learnNewStyleFiles(learnName, files, learnDimensions, learnConnectionId, learnModel)
+        if (id) managerPanel?.revealStyle(id)
+        return id
     }
     FileDialog {
         id: output
@@ -425,6 +431,26 @@ ApplicationWindow {
                             }
                         }
                     }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                LabelText { text: "剪辑分析"; font.weight: Font.Medium; Layout.fillWidth: true }
+                AntComboBox {
+                    objectName: "filmQuality"
+                    Accessible.name: "剪辑分析精度"
+                    implicitWidth: 112
+                    model: ["经济", "平衡", "精细"]
+                    currentIndex: ["economy", "balanced", "fine"].indexOf(studio.filmQuality)
+                    onActivated: index => studio.setFilmSettings(["economy", "balanced", "fine"][index], studio.filmParallel)
+                }
+                AntComboBox {
+                    objectName: "filmParallel"
+                    Accessible.name: "同时剪辑上限"
+                    implicitWidth: 112
+                    model: ["并发 1", "并发 2", "并发 3", "并发 4"]
+                    currentIndex: studio.filmParallel - 1
+                    onActivated: index => studio.setFilmSettings(studio.filmQuality, index + 1)
                 }
             }
             RowLayout {
@@ -577,8 +603,22 @@ ApplicationWindow {
                 width: Math.min(parent.width * .35, Math.max(0, parent.width - 2 * (titleActions.width + 22)))
                 horizontalAlignment: Text.AlignHCenter
                 elide: Text.ElideRight
+                visible: !switchProject.visible
                 text: app.editing ? studio.project.name : "项目文件"
                 font.weight: Font.DemiBold
+            }
+            AntComboBox {
+                id: switchProject
+                anchors.centerIn: parent
+                visible: app.editing && projectLibrary.openedGroup.length > 1
+                width: Math.min(240, parent.width * .26)
+                textRole: "name"
+                valueRole: "id"
+                model: projectLibrary.openedGroup
+                currentIndex: model.findIndex(row => row.id === studio.projectId)
+                displayText: studio.project.name || ""
+                Accessible.name: "切换项目"
+                onActivated: i => studio.openProjectFromLibrary(model[i].id)
             }
             ActionButton {
                 objectName: "backToProjectLibrary"

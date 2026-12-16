@@ -16,7 +16,7 @@ QJsonObject turn(Studio&s,Store&db,const QString&pid,const QString&p,Endpoint* e
     if(ep){
         need(wait([&]{return ep->pending||terminal(find(db,pid,p));}),"loopback wait: "+p);
         need(ep->pending!=nullptr,"loopback not reached: "+p+" "+find(db,pid,p)["error"].toString());
-        ep->answer(3,0,QString::fromUtf8(QJsonDocument(QJsonObject{{"reply","candidate"},{"commands",commands}}).toJson(QJsonDocument::Compact)));
+        ep->answer(3,0,QString::fromUtf8(QJsonDocument(QJsonObject{{"reply","candidate"},{"commands",ep->scopedReply(commands,"C3")}}).toJson(QJsonDocument::Compact)));
     }
     need(wait([&]{return terminal(find(db,pid,p));}),"terminal wait: "+p);
     const auto j=find(db,pid,p);std::cout<<p.toStdString()<<" => "<<j["status"].toString().toStdString()<<" "<<j["error"].toString().toStdString()<<std::endl;return j;

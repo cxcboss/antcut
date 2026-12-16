@@ -72,7 +72,20 @@ Item {
             blocksInput = false
         }
         if (activeJob.id && activeJob.projectId === projectId) {
-            if (runningId === activeJob.id) {
+            // Keep the interrupt action bound to the live job while allowing
+            // manual edits. Export needs a stable document until it finishes.
+            if (activeJob.filmVersion === 1 && activeJob.stage !== "export") {
+                runningId = activeJob.id
+                runningEntryRecognition = false
+                hold.stop()
+                enter.stop()
+                fade.stop()
+                succeeded = false
+                blocksInput = false
+                shade = 0
+                return
+            }
+            if (runningId === activeJob.id && blocksInput) {
                 if (entryRecognitionQueue) runningEntryRecognition = true
                 return
             }

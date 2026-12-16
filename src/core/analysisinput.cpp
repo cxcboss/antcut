@@ -19,6 +19,7 @@ bool officialVisionModel(const QJsonObject &connection) {
 }
 
 bool usesSourceLibrary(const QJsonObject &job, bool hasTimelinePicture) {
+    if (job.value("filmVersion")==1) return job.value("filmFromBin").toBool();
     const auto prompt = job["prompt"].toString();
     const bool contentRead=TypedIntent::readOnlyRequest(prompt)&&TypedIntent::readNeedsContent(prompt);
     auto scopeText=prompt;

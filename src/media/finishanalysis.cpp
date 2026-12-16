@@ -16,6 +16,13 @@
 #include <map>
 
 #ifdef Q_OS_MACOS
+#include <crt_externs.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <signal.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <unistd.h>
 QList<QRectF> finishFaceRects(const QImage &frame);
 #endif
 
@@ -31,6 +38,60 @@ QJsonObject errorResult(const QString &code, const QString &message) {
 // Consume logs while FFmpeg is running. Never expose the source path or raw stream metadata in diagnostics.
 QString ffmpeg(const QString &program, const QStringList &args, int timeout, const Cancelled &cancelled,
                QByteArray *image, const std::function<void(const QByteArray &)> &line = {}) {
+#ifdef Q_OS_MACOS
+    // FFmpeg can finish before Qt receives SIGCHLD. Reap this specific
+    // decoder even if another framework installed a signal handler.
+    int fd[2];
+    if(pipe(fd)!=0)return "tool_start_failed";
+    fcntl(fd[0],F_SETFD,FD_CLOEXEC);fcntl(fd[1],F_SETFD,FD_CLOEXEC);
+    fcntl(fd[0],F_SETFL,O_NONBLOCK);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions,STDIN_FILENO,"/dev/null",O_RDONLY,0);
+    posix_spawn_file_actions_addopen(&actions,image?STDERR_FILENO:STDOUT_FILENO,"/dev/null",O_WRONLY,0);
+    posix_spawn_file_actions_adddup2(&actions,fd[1],image?STDOUT_FILENO:STDERR_FILENO);
+    QList<QByteArray> bytes{QFile::encodeName(program)};
+    for(const auto &arg:args)bytes.append(arg.toUtf8());
+    QList<char*> argv;for(auto &b:bytes)argv.append(b.data());argv.append(nullptr);
+    pid_t child=0;
+    const int error=posix_spawn(&child,argv[0],&actions,nullptr,argv.data(),*_NSGetEnviron());
+    posix_spawn_file_actions_destroy(&actions);close(fd[1]);
+    if(error){close(fd[0]);return "tool_start_failed";}
+    QElapsedTimer timer;timer.start();
+    int status=0;QByteArray pending;
+    auto readData=[&]{
+        char chunk[16384];
+        for(;;){
+            auto n=read(fd[0],chunk,sizeof(chunk));
+            if(n<0&&errno==EINTR)continue;
+            if(n<=0)break;
+            if(image){if(image->size()+n<=1024*1024)image->append(chunk,n);continue;}
+            if(!line)continue;
+            pending.append(chunk,n);
+            qsizetype end;
+            while((end=pending.indexOf('\n'))>=0){
+                if(end<4096)line(pending.left(end).trimmed());
+                pending.remove(0,end+1);
+            }
+            if(pending.size()>8192)pending.clear();
+        }
+    };
+    for(;;){
+        readData();
+        auto result=waitpid(child,&status,WNOHANG);
+        if(result==child)break;
+        if(result<0&&errno!=EINTR){close(fd[0]);return "decode_failed";}
+        if(cancelled()||timer.elapsed()>timeout){
+            kill(child,SIGKILL);
+            while(waitpid(child,&status,0)<0&&errno==EINTR){}
+            close(fd[0]);return cancelled()?"cancelled":"timeout";
+        }
+        pollfd poller{fd[0],POLLIN,0};poll(&poller,1,40);
+    }
+    readData();close(fd[0]);
+    if(line&&!pending.isEmpty())line(pending.trimmed());
+    return WIFEXITED(status)&&!WEXITSTATUS(status)?QString():QStringLiteral("decode_failed");
+#else
     QProcess p;
     p.start(program, args);
     if (!p.waitForStarted(3000)) return "tool_start_failed";
@@ -62,6 +123,7 @@ QString ffmpeg(const QString &program, const QStringList &args, int timeout, con
     drain();
     if (line && !pending.isEmpty()) line(pending.trimmed());
     return p.exitStatus() == QProcess::NormalExit && !p.exitCode() ? QString{} : QStringLiteral("decode_failed");
+#endif
 }
 
 QSize canvas(const QJsonObject &doc) {

@@ -90,6 +90,16 @@ QJsonArray probeFiles(const QStringList &paths, const QString &cacheRoot, QStrin
             for (auto it = art.begin(); it != art.end(); ++it)
                 a[it.key()] = it.value();
         }
+        // Preview generation can coincide with a filesystem metadata update.
+        // Do not persist a stale stamp or adopt a different file at this path.
+        const auto finalSignature = analysisFileSignature(p);
+        if (signature != finalSignature) {
+            if (SourceAnalysis::fileDigest(p, finalSignature) != digest) {
+                errors << info.fileName() + " 生成预览期间文件发生变化或无法读取";
+                continue;
+            }
+            a["contentSignature"] = finalSignature;
+        }
         out.append(a);
     }
     return out;

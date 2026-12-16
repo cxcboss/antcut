@@ -129,7 +129,7 @@ static CIImage *stickerImage(const QJsonObject &clip, QSize canvas, qint64 time)
 // dimensions so scrubbing or changing preview scale never resamples text.
 - (CIImage *)animatedImageAt:(qint64)time canvas:(QSize)size {
     const auto elapsed = time - clip.value("startMs").toInteger();
-    if (clip.value("stickerMotion").toInt()<2 ||
+    if (clip["stickerExit"].toBool() || clip.value("stickerMotion").toInt()<2 ||
         elapsed + clip.value("inMs").toInteger() < clip.value("stickerMotionMs").toInt(600))
         return stickerImage(clip,size,time);
     if (elapsed < 0 || elapsed >= clip.value("durationMs").toInteger()) return nil;
@@ -1768,7 +1768,7 @@ void MediaEngine::setTimeline(const QJsonObject &doc, bool preservePreviewFrame,
         if (clip["track"] == "sticker")
             for (const auto key : {"stickerId", "stickerX", "stickerY", "stickerScale", "stickerRotation",
                                    "stickerText", "stickerColor", "stickerTextColor", "stickerBackgroundColor",
-                                   "stickerTextOpacity", "stickerBackgroundOpacity", "stickerOpacity", "graphic"})
+                                   "stickerTextOpacity", "stickerBackgroundOpacity", "stickerOpacity", "graphic", "anchors", "stickerMotif", "stickerExit", "stickerExitMode", "stickerMotion", "stickerMotionMs"})
                 entry.insert(key, clip.value(key));
         needed.insert(clip["assetId"].toString());
         timeline.append(entry);
@@ -2379,6 +2379,20 @@ QJsonObject MediaEngine::probe(const QString &path) {
             }
             if (kind == "video" || kind == "audio")
                 duration = milliseconds(source.duration);
+            // Some fragmented MP4s advertise a second, empty span after
+            // the last frame. Do not sample it or include it in new clips.
+            // Keep intentional retiming, edits and audio tails intact.
+            if (video && !hasAudio && duration > 1000 && video.segments.count == 1) {
+                const auto mapping = video.segments.firstObject.timeMapping;
+                if (CMTimeCompare(mapping.source.duration, mapping.target.duration) == 0 &&
+                    CMTimeCompare(mapping.target.start, kCMTimeZero) == 0) {
+                    AVSampleCursor *last = [video makeSampleCursorWithPresentationTimeStamp:source.duration];
+                    if (last && milliseconds(last.currentSampleDuration) > 0) {
+                        const auto end = milliseconds(CMTimeAdd(last.presentationTimeStamp, last.currentSampleDuration));
+                        if (end > 0 && duration - end > 1000) duration = end;
+                    }
+                }
+            }
         }
         return {{"name", file.fileName()},
                 {"path", file.absoluteFilePath()},

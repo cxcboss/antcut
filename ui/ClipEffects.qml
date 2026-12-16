@@ -17,7 +17,7 @@ Item {
     readonly property int fadeIn: selectedClip[inKey] ?? selectedClip.fadeInMs ?? 0
     readonly property int fadeOut: selectedClip[outKey] ?? selectedClip.fadeOutMs ?? 0
     function apply(key, value) {
-        if (!selectedClip.id || studio.busy)
+        if (!selectedClip.id || studio.editBlocked)
             return
         let args = {}
         args[key] = value

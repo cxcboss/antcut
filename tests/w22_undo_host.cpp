@@ -1,3 +1,4 @@
+#include <QUuid>
 // Actual Studio/SQLite/local assistant job, independently synthesized 3 colored
 // source videos with distinct original sounds, native exports and decode oracle.
 #define main original_provider_fixture_main
@@ -57,8 +58,22 @@ void actual(){
         const auto beforePath=output("before");verifyRender(beforePath,false);basePCM=decodedPCM(beforePath);
         const auto target=byAsset(before,a).value("id").toString();s.setClipSelection({target},target);
         const QString prompt="把选中的视频移到1.25秒";require(s.send(prompt),s.error());waitFor([&]{return terminal(jobFor(db,pid,prompt));},"actual native assistant move terminal");
-        const auto job=jobFor(db,pid,prompt);const auto round=job.value("id").toString();after=db.get("documents",pid);
-        require(job.value("status")=="completed"&&db.hasSingleActiveAIRoundEdit(pid,round)&&after.value("revision").toInt()==before.value("revision").toInt()+1&&after.value("markers")==before.value("markers")&&after.value("assets")==before.value("assets"),"actual AI one native write receipt + protected markers/assets");
+        const auto job=jobFor(db,pid,prompt);
+        require(job.value("status")=="failed"&&job.value("error").toString().contains("影响其他内容")&&
+                !db.hasRoundEdits(pid,job.value("id").toString())&&db.get("documents",pid)==before,
+                "single-selection move may not ripple adjacent and disabled clips");
+        // Separately replay an existing whole-round edit. The fixture uses
+        // the native move and Store transaction, as in w22_undo_consistency.
+        s.goHome();
+        const auto round=QUuid::createUuid().toString(QUuid::WithoutBraces);
+        after=before;
+        const auto label=Edit::apply(after,"move",{{"clipId",target},{"direction","right"}});
+        after["revision"]=before.value("revision").toInt()+1;
+        db.transaction([&]{db.saveDocument(after);db.record(pid,"AI",label,round,Edit::diff(before,after));});
+        s.openProject(pid);after=db.get("documents",pid);
+        require(db.hasSingleActiveAIRoundEdit(pid,round)&&after.value("revision").toInt()==before.value("revision").toInt()+1&&
+                after.value("markers")==before.value("markers")&&after.value("assets")==before.value("assets"),
+                "whole-round history receipt and protected markers/assets");
         require(byAsset(after,c).value("startMs")==0&&byAsset(after,a).value("startMs")==1000&&byAsset(after,b).value("startMs")==2000,"actual move swaps enabled originals and packs disabled row");
         const auto history=db.undoEntries(pid,false,false).first().toObject();require(history==db.undoEntries(pid,false,true).first().toObject()&&history.value("patch").isArray(),"actual ordinary and round undo use same durable AI row");
         const auto afterPath=output("after");verifyRender(afterPath,true);

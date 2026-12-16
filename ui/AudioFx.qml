@@ -47,7 +47,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 Layout.preferredWidth: 1
                 implicitHeight: Theme.controlSm
-                enabled: !studio.busy
+                enabled: !studio.editBlocked
                 active: root.items.length > 0 && root.items.every(matches)
                 Accessible.checkable: true
                 Accessible.checked: active

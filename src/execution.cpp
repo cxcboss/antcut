@@ -1490,7 +1490,7 @@ void Studio::planJob(QJsonObject j) {
             QJsonArray excluded=j["outcomeExcludedSteps"].toArray();
             const auto oldSteps=j["commands"].toArray();
             for(int i=0;i<qMin(j["index"].toInt(),int(oldSteps.size()));++i){
-                const auto sid=oldSteps.at(i).toObject()["stepId"];
+                const auto sid=oldSteps.at(i).toObject().value("stepId");
                 if(sid.isString()&&!excluded.contains(sid))excluded.append(sid);
             }
             j["outcomeExcludedSteps"]=excluded;j["outcomeGuideId"]=outcomeGuideId;
@@ -4412,6 +4412,12 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         if(job["providerReviewExpectedCommand"].isObject()){
             job.remove("providerReviewExpectedCommand");job.remove("providerReviewRepairIndex");
         }
+        if(job.value("filmVersion")==1) {
+            if(!activeJobs.contains(id)||epochs.value(id)!=executeEpoch||job["status"]!="running")return;
+            job["filmRevision"]=db.get("documents",job["projectId"].toString())["revision"];
+            job.remove("filmFit");
+            if(type=="assembleVideo"){job["filmPreserve"]=true;job["filmFromBin"]=false;}
+        }
         job["index"] = job["index"].toInt() + 1;
         job.remove("activityStepId");
         job["progress"] = qMax(job["progress"].toDouble(), 0.42 + 0.43 * job["index"].toInt() / qMax(1, int(job["commands"].toArray().size())));
@@ -4522,7 +4528,15 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         if(needsFresh&&(!activeJobs.contains(id)||db.get("jobs",id).value("status")!="running"))return;
     }
     const bool boundScope=j.value("scopeBoundSteps").isArray();
-    if(!localDirectory&&!selectedStyleStep&&!wholeStyleStep&&!boundScope&&!j.contains("creativeIntentKey")&&!j.contains("localProjectCommand")&&EditPlan::timelineCommand(type)){
+    // This route has its own project, source and revision proof in filmStep
+    // and commit. Only admit the exact generated effect at this index.
+    const int effectIndex=j.value("index").toInt(-1);
+    const auto effectList=j.value("commands").toArray();
+    const bool directedEffect=j.value("filmVersion")==1 && j.value("effectsDone").toBool() &&
+        j.value("filmRevision")==doc.value("revision") && j.value("scope")==pid &&
+        effectIndex>=j.value("effectStart").toInt(INT_MAX) && effectIndex>=0 && effectIndex<effectList.size() &&
+        effectList.at(effectIndex)==cmd && (type=="setTransition"||type=="addSticker"||type=="setSticker");
+    if(!directedEffect&&!localDirectory&&!selectedStyleStep&&!wholeStyleStep&&!boundScope&&!j.contains("creativeIntentKey")&&!j.contains("localProjectCommand")&&EditPlan::timelineCommand(type)){
         const auto oldScope=ScopeEvidence::inspect(editIntent(j),!doc["clips"].toArray().isEmpty());
         if(oldScope.scoped&&oldScope.action&&!oldScope.explicitNew){
             j["outcomeNotVerified"]=true;j["outcomePartial"]=false;
@@ -4803,6 +4817,8 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
             auto args = cmd;
             args["asset"] = a;
             auto currentJob = db.get("jobs", id);
+            if(currentJob.value("filmVersion")==1 && (currentJob["filmRevision"]!=db.get("documents",pid)["revision"] ||
+                currentJob.value("filmReplan").toBool())){QFile::remove(path);queueAdvance(id);return;}
             if(HomeDirectoryBatch::requested(currentJob)){
                 if(!HomeScope::childCurrent(db,currentJob)||!HomeDirectoryBatch::receiptCurrent(db,currentJob,db.get("documents",pid),HomeDirectoryBatch::sourceStep(currentJob))){
                     failJob(id,"原片或旁白目标已变化。");return;
@@ -4929,6 +4945,15 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
         };
         const auto finishVoice = [this, id, epoch, path, lines, cmd, commitVoice](QJsonObject result, QString error) {
             if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
+            const auto film=db.get("jobs",id);
+            if(film.value("filmVersion")==1&&error.isEmpty()){
+                if(film.value("filmRevision")!=db.get("documents",film.value("projectId").toString())["revision"]||
+                   film.value("filmReplan").toBool()){QFile::remove(path);queueAdvance(id);return;}
+                const auto duration=MediaEngine::probe(path)["durationMs"].toInteger();
+                if(duration>cmd.value("durationMs").toInteger()){
+                    QFile::remove(path);fitFilmVoice(film,duration);return;
+                }
+            }
             if (lines.isEmpty() || !error.isEmpty()) {
                 commitVoice(result, error);
                 return;
@@ -5004,7 +5029,7 @@ void Studio::executeCommand(QJsonObject j, QJsonObject cmd) {
                       {"style", style},
                       {"connection", cc},
                       {"rateWPM", cmd["rateWPM"]},
-                      {"paragraphSpeech", !lines.isEmpty()},
+                      {"paragraphSpeech", !lines.isEmpty() || j.value("filmVersion")==1},
                       {"durationMs", cmd["durationMs"]}},
                      finishVoice);
         return;
@@ -5952,6 +5977,12 @@ bool Studio::verifyRequestedOutcome(QJsonObject &j) {
         j["outcomeNotVerified"]=true;j["outcomePartial"]=db.hasRoundEdits(pid,id);j["wantsExport"]=false;
         updateJob(j);failJob(id,QStringLiteral("片段保存结果待核对。"));return false;
     }
+    if(j["filmVersion"]==1 && j["effectsOnly"].toBool() && j["effectReviewedNoChange"].toBool() &&
+       j["commands"].toArray().isEmpty() && j["filmScanned"].toBool() && ownerAuthority["filmJob"]==id &&
+       j["filmRevision"]==db.get("documents",pid)["revision"] && !db.hasRoundEdits(pid,id)){
+        j["outcomeVerified"]=true;
+        return true;
+    }
     QJsonArray expected=j["expectedOutcomeEffects"].toArray();
     if(!j["expectedOutcomeEffects"].isArray()){
         // Older jobs never inherit a fabricated planner result. Reconstruct
@@ -6133,7 +6164,7 @@ void Studio::finishJob(QJsonObject j) {
         j["reply"] = reply;
         j["planSummary"] = reply;
     }
-    if (j["sourceStudy"].toBool() && !j["commands"].toArray().isEmpty() && !j["projectId"].toString().isEmpty()) {
+    if (j.value("filmVersion")!=1 && j["sourceStudy"].toBool() && !j["commands"].toArray().isEmpty() && !j["projectId"].toString().isEmpty()) {
         const auto document = db.get("documents", j["projectId"].toString());
         const auto clips = document["clips"].toArray();
         const auto assets = document["assets"].toArray();
@@ -6446,6 +6477,9 @@ void Studio::failJob(const QString &id, const QString &reason, const std::source
         if(voiceWrite==SelectedVoiceGain::WriteEvidence::Receipt)j["phase"]="草稿已保存，待核对";
         else if(voiceWrite==SelectedVoiceGain::WriteEvidence::Unverified)j["phase"]="写入结果待核对";
     }
+    const bool savedFilm=j.value("filmVersion")==1 && j.value("stage")=="filmCheck" &&
+        j.value("savedTimelineEdit").toBool() && db.hasRoundEdits(j.value("projectId").toString(),id);
+    if(savedFilm)j["phase"]="剪辑已保存，检查未通过";
     j["interruptedRevision"] = db.get("documents", j["projectId"].toString())["revision"];
     updateJob(j);
     auto s = j["scope"].toString();
@@ -6460,7 +6494,9 @@ void Studio::failJob(const QString &id, const QString &reason, const std::source
         const bool remainingAuthorized=selectedBatch&&selectedHomeBatchSiblingPending(db,j);
         if((!HomeDirectoryBatch::requested(j)||!HomeDirectoryBatch::siblingPending(db,j))&&!remainingAuthorized)
             setMessageStatus(s, j["messageId"].toString(), "error");
-        if(j.contains("creativeIntentKey")&&!j["timelineRebuildPublished"].toBool()){
+        if(savedFilm){
+            say(s,QStringLiteral("剪辑已保存，成片检查未通过。")+reason,j);
+        }else if(j.contains("creativeIntentKey")&&!j["timelineRebuildPublished"].toBool()){
             say(s,QStringLiteral("原草稿未改动。")+ManagerContext::safeText(reason,400),j);
         } else if (singleTarget) {
             say(s, typedUncertain ? QStringLiteral("写入记录待核对，已停止。") :
@@ -7243,6 +7279,7 @@ void Studio::stopTask() {
     });
 }
 void Studio::resumeQueue() {
+    if (scope()!="home"&&filmProgress().value("paused").toBool()) { filmFollowup("继续");return; }
     safe([&] {
         QString s = scope();
         const bool wasPaused=db.get("paused",s).value("value").toBool();
@@ -7283,6 +7320,40 @@ void Studio::retryJob(const QString &id) {
     safe([&] {
         require(!selectedPlanReserved(id),"请重新发起本批编排");
         auto j = db.get("jobs", id);
+        if(j.value("filmVersion")==1 && j.value("stage")=="filmCheck" && j.value("status")=="failed"){
+            // A failed review already has a committed edit history. Never
+            // replay it, request new media, or export on a review retry.
+            const auto pid=j.value("projectId").toString(),mid=j.value("messageId").toString();
+            const auto owner=db.get("chat/"+pid,mid),doc=db.get("documents",pid);
+            require(!busy() && !activeJobs.contains(id) && !workers.contains(id) && !renderers.contains(id) &&
+                    !pid.isEmpty() && scope()==pid && j.value("scope")==pid && j.value("id")==id &&
+                    owner["role"]=="user" && owner["filmJob"]==id && owner["text"]==j.value("prompt") &&
+                    ProjectRoute::jobValid(db,j) && !j.contains("ownerProjectRoute") && !j.value("manager").toBool() &&
+                    !j.value("batch").toBool() && !j.value("filmReplan").toBool() &&
+                    j.value("commands").isArray() && j.value("index")==j.value("commands").toArray().size(),
+                    "请在原项目中重新检查已保存的剪辑");
+            const auto messages=db.latestMessages(pid,32);
+            QString latest;
+            for(qsizetype i=messages.size();i>0;--i){
+                const auto m=messages.at(i-1).toObject();
+                if(m["role"]=="user"){latest=m["filmGuideFor"]==id?mid:m["id"].toString();break;}
+            }
+            require(latest==mid && doc["id"]==pid && doc["revision"].isDouble() &&
+                    doc["revision"]==j.value("filmRevision") && doc["revision"]==j.value("interruptedRevision"),
+                    "草稿或指令已变化，保留当前剪辑，请重新发起检查");
+            for(auto key:{"error","interruptedRevision","outcomeNotVerified","outcomePartial","filmScanned","filmMissingAudio","filmIssues","reply"})
+                j.remove(key);
+            j["status"]="queued";j["phase"]="重新检查已保存的剪辑";
+            j["filmCheckOnly"]=true;j["wantsExport"]=false;
+            db.transaction([&]{
+                db.erase("paused",pid);
+                db.put("jobs",id,j);
+                db.put("jobHeads",id,jobSummary(j));
+                auto message=owner;message["status"]="running";db.put("chat/"+pid,mid,message);
+            });
+            Diagnostics::record("job.retry_checkpoint",{{"jobId",Diagnostics::id(id)},{"stage","filmCheck"}});
+            emit conversationChanged();emit jobsChanged();pump();return;
+        }
         const bool audit = j.value("stage")=="review" && j.value("auditSnapshot").isString();
         if ((j.contains("singleVisionAtSend") || audit) &&
             (j.value("status")=="failed" || j.value("status")=="paused")) {
@@ -7534,7 +7605,6 @@ void Studio::resumeAfterOpen() {
         restoreProxyQueue();
         struct MessageJobs { bool pending = false; bool failed = false; };
         QHash<QString, MessageJobs> indexed;
-        QStringList interrupted;
         // list() discards the database key. Keep only self-keyed rows and
         // finish the cursor before recovery writes; replay in original order.
         QList<QJsonObject> heads;
@@ -7621,25 +7691,27 @@ void Studio::resumeAfterOpen() {
                 job["status"]="cancelled";job["phase"]="等待重新授权";updateJob(job);
                 setMessageStatus(job.value("scope").toString(),job.value("messageId").toString(),"stopped");
             }
+            if((job["status"]=="running"||job["status"]=="queued")&&!activeJobs.contains(id)){
+                auto interruptedJob=db.get("jobs",id);
+                if(interruptedJob["id"]==id){
+                    interruptedJob["status"]="paused";interruptedJob["phase"]="等待继续";
+                    interruptedJob["interruptedRevision"]=db.get("documents",job["projectId"].toString())["revision"];
+                    db.transaction([&]{
+                        db.put("jobs",id,interruptedJob);
+                        db.put("jobHeads",id,jobSummary(interruptedJob));
+                        db.put("paused",job["scope"].toString(),{{"value",true}});
+                    });
+                    job=jobSummary(interruptedJob);
+                    Diagnostics::record("job.recovery_paused",{{"jobId",Diagnostics::id(id)}});
+                    emit jobsChanged();
+                }
+            }
             auto &state = indexed[job["messageId"].toString()];
             state.pending = state.pending || !doneJob(job);
             state.failed = state.failed || job["status"] == "failed";
-            if (job["status"] == "running") interrupted.append(job["id"].toString());
+            // Cold launches require an explicit Continue before any work.
         }
-        if (!interrupted.isEmpty()) {
-            db.transaction([&] {
-                for (const auto &id : interrupted) {
-                    auto job = db.get("jobs", id);
-                    job["status"] = "queued";
-                    job["phase"] = "恢复上次进度";
-                    db.put("jobs", id, job);
-                    db.put("jobHeads", id, FiniteTiming::requested(job)?without(jobSummary(job),{"finiteTimingAtSend"}):jobSummary(job));
-                }
-            });
-            Diagnostics::record("job.recovered", {{"count", interrupted.size()}});
-            emit jobsChanged();
-        }
-        QStringList scopes{"home"}, pendingScopes;
+        QStringList scopes{"home"};
         for (const auto &entry : db.list("projects")) {
             const auto project = entry.toObject();
             if (project["trashedAt"].toString().isEmpty()) scopes << project["id"].toString();
@@ -7694,11 +7766,10 @@ void Studio::resumeAfterOpen() {
                     setMessageStatus(scope, id, job->failed ? "error" : "done");
                 }
             }
-            if (dispatchPending) pendingScopes.append(scope);
+            if (dispatchPending) db.put("paused",scope,{{"value",true}});
         }
         if(flashOwnerStopped)emit conversationChanged();
         restoreManualExport();
         pump();
-        for (const auto &scope : pendingScopes) dispatchNext(scope);
     });
 }

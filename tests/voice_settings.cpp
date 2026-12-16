@@ -1,4 +1,7 @@
 #include "common.h"
+#include "referencecaptions.h"
+#include "filmboard.h"
+#include "stylenames.h"
 #include "core/diagnostics.h"
 #include "media/mediaengine.h"
 #include "reference_model_fixture.h"
@@ -30,6 +33,67 @@ void waitFor(Studio &studio, const std::function<bool()> &ready) {
         loop.exec();
     }
 }
+void verifyFilmSourceChange(const QString &dir) {
+    const auto path=dir+"/source.bin";
+    auto write=[&](const QByteArray &bytes){
+        QFile file(path);
+        require(file.open(QIODevice::WriteOnly)&&file.write(bytes)==bytes.size(),"无法生成测试素材");
+    };
+    write("original");
+    const auto stamp=analysisFileSignature(path);
+    const auto digest=SourceAnalysis::fileDigest(path,stamp);
+    QJsonObject asset{{"path",path},{"id","A"},{"contentSignature",stamp},{"contentId",digest},{"durationMs",1500}};
+    const QJsonObject ranges{{"A",QJsonArray{}}};
+    auto capture=[&]{return FilmBoard::capture({{"assets",QJsonArray{asset}}},ranges);};
+    auto fresh=[&](const QJsonObject &sources){
+        return FilmBoard::fresh({{"filmSources",sources}},{{"assets",QJsonArray{asset}}});
+    };
+    require(!digest.isEmpty()&&fresh(capture()),"未变化的素材应直接通过");
+    asset["contentSignature"]=stamp.section('/',0,1)+"/1";
+    const auto pending=capture();
+    require(!fresh(pending)&&FilmBoard::checkSourceBytes(pending["A"].toObject()).isEmpty(),"属性变化应核对文件内容");
+    auto checked=pending["A"].toObject();
+    checked.remove("verifyDigest");
+    require(fresh({{"A",checked}}),"相同内容应允许剪辑");
+    write("replaced");
+    const auto changed=capture();
+    require(!fresh(changed)&&FilmBoard::checkSourceBytes(changed["A"].toObject())=="source_changed","同大小替换未拦截");
+    require(QFile::remove(path)&&!fresh({{"A",checked}}),"删除后原片校验未失效");
+    require(FilmBoard::checkSourceBytes(changed["A"].toObject())=="source_fingerprint_unavailable","核对时丢失原片");
+    bool refused=false;
+    try { capture(); } catch(const std::exception &) { refused=true; }
+    require(refused,"缺失文件被接受");
+}
+void verifyLineTiming(){
+    QJsonArray sources;
+    for(int length:{3919,3551,3044})
+        sources.append(QJsonObject{{"source",sources.size()+1},{"ranges",QJsonArray{QJsonObject{{"startMs",120},{"endMs",120+length}}}}});
+    auto budget=FilmBoard::referenceBudget(sources,9000);
+    qint64 sum=0;
+    for(auto v:budget){
+        const auto shot=v.toObject();
+        const auto len=shot["durationMs"].toInteger();
+        require(FilmBoard::covers(sources[shot["source"].toInt()-1].toObject()["ranges"].toArray(),shot["inMs"].toInteger(),len),"时长建议越过选区");
+        sum+=len;
+    }
+    require(sum==9000 && FilmBoard::referenceBudget(sources,11000).isEmpty() &&
+            FilmBoard::referenceBudget(sources,2000).isEmpty(),"参考风格短片时长建议不合法");
+    const QJsonObject style{{"referenceStudy",QJsonObject{{"medianCaptionChars",9}}},
+                            {"captionStyle",QJsonObject{{"captionY",.93},{"fontSizeRatio",.061}}}};
+    const QString text="走进这家店，先来看看虾寿司，接下来你想尝哪一盘？";
+    for(const auto &size:{QSize(720,1280),QSize(1920,1080),QSize(720,720)}){
+        auto parts=ReferenceCaptions::lines(text,style,{{"width",size.width()},{"height",size.height()}});
+        require(parts.size()==3&&parts.toVariantList().value(1)=="先来看看虾寿司，","参考字幕没有按句切分");
+        auto times=ReferenceCaptions::boundaries(parts,0,9000,{1400,2600,4900,7200});
+        require(times==QList<qint64>{0,2600,4900,9000},"字幕越过相邻切点");
+        require(ReferenceCaptions::boundaries(parts,1000,900,{}).isEmpty(),"短字幕切分过密");
+    }
+    const QString emoji="今天看看这个👩‍🍳做的新品，然后再去街边逛逛。";
+    QString copy;
+    for(auto line:ReferenceCaptions::lines(emoji,style,{})) copy+=line.toString();
+    require(copy==emoji,"逐字文稿被改写");
+}
+
 void verifySettings(const QString &directory, MediaEngine &media) {
     QJsonObject plain{{"id", "plain"}, {"name", "自然解说"}, {"systemVoice", "Tingting"},
                       {"voice", "普通话 · 婷婷"}, {"version", 1}};
@@ -127,19 +191,51 @@ void verifyReferenceCommit(const QString &directory, MediaEngine &media) {
     require(sessions.size() == 1, "参考风格任务缺少诊断日志");
     QFile log(logDir.filePath(sessions.first()));
     require(log.open(QIODevice::ReadOnly), "无法读取 SQLite 诊断日志");
-    bool sqliteFailure = false;
+    bool sqliteFailure = false, studyFailure = false;
     for (const auto &line : log.readAll().split('\n')) {
         const auto entry = QJsonDocument::fromJson(line).object();
+        if(entry["event"]=="style.study"&&entry["data"].toObject()["result"]=="failed")studyFailure=true;
         if (entry["event"] == "store.sqlite_error" && entry["data"].toObject()["extendedCode"].toInt() == SQLITE_CONSTRAINT_FOREIGNKEY)
             sqliteFailure = true;
     }
+    require(studyFailure,"缺少风格学习失败事件");
     require(sqliteFailure, "延迟外键校验使提交失败时缺少 SQLite 扩展错误码");
     require(QProcess::execute("/usr/bin/sqlite3", {database, "DROP TRIGGER reject_reference;"}) == 0,
             "无法恢复验收数据库");
     studio.clearError();
     learn(QUrl::fromLocalFile(script));
     waitFor(studio, [&] { return state() == "saved"; });
+    require(log.readAll().contains("\"style.study\""),"缺少学习成功事件");
     require(saved == 1 && visibleAfterCommit, "成功通知到达时，其他数据库连接还看不到新风格");
+    const auto submit=[&](QString name=QString{}){
+        return studio.learnNewStyleFiles(name,{QUrl::fromLocalFile(script)},{"writing"},"reference-fixture","style");
+    };
+    const auto waitForName=[&](const QString &id){
+        require(!id.isEmpty(),"未提交风格学习");
+        waitFor(studio,[&]{return studio.referenceTasks().value(id).toMap()["status"]=="saved";});
+        const auto row=find(studio.styles(),"id",id);
+        require(!row.contains("pendingStyleName")&&!row.contains("styleNameCandidates"),"候选名进入了风格记录");
+        return row["name"].toString();
+    };
+    studio.saveStyle({{"name","轻快手作"}});
+    endpoint.nameSuggestions={"轻快手作","轻 快 手作","长","这是一段很长的样片介绍","清爽手绘","暖调手作"};
+    const auto a=submit(), b=submit();
+    require(!a.isEmpty()&&!b.isEmpty()&&a!=b,"并行学习未创建独立记录");
+    const auto first=waitForName(a), second=waitForName(b);
+    require(endpoint.nameContext.contains("轻快手作")&&endpoint.nameContext.contains("自然解说"),"没有把已有风格名交给模型");
+    require(QSet<QString>{first,second}==QSet<QString>{"清爽手绘","暖调手作"},"重名或非法候选未被过滤");
+    studio.learnStyleFiles(a,{QUrl::fromLocalFile(script)},{"writing"},"reference-fixture","style");
+    require(waitForName(a)==first,"追加学习覆盖了原有名称");
+    require(waitForName(submit("自己指定的风格名称"))=="自己指定的风格名称","手动命名被覆盖");
+    endpoint.nameSuggestions={"轻快手作","错误！","123"};
+    const auto fallback=waitForName(submit());
+    require(fallback.size()>=2&&fallback.size()<=8&&fallback!="文案"&&fallback!="轻快手作","无有效名字时回退错误");
+    studio.saveStyle({{"id",a},{"name",second}});
+    require(studio.error().contains("同名")&&find(studio.styles(),"id",a)["name"]==first,"重复名称写入成功");
+    studio.clearError();
+    const auto namingLogs=log.readAll();
+    require(namingLogs.contains("style.name_selected")&&namingLogs.contains("no_unique_candidate")&&
+            !namingLogs.contains("清爽手绘"),"缺少命名诊断或日志包含名称");
 }
 
 void verifyLearnedVoices(const QString &directory, MediaEngine &media, bool neural) {
@@ -420,6 +516,8 @@ int main(int argc, char **argv) {
         } else {
             QTemporaryDir tmp;
             require(tmp.isValid(), "无法创建临时资料库");
+            verifyFilmSourceChange(tmp.path());
+            verifyLineTiming();
             verifySettings(tmp.path(), media);
             verifyReferenceCommit(tmp.filePath("reference"), media);
             verifyLearnedVoices(tmp.filePath("learned"), media, app.arguments().contains("--local-neural"));

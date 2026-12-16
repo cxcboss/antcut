@@ -66,6 +66,7 @@ class Store {
     // The only caller is the synchronous Studio observer. No public raw
     // history API, alternate library, read/write transaction or event pump.
     friend class Studio;
+    void purgeTrashedProject(const QString &id);
     // Native history command only. Stage the complete command under the caller's
     // write transaction; any exception leaves the caller to roll that transaction back.
     enum class HistoryReplayMode { UndoOne, UndoAIRound, RedoOne };

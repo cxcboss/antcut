@@ -197,6 +197,11 @@ QString errorCode(const QString &message) {
     if (reason.startsWith(u"重剪任务只能编辑当前草稿")) return "unrelated_rebuild_command";
     if (reason.startsWith(u"连贯旁白需要提供分行字幕") || reason.startsWith(u"需要提交整段 narrate"))
         return "invalid_narration_plan";
+    if (reason.startsWith(u"贴纸与计划不符") || reason.startsWith(u"物品标注与计划不符") ||
+        reason.startsWith(u"已保存的贴纸数量") || reason.startsWith(u"未找到本轮调整的贴纸") ||
+        reason.startsWith(u"无法确认本轮贴纸编号")) return "film_sticker_mismatch";
+    if (reason.startsWith(u"有转场未保存到指定切点")) return "film_transition_mismatch";
+    if (reason.startsWith(u"无法确认本轮效果范围")) return "film_effect_scope_invalid";
     if (reason.startsWith(u"镜头太短，无法添加此转场")) return "transition_clips_too_short";
     if (reason.startsWith(u"转场需要两个相邻、启用的主轨画面") || reason.startsWith(u"切点已改变"))
         return "transition_cut_unavailable";
@@ -219,6 +224,7 @@ QString errorCode(const QString &message) {
     if (reason.startsWith(u"本机模型没有返回可用的画面观察") || reason.startsWith(u"本机模型缺少单帧描述") ||
         reason.startsWith(u"本机画面模型没能生成可用的描述"))
         return "local_vision_no_observation";
+    if (reason.startsWith(u"主画面须在原位置安全缩短")) return "unsafe_main_trim";
     if (reason.contains(u"需要有效的非负整数")) return "invalid_numeric_argument";
     static const QRegularExpression http(R"(^模型服务(?:返回|请求失败 ·) HTTP ([45]\d\d)(?:$| · [a-z_]+$))");
     const auto status = http.matchView(reason);

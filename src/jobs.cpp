@@ -9,6 +9,7 @@
 #include "core/sourceunderstandingplan.h"
 #include "chatstylelearning.h"
 #include "common.h"
+#include "stylenames.h"
 #include "core/analysisinput.h"
 #include "core/readevidence.h"
 #include "core/sourceanalysis.h"
@@ -25,6 +26,8 @@
 #include "standardconsultation.h"
 #include "emptycreativeconstraints.h"
 #include "projectroute.h"
+#include "filmboard.h"
+#include "filmbrief.h"
 #include "legacyscoped.h"
 #include "selectedvoicegain.h"
 #include "legacycompoundcommit.h"
@@ -306,6 +309,11 @@ QString Studio::selectedPlanDraftHint(const QString &project, const QString &tex
 }
 bool Studio::send(const QString &input) {
     if(selectedPlanActive())return false;
+    const auto filmScope=scope();
+    if (filmScope!="home" && attachments().isEmpty() && filmFollowup(input.trimmed())) {
+        if (scope()==filmScope && draft().trimmed()==input.trimmed()) setDraft({});
+        return true;
+    }
     ordinaryWholeChatScopeClarified=false;
     // A preview is not a submitted job. Keep the composer intact until confirmation.
     if (handleTailRequest(input)) return false;
@@ -319,6 +327,14 @@ bool Studio::send(const QString &input) {
         revokeNormalRole();
         if(!sourceComposeContinuation.isEmpty())cancelSourceCompose();
         revokeReadOnlyIntentProposals();
+        // Copied chat bubbles include a display-only style caption. Only
+        // accept an exact match to the current single-line selection.
+        const auto starter = QStringLiteral("按照选择的风格剪辑视频");
+        if (scope() != "home" && prompt.startsWith(starter + "\n风格 · ")) {
+            const auto name = db.get("styles", activeStyleId()).value("name").toString();
+            if (!name.isEmpty() && !name.contains('\n') && !name.contains('\r') &&
+                prompt == starter + "\n风格 · " + name) prompt = starter;
+        }
         const QString origin = scope(), id = newId(), submitted = prompt;
         const auto route=ProjectRoute::resolve(prompt,origin,db.list("projects"));
         const auto clarifyProject=[&](const QString& question=QStringLiteral("请明确目标项目。"),bool localRead=false){
@@ -654,10 +670,33 @@ bool Studio::send(const QString &input) {
             }
             if(FiniteArtifact::requested(previous)){answerOnly(QStringLiteral("请重新指定文字及时间。"));return;}
             if(FiniteTiming::requested(previous)){answerOnly(QStringLiteral("请重新指定片段和时间。"));return;}
+            if(previous["filmVersion"]==1 && previous["stage"]=="filmCheck" && previous["status"]=="failed"){
+                retryJob(previous["id"].toString());
+                accepted=errorText.isEmpty();
+                if(accepted && draft().trimmed()==rawText)setDraft({});
+                return;
+            }
             if(RetryBinding::possiblePublicWrite(db,s,previous)){
                 answerOnly(QStringLiteral("已有修改或写入待核对，请明确剩余操作。"));return;
             }
             const auto snapshot=db.get("documents",s);
+            // The film dialog supplies options outside the prompt. A generic
+            // chat retry would lose both the bin scope and those options.
+            if(previous["filmVersion"]==1 && previous["stage"]=="analyze" && previous["index"].toInt()==0 &&
+               previous["commands"].toArray().isEmpty() && previous["filmGuides"].toArray().isEmpty()){
+                require(previousOwner["filmJob"]==previous["id"] && previousOwner["connectionId"]==previous["connectionId"] &&
+                    previousOwner["requestedModel"]==previous["requestedModel"] && ProjectRoute::jobValid(db,previous) &&
+                    previous["filmRevision"]==snapshot["revision"] && previous["filmOptions"].isObject() &&
+                    !db.hasRoundEdits(s,previous["id"].toString()) && scope()==s,"草稿或剪辑任务已变化，请重新发起剪辑");
+                const auto styleId=previousOwner["styleId"].toString();
+                require(!styleId.isEmpty() && (styleId=="none" || !db.get("styles",styleId).isEmpty()),"请重新选择剪辑风格");
+                auto options=previous["filmOptions"].toObject().toVariantMap();
+                if(previous["effectsOnly"].toBool())options["effectsOnly"]=true;
+                accepted=startFilm(styleId,original,options);
+                Diagnostics::record("film.retry",{{"projectId",Diagnostics::id(s)},{"jobId",Diagnostics::id(previous["id"])},{"result",accepted?"submitted":"rejected"}});
+                if(accepted && draft().trimmed()==rawText)setDraft({});
+                return;
+            }
             const bool directFailedFilm=previous["status"]=="failed"&&previous["sourceStudy"].toBool()&&
                 !previousOwner["retryBinding"].isObject()&&!previousOwner["rawUserText"].isString()&&
                 !previous["retryBinding"].isObject()&&!previous["continuedFrom"].isString();
@@ -1288,11 +1327,13 @@ bool Studio::send(const QString &input) {
                     if(frozen.value("id")==retryStyle){
                         const auto proof=SelectedStyleComposition::freeze(db,turn,snapshot,frozen);
                         if(!proof.isEmpty()){msg["selectedStyleProof"]=proof;msg["selectedStyleConfig"]=frozen;}
-                        else if(connection=="local"&&ProviderWholeScope::emptyBinStarter(prompt)){
-                            // Only the explicit local starter and a certified sole imported
-                            // video may move from an empty bin to a new primary timeline.
+                        else if(ProviderWholeScope::emptyBinStarter(prompt)){
+                            // A sole certified import can seed an empty primary timeline.
+                            // Keep the selected provider and its model bound to this turn.
                             msg["wholeSelectedStyleConfig"]=frozen;
                             const auto whole=ProviderWholeScope::freeze(db,s,msg,snapshot);
+                            Diagnostics::record("style.first_cut", {{"local",connection=="local"},
+                                {"result",whole.isEmpty()?"blocked":"bound"},{"reason",whole.isEmpty()?"invalid_scope":"none"}});
                             if(!whole.isEmpty()){
                                 msg["providerWholeScopeAtSend"]=whole;
                                 msg["selectedStyleConfig"]=frozen;
@@ -1852,12 +1893,13 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
             QTimer::singleShot(0, this, [this, s] { safe([&] { dispatchNext(s); }); });
         };
         try {
-            const auto style = learnProjectStyle(s, *learning, false);
+            auto style = learnProjectStyle(s, *learning, false);
+            if(learning->trimmed().isEmpty())style["pendingStyleName"]=true;
             const auto ref = ChatStyleLearning::projectReference(db.get("documents", s), style);
             const auto route = ChatStyleLearning::cloudId(m);
             const auto conn = learningConnection(route, route.isEmpty() ? QString{} : m["requestedModel"].toString(), ref.needsVision);
             const QJsonObject request{{"op", "learn"}, {"path", ref.paths.first()}, {"paths", QJsonArray::fromStringList(ref.paths)},
-                {"style", style}, {"dimensions", ref.needsVision ? QJsonArray{"scene", "writing"} : QJsonArray{"writing"}},
+                {"existingStyleNames", StyleNames::existing(db,style)}, {"style", style}, {"dimensions", ref.needsVision ? QJsonArray{"scene", "writing"} : QJsonArray{"writing"}},
                 {"sourceRangesByPath", ref.ranges}, {"timelineStyleEvidence", ref.evidence}, {"cacheDir", directory + "/analysis"},
                 {"connection", conn}, {"requireOnlineStudy", true}};
             const QJsonObject usageRoute{{"id", mid}, {"projectId", s}, {"connectionId", conn["id"]},
@@ -1873,7 +1915,10 @@ void Studio::dispatchMessage(const QString &s, QJsonObject m) {
                         learned["id"] = style["id"];
                         learned["name"] = style["name"];
                         learned["updatedAt"] = nowISO();
-                        db.put("styles", learned["id"].toString(), learned);
+                        db.transaction([&]{
+                            StyleNames::finish(db,style,learned);
+                            db.put("styles", learned["id"].toString(), learned);
+                        });
                         if (scope() == s) setActiveStyleId(learned["id"].toString());
                         emit settingsChanged();
                         say(s, QStringLiteral("已学习当前时间线并保存「%1」。").arg(learned["name"].toString()));
@@ -2021,7 +2066,8 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
             }
             style["id"] = "reference-" + mid;
             style["version"] = 0;
-            style["name"] = QFileInfo(references.first()).completeBaseName() + " · 参考风格";
+            style["name"] = "新学风格";
+            style["pendingStyleName"] = true;
         }
     }
     QJsonArray dimensions;
@@ -2066,13 +2112,13 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
     emit jobsChanged();
     launchWorker("reference/" + mid,
                  {{"op", "learn"},
-                  {"path", references[index]},
+                  {"path", references[index]}, {"existingStyleNames",StyleNames::existing(db,style)},
                   {"style", style},
                   {"dimensions", dimensions},
                   {"requireOnlineStudy", !voiceOnly},
                   {"cacheDir", directory + "/analysis"},
                   {"connection", connection}},
-                 [this, s, m, files, batch, mid, index, styleId, previousVersion, usageRoute](QJsonObject result,
+                 [this, s, m, files, batch, mid, index, styleId, style, previousVersion, usageRoute](QJsonObject result,
                                                                                   QString error) mutable {
                      if (dispatching.value(s) == mid) dispatching.remove(s);
                      const auto latest = db.get("chat/" + s, mid);
@@ -2102,6 +2148,7 @@ void Studio::learnAttachedReferences(const QString &s, QJsonObject m, const QStr
                              require(db.get("styles", styleId)["version"].toInt() == previousVersion,
                                      "学习期间风格已有修改，请重新追加参考");
                              if (result["learnedVoice"].toBool()) registerLearnedVoice(learned);
+                             StyleNames::finish(db,style,learned);
                              m["referenceStyle"] = learned;
                              db.put("styles", styleId, learned);
                              db.put("chat/" + s, mid, m);
@@ -2478,6 +2525,7 @@ void Studio::createJobs(const QString &s, QJsonObject m, const QStringList &file
             }
             db.put("jobs", id, j);
             db.put("jobHeads", id, jobSummary(j));
+            if (!bid.isEmpty()) sessionBatchJobs.insert(id);
             if(flash)flashJob=id;
         };
         if (!targets.isEmpty())
@@ -2750,7 +2798,8 @@ void Studio::pump() {
                 continue;
             if(start(j))managing = managing || j["stage"] != "awaitAnalysis";
         }
-        while (editing < 2) {
+        const int capacity = qBound(1, QThread::idealThreadCount()/3, physicalMemoryBytes() >= (quint64(16)<<30) ? 4 : 2);
+        while (editing < qMin(capacity,filmParallel())) {
             auto next = waiting.end();
             for (auto it = waiting.begin(); it != waiting.end(); ++it) {
                 if (it->value("manager").toBool() || busyProjects.contains(it->value("projectId").toString()))
@@ -2845,6 +2894,7 @@ void Studio::advance(const QString &id) {
     if (j["status"] != "running")
         return;
     const QString stage = j["stage"].toString();
+    if(j.value("filmVersion")==1 && stage!="export") { filmStep(j); return; }
     if(flashOriginRequired(j) && QStringList{"prepare","analyze","plan"}.contains(stage) &&
        !flashOriginJobOwnerCurrent(j)){
         failJob(id,QStringLiteral("在线首剪会话已变化，请重新发起。"));return;
@@ -3705,6 +3755,7 @@ void Studio::advance(const QString &id) {
         return;
     }
     if (stage == "export") {
+        sessionJobExports.insert(id);
         exportJob(j);
         return;
     }
@@ -3825,6 +3876,11 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
         if(!bounded||requests>16){failJob(id,"仅支持少量短视频，未发送。");return;}
     }
     bool sourceStudy = j["sourceStudy"].toBool();
+    const bool onlineFilm=j["filmVersion"]==1&&configuredKind!="local";
+    const auto brief=onlineFilm?FilmBoard::briefFor(j):FilmBoard::Brief{};
+    const bool visualBrief=onlineFilm&&j["filmFromBin"].toBool()&&!brief.copy.isEmpty()&&
+        !containsAny(brief.instruction,{"原声","原音","原话","口播","对白","克隆","台词","转录","人声","对话","同期声","采访"})&&
+        !j.value("filmSeparateFrames").toBool()&&required.size()<=80;
     const auto readScope=j["readEvidenceScope"].toObject();
     const bool readScoped=!readScope.isEmpty(),strictRead=readScope["strict"].toBool();
     const auto sealedRead=strictRead?creativeBasis(j):QJsonObject{};
@@ -3872,6 +3928,10 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             const auto asset = entry.toObject();
             if (asset["id"] == aid && asset["path"] == record["path"] && record["signature"].isString() &&
                 record["signature"] == analysisFileSignature(asset["path"].toString())) {
+                if(visualBrief&&record.value("sheetSource").toBool()&&
+                   j.value("filmSheetSources").toObject().value(aid)==record["signature"]){
+                    records.append(record);break;
+                }
                 const auto saved=db.get(SourceAnalysis::dataSpace,record["ref"].toString());
                 const bool audioOnly=speechOnly(asset)&&saved["readSpeechOnly"].toBool();
                 const auto audio=saved["audio"].toObject();
@@ -3899,6 +3959,9 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             const bool needSpeech=wantsSpeech(a),visualTextStudy=wantsVisualText(a),needReceipt=receiptNeeded(a),
                 nativeVisual=wantsNativeVisual(a);
             const bool libraryOnly = !j["analysisOnly"].toBool() && !placed.contains(aid);
+            // A sole required source cannot be skipped. Retrying an unreadable
+            // file as an optional library item would schedule it indefinitely.
+            const bool canSkipAsset = libraryOnly && !sourceStudy && !ordinaryWhole;
             if (ranges.isEmpty())
                 continue;
             bool has = false;
@@ -3954,6 +4017,12 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 return;
             }
             const auto digest = identified["digest"].toString();
+            if(ordinaryWhole&&wholeProof.value("constraints").toObject().value("emptyBinStarter")==true){
+                const bool match=!digest.isEmpty()&&a.value("contentId")==digest;
+                Diagnostics::record("style.source_checked",{{"result",match?"matched":"blocked"},
+                    {"reason",match?"none":"source_changed"},{"metadataChanged",a.value("contentSignature")!=signature}});
+                if(!match){failJob(id,"原视频内容已变化，请重新导入后再剪辑。");return;}
+            }
             if(ordinaryWhole&&wholeProof.value("retryDigests").isObject()&&
                wholeProof.value("retryDigests").toObject().value(aid)!=digest){
                 failJob(id,QStringLiteral("原片内容已变化，请重新说明剪辑要求。"));return;
@@ -4059,7 +4128,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 }));
                 return;
             }
-            auto reusable = (strictRead||singleVision)?QJsonObject{}:SourceAnalysis::lookup(db, digest, ranges);
+            auto reusable = (strictRead||singleVision||onlineFilm)?QJsonObject{}:SourceAnalysis::lookup(db, digest, ranges);
             if(strictRead){
                 // Only a private local observation record may supply literal
                 // or semantic frame evidence. A prior generic creative model
@@ -4115,9 +4184,14 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             const bool titleScan = j["nameFromContent"].toBool() || j["autoName"].toBool();
             auto sampling = analysisSampling(ranges, qMax(a["width"].toInt(), a["height"].toInt()),
                 QThread::idealThreadCount(), physicalMemoryBytes(), libraryOnly, titleScan, (singleVision||sourceStudy||(nativeVisual&&!strictRead)) && a["kind"] == "video");
+            if (j.value("filmVersion")==1 && a["kind"]=="video" && !singleVision) {
+                const auto quality=j.value("filmQuality").toString();
+                const int stride=quality=="economy"?3000:quality=="balanced"?1500:500;
+                sampling["samples"]=FilmBoard::samples(ranges,stride);
+            }
             const auto sampleCount = sampling["samples"].toArray().size();
             QJsonArray previousFrames;
-            if (!singleVision && !strictRead && !refresh && !visualTextStudy && !nativeVisual && reusable.isEmpty()) {
+            if (!onlineFilm && !singleVision && !strictRead && !refresh && !visualTextStudy && !nativeVisual && reusable.isEmpty()) {
                 auto missing = sampling["samples"].toArray();
                 previousFrames = SourceAnalysis::reuseSamples(db, digest, missing);
                 if (missing.isEmpty() && !previousFrames.isEmpty()) {
@@ -4134,6 +4208,9 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             analysisLog["sampleCount"] = sampleCount;
             analysisLog["requestedFrames"] = reusable.isEmpty() ? sampling["samples"].toArray().size() : 0;
             analysisLog["reusedFrames"] = reuseCount;
+            const int filmAttempt=qBound(0,j.value("filmFrameRetries").toObject().value(aid).toInt(),2);
+            const bool filmObservation=onlineFilm && !singleVision && sourceStudy;
+            if(filmObservation)analysisLog["filmObservationAttempt"]=filmAttempt;
             analysisLog["sourceStudy"] = sourceStudy;
             analysisLog["libraryOnly"] = libraryOnly;
             Diagnostics::record("analysis.cache_checked", analysisLog);
@@ -4152,9 +4229,16 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 connection["vision"] = true;
                 connection["visionModel"] = selected;
             }
+            if (j.value("filmVersion")==1) {
+                if(connection["visionModel"].toString()!=selected) connection.remove("visionModel");
+                const auto saved=db.get("connections",connection["id"].toString());
+                const bool manualVision=capabilities.isEmpty()&&saved["visionModel"].toString().isEmpty()&&saved["vision"].toBool();
+                if(!capabilities.contains(selected)&&!officialImages&&!officialVisionModel(connection)&&
+                   saved["visionModel"]!=selected&&!manualVision)connection["vision"]=false;
+            }
             bool automaticVision = false;
             if (!connection["vision"].toBool() && connection["visionModel"].toString().isEmpty()) {
-                if (!j["automaticVisionUnavailable"].toBool()) {
+                if (configuredKind=="local" && !j["automaticVisionUnavailable"].toBool()) {
                     const auto installed = db.get("connections", "local-vision");
                     if (!installed.isEmpty()) {
                         connection = installed;
@@ -4171,7 +4255,9 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 automaticVision=false;
             }
             if(connection["kind"]!="local"&&connection["id"]!="local-vision"){
-                const auto owner=j["prompt"].toString(),purpose=ProviderRequest::currentPurpose(owner);
+                const auto fullText=j["prompt"].toString();
+                const auto owner=j["filmVersion"]==1 ? brief.instruction : fullText;
+                const auto purpose=ProviderRequest::currentPurpose(owner);
                 const bool sealed=j.contains("creativeIntentKey")&&creativeStillCurrent(j);
                 const bool manual=j["analysisOnly"].toBool()&&j["analysisRequest"].toObject()["assetId"]==aid;
                 const bool explicitRead=sealed&&readScoped;
@@ -4192,12 +4278,35 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     binSelection?a["kind"]=="video":ProviderRequest::sourceAssetAuthorized(purpose,a,placed.contains(aid),
                     (production||sealed)&&placed.isEmpty(),sealed&&j["timelineRebuild"].toBool())&&
                     (!locator.scoped||explicitTarget||ProviderRequest::namedSource(purpose,a)||sealed);
-                if(ProviderRequest::privateText(owner)||(!manual&&(!(sealed||explicitRead||production||finiteVisual)||!sourceScope))){
+                if(ProviderRequest::privateText(fullText)||(!manual&&(!(sealed||explicitRead||production||finiteVisual)||!sourceScope))){
                     // Native identification can still satisfy local features.
                     // An ambiguous old route never escalates to remote frame bytes.
                     connection=QJsonObject{{"id","local"},{"kind","local"},{"name","本机识别"},{"vision",false}};
                     automaticVision=false;
                 }
+            }
+            if(onlineFilm&&(connection["kind"]=="local"||(!connection["vision"].toBool()&&connection["visionModel"].toString().isEmpty()))){
+                releaseSourceAnalysis(id);
+                Diagnostics::record("film.step",{{"jobId",Diagnostics::id(id)},{"projectId",Diagnostics::id(pid)},{"stage","analyze"},
+                    {"result","vision_required"},{"reason",connection["kind"]=="local"?"source_scope":"model_not_visual"}},Diagnostics::Level::Warning);
+                failJob(id,connection["kind"]=="local" ? "请明确本次要剪辑的素材范围，未将画面发给模型。"
+                    : "当前模型没有启用看图能力，请选择带「视觉」标记的模型再剪辑。");return;
+            }
+            // A supplied narrative needs a visual match, not a second local
+            // interpretation. Only admit whole videos approved above.
+            if(visualBrief && !singleVision && connection["kind"]=="api" && connection["vision"].toBool() &&
+               a["kind"]=="video" && ranges.size()==1 &&
+               ranges.first().toObject()["startMs"]==0 && ranges.first().toObject()["endMs"]==a["durationMs"]) {
+                releaseSourceAnalysis(id);
+                auto sheets=j["filmSheetSources"].toObject();
+                sheets[aid]=signature;
+                j["filmSheetSources"]=sheets;
+                records.append(QJsonObject{{"assetId",aid},{"sheetSource",true},{"contentId",digest},
+                    {"sourceRanges",ranges},{"path",path},{"signature",signature}});
+                j["analysis"]=records;
+                j["phase"]=QString("核对云端选镜素材 · %1/%2").arg(records.size()).arg(required.size());
+                j["progress"]=0.1+0.22*records.size()/required.size();
+                updateJob(j);queueAdvance(id);return;
             }
             const auto configuredVision = connection["visionModel"].toString();
             const bool vision = connection["vision"].toBool() || !configuredVision.isEmpty();
@@ -4228,7 +4337,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             analysisTimer.start();
             const auto audioCandidate=std::make_shared<QJsonObject>();
             const auto audioOptions=std::make_shared<AudioTiming::SourceEvidenceOptions>();
-            auto useResult = [this, id, epoch = epochs.value(id), a, aid, pid, identity, signature, digest, refresh, previousFrames, ranges, automaticVision, libraryOnly, sourceStudy, visualTextStudy,
+            auto useResult = [this, id, epoch = epochs.value(id), a, aid, pid, identity, signature, digest, refresh, previousFrames, ranges, automaticVision, canSkipAsset, sourceStudy, visualTextStudy,
                               analysisLog, analysisTimer,strictRead,needSpeech,needReceipt,nativeVisual,directional,sourceCert,selectedStyle,styleProof,audioCandidate,audioOptions,singleVision,
                               routeId=vision ? connection["id"].toString() : QStringLiteral("local"),
                               routeName=vision ? connection["name"].toString() : db.get("connections", "local")["name"].toString(),
@@ -4282,18 +4391,26 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 if (!err.isEmpty()) {
                     fields["reason"] = Diagnostics::errorCode(err);
                     fields["stage"] = job["analysisStep"];
-                    fields["action"] = automaticVision ? "retry_without_local_model"
-                        : libraryOnly && !sourceStudy ? "skip_library_asset" : "fail_job";
+                    const bool retryFilm=job["filmVersion"]==1&&!singleVision&&routeId!="local"&&
+                        job.value("filmFrameRetries").toObject().value(aid).toInt()<2&&fields["reason"]=="vision_observation_invalid";
+                    fields["action"] = retryFilm ? "film_vision_retry" : automaticVision ? "retry_without_local_model"
+                        : canSkipAsset ? "skip_library_asset" : "fail_job";
                     Diagnostics::record("analysis.content_failed", fields, Diagnostics::Level::Warning);
                     if (sourceStudy)
                         Diagnostics::record("source_study.failed", {{"jobId", Diagnostics::id(id)}, {"assetId", Diagnostics::id(aid)},
                             {"reason", "analysis_failed"}, {"retryLocal", automaticVision}}, Diagnostics::Level::Warning);
-                    if (automaticVision) {
+                    if (retryFilm) {
+                        auto retries=job.value("filmFrameRetries").toObject();
+                        retries[aid]=retries.value(aid).toInt()+1;
+                        job["filmFrameRetries"]=retries;
+                        job["phase"]="重新核对画面与原声";
+                        updateJob(job);queueAdvance(id);
+                    } else if (automaticVision) {
                         job["automaticVisionUnavailable"] = true;
                         job["visionNotice"] = err;
                         updateJob(job);
                         queueAdvance(id);
-                    } else if (libraryOnly && !sourceStudy) {
+                    } else if (canSkipAsset) {
                         skipUnreadable();
                     } else {
                         failJob(id, err);
@@ -4348,6 +4465,8 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     failJob(id,"原声证据已变化，请重新核对");return;
                 }
                 if (sourceStudy) {
+                    if (job.value("filmVersion")==1 && (routeId=="local" || routeId=="local-vision"))
+                        job["filmLocalObservation"]=true;
                     Diagnostics::record("source_study.finished", {{"jobId", Diagnostics::id(id)}, {"assetId", Diagnostics::id(aid)},
                         {"provider", routeId == "local" || routeId == "local-vision" ? "local" : "online"},
                         {"frameCount", segments.size()}, {"cueCount", audio["speech"].toArray().size()},
@@ -4370,9 +4489,9 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                         fields["stage"] = "check_coverage";
                         fields["frames"] = segments.size();
                         fields["missingRange"] = QJsonObject{{"startMs", first}, {"endMs", end}};
-                        fields["action"] = libraryOnly && !sourceStudy ? "skip_library_asset" : "fail_job";
+                        fields["action"] = canSkipAsset ? "skip_library_asset" : "fail_job";
                         Diagnostics::record("analysis.content_failed", fields, Diagnostics::Level::Warning);
-                        if (libraryOnly && !sourceStudy) {
+                        if (canSkipAsset) {
                             skipUnreadable();
                             return;
                         }
@@ -4464,6 +4583,10 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                                 {"cacheDir", SourceAnalysis::cacheDirectory(directory)},
                                 {"progressToken", newId()},
                                 {"connection", connection}};
+            if(filmObservation){
+                request["filmObservationJob"]=id;
+                request["filmObservationAttempt"]=filmAttempt;
+            }
             if(visualTextStudy)request["visualTextStudy"]=true;
             if(nativeVisual)request["nativeVisualEvidenceVersion"]=NativeVisualEvidence::version;
             const auto onStage = [this, id, aid, libraryOnly, epoch = epochs.value(id),

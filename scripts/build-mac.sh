@@ -10,6 +10,8 @@ cleanup() {
 trap cleanup EXIT
 mode="${1:-}"
 if [[ "$mode" == "--package" || "$mode" == "--release-zip" ]]; then
+    export ANTCUT_MAC_MEDIA_RUNTIME="${ANTCUT_MAC_MEDIA_RUNTIME:-$HOME/Library/Caches/AntCutSDK/ffmpeg-9.0.3-arm64}"
+    python3 -IB "$workspace/src/assistant/package_mac_media.py" --check
     staging="$(mktemp -d "${TMPDIR:-/tmp}/ant-package.XXXXXX")"
     build_dir="${ANT_BUILD_DIR:-$staging/build}"
 else
@@ -36,8 +38,11 @@ cmake -S "$workspace" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     "-DANTCUT_TARGET_PILOT=${ANT_RUST_TARGET:-OFF}"
 grep -Fx "ANTCUT_RUST_TIMELINE:BOOL=${ANT_RUST_TIMELINE:-OFF}" "$build_dir/CMakeCache.txt"
 grep -Fx "ANTCUT_TARGET_PILOT:BOOL=${ANT_RUST_TARGET:-OFF}" "$build_dir/CMakeCache.txt"
-cmake --build "$build_dir" --parallel 6
-if [[ -z "$staging" ]]; then exit 0; fi
+if [[ -z "$staging" ]]; then
+    cmake --build "$build_dir" --parallel 6
+    exit 0
+fi
+cmake --build "$build_dir" --target AntCut --parallel 6
 staged="$staging/剪辑蚁.app"
 ditto --norsrc --noextattr "$build_dir/剪辑蚁.app" "$staged"
 # Remove the obsolete helper location from incremental builds. Shell resources are

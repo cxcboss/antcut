@@ -1,4 +1,7 @@
 #pragma once
+#ifdef Q_OS_MACOS
+#include "media/mediaengine.h"
+#endif
 #include "bingeometryowner.h"
 #include "creativeownerdelegation.h"
 
@@ -1030,17 +1033,37 @@ inline QJsonObject authorizedSources(const Purpose&parsed,const QJsonObject&doc,
     }
     if(parsed.constraints.value("emptyBinStarter")==true){
         // An empty timeline does not imply a general media-library grant.
-        // Only a sole imported primary video is eligible in this local path.
+        // Only a sole imported primary video is eligible for this request.
         all=true;available=false;
         const auto assets=doc.value("assets").toArray();
         if(!doc.value("clips").toArray().isEmpty()||assets.size()!=1){valid=false;return {};}
         const auto a=assets.first().toObject();
-        const auto source=ProviderRebuild::sourceDescriptor(a);
+        auto source=ProviderRebuild::sourceDescriptor(a);
         static const QRegularExpression sha(QStringLiteral("^[a-f0-9]{64}$"));
+        // Finder and sync tools can change ctime without changing the video.
+        // This admits local fingerprinting only. Before any observation the
+        // worker must match the imported SHA-256, including after a restart.
+        const auto stored=a.value("contentSignature").toString().split('/');
+        const auto live=source.value("signature").toString().split('/');
+        bool validTime=false;
+        if(stored.size()==3)stored[2].toLongLong(&validTime);
         if(a.value("kind")!="video"||a.value("imported")!=true||a.value("durationMs").toInteger()<250||
            source.isEmpty()||source.value("available")!=true||
            !sha.match(a.value("contentId").toString()).hasMatch()||
-           a.value("contentSignature")!=source.value("signature")){valid=false;return {};}
+           !validTime||live.size()!=3||stored[0]!=live[0]||stored[1]!=live[1]){valid=false;return {};}
+#ifdef Q_OS_MACOS
+        // An existing project's immutable import can predate the fixed
+        // duration probe. Limit this job without rewriting the old project.
+        const auto path=a.value("path").toString(),signature=source.value("signature").toString();
+        static thread_local QString lastPath,lastSignature;
+        static thread_local qint64 lastDuration=0;
+        if(lastPath!=path||lastSignature!=signature){
+            lastDuration=MediaEngine::probe(path).value("durationMs").toInteger();
+            lastPath=path;lastSignature=signature;
+        }
+        if(lastDuration>0&&lastDuration<a.value("durationMs").toInteger())
+            source["ranges"]=QJsonArray{QJsonObject{{"startMs",0},{"endMs",lastDuration}}};
+#endif
         available=true;
         return {{a.value("id").toString(),source}};
     }
@@ -1084,7 +1107,14 @@ inline QJsonObject freeze(const Store&db,const QString&pid,const QJsonObject&own
        doc.value("internalTimelineDraft").toBool()||!doc.value("revision").isDouble()||
        head.value("id")!=pid||head.value("revision")!=doc.value("revision")||!head.value("trashedAt").toString().isEmpty())return {};
     const bool selectedStyle=parsed.constraints.value("selectedStyle")==true;
-    if(parsed.constraints.value("emptyBinStarter")==true&&owner.value("connectionId")!="local")return {};
+    const bool remoteStarter=parsed.constraints.value("emptyBinStarter")==true&&owner.value("connectionId")!="local";
+    if(remoteStarter){
+        const auto id=owner.value("connectionId").toString();
+        const auto c=db.get("connections",id);
+        if(id.isEmpty()||c.value("id")!=id||!QStringList{"api","codex","gemini","local"}.contains(c.value("kind").toString())||
+           !owner.value("requestedModel").isString()||(c.value("kind")=="api"&&owner.value("requestedModel").toString().isEmpty())||
+           !owner.value("attachments").toArray().isEmpty()||owner.contains("projectRouteRawText"))return {};
+    }
     bool all=false,available=false,valid=false;
     const auto sources=authorizedSources(parsed,doc,all,available,valid);
     if(!valid)return {};
@@ -1127,6 +1157,10 @@ inline QJsonObject freeze(const Store&db,const QString&pid,const QJsonObject&own
         {"historyHead",history.isEmpty()?QJsonValue(0):history.first().toObject().value("seq")},
         {"sourcePolicy",all?"current_imported":"current_timeline"},{"sources",sources},{"available",available}};
     if(selectedStyle)proof["selectedStyleHash"]=RetryBinding::styleHash(style);
+    if(remoteStarter){
+        proof["starterConnectionId"]=owner.value("connectionId");
+        proof["starterModel"]=owner.value("requestedModel");
+    }
     if(parsed.constraints.value("emptyCreativeV2")==true){
         QJsonObject digests;for(auto v:doc.value("assets").toArray()){
             const auto a=v.toObject();const auto id=a.value("id").toString();
@@ -1192,8 +1226,18 @@ inline QJsonObject current(const Store&db,const QJsonObject&job,const QJsonObjec
     const bool selectedStyle=parsed.constraints.value("selectedStyle")==true;
     const auto retry=job.value("retryBinding").toObject();
     if(selectedStyle){
-        if(parsed.constraints.value("emptyBinStarter")==true&&(job.value("connectionId")!="local"||
-            owner.value("connectionId")!="local"||!job.value("selectedStyleProof").isUndefined()))return {};
+        if(parsed.constraints.value("emptyBinStarter")==true){
+            if(job.value("connectionId")!=owner.value("connectionId")||job.contains("selectedStyleProof"))return {};
+            if(owner.value("connectionId")!="local"&&
+               (!proof.value("starterModel").isString()||proof.value("starterConnectionId")!=owner.value("connectionId")||
+                proof.value("starterModel")!=owner.value("requestedModel")||proof.value("starterModel")!=job.value("requestedModel")||
+                db.get("connections",owner.value("connectionId").toString()).isEmpty()))return {};
+            const auto asset=initial.value("assets").toArray().at(0).toObject();
+            for(const auto &v:job.value("analysis").toArray()){
+                const auto record=v.toObject();
+                if(record.value("assetId")!=asset.value("id")||record.value("contentId")!=asset.value("contentId"))return {};
+            }
+        }
         if(job.value("wholeSelectedStyleRequired")!=true)return {};
         const auto style=owner.value("wholeSelectedStyleConfig").toObject();
         if(style.isEmpty()||style!=job.value("style").toObject()||style.value("id")!=owner.value("styleId")||

@@ -1,8 +1,8 @@
 import QtQuick
+import "ConnectionGroups.js" as Groups
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import QtQuick.Dialogs as Native
-import "JobState.js" as JobState
 
 Item {
     id: root
@@ -18,36 +18,21 @@ Item {
     property string draftPreset: ""
     property string draftTtsConnection: ""
     property string previewSlot: ""
-    readonly property var styleRecords: section === "剪辑风格" ? studio.styles : []
+    readonly property var styleRecords: section === "剪辑风格" ? root.host.styleSnapshot : []
     property string selectedStyleId: ""
-    property int viewRevision: 0
-
-    function deliverReference(id, taskId, clonedVoice, revision) {
-        if (!visible || section !== "剪辑风格" || viewRevision !== revision ||
-                editDialog.visible || confirmDelete.visible || learn.visible || voiceFile.visible)
-            return
-        const index = styleRecords.findIndex(s => s.id === id)
-        if (index < 0)
-            return
+    property real savedStyleOffset: 0
+    function rememberPosition() {
+        savedStyleOffset = list.contentY - list.originY
+    }
+    function restorePosition() {
+        if (section !== "剪辑风格") return
         list.forceLayout()
-        const card = list.itemAtIndex(index)
-        if (card && card.record.id === id)
-            card.receiveReference(taskId, clonedVoice)
+        list.contentY = list.originY + Math.max(0,Math.min(savedStyleOffset,list.contentHeight-list.height))
     }
-    Connections {
-        target: studio
-        function onReferenceSaved(id, taskId, clonedVoice) {
-            if (root.visible && root.section === "剪辑风格") {
-                const revision = root.viewRevision
-                Qt.callLater(() => root.deliverReference(id, taskId, clonedVoice, revision))
-            }
-        }
-    }
-    readonly property var connectionRows: {
-        const rows = studio.connections
-        return rows.filter(c => c.id === "codex-official").concat(rows.filter(c => c.id !== "codex-official"))
-    }
-    property string jobFilter: "全部"
+    readonly property var styleChoices: styleRecords.map(s => ({id:s.id,name:s.name}))
+    readonly property var editingTask: editDialog.visible && section === "剪辑风格" && current.id ?
+                                      studio.referenceTasks[current.id] || ({}) : ({})
+    readonly property var connectionRows: section === "模型连接" ? Groups.ordered(studio.connections) : []
     property string memoryFilter: "全部"
     property string searchMemory: ""
     function referenceAudio(style) {
@@ -77,7 +62,7 @@ Item {
         return studio.connections.some(c => c.id === style.ttsConnectionId && c.kind === "fish") ? "fish:" + style.ttsConnectionId : ""
     }
     function voiceSource(style) {
-        return studio.styles.find(s => s.id === style.voiceStyleId) || style
+        return style.voiceStyleId ? styleRecords.find(s => s.id === style.voiceStyleId) || style : style
     }
     function alternateVoiceName(style) {
         const source = voiceSource(style)
@@ -106,18 +91,12 @@ Item {
         studio.previewVoice(presetId, styleId, draftReferencePreset || "")
     }
     onVisibleChanged: {
-        ++viewRevision
         if (!visible && previewSlot)
             stopPreview()
-        if (visible && section === "剪辑风格")
-            studio.refreshVoiceModel()
     }
     onSectionChanged: {
-        ++viewRevision
         if (previewSlot)
             stopPreview()
-        if (visible && section === "剪辑风格")
-            studio.refreshVoiceModel()
     }
     function edit(record) {
         stopPreview()
@@ -158,7 +137,11 @@ Item {
         mixOptions.checked = !!(styleMix.writingStyleId || styleMix.paceStyleId || styleMix.voiceStyleId)
         scope.currentIndex = Math.max(0, scope.model.findIndex(s => s.id === (current.scope || "global")))
         editScroll.contentY = 0
+        if (section === "剪辑风格") rememberPosition()
         editDialog.open()
+        if (section === "剪辑风格" && !studio.voiceModel.installed) Qt.callLater(() => {
+            if (editDialog.visible) studio.refreshVoiceModel()
+        })
     }
     function save() {
         let record = Object.assign({}, current)
@@ -228,6 +211,7 @@ Item {
         const index = styleRecords.findIndex(style => style.id === id)
         if (index >= 0) {
             selectedStyleId = id
+            list.forceLayout()
             list.positionViewAtIndex(index, ListView.Contain)
         }
     }
@@ -243,29 +227,6 @@ Item {
     function erase(record) {
         current = record
         confirmDelete.open()
-    }
-    function prog(j) {
-        let p = Number(j.progress || 0)
-        return Math.max(0, Math.min(1, p > 1 ? p / 100 : p))
-    }
-    readonly property var taskJobs: section === "批量任务"
-        ? studio.jobs.filter(j => j.batchId || JobState.isProjectEdit(j)) : []
-    readonly property var filteredJobs: taskJobs.filter(j => jobFilter === "全部" || JobState.label(j) === jobFilter)
-    property var groups: {
-        let byId = {}, out = []
-        for (let j of filteredJobs) {
-            let id = j.batchId || j.id
-            if (!byId[id]) {
-                byId[id] = {
-                    id: id,
-                    batchId: j.batchId || "",
-                    items: []
-                }
-                out.push(byId[id])
-            }
-            byId[id].items.push(j)
-        }
-        return out
     }
     component ModelInstall: RowLayout {
         spacing: 8
@@ -300,13 +261,7 @@ Item {
                 Layout.fillWidth: true
                 font.pixelSize: 12
                 color: Theme.secondary
-                text: root.section === "素材目录" ? studio.sources.length + " 个目录" : root.section === "批量任务" ? root.taskJobs.length + " 个任务" : root.section === "本地记忆" ? studio.memories.length + " 条记忆" : root.section === "剪辑风格" ? studio.styles.length + " 个风格" : root.section === "模型连接" ? studio.connections.length + " 个连接" : studio.history.length + " 条记录"
-            }
-            AntComboBox {
-                visible: root.section === "批量任务"
-                objectName: "managerJobFilter"
-                model: ["全部", "排队中", "处理中", "待补充", "待确认", "已答复", "已完成", "部分已保存", "已暂停", "失败", "已取消"]
-                onActivated: root.jobFilter = currentText
+                text: root.section === "素材目录" ? studio.sources.length + " 个目录" : root.section === "本地记忆" ? studio.memories.length + " 条记忆" : root.section === "剪辑风格" ? root.styleRecords.length + " 个风格" : root.section === "模型连接" ? studio.connections.length + " 个连接" : studio.history.length + " 条记录"
             }
             AntField {
                 visible: root.section === "本地记忆"
@@ -361,86 +316,101 @@ Item {
                 onClicked: studio.undoRound()
             }
         }
-        ModelInstall {
-            objectName: "voiceModelInstall"
-            visible: root.section === "剪辑风格" && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
-            Layout.fillWidth: true
-        }
-        RowLayout {
-            visible: root.section === "批量任务"
-            Layout.fillWidth: true
-            LabelText {
-                text: "输出目录"
-                font.pixelSize: 12
-            }
-            LabelText {
-                text: studio.outputDirectory || "默认输出目录"
-                Layout.fillWidth: true
-                color: Theme.secondary
-                font.pixelSize: 12
-            }
-            ActionButton {
-                text: "更改"
-                onClicked: root.host.selectOutputDirectory()
-            }
-        }
-        RowLayout {
-            visible: root.section === "剪辑风格" && root.host.editing
-            Layout.fillWidth: true
-            Repeater {
-                model: [["文案", "writingStyleId"], ["节奏", "paceStyleId"], ["配音", "voiceStyleId"]]
-                ColumnLayout {
-                    id: dim
-                    required property var modelData
-                    Layout.fillWidth: true
-                    spacing: 3
-                    LabelText {
-                        text: dim.modelData[0]
-                        font.pixelSize: 11
-                    }
-                    AntComboBox {
-                        Layout.fillWidth: true
-                        objectName: "project_" + dim.modelData[1]
-                        textRole: "name"
-                        model: [
-                            {
-                                id: "",
-                                name: "随当前风格"
-                            }
-                        ].concat(studio.styles)
-                        currentIndex: Math.max(0, model.findIndex(s => s.id === (studio.project[dim.modelData[1]] || "")))
-                        onActivated: i => {
-                            let ids = {
-                                writingStyleId: studio.project.writingStyleId || "",
-                                paceStyleId: studio.project.paceStyleId || "",
-                                voiceStyleId: studio.project.voiceStyleId || ""
-                            }
-                            ids[dim.modelData[1]] = model[i].id
-                            studio.perform("setStyleDimensions", ids)
-                        }
-                    }
-                }
-            }
-        }
         ListView {
             id: list
+            objectName: "managerList"
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
             spacing: 7
-            model: root.section === "素材目录" ? studio.sources : root.section === "批量任务" ? root.groups : root.section === "本地记忆" ? studio.memories.filter(m => (m.text || "").includes(root.searchMemory) && (root.memoryFilter === "全部" || (root.memoryFilter === "项目") === (m.scope !== "global"))) : root.section === "剪辑风格" ? root.styleRecords.length : root.section === "模型连接" ? root.connectionRows : studio.history
+            model: root.section === "素材目录" ? studio.sources : root.section === "本地记忆" ? studio.memories.filter(m => (m.text || "").includes(root.searchMemory) && (root.memoryFilter === "全部" || (root.memoryFilter === "项目") === (m.scope !== "global"))) : root.section === "剪辑风格" ? root.styleRecords.length : root.section === "模型连接" ? root.connectionRows : studio.history
             LabelText {
                 anchors.centerIn: parent
                 visible: list.count === 0
-                text: root.section === "批量任务" ? "暂无任务" : root.section === "本地记忆" ? "暂无记忆" : "暂无记录"
+                text: root.section === "本地记忆" ? "暂无记忆" : "暂无记录"
                 color: Theme.muted
             }
             ScrollBar.vertical: ScrollBar {}
-            delegate: root.section === "模型连接" ? connectionsDelegate : recordsDelegate
+            delegate: root.section === "剪辑风格" ? styleDelegate : root.section === "模型连接" ? connectionsDelegate : recordsDelegate
+            Component {
+                id: styleDelegate
+                Rectangle {
+                    id: summary
+                    required property int index
+                    readonly property var record: root.styleRecords[index] || ({})
+                    readonly property var task: record.id ? studio.referenceTasks[record.id] || ({}) : ({})
+                    readonly property bool learning: task.status === "running"
+                    width: list.width - 12
+                    height: Theme.controlSm * 2
+                    radius: Theme.controlRadius
+                    color: Theme.inset
+                    border.color: summary.learning && root.selectedStyleId === record.id ? Theme.focus : Theme.line
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.margins: 12
+                        spacing: 12
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            LabelText {
+                                Layout.fillWidth: true
+                                objectName: "styleName_" + summary.record.id
+                                font.weight: Font.DemiBold
+                                text: summary.record.name || ""
+                            }
+                            LabelText {
+                                Layout.fillWidth: true
+                                objectName: "styleDescription_" + summary.record.id
+                                color: summary.task.status === "failed" ? Theme.danger : Theme.secondary
+                                font.pixelSize: 12
+                                text: summary.learning || summary.task.status === "failed" ? summary.task.phase :
+                                    [summary.record.writing,summary.record.pace].filter(Boolean)
+                                    .map(t => String(t).slice(0,100).replace(/\s+/g," ")).join(" · ") ||
+                                    summary.record.voice || "自定义风格"
+                            }
+                        }
+                        RowLayout {
+                            visible: summary.learning
+                            spacing: 8
+                            AntSpinner { objectName: "learningSpinner_" + summary.record.id }
+                            LabelText {
+                                objectName: "learningLabel_" + summary.record.id
+                                text: "正在学习中 " + Math.round(summary.task.progress || 0) + "%"
+                                color: Theme.secondary
+                                font.pixelSize: 12
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: text
+                            }
+                        }
+                        ActionButton {
+                            visible: !summary.learning
+                            enabled: !summary.learning
+                            objectName: "edit_" + summary.record.id
+                            text: "编辑"
+                            onClicked: root.edit(summary.record)
+                        }
+                    }
+                }
+            }
             Component {
                 id: connectionsDelegate
-                ConnectionRow {
-                    onEditRequested: record => root.edit(record)
+                Column {
+                    required property int index
+                    required property var modelData
+                    width: list.width - 12
+                    spacing: 8
+                    LabelText {
+                        visible: index === 0 || Groups.section(root.connectionRows[index - 1] || {}) !== text
+                        text: Groups.section(modelData)
+                        font.weight: Font.DemiBold
+                        color: Theme.secondary
+                        topPadding: index === 0 ? 0 : 8
+                    }
+                    ConnectionRow {
+                        width: parent.width
+                        modelData: parent.modelData
+                        onEditRequested: record => root.edit(record)
+                    }
                 }
             }
             Component {
@@ -448,52 +418,14 @@ Item {
                 Rectangle {
                     id: card
                     required property var modelData
-                    required property int index
-                    readonly property bool isStyle: root.section === "剪辑风格"
-                    readonly property var record: isStyle ? (root.styleRecords[index] || {}) : (modelData || {})
-                    readonly property var referenceTask: isStyle && record.id ? (studio.referenceTasks[record.id] || {}) : ({})
-                    readonly property bool learning: referenceTask.status === "running"
-                    readonly property string styleId: isStyle ? (record.id || "") : ""
-                    onStyleIdChanged: if (flightLayer.item) flightLayer.item.stop()
-                    onLearningChanged: if (learning && flightLayer.item) flightLayer.item.stop()
-                    readonly property var voiceSource: isStyle ? root.voiceSource(record) : ({})
-                    readonly property string auditionPreset: isStyle ? root.auditionFor(voiceSource) : ""
-                    readonly property string previewSlot: "card/" + (record.id || "")
+                    readonly property var record: modelData || ({})
                     width: ListView.view.width - 4
                     height: content.implicitHeight + 20
                     radius: 7
                     color: cardTap.pressed ? Theme.pressed : cardHover.hovered ? Theme.hover : Theme.inset
-                    border.color: (isStyle ? root.selectedStyleId === record.id : root.current.id === record.id) ? Theme.focus : Theme.line
-                    function receiveReference(taskId, clonedVoice) {
-                        if (!flightLayer.item || referenceTask.taskId !== taskId || referenceTask.status !== "saved")
-                            return
-                        const from = clonedVoice ? cloneButton : learnButton
-                        const to = clonedVoice ? voicePicker.choiceControl : styleName
-                        const flight = flightLayer.item
-                        if (!flight.bounds(from) || !flight.bounds(to))
-                            return
-                        const savedId = record.id
-                        flight.startFrom(from, to, clonedVoice ? "参考音色" : "参考风格", clonedVoice ? "editWave" : "editTune", () => {
-                            if (root.visible && isStyle && record.id === savedId && referenceTask.taskId === taskId)
-                                root.selectedStyleId = savedId
-                        })
-                    }
-                    Loader {
-                        id: flightLayer
-                        active: card.isStyle
-                        anchors.fill: parent
-                        z: 2
-                        sourceComponent: ResultFlight { objectName: "referenceFlight_" + (card.record.id || "") }
-                    }
+                    border.color: root.current.id === record.id ? Theme.focus : Theme.line
                     HoverHandler { id: cardHover }
-                    TapHandler {
-                        id: cardTap
-                        onTapped: {
-                            root.current = card.record
-                            if (card.isStyle)
-                                root.selectedStyleId = card.record.id
-                        }
-                    }
+                    TapHandler { id: cardTap; onTapped: root.current = card.record }
                     ColumnLayout {
                         id: content
                         x: 10
@@ -501,14 +433,11 @@ Item {
                         width: parent.width - 20
                         spacing: 6
                         LabelText {
-                            id: styleName
-                            visible: root.section !== "批量任务" || !!card.record.batchId
-                            objectName: card.isStyle ? "styleName_" + card.record.id : ""
-                            Layout.fillWidth: !card.isStyle
+                            Layout.fillWidth: true
                             Layout.maximumWidth: content.width
                             font.weight: Font.DemiBold
                             wrapMode: Text.Wrap
-                            text: root.section === "批量任务" ? "批次 · " + (card.record.items || []).length + " 个任务 · " + (card.record.items || []).filter(j => JobState.isEditComplete(j)).length + " 已完成" : card.record.name || card.record.text || card.record.label || card.record.path || ""
+                            text: card.record.name || card.record.text || card.record.label || card.record.path || ""
                         }
                         LabelText {
                             Layout.fillWidth: true
@@ -516,129 +445,7 @@ Item {
                             wrapMode: Text.Wrap
                             font.pixelSize: 11
                             color: Theme.secondary
-                            text: card.isStyle ? [card.record.writing, card.record.pace].filter(Boolean).join(" · ") : root.section === "本地记忆" ? (card.record.scope === "global" ? "全局" : (studio.projects.find(p => p.id === card.record.scope) || {}).name || "项目") : root.section === "编辑历史" ? [card.record.actor, card.record.createdAt].filter(Boolean).join(" · ") : ""
-                        }
-                        RowLayout {
-                            visible: card.isStyle
-                            Layout.fillWidth: true
-                            Layout.topMargin: 3
-                            spacing: 8
-                            LabelText {
-                                text: "配音音色"
-                                font.pixelSize: 12
-                            }
-                            VoicePicker {
-                                id: voicePicker
-                                objectName: "styleVoice_" + (card.record.id || "")
-                                Layout.fillWidth: true
-                                options: card.isStyle ? root.voiceOptionsFor(card.record) : []
-                                alternateName: card.isStyle ? root.alternateVoiceName(card.record) : ""
-                                presetId: alternateName ? "" : card.auditionPreset
-                                cloudPreview: /^(fish|azure):/.test(card.auditionPreset)
-                                canPreview: root.canPreview(card.auditionPreset, card.voiceSource)
-                                previewing: root.previewSlot === card.previewSlot && !!card.auditionPreset && studio.previewVoiceId === card.auditionPreset
-                                onChosen: id => {
-                                    root.stopPreview()
-                                    studio.saveStyle({id: card.record.id, voicePreset: id, voiceStyleId: "", ttsConnectionId: ""})
-                                }
-                                onPreviewRequested: root.togglePreview(card.previewSlot, card.auditionPreset, card.voiceSource.id)
-                            }
-                            ActionButton {
-                                id: cloneButton
-                                enabled: !card.learning
-                                objectName: "importVoice_" + (card.record.id || "")
-                                text: "导入克隆音色…"
-                                hint: "选择一段清晰的人声录音或视频"
-                                onClicked: {
-                                    root.stopPreview()
-                                    voiceFile.styleId = card.record.id
-                                    voiceFile.open()
-                                }
-                            }
-                        }
-                        LabelText {
-                            objectName: card.isStyle ? "referenceStatus_" + card.record.id : ""
-                            visible: card.isStyle && !!text
-                            Layout.fillWidth: true
-                            font.pixelSize: 12
-                            color: card.referenceTask.status === "failed" ? Theme.danger
-                                   : card.referenceTask.status === "saved" ? Theme.success : Theme.secondary
-                            text: card.referenceTask.phase || ""
-                            wrapMode: Text.Wrap
-                            Accessible.role: Accessible.StaticText
-                        }
-                        AntProgressBar {
-                            objectName: card.isStyle ? "referenceProgress_" + card.record.id : ""
-                            Layout.fillWidth: true
-                            visible: card.learning
-                            value: (card.referenceTask.progress || 0) / 100
-                            Accessible.name: card.referenceTask.phase || ""
-                        }
-                        LabelText {
-                            visible: card.isStyle && root.previewSlot === card.previewSlot && !!text
-                            Layout.fillWidth: true
-                            font.pixelSize: 12
-                            color: Theme.secondary
-                            wrapMode: Text.Wrap
-                            text: root.previewSlot === card.previewSlot ? studio.previewVoiceStatus : ""
-                        }
-                        Repeater {
-                            model: root.section === "批量任务" ? (card.record.items || []) : []
-                            ColumnLayout {
-                                required property var modelData
-                                Layout.fillWidth: true
-                                spacing: 3
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    LabelText {
-                                        text: modelData.name || "任务"
-                                        Layout.fillWidth: true
-                                    }
-                                    JobStatusLabel {
-                                        objectName: "libraryJobStatus-" + modelData.id
-                                        job: modelData
-                                    }
-                                }
-                                AntProgressBar {
-                                    objectName: "managerJobProgress-" + modelData.id
-                                    Layout.fillWidth: true
-                                    visible: JobState.showEditProgress(modelData)
-                                    value: root.prog(modelData)
-                                    indeterminate: modelData.status === "running" && modelData.stage === "plan"
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    LabelText {
-                                        text: JobState.detail(modelData)
-                                        Layout.fillWidth: true
-                                        font.pixelSize: 11
-                                        wrapMode: Text.Wrap
-                                    }
-                                    ActionButton {
-                                        objectName: "managerJobRetry-" + modelData.id
-                                        visible: modelData.ordinarySelectedPlanVersion === undefined &&
-                                            ["failed", "error", "cancelled", "stopped", "canceled", "paused"].includes(modelData.status)
-                                        text: modelData.status === "paused" ? "恢复" : "重试"
-                                        onClicked: studio.retryJob(modelData.id)
-                                    }
-                                    ActionButton {
-                                        objectName: "managerJobCancel-" + modelData.id
-                                        visible: ["pending", "queued", "running"].includes(modelData.status)
-                                        text: "取消"
-                                        onClicked: studio.cancelJob(modelData.id)
-                                    }
-                                    ActionButton {
-                                        visible: !!modelData.outputPath
-                                        text: "显示文件"
-                                        onClicked: studio.showFile(modelData.outputPath)
-                                    }
-                                    ActionButton {
-                                        visible: !!modelData.projectId
-                                        text: "打开草稿"
-                                        onClicked: studio.openProjectFromLibrary(modelData.projectId)
-                                    }
-                                }
-                            }
+                            text: root.section === "本地记忆" ? (card.record.scope === "global" ? "全局" : (studio.projects.find(p => p.id === card.record.scope) || {}).name || "项目") : root.section === "编辑历史" ? [card.record.actor, card.record.createdAt].filter(Boolean).join(" · ") : ""
                         }
                         RowLayout {
                             visible: root.section === "素材目录"
@@ -664,31 +471,13 @@ Item {
                         Flow {
                             Layout.fillWidth: true
                             spacing: 4
-                            visible: ["本地记忆", "剪辑风格"].includes(root.section)
-                            ActionButton {
-                                visible: card.isStyle
-
-                                objectName: "select_" + (card.record.id || "")
-                                text: active ? "已选用" : "选用"
-                                active: card.record.id === studio.activeStyleId
-
-                                onClicked: studio.activeStyleId = card.record.id
-                            }
+                            visible: root.section === "本地记忆"
                             ActionButton {
                                 objectName: "edit_" + (card.record.id || "")
                                 text: "编辑"
                                 onClicked: root.edit(card.record)
                             }
                             ActionButton {
-                                visible: root.section === "剪辑风格"
-                                id: learnButton
-                                objectName: "learnStyle_" + (card.record.id || "")
-                                enabled: !card.learning
-                                text: "追加学习…"
-                                onClicked: root.openLearning(card.record.id)
-                            }
-                            ActionButton {
-                                visible: !(card.isStyle && (card.record.id === "plain" || card.record.builtIn))
                                 text: "删除"
                                 onClicked: root.erase(card.record)
                             }
@@ -731,7 +520,10 @@ Item {
         standardButtons: Dialog.Save | Dialog.Cancel
         acceptEnabled: root.section === "本地记忆" ? !!fieldText.text.trim() : !!fieldName.text.trim()
         onClosed: if (root.previewSlot === "editor") root.stopPreview()
-        onAccepted: root.save()
+        onAccepted: {
+            root.save()
+            root.restorePosition()
+        }
         contentItem: Flickable {
             id: editScroll
             clip: true
@@ -746,6 +538,45 @@ Item {
                 id: fields
                 width: editScroll.width - (editScroll.contentHeight > editScroll.height ? 12 : 0)
                 spacing: 8
+                Flow {
+                    visible: root.section === "剪辑风格" && !!root.current.id
+                    Layout.fillWidth: true
+                    spacing: 8
+                    ActionButton {
+                        objectName: "select_" + root.current.id
+                        text: active ? "已选用" : "选用"
+                        active: root.current.id === studio.activeStyleId
+                        onClicked: studio.activeStyleId = root.current.id
+                    }
+                    ActionButton {
+                        objectName: "learnStyle_" + root.current.id
+                        text: "追加学习…"
+                        enabled: root.editingTask.status !== "running"
+                        onClicked: root.openLearning(root.current.id)
+                    }
+                    ActionButton {
+                        objectName: "importVoice_" + root.current.id
+                        enabled: root.editingTask.status !== "running"
+                        text: "导入克隆音色…"
+                        onClicked: {
+                            root.stopPreview()
+                            voiceFile.styleId = root.current.id
+                            voiceFile.open()
+                        }
+                    }
+                    ActionButton {
+                        objectName: "deleteStyle"
+                        visible: root.current.id !== "plain" && !root.current.builtIn
+                        text: "删除"
+                        onClicked: root.erase(root.current)
+                    }
+                }
+                LabelText {
+                    visible: !!text
+                    Layout.fillWidth: true
+                    text: root.editingTask.phase || ""
+                    color: root.editingTask.status === "failed" ? Theme.danger : Theme.secondary
+                }
                 LabelText {
                     visible: fieldName.visible
                     text: "名称"
@@ -845,6 +676,15 @@ Item {
                             lines.push("画面附近有时间码的台词 " + study.matchedFrames + "/" + study.sampledFrames + " 帧" +
                                        (source ? " · " + source : ""))
                         }
+                        const rhythm = study.rhythm || ({})
+                        if (study.speechWindowsPlanned > 0 && study.speechScannedMs !== undefined)
+                            lines.push("音轨已读取 " + study.speechWindowsRead + "/" + study.speechWindowsPlanned + " 段，共 " +
+                                Math.round(study.speechScannedMs / 1000) + " 秒")
+                        if (rhythm.visualScanMs > 0)
+                            lines.push("扫描画面 " + Math.round(rhythm.visualScanMs / 1000) + " 秒，明显变化 " + rhythm.strongChanges + " 处（含运动与闪光）")
+                        if (study.captionLines !== undefined)
+                            lines.push(study.captionLines ? "核对字幕 " + study.captionLines + " 句，典型行长 " + study.medianCaptionChars + " 字" : "未找到稳定字幕，沿用原设置")
+                        if (study.packagingRules?.length) lines.push("画面包装\n" + study.packagingRules.join("\n"))
                         if (study.writingRules?.length) lines.push("文案规则\n" + study.writingRules.join("\n"))
                         if (study.editingRules?.length) lines.push("剪辑规则\n" + study.editingRules.join("\n"))
                         for (const example of study.examples || []) {
@@ -1071,6 +911,49 @@ Item {
                         onClicked: modelFolder.open()
                     }
                 }
+                ModelInstall {
+                    objectName: "voiceModelInstall"
+                    visible: fieldVoice.visible && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
+                    Layout.fillWidth: true
+                }
+                RowLayout {
+                    visible: root.section === "剪辑风格" && root.host.editing
+                    Layout.fillWidth: true
+                    Repeater {
+                        model: [["文案", "writingStyleId"], ["节奏", "paceStyleId"], ["配音", "voiceStyleId"]]
+                        ColumnLayout {
+                            id: dim
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 3
+                            LabelText {
+                                text: dim.modelData[0]
+                                font.pixelSize: 11
+                            }
+                            AntComboBox {
+                                Layout.fillWidth: true
+                                objectName: "project_" + dim.modelData[1]
+                                textRole: "name"
+                                model: [
+                                    {
+                                        id: "",
+                                        name: "随当前风格"
+                                    }
+                                ].concat(root.host.editing && editDialog.visible ? root.styleChoices : [])
+                                currentIndex: Math.max(0, model.findIndex(s => s.id === (studio.project[dim.modelData[1]] || "")))
+                                onActivated: i => {
+                                    let ids = {
+                                        writingStyleId: studio.project.writingStyleId || "",
+                                        paceStyleId: studio.project.paceStyleId || "",
+                                        voiceStyleId: studio.project.voiceStyleId || ""
+                                    }
+                                    ids[dim.modelData[1]] = model[i].id
+                                    studio.perform("setStyleDimensions", ids)
+                                }
+                            }
+                        }
+                    }
+                }
                 AntCheckBox {
                     id: mixOptions
                     visible: fieldVoice.visible
@@ -1099,7 +982,7 @@ Item {
                                         id: "",
                                         name: "本风格"
                                     }
-                                ].concat(studio.styles.filter(s => s.id !== root.current.id))
+                                ].concat(mixOptions.checked ? root.styleChoices.filter(s => s.id !== root.current.id) : [])
                                 currentIndex: Math.max(0, model.findIndex(s => s.id === (root.styleMix[styleSlot.modelData[1]] || "")))
                                 onActivated: i => {
                                     if (styleSlot.modelData[1] === "voiceStyleId")
@@ -1146,7 +1029,7 @@ Item {
         readonly property bool needsCloud: sceneStudy.checked || writing.checked || pace.checked || captionLook.checked
         acceptEnabled: (sceneStudy.checked || writing.checked || pace.checked || voice.checked || captionLook.checked)
             && (!needsCloud || learningModel.currentValue?.connectionId !== "custom" || !!learningConnection.currentValue && !!learningModelId.text.trim())
-        width: 390
+        width: Math.min(Theme.consentDialogMaximumWidth, (root.Window.window?.width ?? 800) - 32)
         objectName: "learnVideoStyleDialog"
         title: styleId ? "追加学习" : "从视频学习风格"
         standardButtons: Dialog.Ok | Dialog.Cancel
@@ -1167,75 +1050,122 @@ Item {
         onOpened: {
             standardButton(Dialog.Ok).text = "选择样片…"
             learningModel.currentIndex = 0
+            studyOptions.checked = false
+            voice.checked = false
+            sceneStudy.checked = writing.checked = pace.checked = captionLook.checked = true
+            learningScroll.contentY = 0
         }
-        ColumnLayout {
-            AntField {
-                id: sampleName
-                objectName: "newStyleSampleName"
-                visible: !learn.styleId
-                Layout.fillWidth: true
-                placeholderText: "风格名称（可留空，使用文件名）"
-                Accessible.name: "新风格名称"
-            }
-            AntComboBox {
-                id: learningModel
-                visible: learn.needsCloud
-                objectName: "referenceLearningModel"
-                Layout.fillWidth: true
-                model: learn.models
-                textRole: "title"
-                valueRole: "route"
-                Accessible.name: "学习模型"
-            }
-            AntComboBox {
-                id: learningConnection
-                Layout.fillWidth: true
-                visible: learn.needsCloud && learningModel.currentValue?.connectionId === "custom"
-                model: learn.providers
-                textRole: "name"
-                valueRole: "id"
-                Accessible.name: "学习模型连接"
-            }
-            AntField {
-                id: learningModelId
-                visible: learningConnection.visible
-                Layout.fillWidth: true
-                maximumLength: 256
-                placeholderText: "云端模型 ID"
-                Accessible.name: "学习模型 ID"
-            }
-            LabelText {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: learn.needsCloud ? "所选云端 AI 将分析样片画面、文案和节奏。可能发送抽帧、参考文稿及用于识别的音频片段。"
-                                       : "仅学习音色时，在本机处理参考录音。"
-                color: Theme.secondary
-                font.pixelSize: 12
-            }
-            AntCheckBox {
-                id: sceneStudy
-                text: "画面、台词与剪辑动机"
-                checked: true
-            }
-            AntCheckBox {
-                id: writing
-                text: "文案"
-                checked: true
-            }
-            AntCheckBox {
-                id: pace
-                text: "节奏"
-                checked: true
-            }
-            AntCheckBox {
-                id: voice
-                text: "配音"
-                checked: true
-            }
-            AntCheckBox {
-                id: captionLook
-                text: "字幕样式"
-                checked: true
+        contentItem: Flickable {
+            id: learningScroll
+            implicitHeight: Math.min(learningFields.implicitHeight, Math.max(0, (root.Window.window?.height ?? 640) - 160))
+            contentWidth: width
+            contentHeight: learningFields.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: learningScroll.contentHeight > learningScroll.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
+            ColumnLayout {
+                id: learningFields
+                width: learningScroll.width - (learningScroll.contentHeight > learningScroll.height ? 12 : 0)
+                spacing: 8
+                AntField {
+                    id: sampleName
+                    objectName: "newStyleSampleName"
+                    visible: !learn.styleId
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
+                    placeholderText: learn.needsCloud ? "留空由 AI 起名（2–8 个字）" : "风格名称（选填）"
+                    Accessible.name: "新风格名称"
+                }
+                AntComboBox {
+                    id: learningModel
+                    visible: learn.needsCloud
+                    objectName: "referenceLearningModel"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
+                    model: learn.models
+                    textRole: "title"
+                    valueRole: "route"
+                    Accessible.name: "学习模型"
+                }
+                AntComboBox {
+                    id: learningConnection
+                    objectName: "learningConnection"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
+                    visible: learn.needsCloud && learningModel.currentValue?.connectionId === "custom"
+                    model: learn.providers
+                    textRole: "name"
+                    valueRole: "id"
+                    Accessible.name: "学习模型连接"
+                }
+                AntField {
+                    id: learningModelId
+                    objectName: "learningModelId"
+                    visible: learningConnection.visible
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
+                    maximumLength: 256
+                    placeholderText: "云端模型 ID"
+                    Accessible.name: "学习模型 ID"
+                }
+                LabelText {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.preferredWidth: 0
+                    wrapMode: Text.Wrap
+                    text: learn.needsCloud ? "所选云端 AI 将分析样片画面、文案和节奏。可能发送抽帧、参考文稿及用于识别的音频片段。"
+                                           : "仅学习音色时，在本机处理参考录音。"
+                    color: Theme.secondary
+                    font.pixelSize: 12
+                }
+                AntCheckBox {
+                    id: studyOptions
+                    text: "选择学习内容"
+                    checked: false
+                }
+                AntCheckBox {
+                    visible: studyOptions.checked
+                    id: sceneStudy
+                    text: "画面、台词与剪辑动机"
+                    checked: true
+                }
+                AntCheckBox {
+                    visible: studyOptions.checked
+                    id: writing
+                    text: "文案"
+                    checked: true
+                }
+                AntCheckBox {
+                    visible: studyOptions.checked
+                    id: pace
+                    text: "节奏"
+                    checked: true
+                }
+                AntCheckBox {
+                    id: voice
+                    text: "提取已获授权的主要旁白音色"
+                    checked: false
+                }
+                LabelText {
+                    visible: voice.checked
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    Layout.minimumWidth: 0
+                    text: "会在本机保留一小段参考人声，用于之后生成配音。无法确认主要旁白时跳过。"
+                    wrapMode: Text.Wrap
+                    color: Theme.secondary
+                    font.pixelSize: 12
+                }
+                AntCheckBox {
+                    visible: studyOptions.checked
+                    id: captionLook
+                    text: "字幕样式"
+                    checked: true
+                }
             }
         }
         onAccepted: {
@@ -1259,6 +1189,7 @@ Item {
     }
     AntDialog {
         id: confirmDelete
+        objectName: "confirmManagerDelete"
         anchors.centerIn: Overlay.overlay
         width: 320
         modal: true
@@ -1267,6 +1198,13 @@ Item {
         LabelText {
             text: (root.current.name || root.current.text || "").slice(0, 64)
         }
-        onAccepted: root.section === "模型连接" ? studio.deleteConnection(root.current.id) : root.section === "剪辑风格" ? studio.deleteStyle(root.current.id) : studio.deleteMemory(root.current.id)
+        onAccepted: {
+            if (root.section === "剪辑风格") {
+                editDialog.close()
+                studio.deleteStyle(root.current.id)
+                root.restorePosition()
+            } else if (root.section === "模型连接") studio.deleteConnection(root.current.id)
+            else studio.deleteMemory(root.current.id)
+        }
     }
 }

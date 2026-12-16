@@ -373,6 +373,7 @@ int main(int argc, char **argv) {
         Store database(sandbox.path());
         const auto *previewCanvas = win->findChild<QQuickItem *>("playerPreviewCanvas");
         check(previewCanvas, "main preview canvas");
+        QTest::qWait(250); // Let the preceding text editor height animation finish.
         const auto originalPreviewBounds = previewCanvas->mapRectToScene(previewCanvas->boundingRect());
         const auto originalTimelineBounds = timeline->mapRectToScene(timeline->boundingRect());
         database.put("jobHeads", "key-test", {{"id", "key-test"}, {"projectId", project}, {"status", "running"},

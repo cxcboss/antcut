@@ -1,5 +1,6 @@
 #include "studio.h"
 #include "common.h"
+#include "stylenames.h"
 
 namespace {
 QString textField(const QJsonObject &cmd, const QString &key) {
@@ -124,6 +125,10 @@ bool Studio::manageCommand(const QJsonObject &job, const QJsonObject &cmd, const
                 style[key] = textField(cmd, key);
             }
             require(!style["name"].toString().trimmed().isEmpty(), "新建风格需要名称");
+            if(cmd.contains("name")){
+                StyleNames::Catalog(db,id).validate(style["name"].toString());
+                style.remove("pendingStyleName");
+            }
             if (cmd.contains("voicePreset")) {
                 auto option = voiceOption(style["voicePreset"].toString());
                 require(!option.isEmpty(), "请选择已有音色");

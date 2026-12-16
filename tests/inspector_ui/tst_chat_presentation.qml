@@ -34,6 +34,91 @@ Item {
             return chip ? findChild(chip, "chatAttachmentLabel").text : ""
         }
 
+        function test_modelMenuAndDefaults() {
+            studio.goHome()
+            const make = (id, name) => studio.saveConnection({id:id, kind:"api", name:name,
+                endpoint:"http://127.0.0.1:1/v1", model:"first", visionAuto:false})
+            verify(make("picker-a","较早添加"))
+            verify(make("picker-b","最近添加"))
+            verify(make("picker-a","修改较早添加的名称"))
+            verify(studio.saveChatModels("picker-b",["first","second"]))
+            app.showManager("模型连接")
+            tryVerify(()=>!!app.managerPanel && app.managerPanel.connectionRows.length >= 4)
+            const rows=app.managerPanel.connectionRows
+            compare(rows[0].id,"picker-b")
+            compare(rows[1].id,"picker-a")
+            compare(rows[rows.length-1].kind,"local")
+            if (captureDirectory) { wait(150); grabImage(app.contentItem).save(captureDirectory+"/groups.png") }
+            app.closeManager()
+            tryCompare(findChild(app,"managementDialog"),"visible",false)
+            function pick(panel, model) {
+                const button=findChild(panel,"chatConnectionChoice")
+                tryVerify(()=>button.visible && button.width>=32 && button.height>=32)
+                const icon=button.glyph
+                verify(!!icon && !button.text)
+                waitForPolish(app.contentItem)
+                verify(waitForRendering(button))
+                wait(280)
+                mouseClick(button)
+                const menu=button.popup
+                tryCompare(menu,"opened",true)
+                compare(menu.apiList.count,button.count+1)
+                function hover(index, id, count) {
+                    tryVerify(()=>!!menu.apiList.itemAtIndex(index),400,"provider "+index+" height "+menu.apiList.height)
+                    const provider=menu.apiList.itemAtIndex(index)
+                    mouseMove(provider,provider.width/2,provider.height/2)
+                    tryVerify(()=>menu.current?.id===id,300)
+                    tryCompare(menu.modelList,"count",count,300)
+                    tryVerify(()=>!!menu.modelList.itemAtIndex(0),300)
+                    const labels=menu.current.items.map(row=>row.label)
+                    compare(new Set(labels).size,count)
+                }
+                compare(menu.apiList.itemAtIndex(0).text,"最近添加")
+                hover(0,"picker-b",3)
+                hover(1,"picker-a",2)
+                hover(0,"picker-b",3)
+                const sub=menu.modelList
+                if (captureDirectory) { wait(150); grabImage(app.contentItem).save(captureDirectory+"/menu-"+model+".png") }
+                const target=sub.itemAtIndex(sub.itemAtIndex(0).text===model ? 0:1)
+                compare(target.text,model)
+                mouseClick(target)
+                tryCompare(menu,"visible",false)
+                tryCompare(button,"selectedModel",model)
+                compare(button.glyph,icon)
+                verify(button.hint.includes(model))
+                return button
+            }
+            const home=pick(item("projectLibraryChat"),"second")
+            studio.newProject("模型测试 A")
+            const pid=studio.projectId
+            const editor=item("editingWorkspace")
+            if(!editor.assistantVisible) mouseClick(item("toggleAssistantDock"))
+            const button=pick(editor,"first")
+            const running = "model-choice-while-busy"
+            try {
+                inspectorFixture.setEditJobStatus(running,pid,"running",.12)
+                tryVerify(()=>studio.busy)
+                for(let round=0;round<3;++round) {
+                    inspectorFixture.setEditJobStatus(running,pid,"running",.2+round*.2)
+                    pick(editor,round===1?"second":"first")
+                }
+            } finally {
+                inspectorFixture.setEditJobStatus(running,pid,"")
+            }
+            studio.newProject("模型测试 B")
+            tryCompare(button,"connectionId","picker-b")
+            compare(button.selectedModel,"first")
+            pick(editor,"second")
+            studio.openProject(pid)
+            tryCompare(button,"selectedModel","second")
+            pick(editor,"first")
+            studio.goHome()
+            tryCompare(home,"selectedModel","second")
+            studio.deleteConnection("picker-a")
+            studio.deleteConnection("picker-b")
+            tryCompare(home,"connectionId","local")
+        }
+
         function test_stopDuringDispatch() {
             studio.newProject("中断准备中的消息")
             const draft = item("assistantDraft")
@@ -262,6 +347,270 @@ Item {
             }
         }
 
+        function test_filmBriefNoSilentLocalFallback() {
+            studio.newProject("长文案与模型能力")
+            const pid=studio.project.id
+            inspectorFixture.startLogFolderCheck()
+            try {
+                verify(studio.saveConnection({id:"text-only",kind:"api",name:"文本测试",model:"text",
+                    endpoint:"http://127.0.0.1:1/v1",visionAuto:false,vision:false}))
+                studio.activeConnectionId="text-only"
+                studio.importBinUrls([fixtureFiles[1]])
+                tryVerify(()=>studio.project.assets.length===1 && !studio.busy,20000)
+                const draft=item("assistantDraft")
+                draft.text="这批是旅行素材，帮我剪成一个旅行短片，时长在30s左右。\n下面是初步的文案，记得加旁白。\n\n旅行草稿\n"+
+                    "看看沿途的花，".repeat(24)+"最后一站叫导出视频。"
+                mouseClick(item("assistantSend"))
+                tryVerify(()=>studio.jobs.some(j=>j.projectId===pid && j.filmVersion===1))
+                tryVerify(()=>!studio.busy,20000)
+                const job=studio.jobs.find(j=>j.projectId===pid && j.filmVersion===1)
+                compare(job.status,"failed")
+                verify(job.error.includes("视觉"))
+                verify(!job.wantsExport && !job.filmLocalObservation)
+                compare(studio.project.clips.length,0)
+                verify(inspectorFixture.projectLogContains("film.step","result","submitted"))
+                verify(inspectorFixture.projectLogContains("film.step","result","vision_required"))
+                const button = item("retryChatJob-" + job.messageId)
+                waitForPolish(app.contentItem)
+                mouseClick(button)
+                tryVerify(()=>studio.jobs.some(j=>j.projectId===pid && j.id!==job.id && j.filmVersion===1),10000,studio.error)
+                tryVerify(()=>!studio.busy,20000)
+                const next=studio.jobs.find(j=>j.projectId===pid && j.id!==job.id)
+                compare(next.status,"failed")
+                verify(next.error.includes("视觉"))
+                verify(inspectorFixture.projectLogContains("film.retry","result","submitted"))
+            } finally {
+                inspectorFixture.stopLogFolderCheck()
+                studio.stopTask()
+                studio.clearError()
+                studio.activeConnectionId="local"
+                studio.deleteConnection("text-only")
+                studio.goHome()
+            }
+        }
+
+        function test_filmScriptResumeAndExport() {
+            const output = studio.outputDirectory
+            studio.newProject("有声成片测试")
+            const pid=studio.project.id
+            try {
+                studio.outputDirectory = decodeURIComponent(String(fixtureFiles[1]).replace("file://","").replace(/\/[^/]+$/, ""))
+                studio.activeConnectionId = "local"
+                studio.importBinUrls([fixtureFiles[1]])
+                tryVerify(()=>studio.project.assets.length === 1 && !studio.busy,20000)
+                verify(studio.send("AI 智能剪辑，文案：“今天见。”，使用系统语音。"))
+                studio.stopTask()
+                tryVerify(()=>studio.filmProgress().paused === true,5000)
+                verify(studio.send("继续"))
+                verify(studio.send("剪完帮我导出"))
+                tryVerify(()=>!studio.busy,90000)
+                const j=studio.jobs.find(job=>job.projectId===pid && job.filmVersion===1)
+                compare(j.status,"completed",JSON.stringify([j.error,j.phase,j.stage,j.reply]))
+                verify(j.filmScanned)
+                verify(!!j.outputPath)
+                verify(studio.project.clips.some(c=>c.track==="voice"))
+                verify(studio.project.clips.some(c=>c.track==="subtitle" && c.text==="今天见。"))
+                studio.undo()
+                tryVerify(()=>!studio.project.clips.some(c=>c.track==="voice"))
+                studio.redo()
+                tryVerify(()=>studio.project.clips.some(c=>c.track==="voice"))
+            } finally {
+                studio.stopTask()
+                studio.outputDirectory=output
+                studio.goHome()
+            }
+        }
+
+        function test_filmLatestGuideAfterManualEdit() {
+            studio.newProject("继续后按最新要求剪辑")
+            const pid=studio.project.id
+            try {
+                studio.activeConnectionId="local"
+                studio.importUrls([fixtureFiles[1]])
+                tryVerify(()=>studio.project.clips.length===1 && !studio.busy,20000)
+                const primary=studio.project.clips[0]
+                verify(studio.startFilm("none","保留画面，不加字幕，文案：“第一版。”",
+                                        {preserve:true,voice:false,captions:false}))
+                studio.stopTask()
+                tryVerify(()=>studio.filmProgress().paused===true,5000)
+                studio.perform("addMarker",{atMs:300})
+                verify(studio.send("继续，恢复字幕，文案：“第二版。”"))
+                verify(studio.send("剪完导出视频"))
+                verify(studio.send("取消导出"))
+                verify(studio.send("文案：“导出视频。”"))
+                tryVerify(()=>!studio.busy,60000)
+                const job=studio.jobs.find(j=>j.filmVersion===1 && j.projectId===pid)
+                compare(job.status,"completed",job.error||"")
+                verify(!job.wantsExport && !job.outputPath)
+                verify(studio.project.markers.some(m=>m.atMs===300))
+                compare(studio.project.clips[0].id,primary.id)
+                const subtitles=studio.project.clips.filter(c=>c.track==="subtitle")
+                compare(subtitles.length,1)
+                compare(subtitles[0].text,"导出视频。")
+                verify(!studio.project.clips.some(c=>c.track==="voice"))
+            } finally {
+                studio.stopTask()
+                studio.goHome()
+            }
+        }
+
+        function test_filmFillMissingTrackOnly() {
+            studio.newProject("保留人工字幕补旁白")
+            const pid=studio.project.id
+            try {
+                studio.activeConnectionId="local"
+                studio.importUrls([fixtureFiles[1]])
+                tryVerify(()=>studio.project.clips.length===1 && !studio.busy,20000)
+                studio.perform("subtitle",{text:"手工校对过的字幕",startMs:200,durationMs:800})
+                const caption=studio.project.clips.find(c=>c.track==="subtitle")
+                verify(!!caption)
+                verify(studio.startFilm("none","保留剪辑，添加旁白，使用系统语音，文案：“今天见。”",
+                                        {preserve:true,voice:true,captions:true}))
+                tryVerify(()=>!studio.busy,60000)
+                const job=studio.jobs.find(j=>j.projectId===pid && j.filmVersion===1)
+                compare(job.status,"completed",job.error||"")
+                compare(studio.project.clips.filter(c=>c.track==="voice").length,1)
+                const subtitles=studio.project.clips.filter(c=>c.track==="subtitle")
+                compare(subtitles.length,1)
+                compare(subtitles[0].id,caption.id)
+                compare(subtitles[0].text,"手工校对过的字幕")
+                compare(subtitles[0].startMs,200)
+                studio.undoRound()
+                tryVerify(()=>!studio.project.clips.some(c=>c.track==="voice"))
+                verify(studio.project.clips.some(c=>c.id===caption.id))
+            } finally {
+                studio.stopTask()
+                studio.goHome()
+            }
+        }
+
+        function test_filmProjectsKeepIndependentTimelines() {
+            const ids=[]
+            const previousQuality=studio.filmQuality
+            const previousCount=studio.filmParallel
+            try {
+                studio.setFilmSettings("balanced",2)
+                studio.activeConnectionId="local"
+                for (let i=0;i<3;i++) {
+                    studio.newProject("并行剪辑"+i)
+                    ids.push(studio.project.id)
+                    if(i<2) {
+                        studio.importBinUrls([fixtureFiles[i]])
+                        tryVerify(()=>studio.project.assets.length===1 && !studio.busy,15000)
+                    }
+                    studio.goHome()
+                }
+                for(let i=0;i<2;i++) {
+                    studio.openProject(ids[i])
+                    verify(studio.startFilm("none","只加字幕，文案：草稿"+i,{voice:false}))
+                    studio.goHome()
+                }
+                studio.openProject(ids[2])
+                verify(!studio.editBlocked)
+                studio.perform("subtitle",{text:"人工剪辑",startMs:0,durationMs:1000})
+                tryVerify(()=>studio.project.clips.some(c=>c.text==="人工剪辑"))
+                tryVerify(()=>ids.slice(0,2).every(pid=>studio.jobs.some(j=>j.projectId===pid &&
+                    j.filmVersion===1 && j.status==="completed")),60000)
+                compare(studio.project.id,ids[2])
+                compare(studio.project.clips.length,1)
+                for (let i=0;i<2;i++) {
+                    studio.openProject(ids[i])
+                    const lines=studio.project.clips.filter(c=>c.track==="subtitle")
+                    compare(lines.length,1)
+                    compare(lines[0].text,"草稿"+i)
+                }
+            } finally {
+                studio.goHome()
+                studio.setFilmSettings(previousQuality,previousCount)
+            }
+        }
+
+        function test_filmManualHandoffAndPreference() {
+            const style = studio.styles.find(s=>s.id==="plain")
+            verify(!!style)
+            const originalMemory = studio.autoMemory
+            studio.perform("setAutoMemory",{enabled:true})
+            studio.activeConnectionId = "local"
+            studio.newProject("人工接手")
+            const pid = studio.project.id
+            try {
+                studio.importUrls([fixtureFiles[1]])
+                tryVerify(()=>studio.project.clips.length===1 && !studio.busy, 15000)
+                const primary=studio.project.clips[0]
+                verify(studio.startFilm(style.id, "保留剪辑，不加旁白，文案：第一句。", {preserve:true, voice:false}))
+                tryVerify(()=>studio.busy && !studio.editBlocked, 3000)
+                studio.perform("addMarker",{atMs:300})
+                tryVerify(()=>studio.project.markers.some(m=>m.atMs===300))
+                tryVerify(()=>!studio.busy, 60000)
+                const done=studio.jobs.find(j=>j.filmVersion===1 && j.projectId===pid)
+                compare(done.status, "completed", done.error || "")
+                compare(studio.project.clips[0].id, primary.id)
+                verify(studio.project.markers.some(m=>m.atMs===300))
+                studio.perform("subtitle", {startMs:800, durationMs:600,text:"第二句",color:"#ffffff"})
+                const subs=studio.project.clips.filter(c=>c.track==="subtitle")
+                compare(subs.length,2)
+                for (const sub of subs) studio.perform("subtitle",{clipId:sub.id,color:"#fb6321"})
+                const pref = studio.memories.find(m=>m.scope===pid && m.filmField==="color")
+                verify(!!pref)
+                studio.goHome()
+                studio.newProject("同风格新片")
+                studio.importBinUrls([fixtureFiles[1]])
+                tryVerify(()=>studio.project.assets.length===1 && !studio.busy,15000)
+                verify(studio.startFilm(style.id, "只加字幕，文案：这条也一样。",{voice:false}))
+                tryVerify(()=>!studio.busy,60000)
+                verify(studio.project.clips.some(c=>c.track==="subtitle" && c.color==="#fb6321"))
+                studio.deleteMemory(pref.id)
+                verify(!studio.memories.some(m=>m.id===pref.id))
+            } finally {
+                studio.stopTask()
+                studio.goHome()
+                studio.perform("setAutoMemory",{enabled:originalMemory})
+            }
+        }
+
+        function test_filmFromTwoSources() {
+            studio.newProject("双素材智能剪辑")
+            const pid = studio.project.id
+            try {
+                studio.activeConnectionId = "local"
+                studio.importBinUrls([inspectorFixture.filmSourceCopy(), fixtureFiles[1]])
+                tryVerify(() => studio.project.assets.length === 2 && !studio.busy, 20000)
+                verify(inspectorFixture.changeFilmFileTime())
+                const starter = item("assistantStyleStarter")
+                compare(starter.text, "使用别人的风格剪辑")
+                verify(!findChild(app.contentItem, "editorSkillPicker"))
+                verify(!findChild(app.contentItem, "editorStylePicker"))
+                verify(item("assistantSmartStarter").enabled)
+                item("assistantDraft").text = "稍后再发的备注"
+                mouseClick(starter)
+                const dialog = findChild(app,"filmDialog")
+                verify(!!dialog)
+                tryCompare(dialog, "opened", true)
+                verify(dialog.choices.length > 0)
+                const submit = findChild(dialog.contentItem, "filmSubmit")
+                verify(submit && submit.enabled)
+                mouseClick(submit)
+                compare(studio.draft(), "稍后再发的备注")
+                tryVerify(() => studio.busy && !studio.editBlocked)
+                compare(item("assistantEditShield").blocksInput, false)
+                tryVerify(() => studio.jobs.some(job => job.projectId === pid && job.filmVersion === 1), 4000)
+                tryVerify(() => !studio.busy, 90000)
+                const j = studio.jobs.find(job => job.projectId === pid && job.filmVersion === 1)
+                compare(j.status, "completed", JSON.stringify([j.error,j.phase,j.stage,j.reply]))
+                verify(j.filmScanned)
+                verify(!j.outputPath)
+                const shots = studio.project.clips.filter(c => c.track === "video")
+                verify(shots.length >= 2)
+                compare(new Set(shots.map(c=>c.assetId)).size, 2)
+                studio.goHome()
+                studio.openProject(pid)
+                compare(studio.project.clips.filter(c => c.track === "video").length, shots.length)
+            } finally {
+                studio.stopTask()
+                studio.goHome()
+            }
+        }
+
         function test_styleStarterRequiresSoleImportedAndStyle() {
             const previousStyle=studio.activeStyleId
             const style=studio.styles.find(entry=>entry.id!=="none")
@@ -303,8 +652,8 @@ Item {
                 const draft = item("assistantDraft")
                 draft.text = "还没发送的剪辑备注"
                 waitForPolish(app.contentItem)
-                mouseClick(starter)
-
+                // Keep the legacy narrow text route covered independently.
+                item("projectAssistantPane").submitMessage("按照选择的风格剪辑视频", false)
                 tryCompare(starter, "visible", false)
                 const message = studio.messages.find(entry => entry.role === "user")
                 verify(!!message)

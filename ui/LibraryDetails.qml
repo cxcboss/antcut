@@ -6,7 +6,7 @@ Panel {
     id: root
     required property var host
     required property var manager
-    property bool batch: manager.section === "批量任务"
+    property bool batch: manager.pageKind === "批量任务"
     property var selection: batch ? (manager.groups.find(g => g.id === manager.current.id) || manager.groups[0] || {}) : (studio.memories.find(m => m.id === manager.current.id) || studio.memories[0] || {})
     property var jobs: batch ? (selection.items || []) : []
     property var job: jobs[0] || ({})

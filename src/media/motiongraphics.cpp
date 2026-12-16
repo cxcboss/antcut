@@ -82,6 +82,8 @@ QJsonObject design(const QJsonObject &spec) {
         {"placement",enumField(spec,"placement","center",{"left","center","right"})},
         {"animation",enumField(spec,"animation","rise",{"rise","wipe","step"})},
         {"unit",textField(spec["unit"],10,"单位")}};
+    if (spec.contains("verticalPlacement"))
+        result["verticalPlacement"] = enumField(spec,"verticalPlacement","bottom",{"top","bottom"});
     if (spec.contains("pattern"))
         result["pattern"] = enumField(spec,"pattern","none",{"none","grid","lines","dots"});
     if (spec.contains("fontScale")) {

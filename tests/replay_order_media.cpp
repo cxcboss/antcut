@@ -98,7 +98,7 @@ QJsonObject fixture(const QTemporaryDir &tmp) {
     run({"-y","-f","lavfi","-i","sine=frequency=220:sample_rate=48000:duration=1.2","-c:a","pcm_s16le",toneA});
     run({"-y","-f","lavfi","-i","sine=frequency=880:sample_rate=48000:duration=1.2","-c:a","pcm_s16le",toneB});
     auto doc=Edit::newDocument("real layer-order replay synthetic");
-    doc["id"]="real-layer-order";
+    // Use the native project UUID required by persisted undo receipts.
     // Studio's first open normalizes absent trashedAt to explicit null.
     // Seed an already-opened fixture state so the edit oracle can compare
     // all non-clock project properties without ignoring lifecycle fields.

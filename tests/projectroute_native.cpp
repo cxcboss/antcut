@@ -4,6 +4,7 @@
 #include "provider_rebuild_actual.cpp"
 #undef main
 #include "projectroute.h"
+#include "filmboard.h"
 
 namespace {
 void parserCases(){
@@ -37,6 +38,35 @@ void parserCases(){
     check("项目星港夏旅第二段静音并修改春日序章项目第一段音量。",S::Clarify);
     check("项目《下线草稿》第一段视频静音。",S::Clarify);
     check("当前项目别动，把第一个视频静音。",S::Clarify);
+    // Multi-paragraph pasted copy must not compete with the project locator.
+    const auto copy=QString("门店草稿\n")+QString("来看看今天的新菜，").repeated(24)+"只要10秒。";
+    const auto brief=QString("这些是门店素材，请剪成一个短视频，时长在30s左右。\n下面是初步文案，需要配音。\n\n")+copy;
+    const auto parts=FilmBoard::splitScript(brief);
+    require(parts.first.contains("需要配音")&&parts.second==copy&&FilmBoard::script(brief).isEmpty(),"editable multiline brief");
+    require(FilmBoard::targetMs(brief,15)==30000&&FilmBoard::targetMs("12.5 S",0)==12500&&
+        FilmBoard::targetMs("3secs",0)==3000&&FilmBoard::targetMs("文案：倒数10秒",20)==20000,"instruction duration");
+    require(FilmBoard::targetMs("在第3秒添加字幕，成片剪到12秒，转场时长在0.3秒左右",0)==12000&&
+        FilmBoard::targetMs("时长在30s左右，第3秒加0.3秒转场",0)==30000&&
+        FilmBoard::targetMs("从2秒到6秒，转场改为0.4秒，每段2秒",15)==15000&&
+        FilmBoard::targetMs("剪成20秒，成片改为8秒",0)==8000,"区分成片时长、素材范围和局部效果");
+    require(FilmBoard::script("按初稿逐字照读，文案：“原句。”，不要导出")=="原句。","verbatim copy wins");
+    check(parts.first,S::Active,"a");
+    check(FilmBoard::splitScript("切换到项目《未知》，剪成短片，文案："+copy).first,S::Clarify);
+    for(int stride:{500,1500,3000}){
+        for(int span:{1,499,2503,5002,30690,7200000}){
+            const QJsonArray ranges{QJsonObject{{"startMs",112},{"endMs",112+span}}};
+            const auto frames=FilmBoard::samples(ranges,stride);
+            require(!frames.isEmpty()&&frames.size()<=1200,"bounded film samples");
+            int next=112;
+            for(auto v:frames){
+                const auto f=v.toObject();
+                const auto lo=f["startMs"].toInt(),hi=f["endMs"].toInt(),at=f["sampleMs"].toInt();
+                require(lo==next&&lo<=at&&at<hi&&hi-lo>=qMin(span,200),"contiguous decodable frame windows");
+                next=hi;
+            }
+            require(next==112+span,"cover exact retained interval");
+        }
+    }
     auto duplicate=dir;duplicate.append(QJsonObject{{"id","dup"},{"name","星港夏旅"}});
     require(ProjectRoute::resolve("项目《星港夏旅》第二段静音。","a",duplicate).state==S::Clarify,"duplicate title ambiguity");
 }
@@ -108,6 +138,7 @@ void actualProjectRoute(){
     studio.perform("addExportSegment",{{"inMs",900},{"outMs",1600}});
     studio.exportSavedSegments();
     waitFor([&]{return exportCount()==2;},"actual saved segment native export");
+    require(studio.sessionExports().size()==2 && studio.sessionBatches().isEmpty(),"session export or non-batch filter");
     require(ep.posts.size()==exportPosts,"manual segment export sent provider POST");
     QList<qint64> durations;
     for(auto v:studio.exportTasks()){

@@ -14,6 +14,11 @@ QtObject {
     readonly property color inset: dark ? "#1C1E21" : "#F6F7F8"
     readonly property color control: dark ? "#35393E" : "#F0F2F4"
     readonly property color hover: dark ? "#40464C" : "#E7EBEE"
+    readonly property int libraryGutter: 24
+    readonly property int projectTileWidth: 196
+    readonly property int projectTilePreview: 108
+    readonly property int projectRowHeight: 52
+    readonly property int projectTileHeight: projectTilePreview + projectRowHeight + 8
     readonly property int controlSm: 32
     readonly property int numericFieldMinimum: 112
     readonly property int numericFieldWidth: 128

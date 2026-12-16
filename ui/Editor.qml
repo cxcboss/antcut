@@ -224,7 +224,7 @@ Item {
         return (studio.stickerPresets || []).find(p => p.id === templateId)?.design || {stickerId: templateId}
     }
     function insertSticker(templateId, at, placement) {
-        if (interactionLocked || studio.busy) return
+        if (interactionLocked || studio.editBlocked) return
         const count = (studio.project.clips || []).length
         const fields = Object.assign({}, stickerDesign(templateId), placement || {}, {startMs: at})
         if (fields.stickerId === "generated" && fields.graphic) {
@@ -453,7 +453,7 @@ Item {
         timeline.selection = activeJob.activeClipId
     }
     function addSubtitle(source = binAction) {
-        if (studio.busy) return
+        if (studio.editBlocked) return
         const at = media.positionMs
         if (media.playing) media.playPause()
         if (studio.addCaption("默认字幕", at)) {
@@ -470,7 +470,7 @@ Item {
         }
     }
     function editCanvas() {
-        if (studio.busy || interactionLocked) return
+        if (studio.editBlocked || interactionLocked) return
         frameWidth.text = String(studio.project.width)
         frameHeight.text = String(studio.project.height)
         frameRate.text = String(studio.project.fps)
@@ -719,6 +719,7 @@ Item {
                 Math.min(outer.width * .40, outer.width - workArea.SplitView.minimumWidth - 8))
             Chat {
                 id: assistantPane
+                objectName: "projectAssistantPane"
                 anchors.fill: parent
                 opacity: assistantDock.reveal
                 transform: Translate { x: (1 - assistantDock.reveal) * 22 }
@@ -885,14 +886,14 @@ Item {
                 visible: studio.panel === "音频"
                 Layout.fillWidth: true
                 Layout.fillHeight: root.audioLibraryVisible
-                canInsert: !root.interactionLocked && !studio.busy
+                canInsert: !root.interactionLocked && !studio.editBlocked
             }
             StickerBin {
                 id: stickerLibrary
                 normalRolePopupOwner: normalEditorMenus
                 objectName: "stickerLibrary"
                 visible: studio.panel === "贴纸"
-                enabled: !root.interactionLocked && !studio.busy
+                enabled: !root.interactionLocked && !studio.editBlocked
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 dragProxy: assetDrag
@@ -907,7 +908,7 @@ Item {
                 host: root.host
                 dragProxy: assetDrag
                 focusedCutId: timeline.selectedCut?.rightClipId || ""
-                canEdit: !root.interactionLocked && !studio.busy
+                canEdit: !root.interactionLocked && !studio.editBlocked
             }
             RowLayout {
                 id: importTools
@@ -923,7 +924,7 @@ Item {
                     objectName: studio.panel === "字幕" ? "insertCaption" : "importAssets"
                     text: studio.panel === "字幕" ? "添加字幕" : "导入"
                     Layout.fillWidth: studio.panel === "字幕"
-                    enabled: !studio.busy
+                    enabled: studio.panel === "字幕" ? !studio.editBlocked : !studio.busy
                     hint: studio.panel === "字幕" ? "在播放头处添加字幕" : ""
                     glyph: "editPlus1"
                     onClicked: studio.panel === "字幕" ? root.addSubtitle() : root.host.pick(false, true)

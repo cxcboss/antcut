@@ -62,6 +62,42 @@ Item {
             tryCompare(studio, "projectId", "")
             verify(studio.projects.some(p => p.id === pid))
         }
+        function test_selectedRowsTrashRestoreAndOpen() {
+            studio.newProject("多选恢复甲")
+            const a=studio.project.id
+            studio.newProject("多选恢复乙")
+            const b=studio.project.id
+            studio.goHome()
+            mouseClick(item("libraryNav-全部项目"))
+            search("多选恢复")
+            mouseClick(row(a),90,24,Qt.LeftButton,Qt.ControlModifier)
+            mouseClick(row(b),90,24,Qt.LeftButton,Qt.ControlModifier)
+            mouseClick(row(a),90,24,Qt.RightButton)
+            const menu=item("libraryProjectOptions-"+a)
+            tryCompare(menu,"visible",true)
+            verify(menu.selectedSet.has(a) && menu.selectedSet.has(b))
+            mouseClick(item("trashSelection"))
+            const bothDeleted=()=>studio.projects.filter(p=>(p.id===a || p.id===b) && !!p.trashedAt).length===2
+            tryVerify(bothDeleted)
+            mouseClick(item("libraryNav-最近删除"))
+            mouseClick(item("projectViewToggle"))
+            search("多选恢复")
+            row(a).forceActiveFocus()
+            keyClick(Qt.Key_A,Qt.ControlModifier)
+            tryVerify(()=>row(a).selected && row(b).selected)
+            mouseClick(row(b),45,25,Qt.RightButton)
+            const restore=item("libraryRestoreMenu")
+            tryCompare(restore,"visible",true)
+            compare(restore.count,1)
+            mouseClick(item("restoreSelection"))
+            tryVerify(()=>studio.projects.filter(p=>(p.id===a || p.id===b) && !p.trashedAt).length===2)
+            mouseClick(item("projectViewToggle"))
+            mouseClick(item("libraryNav-全部项目"))
+            search("多选恢复")
+            mouseClick(row(a),90,24)
+            tryCompare(studio,"projectId",a)
+            studio.goHome()
+        }
         function test_editorJobStatusInLibrary() {
             studio.newProject("剪辑状态验收")
             const pid = studio.project.id
@@ -73,9 +109,11 @@ Item {
                 search("剪辑状态验收")
                 tryCompare(item("libraryProjectStatus-" + pid), "text", "处理中")
                 mouseClick(item("libraryNav-批量任务"))
-                tryCompare(item("libraryJobStatus-" + jobId), "text", "处理中")
+                const page = item("sessionBatchList")
+                tryCompare(page, "visible", true)
+                verify(!page.rows.some(job=>job.id===jobId), "普通剪辑不进入批量任务")
                 inspectorFixture.setEditJobStatus(jobId, pid, "failed")
-                tryCompare(item("libraryJobStatus-" + jobId), "text", "失败")
+                verify(!page.rows.some(job=>job.id===jobId), "普通剪辑失败后仍不进入批量任务")
                 mouseClick(item("libraryNav-全部项目"))
                 search("剪辑状态验收")
                 tryCompare(item("libraryProjectStatus-" + pid), "text", "失败")
@@ -174,7 +212,7 @@ Item {
             app.requestActivate()
             waitForPolish(app.contentItem)
             search("同时选择")
-            mouseClick(row(a), 90, 24, Qt.LeftButton)
+            mouseClick(row(a), 90, 24, Qt.LeftButton, Qt.ControlModifier)
             mouseClick(row(b), 90, 24, Qt.LeftButton, Qt.ControlModifier)
             const tile = item("libraryFolder-" + folder)
             waitForRendering(tile)
@@ -184,8 +222,13 @@ Item {
             tryCompare(row(b), "selected", true)
             row(a).forceActiveFocus()
             keyClick(Qt.Key_A, Qt.ControlModifier)
-            tryCompare(tile, "selected", true)
+            // Select All targets visible projects. Add the folder explicitly
+            // before exercising the mixed drag to the assistant.
+            tryCompare(tile, "selected", false)
+            tryCompare(row(a), "selected", true)
             tryCompare(row(b), "selected", true)
+            mouseClick(tile, 45, 25, Qt.LeftButton, Qt.ControlModifier)
+            tryCompare(tile, "selected", true)
             const chat = item("projectLibraryChat")
             const target = chat.mapToItem(app.contentItem, chat.width / 2, chat.height / 2)
             beginDrag(a, target.x, target.y)
@@ -196,9 +239,11 @@ Item {
             tryCompare(item("libraryDragPreview"), "visible", false)
 
             mouseClick(row(a), 85, 25, Qt.RightButton)
-            tryCompare(row(a), "optionsOpen", true)
+            const options = item("libraryProjectOptions-" + a)
+            tryCompare(options, "visible", true)
+            verify(options.selectedSet.has(a) && options.selectedSet.has(b))
             keyClick(Qt.Key_Escape)
-            tryCompare(row(a), "optionsOpen", false)
+            tryCompare(options, "visible", false)
 
             const draft = item("assistantDraft")
             draft.forceActiveFocus()
@@ -286,7 +331,7 @@ Item {
             search("库拖拽")
             tryVerify(() => order(ids) === [c, a, b].join(","))
 
-            mouseClick(row(a), 90, 24)
+            mouseClick(row(a), 90, 24, Qt.LeftButton, Qt.ControlModifier)
             keyClick(Qt.Key_Down, Qt.AltModifier)
             tryVerify(() => order(ids) === [c, b, a].join(","))
 

@@ -20,7 +20,7 @@ QtObject {
         if (!projectId || !ids.length || !text.trim()) return
         if (studio.project.id === projectId) {
             const clips = studio.project.clips || []
-            if (studio.busy || ids.every(id => clips.some(c => c.id === id && c.text === text))) return
+            if (studio.editBlocked || ids.every(id => clips.some(c => c.id === id && c.text === text))) return
         }
         if (ids.length === 1)
             studio.perform("subtitle", {projectId: projectId, clipId: ids[0], text: text})

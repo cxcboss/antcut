@@ -1177,6 +1177,22 @@ QString change(QJsonObject &doc, const QString &type, const QJsonObject &args) {
             sticker["stickerMotion"]=motion;
             sticker["stickerMotionMs"]=duration;
         }
+        if(args.contains("stickerExit"))sticker["stickerExit"]=args["stickerExit"].toBool();
+        if(args.contains("stickerExitMode")){
+            auto mode=number(args,"stickerExitMode",0);
+            if(mode<0||mode>3)fail(QStringLiteral("退场效果无效"));
+            sticker["stickerExitMode"]=mode;sticker["stickerExit"]=mode>0;
+        }
+        for(auto field:{"anchors","stickerMotif"})if(args.contains(field)){
+            const auto points=args[field].toArray();
+            if(points.size()>20)fail(QStringLiteral("标注轨迹过长"));
+            QJsonArray checked;
+            for(auto v:points){
+                const auto pt=v.toObject();
+                checked.append(QJsonObject{{"x",bounded(pt,"x",0,1)},{"y",bounded(pt,"y",0,1)}});
+            }
+            sticker[field]=checked;
+        }
         if (args.contains("stickerScale"))
             sticker["stickerScale"] = bounded(args, "stickerScale", .1, 4);
         if (args.contains("stickerRotation"))

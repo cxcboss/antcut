@@ -25,7 +25,7 @@ ColumnLayout {
     readonly property string selectedKey: JSON.stringify(ids)
     readonly property bool hasMotion: targets.length > 0 && targets.every(c => c.transitionId === "camera-move")
     onSelectedKeyChanged: chosen = ""
-    enabled: !studio.busy
+    enabled: !studio.editBlocked
 
     function common(read) {
         const first = targets.length ? read(targets[0]) : undefined

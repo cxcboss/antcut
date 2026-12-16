@@ -1,5 +1,6 @@
 #pragma once
 #include "clausecertificate.h"
+#include "filmrequest.h"
 #include "consultationintent.h"
 #include "core/store.h"
 #include <QHash>
@@ -328,7 +329,11 @@ inline QJsonObject certificate(const Decision& route,const QString&origin,const 
 }
 inline bool messageValid(const Store&db,const QString&scope,const QJsonObject&message,bool initial=false){
     if(scope=="home")return true;
-    const auto proof=message["ownerProjectRoute"].toObject();const auto text=message["text"].toString();
+    const auto proof=message["ownerProjectRoute"].toObject();
+    const auto rawText=message["text"].toString();
+    // Only the film entry point has separated a script from the instruction.
+    const auto text=!message["filmJob"].toString().isEmpty() && proof.isEmpty()
+        ? FilmBoard::splitScript(rawText).first : rawText;
     if(LocalProjectIntent::parse(text).matched&&
        db.get("connections",message["connectionId"].toString(message["localProjectAtSend"].toObject()["connectionId"].toString()))["kind"]!="local")
         return false;
@@ -412,7 +417,7 @@ inline bool jobValid(const Store&db,const QJsonObject&job){
     if(native["id"]!=pid)return false;
     if(pid!=scope&&(!native["internalTimelineDraft"].toBool()||job["timelineRebuildTarget"]!=scope))return false;
     if(job["manualTechnical"].toBool())return job["stage"]=="execute"&&job["connectionId"]=="local";
-    if(LocalProjectIntent::parse(job["prompt"].toString()).matched&&
+    if(LocalProjectIntent::parse(job["filmVersion"]==1 ? FilmBoard::splitScript(job["prompt"].toString()).first : job["prompt"].toString()).matched&&
        db.get("connections",job["connectionId"].toString())["kind"]!="local")return false;
     const auto owner=db.get("chat/"+scope,job["messageId"].toString());
     if(owner["role"]!="user"||owner["text"]!=job["prompt"]||owner["ownerProjectRoute"]!=job["ownerProjectRoute"])return false;

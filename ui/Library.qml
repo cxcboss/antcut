@@ -1,3 +1,4 @@
+import "JobState.js" as JobState
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -68,7 +69,7 @@ RowLayout {
         }
         return rows
     }
-    readonly property var selected: catalog.byId.get(selectedId) || ({})
+    readonly property var selected: detailsDialog.visible ? catalog.byId.get(selectedId) || ({}) : ({})
     property int insertSlot: -1
     property var dropPlan: null
 
@@ -83,7 +84,7 @@ RowLayout {
         folderId = ""
         area = name
         resetSelection()
-        managed.current = {}
+        if (showProjects) projects.forceActiveFocus()
     }
     function enterFolder(id) {
         resetSelection()
@@ -93,6 +94,80 @@ RowLayout {
         selectionKeys = []
         selectionAnchor = ""
         selectedId = ""
+    }
+    property bool gridMode: false
+    property var openedGroup: []
+    onVisibleChanged: if (visible) openedGroup = []
+    readonly property var pickedIds: selectionKeys.filter(k => k.startsWith("project/")).map(k => k.slice(8))
+    function openGroup(ids) {
+        openedGroup = ids.map(id => ({id, name: catalog.byId.get(id)?.name || ""}))
+        if (ids.length) studio.openProjectFromLibrary(ids[0])
+    }
+    function openOne(id) {
+        if (trash) {
+            restoreOpen.target = id
+            restoreOpen.open()
+        } else {
+            resetSelection()
+            openGroup([id])
+        }
+    }
+    function selectAllProjects() {
+        selectionKeys = projectRows.map(p => "project/" + p.id)
+        selectionAnchor = selectionKeys[0] || ""
+        selectedId = projectRows[0]?.id || ""
+        projects.forceActiveFocus()
+    }
+    function removeProjects(ids) {
+        if (!ids.length) return
+        if (!trash) studio.changeLibraryProjects("trashProject", ids)
+        else {
+            permanent.targets = ids.slice()
+            permanent.open()
+        }
+    }
+    function shiftGroup(direction) {
+        const ids = projectRows.map(p => p.id)
+        const chosen = new Set(pickedIds)
+        for (let i = direction < 0 ? 1 : ids.length - 2; i >= 0 && i < ids.length; i -= direction) {
+            const j = i + direction
+            if (chosen.has(ids[i]) && !chosen.has(ids[j])) {
+                const other = ids[j]
+                ids[j] = ids[i]
+                ids[i] = other
+            }
+        }
+        studio.perform("reorderProjects", {projectIds: ids})
+    }
+    function showOptions(id, anchor, x, y) {
+        if (!selectedKeys.has("project/" + id)) chooseReference("project",id,0,false)
+        else selectedId = id
+        const menu = trash ? restoreMenu : projectOptions
+        menu.popup(anchor,x,y)
+    }
+    readonly property bool allowProjectKeys: browsingProjects && !dragVisual.dragging &&
+        !search.activeFocus && !projectOptions.visible && !restoreMenu.visible &&
+        !projectSortMenu.visible && !permanent.visible && !restoreOpen.visible && !detailsDialog.visible &&
+        !root.host.editorObscured && !root.host.editing &&
+        (!root.Window.window?.activeFocusItem || root.Window.window?.activeFocusItem === root.Window.window.contentItem ||
+         root.Window.window?.activeFocusItem === root || root.isLibraryControl(root.Window.window?.activeFocusItem))
+    function isLibraryControl(item) {
+        for (let p=item; p; p=p.parent) {
+            if (p.cursorPosition !== undefined && p.readOnly !== undefined) return false
+            if (p === root) return true
+        }
+        return false
+    }
+    Shortcut {
+        sequences: [StandardKey.SelectAll]
+        enabled: root.allowProjectKeys
+        onActivated: root.selectAllProjects()
+    }
+    Shortcut {
+        sequences: Qt.platform.os === "osx" ? ["Backspace", "Delete", "Ctrl+Backspace"] : ["Delete"]
+        autoRepeat: false
+        enabled: root.allowProjectKeys && root.pickedIds.length > 0
+        onActivated: root.removeProjects(root.pickedIds)
     }
     function visibleKeys() {
         const folders = folderList?.visible ? catalog.folders.map(f => "folder/" + f.id) : []
@@ -119,9 +194,7 @@ RowLayout {
     }
     function librarySelectionKey(event, kind, id) {
         if (event.matches(StandardKey.SelectAll)) {
-            selectionKeys = visibleKeys()
-            selectionAnchor = reference(kind, id)
-            selectedId = kind === "project" ? id : (selectionKeys.find(k => k.startsWith("project/")) || "").slice(8)
+            selectAllProjects()
             return true
         }
         const added = event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)
@@ -130,8 +203,10 @@ RowLayout {
             return true
         }
         if (event.modifiers & (Qt.AltModifier | Qt.ControlModifier | Qt.MetaModifier)) return false
-        const direction = (kind === "folder" && event.key === Qt.Key_Left) || event.key === Qt.Key_Up ? -1 :
-                          (kind === "folder" && event.key === Qt.Key_Right) || event.key === Qt.Key_Down ? 1 : 0
+        const horizontal = kind === "folder" || gridMode
+        const step = kind === "project" ? projects.columns : 1
+        const direction = event.key === Qt.Key_Up ? -step : event.key === Qt.Key_Down ? step :
+                          horizontal && event.key === Qt.Key_Left ? -1 : horizontal && event.key === Qt.Key_Right ? 1 : 0
         if (!direction) return false
         const entries = visibleKeys()
         const target = entries[entries.indexOf(reference(kind, id)) + direction]
@@ -173,16 +248,18 @@ RowLayout {
             return false
         return reorderProject(id, index + (direction < 0 ? -1 : 2), true)
     }
-    function updateInsertSlot(y) {
+    function updateInsertSlot(y, x) {
         const source = projectIndex(dragVisual.referenceId)
         if (!canReorder || source < 0 || projects.count < 2) {
             insertSlot = -1
             return
         }
-        const step = projects.rowHeight + projects.spacing
+        const step = projects.cellHeight
         const distance = y + projects.contentY - projects.originY
-        const rowIndex = Math.max(0, Math.min(projects.count - 1, Math.floor((distance + projects.spacing / 2) / step)))
-        const slot = rowIndex + (distance - rowIndex * step < projects.rowHeight / 2 ? 0 : 1)
+        const rowIndex = Math.max(0, Math.min(projects.count - 1, Math.floor(distance / step)))
+        const slot = gridMode
+            ? Math.min(projects.count, rowIndex * projects.columns + Math.max(0,Math.round(x / projects.cellWidth)))
+            : rowIndex + (distance - rowIndex * step < projects.rowHeight / 2 ? 0 : 1)
         insertSlot = dragVisual.referenceItems.length === 1 && (slot === source || slot === source + 1) ? -1 : slot
     }
     function trackLibraryDrag(handle) {
@@ -534,7 +611,14 @@ RowLayout {
                     implicitHeight: 32
                 }
                 ActionButton {
-                    visible: root.showProjects
+                    visible: root.trash
+                    objectName: "clearTrash"
+                    text: "清空最近删除"
+                    enabled: root.catalog.projects.some(p => !!p.trashedAt)
+                    onClicked: root.removeProjects(root.catalog.projects.filter(p => !!p.trashedAt).map(p => p.id))
+                }
+                ActionButton {
+                    visible: root.showProjects && !root.trash
                     primary: true
                     text: "新建项目"
                     glyph: "homePlus"
@@ -555,11 +639,9 @@ RowLayout {
                 Layout.fillHeight: true
                 sourceComponent: Component { ExportsPage { host: root.host } }
             }
-            Manager {
-                id: managed
+            BatchPage {
                 host: root.host
                 visible: root.managedArea
-                section: root.area
                 Layout.fillHeight: true
                 Layout.fillWidth: true
             }
@@ -721,9 +803,15 @@ RowLayout {
                     Layout.fillWidth: true
                 }
                 ActionButton {
+                    objectName: "projectViewToggle"
+                    text: root.gridMode ? "列表" : "网格"
+                    onClicked: root.gridMode = !root.gridMode
+                }
+                ActionButton {
+                    visible: !root.trash
                     objectName: "projectDetailsButton"
                     text: "项目详情"
-                    enabled: !!root.selectedId
+                    enabled: root.pickedIds.length === 1 && !!root.selectedId
                     onClicked: detailsDialog.open()
                 }
                 ActionButton {
@@ -772,7 +860,9 @@ RowLayout {
                 }
             }
             Rectangle {
-                visible: root.showProjects
+                visible: root.showProjects && !root.gridMode
+                Layout.leftMargin: Theme.libraryGutter
+                Layout.rightMargin: Theme.libraryGutter
                 Layout.fillWidth: true
                 height: 28
                 radius: 5
@@ -792,7 +882,7 @@ RowLayout {
                         font.pixelSize: 11
                     }
                     LabelText {
-                        text: "修改时间"
+                        text: root.trash ? "删除时间" : "修改时间"
                         Layout.preferredWidth: parent.width * .17
                         font.pixelSize: 11
                     }
@@ -803,32 +893,44 @@ RowLayout {
                     }
                 }
             }
-            ListView {
+            Item {
+                id: viewport
+                visible: root.showProjects
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                GridView {
                 id: projects
                 objectName: "libraryProjectList"
-                readonly property real rowHeight: 52
-                visible: root.showProjects
+                anchors.fill: parent
+                anchors.leftMargin: Theme.libraryGutter
+                anchors.rightMargin: Theme.libraryGutter
+                readonly property int columns: root.gridMode ? Math.max(1, Math.floor(width / Theme.projectTileWidth)) : 1
+                readonly property real rowHeight: Theme.projectRowHeight
+                cellWidth: Math.max(1,Math.floor(width / columns))
+                cellHeight: root.gridMode ? Theme.projectTileHeight : rowHeight + 4
                 reuseItems: !dragVisual.dragging
-                Layout.fillHeight: true
-                Layout.fillWidth: true
                 clip: true
-                spacing: 3
                 model: root.projectRows
+                ScrollBar.vertical: ScrollBar {}
                 DropArea {
                     id: projectDrop
                     parent: projects
                     anchors.fill: parent
                     property real pointerY: 0
+                    property real pointerX: 0
                     onEntered: event => {
                         event.accepted = root.canReorder && event.source === dragVisual
                             && dragVisual.referenceItems.every(item => item.kind === "project")
                         if (!event.accepted) return
+                        pointerX = event.x
                         pointerY = event.y
-                        root.updateInsertSlot(pointerY)
+                        root.updateInsertSlot(pointerY,pointerX)
                     }
                     onPositionChanged: event => {
+                        pointerX = event.x
                         pointerY = event.y
-                        root.updateInsertSlot(pointerY)
+                        root.updateInsertSlot(pointerY,pointerX)
                     }
                     onExited: root.insertSlot = -1
                     onDropped: event => {
@@ -846,7 +948,7 @@ RowLayout {
                             const bottom = top + projects.contentHeight - projects.height
                             projects.contentY = Math.max(top, Math.min(bottom,
                                 projects.contentY + (projectDrop.pointerY < 24 ? -6 : 6)))
-                            root.updateInsertSlot(projectDrop.pointerY)
+                            root.updateInsertSlot(projectDrop.pointerY, projectDrop.pointerX)
                         }
                     }
                 }
@@ -856,12 +958,10 @@ RowLayout {
                     parent: projects
                     z: 2
                     visible: root.insertSlot >= 0 && dragVisual.dragging
-                    x: 6
-                    y: Math.max(0, Math.min(projects.height - height,
-                        projects.originY - projects.contentY + root.insertSlot * (projects.rowHeight + projects.spacing)
-                        - projects.spacing / 2 - height / 2))
-                    width: projects.width - 12
-                    height: 2
+                    x: root.gridMode ? Math.max(0,(root.insertSlot % projects.columns)*projects.cellWidth-2) : 0
+                    y: projects.originY - projects.contentY + Math.floor(root.insertSlot / projects.columns) * projects.cellHeight
+                    width: root.gridMode ? 2 : projects.width
+                    height: root.gridMode ? projects.cellHeight : 2
                     radius: 1
                     color: Theme.focus
                     Accessible.ignored: true
@@ -880,20 +980,19 @@ RowLayout {
                     readonly property var editJob: root.projectJobStates[modelData.id] || ({})
                     readonly property string thumbnail: modelData.thumbnail || ""
                     readonly property bool selected: root.selectedKeys.has("project/" + modelData.id)
-                    readonly property bool optionsOpen: projectOptions.opened && projectOptions.targetId === modelData.id
-                    width: ListView.view.width
-                    height: projects.rowHeight
+                    width: projects.cellWidth - (root.gridMode ? 8 : 0)
+                    height: projects.cellHeight - (root.gridMode ? 8 : 4)
                     radius: 6
                     opacity: dragVisual.visible && dragVisual.referenceItems.some(item => item.kind === "project" && item.id === modelData.id) ? .44 : 1
                     color: rowMouse.pressed && !dragVisual.dragging ? Theme.pressed
                         : selected ? Theme.selected
-                        : rowMouse.containsMouse ? Theme.hover : "transparent"
+                        : rowMouse.containsMouse ? Theme.hover : root.gridMode ? Theme.inset : "transparent"
                     activeFocusOnTab: true
                     border.color: activeFocus ? Theme.focus : "transparent"
                     Accessible.role: Accessible.ListItem
                     Accessible.name: modelData.name
                     Accessible.selected: selected
-                    Accessible.onPressAction: root.chooseReference("project", modelData.id, 0, false)
+                    Accessible.onPressAction: root.openOne(modelData.id)
                     Behavior on opacity { enabled: !Theme.reduceMotion; NumberAnimation { duration: 100 } }
                     Keys.onPressed: event => {
                         if (event.modifiers === Qt.AltModifier && (event.key === Qt.Key_Up || event.key === Qt.Key_Down))
@@ -915,29 +1014,29 @@ RowLayout {
                         thumbnail: row.thumbnail
                         canDrag: !root.trash
                         onPicked: modifiers => {
-                            root.chooseReference("project", referenceId, modifiers, true)
+                            if (modifiers & (Qt.ControlModifier | Qt.MetaModifier | Qt.ShiftModifier))
+                                root.chooseReference("project", referenceId, modifiers, true)
                             row.forceActiveFocus(Qt.MouseFocusReason)
                         }
                         onClicked: mouse => {
-                            if (!didDrag && !mouse.modifiers)
-                                root.chooseReference("project", referenceId, 0, false)
+                            if (!didDrag && !mouse.modifiers) root.openOne(referenceId)
                         }
-                        onDoubleClicked: mouse => { if (!root.trash && !mouse.modifiers) studio.openProjectFromLibrary(referenceId) }
                     }
-                    TapHandler {
+                    MouseArea {
+                        anchors.fill: parent
                         acceptedButtons: Qt.RightButton
-                        onTapped: (point, button) => {
-                            root.chooseReference("project", row.modelData.id, 0, true)
-                            row.forceActiveFocus(Qt.MouseFocusReason)
-                            projectOptions.openFor(row.modelData.id, row, point.position.x, point.position.y)
+                        onPressed: mouse => {
+                            root.showOptions(row.modelData.id, row, mouse.x, mouse.y)
                         }
                     }
                     RowLayout {
                         anchors.fill: parent
+                        anchors.topMargin: root.gridMode ? Theme.projectTilePreview : 0
                         anchors.leftMargin: 8
                         anchors.rightMargin: 4
                         spacing: 6
                         Rectangle {
+                            visible: !root.gridMode
                             width: 44
                             height: 31
                             radius: 4
@@ -974,22 +1073,28 @@ RowLayout {
                         JobStatusLabel {
                             objectName: "libraryProjectStatus-" + row.modelData.id
                             job: row.editJob
+                            text: job.status === "running" && job.filmVersion === 1
+                                ? "AI 正在剪辑 " + Math.floor((job.progress || 0) * 100) + "%"
+                                : JobState.label(job)
                             readonly property string detail: job.error || job.phase || ""
                             ToolTip.visible: statusHover.hovered && !!detail && detail !== text
                             ToolTip.text: detail
                             HoverHandler { id: statusHover }
                         }
                         LabelText {
+                            visible: !root.gridMode
                             text: root.folderName(row.modelData.folderId)
                             Layout.preferredWidth: parent.width * .16
                             font.pixelSize: 11
                         }
                         LabelText {
-                            text: Qt.formatDateTime(new Date(row.modelData.updatedAt), "MM-dd hh:mm")
+                            visible: !root.gridMode
+                            text: Qt.formatDateTime(new Date(root.trash ? row.modelData.trashedAt : row.modelData.updatedAt), "MM-dd hh:mm")
                             Layout.preferredWidth: parent.width * .15
                             font.pixelSize: 11
                         }
                         LabelText {
+                            visible: !root.gridMode
                             text: root.host.formatTime(root.projectDuration(row.modelData))
                             Layout.preferredWidth: 42
                             font.pixelSize: 11
@@ -1000,56 +1105,170 @@ RowLayout {
                             plain: true
                             hint: "项目操作"
                             onClicked: {
-                                root.chooseReference("project", row.modelData.id, 0, true)
-                                projectOptions.openFor(row.modelData.id, projectOverflow, 0, projectOverflow.height)
+                                root.showOptions(row.modelData.id,projectOverflow,0,projectOverflow.height)
                             }
                         }
                     }
+                    Loader {
+                        active: root.gridMode
+                        width: parent.width
+                        height: Theme.projectTilePreview
+                        sourceComponent: Item {
+                            ThemedIcon {
+                                anchors.centerIn: parent
+                                width: Theme.controlSm
+                                height: width
+                                source: "icons/editFilm.svg"
+                            }
+                            Image {
+                                anchors.fill: parent
+                                anchors.margins: 4
+                                source: row.thumbnail
+                                sourceSize: Qt.size(400,240)
+                                asynchronous: true
+                                fillMode: Image.PreserveAspectCrop
+                                clip: true
+                            }
+                        }
+                    }
+                }
+                }
+                MouseArea {
+                    id: rubber
+                    anchors.fill: parent
+                    preventStealing: true
+                    property point origin
+                    property var base: []
+                    onPressed: mouse => {
+                        const point = mapToItem(projects.contentItem,mouse.x,mouse.y)
+                        if (projects.indexAt(point.x,point.y) >= 0 ||
+                            (mouse.x >= projects.x + projects.width - 10 && mouse.x < projects.x + projects.width)) {
+                            mouse.accepted = false
+                            return
+                        }
+                        projects.forceActiveFocus()
+                        base = mouse.modifiers & (Qt.ControlModifier | Qt.MetaModifier) ? root.selectionKeys.slice() : []
+                        origin = point
+                        if (!base.length) root.resetSelection()
+                    }
+                    function updateBox() {
+                        if (!pressed) return
+                        const point = mapToItem(projects.contentItem,mouseX,mouseY)
+                        const x1 = Math.min(origin.x,point.x), x2 = Math.max(origin.x,point.x)
+                        const y1 = Math.min(origin.y,point.y), y2 = Math.max(origin.y,point.y)
+                        const start = projects.contentItem.mapToItem(rubber,x1,y1)
+                        box.x = start.x
+                        box.y = start.y
+                        box.width = x2-x1
+                        box.height = y2-y1
+                        const keys = new Set(base)
+                        const first = Math.max(0,Math.floor((y1-projects.originY)/projects.cellHeight)*projects.columns)
+                        const end = Math.min(projects.count,(Math.floor((y2-projects.originY)/projects.cellHeight)+1)*projects.columns)
+                        for (let i=first; i<end; ++i) {
+                            const x = i%projects.columns*projects.cellWidth
+                            const y = projects.originY + Math.floor(i/projects.columns)*projects.cellHeight
+                            if (x2>x && x1<x+projects.cellWidth-(root.gridMode?8:0) &&
+                                y2>y && y1<y+projects.cellHeight-(root.gridMode?8:4))
+                                keys.add("project/"+root.projectRows[i].id)
+                        }
+                        root.selectionKeys = Array.from(keys)
+                        root.selectionAnchor = root.selectionKeys[0] || ""
+                        root.selectedId = root.selectionAnchor.slice(8)
+                    }
+                    onPositionChanged: updateBox()
+                    Timer {
+                        interval: 16
+                        repeat: true
+                        running: rubber.pressed && (rubber.mouseY<16 || rubber.mouseY>rubber.height-16)
+                        onTriggered: {
+                            projects.contentY = projects.originY + Math.max(0,Math.min(projects.contentHeight-projects.height,
+                                projects.contentY-projects.originY+(rubber.mouseY<16?-8:8)))
+                            rubber.updateBox()
+                        }
+                    }
+                    Rectangle {
+                        id: box
+                        visible: rubber.pressed && width>0 && height>0
+                        color: Qt.alpha(Theme.focus,0.12)
+                        border.color: Theme.focus
+                    }
+                    onReleased: box.width = 0
+                    onCanceled: box.width = 0
                 }
             }
         }
     }
     AntMenu {
-        id: projectOptions
+        id: restoreMenu
+        onClosed: if (root.browsingProjects) projects.forceActiveFocus()
+        implicitHeight: Theme.controlSm + topPadding + bottomPadding
         popupType: Popup.Item
-        property string targetId: ""
-        readonly property int targetIndex: visible ? root.projectIndex(targetId) : -1
-        objectName: "libraryProjectOptions-" + targetId
-        function openFor(id, anchor, x, y) {
-            targetId = id
-            popup(anchor, x, y)
-        }
+        objectName: "libraryRestoreMenu"
         AntMenuItem {
-            visible: !root.trash
+            objectName: "restoreSelection"
+            text: "恢复"
+            onTriggered: studio.changeLibraryProjects("restoreProject",root.pickedIds)
+        }
+    }
+    AntMenu {
+        id: projectOptions
+        onClosed: if (root.browsingProjects) projects.forceActiveFocus()
+        implicitWidth: 148
+        implicitHeight: count * Theme.controlSm + topPadding + bottomPadding
+        popupType: Popup.Item
+        objectName: "libraryProjectOptions-" + root.selectedId
+        readonly property var selectedSet: new Set(root.pickedIds)
+        readonly property bool allFavorite: root.pickedIds.every(id => root.catalog.byId.get(id)?.favorite)
+        AntMenuItem {
+            objectName: "openSelection"
             text: "打开项目"
-            onTriggered: studio.openProjectFromLibrary(projectOptions.targetId)
+            onTriggered: root.openGroup(root.pickedIds)
         }
         AntMenuItem {
-            visible: !root.trash
+            objectName: "attachSelection"
             text: "添加到对话"
-            onTriggered: studio.attachProject(projectOptions.targetId)
+            onTriggered: studio.attachLibraryItems(root.pickedIds.map(id => ({kind:"project",id})))
         }
         AntMenuItem {
-            visible: !root.trash
-            text: root.catalog.byId.get(projectOptions.targetId)?.favorite ? "取消收藏" : "收藏"
-            onTriggered: studio.perform("favorite", {projectId: projectOptions.targetId})
+            objectName: "favoriteSelection"
+            text: projectOptions.allFavorite ? "取消收藏" : "收藏"
+            onTriggered: studio.changeLibraryProjects(projectOptions.allFavorite ? "unfavorite" : "favorite",root.pickedIds)
         }
         AntMenuItem {
-            visible: root.canReorder
-            enabled: projectOptions.targetIndex > 0
+            enabled: projectOptions.visible && root.projectRows.some((p,i,rows) => i > 0 && projectOptions.selectedSet.has(p.id) && !projectOptions.selectedSet.has(rows[i-1].id))
             text: "上移"
-            onTriggered: root.reorderByStep(projectOptions.targetId, -1)
+            onTriggered: root.shiftGroup(-1)
         }
         AntMenuItem {
-            visible: root.canReorder
-            enabled: projectOptions.targetIndex >= 0 && projectOptions.targetIndex < projects.count - 1
+            enabled: projectOptions.visible && root.projectRows.some((p,i,rows) => i+1 < rows.length && projectOptions.selectedSet.has(p.id) && !projectOptions.selectedSet.has(rows[i+1].id))
             text: "下移"
-            onTriggered: root.reorderByStep(projectOptions.targetId, 1)
+            onTriggered: root.shiftGroup(1)
         }
         AntMenuItem {
-            text: root.trash ? "恢复项目" : "移到最近删除"
-            onTriggered: studio.perform(root.trash ? "restoreProject" : "trashProject", {projectId: projectOptions.targetId})
+            objectName: "trashSelection"
+            text: "移到最近删除"
+            onTriggered: root.removeProjects(root.pickedIds)
         }
+    }
+    AntDialog {
+        id: permanent
+        objectName: "confirmPurge"
+        property var targets: []
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: "永久删除 " + targets.length + " 个项目？"
+        standardButtons: Dialog.Yes | Dialog.No
+        LabelText { text: "无法恢复，源文件保留" }
+        onAccepted: studio.changeLibraryProjects("purge",targets)
+    }
+    AntDialog {
+        id: restoreOpen
+        property string target: ""
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        title: "恢复并打开项目？"
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: if (studio.changeLibraryProjects("restoreProject",[target])) root.openGroup([target])
     }
     AntDialog {
         id: folderDeletion
@@ -1073,13 +1292,6 @@ RowLayout {
         Layout.fillHeight: true
         host: root.host
         projectChat: false
-    }
-    LibraryDetails {
-        visible: managed.visible
-        Layout.preferredWidth: Math.max(226, root.width * .25)
-        Layout.fillHeight: true
-        host: root.host
-        manager: managed
     }
     AntDialog {
         id: detailsDialog

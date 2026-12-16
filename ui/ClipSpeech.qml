@@ -15,7 +15,7 @@ ColumnLayout {
     readonly property string line: caption.text || voice.text || ""
     readonly property string defaultStyle: studio.project.voiceStyleId || studio.activeStyleId || "plain"
     readonly property var options: {
-        const styles = studio.styles
+        const styles = root.Window.window?.styleSnapshot || []
         const items = studio.voiceOptions.filter(v => v.id !== "reference" || root.savedChoice === "reference").map(v => ({
             id: v.id, name: v.name, detail: v.detail || "", cloud: v.backend === "edge" || v.backend === "azure"
         }))

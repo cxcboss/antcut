@@ -82,15 +82,17 @@ Item {
             compare(snapshot(a),beforeA,"规划中禁止用户删除时间线")
             compare(studio.selectedClipId,selectedWhilePlanning)
             console.info("JOURNEY_PREVIEW_AND_WRITE_SHIELD",true)
-            const live=studio.activeAssistantMessages.find(m=>m.execution?.steps?.length>6)
-            verify(!!live,"多素材的真实处理步骤")
+            // A scoped edit should plan only for the requested first shot,
+            // even when the library contains eight different sources.
+            const live=studio.activeAssistantMessages.find(m=>m.execution?.steps?.length>=2)
+            verify(!!live,"目标片段的分析和规划步骤")
             const disclosure=item("chatDetails-"+live.id)
-            tryCompare(disclosure,"checked",false)
+            const expanded=disclosure.checked
             mouseClick(disclosure)
-            tryCompare(disclosure,"checked",true)
+            tryCompare(disclosure,"checked",!expanded)
             mouseClick(disclosure)
-            tryCompare(disclosure,"checked",false)
-            console.info("JOURNEY_LONG_PROGRESS_DISCLOSURE",live.execution.steps.length)
+            tryCompare(disclosure,"checked",expanded)
+            console.info("JOURNEY_SCOPED_PROGRESS_DISCLOSURE",live.execution.steps.length)
             capture("planning_readonly_preview")
             // The old job stays attached to A, while B is selected and edited.
             studio.goHome()
@@ -216,9 +218,17 @@ Item {
             const t2=send("再短一点，保留刚才的字幕")
             const r2=inspectorFixture.journeyRequest(t2)
             compare(r2.project.id,a)
-            verify(r2.project.clips.some(c=>c.id===cap.id&&c.text==="A-人工改稿保留"))
-            verify(JSON.stringify(r2.conversation).includes("第一段太长了"))
-            verify(!JSON.stringify(r2.conversation).includes("旅程B"))
+            // Resolve "再短一点" against A's prior edit locally. The
+            // protected manual caption and other project's private text
+            // must remain outside the single-clip planning request.
+            compare(r2.project.clips.length,1)
+            const previous=r2.project.clips[0]
+            compare(previous.id,aid)
+            compare(previous.durationMs,1200)
+            compare(previous.inMs,100)
+            verify(!JSON.stringify(r2).includes("A-人工改稿保留"))
+            verify(!JSON.stringify(r2).includes("旅程B"))
+            verify(!r2.conversation && !r2.history)
             editPlan(t2,[{type:"trim",clipId:aid,inMs:100,durationMs:900}]);untilIdle()
             compare(videos().find(c=>c.id===aid).durationMs,900)
             compare(studio.project.clips.find(c=>c.id===cap.id).text,"A-人工改稿保留")

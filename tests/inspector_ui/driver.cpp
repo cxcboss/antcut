@@ -37,6 +37,30 @@
 #include <QTemporaryDir>
 #include <QtQuickTest/quicktest.h>
 #include <memory>
+#ifdef Q_OS_MACOS
+#include <crt_externs.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#endif
+
+// Keep fixture creation independent of Qt's process-wide child notifier.
+static int runFixtureTool(const QString &program, const QStringList &args) {
+#ifdef Q_OS_MACOS
+    QList<QByteArray> words{program.toUtf8()};
+    for (const auto &arg : args) words.append(arg.toUtf8());
+    QList<char *> argv;
+    for (auto &word : words) argv.append(word.data());
+    argv.append(nullptr);
+    pid_t child = 0;
+    if (posix_spawnp(&child, argv.first(), nullptr, nullptr, argv.data(), *_NSGetEnviron())) return -1;
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#else
+    return QProcess::execute(program, args);
+#endif
+}
 
 class InspectorTest final : public QObject {
     Q_OBJECT
@@ -56,7 +80,7 @@ class InspectorTest final : public QObject {
         arguments.prepend("-y");
         arguments.prepend("error");
         arguments.prepend("-v");
-        if (QProcess::execute("ffmpeg", arguments) != 0)
+        if (runFixtureTool("ffmpeg", arguments) != 0)
             qFatal("Could not create the local 2.4-second inspector test fixture");
     }
 
@@ -263,6 +287,17 @@ class InspectorTest final : public QObject {
             {"directionalProof",directionalProof},{"exactRowsVerified",exactRowsVerified},
             {"stage",job.value("stage").toString()},{"scopeReferenceAnchor",job.value("scopeReferenceAnchor").toObject().toVariantMap()},
             {"outcomePartial",job.value("outcomePartial").toBool()}};
+    }
+    Q_INVOKABLE QUrl filmSourceCopy() {
+        const auto path=sandbox.filePath("film-metadata.mp4");
+        if(!QFileInfo::exists(path)&&!QFile::copy(sandbox.filePath("有声.mp4"),path))
+            qFatal("Cannot create film source fixture");
+        return QUrl::fromLocalFile(path);
+    }
+    Q_INVOKABLE bool changeFilmFileTime() {
+        QFile f(filmSourceCopy().toLocalFile());
+        const auto old=QFileInfo(f).lastModified();
+        return f.open(QIODevice::ReadWrite)&&f.setFileTime(old.addSecs(-60),QFileDevice::FileModificationTime);
     }
     Q_INVOKABLE QVariantList journeyMoreVideos(int count) {
         QVariantList urls;
@@ -502,7 +537,7 @@ class InspectorTest final : public QObject {
         transcript.close();
         if (!voice) return QUrl::fromLocalFile(text);
         const auto audio = sandbox.filePath("参考录音.aiff");
-        if (!QFileInfo::exists(audio) && QProcess::execute("/usr/bin/say", {"-v","Tingting","-o", audio, line}) != 0)
+        if (!QFileInfo::exists(audio) && runFixtureTool("/usr/bin/say", {"-v","Tingting","-o", audio, line}) != 0)
             qFatal("Could not create spoken reference fixture");
         return QUrl::fromLocalFile(audio);
     }

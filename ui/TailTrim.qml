@@ -41,7 +41,7 @@ ColumnLayout {
     ActionButton {
         objectName: root.chat ? "" : "previewTailTrim"
         visible: !root.chat && !root.proposal
-        enabled: !studio.busy && root.shortenMs < root.durationMs
+        enabled: !studio.editBlocked && root.shortenMs < root.durationMs
         text: "预览修剪"
         onClicked: {
             const p = studio.previewTailTrim(root.shortenMs)

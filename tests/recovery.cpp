@@ -137,6 +137,10 @@ int main(int argc, char **argv) {
             insist(studio.project().isEmpty(), "重新启动时应显示项目管理");
             studio.openProject(want["project"].toString());
             insist(studio.project()["id"].toString() == want["project"].toString(), "草稿未恢复");
+            insist(!studio.jobs().isEmpty() && studio.jobs().first().toMap()["status"] == "paused",
+                   "重启后任务必须等待用户明确继续");
+            studio.retryJob(studio.jobs().first().toMap()["id"].toString());
+            insist(studio.error().isEmpty(),studio.error());
             wait(studio, "恢复任务", [&] {
                 return !studio.jobs().isEmpty() && studio.jobs().first().toMap()["status"] == "completed";
             });

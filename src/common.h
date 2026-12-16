@@ -77,7 +77,7 @@ inline QJsonObject without(QJsonObject o, std::initializer_list<const char *> na
     return o;
 }
 inline QJsonObject jobSummary(const QJsonObject &job) {
-    auto summary = without(job, {"analysis", "commands", "exportDocument", "attachments", "acceptedGuides", "handling",
+    auto summary = without(job, {"filmBoard", "filmSources", "filmGuides", "filmOptions", "analysis", "commands", "exportDocument", "attachments", "acceptedGuides", "handling",
                          "guides", "style", "sourcePaths", "recordRequests", "focusProjects", "managerRequests",
                          "verifiedSteps", "paragraphTargets", "creativeGuideProtections", "sourceUnderstandingMultiRoleGrant",
                          "roleSkeletonAuthority","roleSkeletonDestination","roleSkeletonAccepted","roleCompositionV2OwnerGrant","sourceUnderstandingMultiRoleCommitGrant", "sourceUnderstandingMultiRoleRoute", "sourceUnderstandingMultiRoleSelection","recognizedCreativeOwner","recognizedCreativeSelectionHash","recognizedCreativeReviewHash","ordinaryWholeSubmissionConsent","homePrivateStageV2","readOnlyIntentProposalAtSend","normalDraftIntentProposalAtSend","normalDraftRoleHandoffAtSend","sourceClock16Receipt"});

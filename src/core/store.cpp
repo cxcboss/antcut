@@ -429,7 +429,8 @@ QJsonObject Store::manualClipFields(const QJsonObject &document) const {
     if (project.isEmpty() || current.isEmpty()) return {};
     static const QSet<QString> allowed{"startMs","durationMs","sourceDurationMs","inMs","speed",
         "volume","fadeInMs","fadeOutMs","disabled","text","opacity","fontSize","color",
-        "transition","scale","rotation","offsetX","offsetY","audioDetached"};
+        "transition","scale","rotation","offsetX","offsetY","audioDetached","captionX","captionY",
+        "fontSizeRatio","outlineWidthRatio","outlineWidth","outlineColor","outlineEnabled","fontFamily","verticalAlign","bold"};
     QJsonObject result;
     QHash<QString, QSet<QString>> seen;
     Query q(db, "SELECT actor,patch FROM edits WHERE project=? AND undone=0 AND retired=0 ORDER BY seq DESC");
@@ -880,14 +881,41 @@ bool historyReplayExact(QJsonObject &shadow,const QJsonArray &delta,bool reverse
 // adjacent chain. Every shape check is paired with strict replay on a value
 // copy, never an independent receipt-hash match or DB replay.
 constexpr qsizetype exactNeighborLimit=24;
+// Project names and manual gain changes can commute with a disjoint
+// edit. Validate the suffix in reverse on a disposable copy. The actual
+// undo and redo must still round-trip with the manual values in place.
+bool independentManualRow(const HistoryRow &r) {
+    if (r.actor!="用户" || r.undone || r.retired || r.order || r.patch.isEmpty()) return false;
+    for (const auto &part:r.patch) {
+        const auto p=part.toObject();
+        if (p.contains("subfield") || p.contains("replayOverlap")) return false;
+        if (p.value("space")=="project" && (p.value("field")=="name" || p.value("field")=="nameManual")) continue;
+        if (p.value("space")=="clips" && p.value("field")=="volume" &&
+            p.value("after").isDouble() && p.value("after").toDouble()>=0 && p.value("after").toDouble()<=4) continue;
+        return false;
+    }
+    return true;
+}
+bool stripManualTail(QJsonObject &copy,const QList<HistoryRow> &universe,qint64 afterSeq) {
+    qsizetype count=0;
+    for(const auto &r:universe) {
+        if(r.seq<=afterSeq || !independentManualRow(r)) break;
+        if(++count>exactNeighborLimit || !historyReplayExact(copy,r.patch,true)) return false;
+    }
+    return true;
+}
 bool inactiveNativeTail(const QJsonObject &at,const QList<HistoryRow> &universe,
         const QHash<qint64,HistoryWitness> &known,qint64 afterSeq,
         qint64 orderCeiling=std::numeric_limits<qint64>::max()) {
     auto copy=at;
+    if(!stripManualTail(copy,universe,afterSeq))return false;
+    bool inManualTail=false;
     qsizetype vertices=0;
     for (auto it=universe.crbegin();it!=universe.crend();++it) {
         const auto &r=*it; // ascending seq must also be next-to-last redo order
         if (r.seq<=afterSeq) continue;
+        if (independentManualRow(r)) {inManualTail=true;continue;}
+        if (inManualTail) return false;
         const auto witness=known.constFind(r.seq);
         if (++vertices>exactNeighborLimit || !r.undone || r.retired || r.order<=0 || r.order>=orderCeiling ||
             witness==known.constEnd() || !witness->native || witness->shape.isEmpty() ||
@@ -903,13 +931,31 @@ bool priorNativeReplays(const QJsonObject &at,const QList<HistoryRow> &universe,
     for (const auto &r:universe)
         if (r.seq<beforeSeq && (r.order>0 || r.undone)) earliest=qMin(earliest,r.seq);
     if (earliest==beforeSeq) return true;
+    // A retired branch must still match its fork, including all manual
+    // changes made before the fork. Never cross interposed manual writers
+    // when any active AI replay would depend on their order.
+    bool manualPrefix=true;
+    for(const auto &r:universe) {
+        if(r.seq<earliest)break;
+        if(r.seq<beforeSeq && !(r.retired && r.undone) &&
+           (r.actor!="用户" || r.undone || r.retired)) {manualPrefix=false;break;}
+    }
     auto copy=at;
+    if(!stripManualTail(copy,universe,beforeSeq))return false;
     qsizetype vertices=0;
     qint64 orderCeiling=std::numeric_limits<qint64>::max();
+    bool afterLastReplay=true;
     for (const auto &r:universe) {
         if (r.seq>=beforeSeq) continue;
         if (r.seq<earliest) break;
         const auto witness=known.constFind(r.seq);
+        // Uninterrupted edits after the last replay must exactly reverse
+        // back to its saved state. Never jump over a writer between replays.
+        if (afterLastReplay && !r.order && !r.undone && !r.retired) {
+            if (++vertices>exactNeighborLimit || !historyReplayExact(copy,r.patch,true)) return false;
+            continue;
+        }
+        afterLastReplay=false;
         // A new edit after undo retires the old redo branch. Prove that
         // branch from the exact fork on a disposable copy. It must never
         // advance the active history or become eligible for redo again.
@@ -919,6 +965,10 @@ bool priorNativeReplays(const QJsonObject &at,const QList<HistoryRow> &universe,
                 witness==known.constEnd() || !witness->native ||
                 historyShape(fork)!=witness->shape || !historyReplayExact(fork,r.patch,false)) return false;
             orderCeiling=r.order;
+            continue;
+        }
+        if(manualPrefix) {
+            if(++vertices>exactNeighborLimit || !historyReplayExact(copy,r.patch,true))return false;
             continue;
         }
         // No jumping around an interposed manual writer, even if a later
@@ -1183,10 +1233,19 @@ Store::HistoryReplayResult Store::applyHistoryReplay(const QString &project,cons
         bool clean=!redo;
         const auto earliest=targets.last().seq, latest=targets.first().seq;
         auto earliestInRound=earliest;
+        bool movesOnly=true, changesName=false;
+        for(const auto &target:targets)for(const auto &part:target.patch) {
+            const auto p=part.toObject();
+            movesOnly &= p.value("space")=="clips" && p.value("field")=="startMs";
+            changesName |= p.value("space")=="project" && (p.value("field")=="name" || p.value("field")=="nameManual");
+        }
         bool priorTrace=false;
         for (const auto &r:universe) {
             if (r.actor=="AI" && r.round==groupRound) earliestInRound=qMin(earliestInRound,r.seq);
             if (!targetSeq.contains(r.seq) && r.seq>=earliest && r.seq<=latest) clean=false;
+            if (r.seq>latest && independentManualRow(r))
+                for (const auto &part:r.patch)
+                    if (part.toObject().value("space")=="project" ? changesName : !movesOnly) clean=false;
             if (r.seq<earliest && (r.order>0 || r.undone)) priorTrace=true;
         }
         for (const auto &r:targets) {
@@ -1503,4 +1562,31 @@ QVariantMap Store::usageReport(const QVariantMap &filters, int requestedPage, bo
         result["choices"] = choices;
     }
     return result;
+}
+
+// Permanent removal is confined to SQLite. Never unlink an asset or an export.
+void Store::purgeTrashedProject(const QString &id) {
+    if (!writeTransaction_ || id.isEmpty() || id == "home" ||
+        get("documents",id).value("trashedAt").toString().isEmpty())
+        throw StoreError("项目未在最近删除中");
+    for (const auto &space : {"documents","projects","draftText"})
+        erase(space,id);
+    Query messages(db,"DELETE FROM items WHERE space IN (?,?)");
+    messages.bind(1,"chat/"+id);
+    messages.bind(2,"attachment/"+id);
+    messages.next();
+    Query witnesses(db,"DELETE FROM items WHERE space='nativeHistoryReplay/v1' AND id IN "
+                       "(SELECT CAST(seq AS TEXT) FROM edits WHERE project=?)");
+    witnesses.bind(1,id);
+    witnesses.next();
+    Query edits(db,"DELETE FROM edits WHERE project=?");
+    edits.bind(1,id);
+    edits.next();
+    Query rows(db,"DELETE FROM items WHERE json_valid(CAST(body AS TEXT)) AND ("
+                  "((space IN ('jobHeads','jobs','exports') OR space LIKE 'attachment/%') "
+                  "AND json_extract(CAST(body AS TEXT),'$.projectId')=?) "
+                  "OR (space='memory' AND json_extract(CAST(body AS TEXT),'$.scope')=?))");
+    rows.bind(1,id);
+    rows.bind(2,id);
+    rows.next();
 }

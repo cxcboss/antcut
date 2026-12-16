@@ -261,7 +261,8 @@ void Studio::reviewEdit(QJsonObject job) {
     if (eligible && job.value("timingAuditVerified").toString()!=auditHash && db.get("connections",connectionId).value("kind")=="api" &&
         !Edit::videoTimelineRanges(document).isEmpty()) {
         const auto hash = auditHash;
-        const auto connection = connectionConfig(connectionId);
+        auto connection = connectionConfig(connectionId);
+        connection["model"]=chatModel(connectionId,false,pid);
         if (scope()!=pid || activeConnectionId()!=connectionId || !ProjectRoute::jobValid(db,job) ||
             (!job.value("requestedModel").toString().isEmpty() && connection.value("model")!=job.value("requestedModel"))) {
             failJob(id,"请切回原项目和模型再复检");return;
@@ -323,6 +324,8 @@ void Studio::reviewEdit(QJsonObject job) {
                 failJob(id,"在线复检未完成，请重试");
             };
             if(scope()!=pid || activeConnectionId()!=connectionId || !ProjectRoute::jobValid(db,currentJob) ||
+               (!currentJob.value("requestedModel").toString().isEmpty() &&
+                chatModel(connectionId,false,pid)!=currentJob.value("requestedModel")) ||
                currentJob.value("stage")!="review" || ScopeEvidence::snapshotHash(db.get("documents",pid))!=hash){
                 reject("draft_changed");return;
             }

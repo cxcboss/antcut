@@ -53,7 +53,7 @@ export function composition({spec,width,height,frames,fps}) {
   main::before{content:"";position:absolute;inset:0;--pattern:${accent}33;background-image:${transparent ? 'none' : patterns[pattern]};
   background-size:${s*.055}px ${s*.055}px;mask-image:linear-gradient(100deg,transparent 42%,#000 97%)}
   .stage{position:absolute;inset:${s*.065}px ${s*(portrait?.075:.105)}px ${Math.max(s*.10,height*(transparent?.13:.08))}px;
-  display:grid;align-items:${transparent ? 'end' : 'center'};
+  display:grid;align-items:${transparent ? (spec.verticalPlacement === 'top' ? 'start' : 'end') : 'center'};
   justify-items:${placement === 'left' ? 'start' : placement === 'right' ? 'end' : 'center'};
   }
   section{width:${transparent && !portrait ? '72%' : '100%'};max-width:1320px;padding:${s*.045}px;border:1px solid ${line};

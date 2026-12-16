@@ -13,6 +13,8 @@ public:
     bool reject = false;
     QStringList videoCaptions;
     double outlineRatio = .012;
+    QJsonArray nameSuggestions{"轻快手作","俯拍巧作","桌面趣剪"};
+    QJsonArray nameContext;
     QString example = QStringLiteral("小纸船出发");
     SampleEndpoint() {
         if (!server.listen(QHostAddress::LocalHost)) qFatal("Could not start reference model fixture");
@@ -49,11 +51,16 @@ public:
                         {"color", "#ffe063"}, {"outlineColor", "#783566"}, {"outlineEnabled", true},
                         {"outlineWidthRatio", outlineRatio}});
                 }
-                const QJsonObject answer = studying ? QJsonObject{{"summary", "固定构图的手工演示"},
+                QJsonObject answer = studying ? QJsonObject{{"summary", "固定构图的手工演示"},
                     {"captions", captions}, {"writingRules", QJsonArray{"先说操作再展示结果"}}, {"writingExample", example}, {"rateWPM", 175},
                     {"editingRules", QJsonArray{"保持展示画面的可读性"}},
                     {"examples", QJsonArray{QJsonObject{{"frame", 0}, {"scene", "固定下方文字"}, {"reason", "文字避开画面主体"}}}}}
                     : QJsonObject{{"captions", captions}};
+                const auto catalog=QJsonDocument::fromJson(input.toUtf8()).object().value("existingStyleNames");
+                if(studying && catalog.isArray()){
+                    nameContext=catalog.toArray();
+                    answer["styleNameCandidates"]=nameSuggestions;
+                }
                 const auto content = QString::fromUtf8(QJsonDocument(answer).toJson(QJsonDocument::Compact));
                 const auto response = QJsonDocument(QJsonObject{
                     {"choices", QJsonArray{QJsonObject{{"message", QJsonObject{{"content", content}}}}}},

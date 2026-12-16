@@ -19,6 +19,7 @@ struct Template {
     enum Shape { Star, Heart, Spark, Sun, Cloud, Flower, Confetti, Check, Arrow, Ring, Pointer,
                  Smile, Wink, Surprise, Bubble, Tag, Banner } shape;
     enum Motion { Still, Pop, Pulse, Twinkle, Spin, Bounce, Drift } motion = Still;
+    bool designed = false;
 };
 
 const Template *find(const QString &id);

@@ -111,6 +111,9 @@ struct ReferenceSpeech {
   var cues = [Obj]()
   var source = "none"
   var windowsRead = 0
+  var windowsPlanned = 0
+  var retries = 0
+  var decodedMs = 0
   var audioEvidence = [Obj]()
 }
 
@@ -343,29 +346,51 @@ func learn(_ r: Obj) throws -> Obj {
   // A video soundtrack is not evidence of narration. Only locally
   // recognized, time-bounded speech can qualify a video for voice reuse.
   var narration = [Obj]()
-  if hasVideo && hasAudio && !dims.isDisjoint(with: ["voice","writing","pace","scene"]) {
+  if hasVideo && hasAudio && (dims.contains("voice") || (speech.cues.isEmpty && !dims.isDisjoint(with: ["writing","pace","scene"]))) {
     report("transcribe")
     do {
       let recognizer = try LearningRecognizer(cache: dir)
-      var remaining = 90000
+      var windows = [Range<Int>]()
       for range in ranges {
-        var start = range.lowerBound
-        while start < range.upperBound && remaining > 0 {
-          let end = min(range.upperBound, start + min(remaining, 30000))
-          let cues = try recognizer.read(file, temp: temp, window: start..<end)
+        for start in stride(from: range.lowerBound, to: range.upperBound, by: 30000) {
+          windows.append(start..<min(start + 30000, range.upperBound))
+        }
+      }
+      // Keep both ends of long references. Never join across an excluded source gap.
+      let limit = cloudDims.isEmpty ? 3 : 32
+      if windows.count > limit {
+        windows = (0..<limit).map { windows[$0 * (windows.count - 1) / (limit - 1)] }
+        notices.append("长片按全程分段抽样转写")
+      }
+      speech.windowsPlanned = windows.count
+      for (index, window) in windows.enumerated() {
+        report("speech" + String(100 * index / windows.count))
+        do {
+          let cues: [Obj]
+          do { cues = try recognizer.read(file, temp: temp, window: window) }
+          catch {
+            // Some decoders fail on a single boundary. Retry the same interval
+            // as two smaller requests; neither may cross into another range.
+            guard window.count >= 4000, speech.retries < 4 else { throw error }
+            speech.retries += 1
+            let mid = window.lowerBound + window.count / 2
+            let first = try recognizer.read(file,temp:temp,window:window.lowerBound..<mid)
+            let second = try recognizer.read(file,temp:temp,window:mid..<window.upperBound)
+            cues = first + second
+          }
           narration += cues.filter { cue in
             let line = str(cue,"text")
             let letters = line.filter { $0.isLetter || $0.isNumber }
-            return cue["uncertain"] as? Bool != true && letters.count >= 2 &&
+            let ms = num(cue,"endMs") - num(cue,"startMs")
+            return cue["uncertain"] as? Bool != true && letters.count >= 2 && (ms < 5000 || letters.count * 1000 >= ms) &&
               Set(letters).count >= 2 && line.range(of: #"^\s*[\[(（【♪♫]"#, options:.regularExpression) == nil &&
               num(cue,"endMs") - num(cue,"startMs") >= 250
           }
           speech.windowsRead += 1
-          remaining -= end - start
-          start = end
-        }
+          speech.decodedMs += window.count
+        } catch { continue }
       }
-      if ranges.reduce(0, { $0 + $1.count }) > 90000 { notices.append("本地转写限前 90 秒") }
+      if speech.windowsRead < speech.windowsPlanned { notices.append("部分音轨未能转写，相应时段仅参考画面") }
     } catch { notices.append("本地转写未完成，未识别的部分仅参考画面") }
     let words = narration.map { str($0,"text") }.joined()
     let spokenMs = narration.reduce(0) { $0 + num($1,"endMs") - num($1,"startMs") }
@@ -375,14 +400,52 @@ func learn(_ r: Obj) throws -> Obj {
       speech.source = "localAsr"
       text = narration.map { str($0,"text") }.joined(separator: "\n")
     }
-    if let first = narration.first, let range = ranges.first(where: { $0.contains(num(first,"startMs")) }) {
-      let start = num(first,"startMs")
-      let usable = narration.filter { num($0,"startMs") >= start && num($0,"endMs") <= min(range.upperBound,start+voiceLimit) }
-      if let last = usable.last {
-        voiceWindow = start..<num(last,"endMs")
-        voiceText = usable.map { str($0,"text") }.joined(separator: "\n")
-      } else { voiceWindow = nil }
-    } else { voiceWindow = nil }
+    voiceWindow = nil
+    // A brief quote from the source can occur before the actual narrator.
+    // Compare recurring, timed speech windows and never fill gaps with other
+    // speakers. This is a conservative screen, not speaker identification.
+    if dims.contains("voice") {
+      var samples = [(index: Int, span: Range<Int>, pitch: Double, brightness: Double)]()
+      let stride = max(1, (narration.count + 23) / 24)
+      for (i, cue) in narration.enumerated() where i % stride == 0 {
+        let lo = num(cue,"startMs"), hi = num(cue,"endMs")
+        guard hi - lo >= 700, hi - lo <= voiceLimit, ranges.contains(where: { $0.contains(lo) && hi <= $0.upperBound }) else { continue }
+        let url = temp.appendingPathComponent("sample-\(i).wav")
+        do {
+          try extractReferenceWave(file, url, lo..<hi)
+          let p = try acousticProfile(url)
+          guard let hz = p["pitchHz"] as? Double, let b = p["brightness"] as? Double, hz > 0, b > 0 else { continue }
+          samples.append((i,lo..<hi,hz,b))
+        } catch { continue }
+      }
+      var winner = [Int](), weight = 0
+      for point in samples {
+        let peers = samples.filter { abs(log2($0.pitch / point.pitch)) < 0.32 && abs(log2($0.brightness / point.brightness)) < 1.4 }
+        let score = peers.reduce(0) { $0 + $1.span.count }
+        if score > weight { winner = peers.map { $0.index }; weight = score }
+      }
+      let total = samples.reduce(0) { $0 + $1.span.count }
+      if winner.count >= 2 && weight >= 3500 && weight * 5 >= total * 3 {
+        let eligible = samples.filter { winner.contains($0.index) }
+        var longest = 0
+        for start in eligible {
+          var stop = start.span.upperBound, last = start.index
+          for next in eligible where next.index > start.index {
+            guard next.index == last + 1, next.span.lowerBound - stop <= 450,
+                  next.span.upperBound <= start.span.lowerBound + min(12000,voiceLimit),
+                  ranges.contains(where: { $0.contains(start.span.lowerBound) && next.span.upperBound <= $0.upperBound }) else { break }
+            stop = next.span.upperBound; last = next.index
+          }
+          let length = stop - start.span.lowerBound
+          if length >= 1800 && length > longest {
+            longest = length
+            voiceWindow = start.span.lowerBound..<stop
+            voiceText = narration[start.index...last].map { str($0,"text") }.joined(separator: "\n")
+          }
+        }
+      }
+      if voiceWindow == nil { notices.append("主要旁白证据不足，未提取零星人声。可单独提供已授权的清晰录音。") }
+    }
   }
   if hasVideo && text.isEmpty && cloudDims.contains("writing") {
     if cloudDims.count == 1 { throw Failure("未识别到可学习的旁白，请提供同名字幕或文稿") }
@@ -395,6 +458,9 @@ func learn(_ r: Obj) throws -> Obj {
     if voiceText.isEmpty && scope == nil && voiceWindow == ranges.first { voiceText = text }
   }
   if !cloudDims.isEmpty {
+    report("analyze")
+    let rhythm = referenceRhythm(file, ranges:ranges, cues:speech.cues,
+                                 visual:hasVideo && !cloudDims.isDisjoint(with:["pace","scene"]))
     let pictures = hasVideo ? referencePictures(asset, ranges: ranges, captions: dims.contains("caption")) : []
     if hasVideo && pictures.isEmpty { throw Failure("无法读取所选范围内的视频画面") }
     var sound = [(range: Range<Int>, bytes: Data)]()
@@ -447,13 +513,16 @@ func learn(_ r: Obj) throws -> Obj {
     report("study")
     do {
       let previous = style["referenceStudy"] as? Obj ?? [:]
-      let (study, candidates, name, counts) = try referenceStudy(r, dimensions: cloudDims, pictures: pictures,
-        text: text, speech: speech, audio: sound, previous: previous)
+      let (analysis, candidates, name, counts) = try referenceStudy(r, dimensions: cloudDims, pictures: pictures,
+        text: text, speech: speech, audio: sound, previous: previous, rhythm:rhythm)
+      var study = analysis
+      if let names = study.removeValue(forKey:"styleNameCandidates") as? [String], !names.isEmpty {
+        style["styleNameCandidates"] = names
+      }
+      study["speechRetries"] = speech.retries
       addLearningUsage(counts, to: &usage)
       ref["hasAudio"] = hasAudio
       ref["hasNarration"] = !narration.isEmpty
-      ref["study"] = study
-      style["referenceStudy"] = study
       if cloudDims.contains("writing") {
         style["writing"] = (study["writingRules"] as? [String] ?? []).joined(separator: "\n")
         if let example = study["writingExample"] as? String { style["learnedWritingExample"] = example }
@@ -463,7 +532,13 @@ func learn(_ r: Obj) throws -> Obj {
         if let rate = study["rateWPM"] as? Int { features["rateWPM"] = rate }
       }
       if dims.contains("caption") {
-        let measured = referenceCaptionLook(asset, pictures: pictures, candidates: candidates)
+        report("measure")
+        let measured = referenceCaptionLook(asset, pictures:pictures, candidates:candidates, cues:speech.cues)
+        study["captionLines"] = measured.lines.count
+        if !measured.lines.isEmpty {
+          let lengths = measured.lines.map { $0.count }.sorted()
+          study["medianCaptionChars"] = lengths[lengths.count/2]
+        }
         if !measured.style.isEmpty {
           var look = style["captionStyle"] as? Obj ?? [:]
           look.merge(measured.style) { _, new in new }
@@ -472,6 +547,8 @@ func learn(_ r: Obj) throws -> Obj {
           throw Failure("云端模型没有识别到可核对的稳定字幕，请选择有清晰烧录字幕的样片")
         } else { notices.append("样片未识别到稳定的烧录字幕") }
       }
+      ref["study"] = study
+      style["referenceStudy"] = study
       suggestedVoiceName = name
       notices.insert("已由所选云端模型学习参考样本", at: 0)
     } catch {

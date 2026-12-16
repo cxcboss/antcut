@@ -9,7 +9,12 @@ ColumnLayout {
     spacing: 8
     readonly property bool compact: width < 570
     readonly property int actionColumns: width < 310 ? 2 : 3
-    readonly property var rows: studio.exportTasks.slice().sort((a, b) =>
+    property var records: studio.sessionExports()
+    Connections {
+        target: studio
+        function onExportsChanged() { page.records = studio.sessionExports() }
+    }
+    readonly property var rows: records.slice().sort((a, b) =>
         Number(!["running", "queued"].includes(a.status)) - Number(!["running", "queued"].includes(b.status)))
     GridLayout {
         columns: page.compact ? 2 : 3

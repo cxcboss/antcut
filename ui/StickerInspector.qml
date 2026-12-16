@@ -38,6 +38,7 @@ ColumnLayout {
         switch (key) {
         case "stickerX": case "stickerY": return .5
         case "stickerScale": case "stickerOpacity": case "stickerTextOpacity": return 1
+        case "stickerExitMode": return clip.stickerExit ? 1 : (templateFor(clip).autoExit && !clip.stickerMotion ? 1 : 0)
         case "stickerMotion": return 0
         case "stickerMotionMs": return 600
         case "stickerWidth": return 72
@@ -55,7 +56,7 @@ ColumnLayout {
         }
     }
     function applyToEach(fieldsFor) {
-        if (!stickers.length || studio.busy) return
+        if (!stickers.length || studio.editBlocked) return
         const edits = stickers.map(c => Object.assign({clipId: c.id}, fieldsFor(c)))
         if (edits.length === 1) studio.perform("setSticker", edits[0])
         else studio.perform("batchClipProperties", {command: "setSticker", edits: edits})
@@ -227,6 +228,18 @@ ColumnLayout {
             model: ["模板默认", "静止", "弹性放大", "回弹", "向上滑入", "横向揭示", "数据增长"]
             currentIndex: root.mixed(c => root.valueOf(c,"stickerMotion")) ? -1 : root.valueOf(root.sticker,"stickerMotion")
             onActivated: index => root.change("stickerMotion", index)
+        }
+    }
+    RowLayout {
+        Layout.fillWidth: true
+        LabelText { text: "退场动效"; Layout.fillWidth: true }
+        AntComboBox {
+            objectName: "stickerExitChoice"
+            normalRolePopupOwner: root.normalRolePopupOwner
+            Accessible.name: "退场动效"
+            model: ["无", "淡出", "收拢", "向上滑出"]
+            currentIndex: root.mixed(c => root.valueOf(c,"stickerExitMode")) ? -1 : root.valueOf(root.sticker,"stickerExitMode")
+            onActivated: index => root.change("stickerExitMode", index)
         }
     }
     ColorProperty { visible: root.allText; caption: "文字颜色"; field: "stickerTextColor" }

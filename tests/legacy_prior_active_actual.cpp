@@ -76,10 +76,12 @@ void one(const QString&root,const QString&mode){
     ep.received=[&](const Capture&c,QTcpSocket*sock){
         require(!noPost&&!held&&ep.posts.size()==1,"invalid history cannot egress");
         const auto project=c.context.value("project").toObject();const auto clips=project.value("clips").toArray();
-        require(c.context.value("prompt")==owner&&clips.size()==1&&clips.first().toObject().value("id")==target&&c.images.isEmpty()&&
+        require(c.context.value("prompt")==owner&&clips.size()==1&&clips.first().toObject().value("id")==clips.first().toObject().value("editRef")&&
+            clips.first().toObject().value("durationMs")==2500&&clips.first().toObject().value("startMs")==3000&&
+            !c.rawBody.contains(target.toUtf8())&&c.images.isEmpty()&&
             !containsPrivate(c.context)&&!c.rawBody.contains(peer.toUtf8())&&!c.rawBody.contains(first.toUtf8())&&
             !c.rawBody.contains("referencePriorProof")&&!c.rawBody.contains("localConversationHistory"),"actual prior minimal outbound metadata");
-        alias=clips.first().toObject().value("editRef").toString(target);held=sock;
+        alias=clips.first().toObject().value("editRef").toString();require(!alias.isEmpty(),"missing one-use alias");held=sock;
         QFile f(tmp.filePath("actual-wire.json"));require(f.open(QIODevice::WriteOnly|QIODevice::NewOnly)&&f.write(c.rawBody)==c.rawBody.size(),"actual synthetic body");
     };
     require(s->send(owner),s->error());waitFor([&]{return held||!ep.error.isEmpty()||terminal(jobFor(db,pid,owner));},"current historical edit admission");

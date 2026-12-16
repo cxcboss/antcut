@@ -1,5 +1,6 @@
 #include "chatstylelearning.h"
 #include "common.h"
+#include "stylenames.h"
 #include "core/edits.h"
 #include "core/exportselection.h"
 #include "core/managercontext.h"
@@ -1058,7 +1059,10 @@ bool Studio::executeHomeCommand(const QJsonObject &job, const QJsonObject &comma
         if (original.isEmpty()) {
             style.remove("builtIn");
             style["id"] = command["stepId"];
-            if (referenceProject.isEmpty()) style["name"] = name.isEmpty() ? QFileInfo(paths.first()).completeBaseName() : name;
+            if(name.isEmpty()){
+                style["pendingStyleName"]=true;
+                style["name"]="新学风格";
+            }else style["name"]=name;
         }
         const auto epoch = epochs.value(id);
         const auto token = newId();
@@ -1068,7 +1072,7 @@ bool Studio::executeHomeCommand(const QJsonObject &job, const QJsonObject &comma
         const QJsonObject usageRoute{{"id", id}, {"connectionId", conn["id"]}, {"connectionName", conn["name"]},
                                      {"model", conn["model"]}};
         launchWorker(id, {{"op", "learn"}, {"path", paths.first()}, {"paths", QJsonArray::fromStringList(paths)},
-                          {"style", style}, {"dimensions", dimensions}, {"sourceRangesByPath", ref.ranges}, {"timelineStyleEvidence", ref.evidence},
+                          {"existingStyleNames",StyleNames::existing(db,style)}, {"style", style}, {"dimensions", dimensions}, {"sourceRangesByPath", ref.ranges}, {"timelineStyleEvidence", ref.evidence},
                           {"requireOnlineStudy", !voiceOnly},
                           {"cacheDir", directory + "/analysis"}, {"connection", conn}, {"progressToken", token}},
             [this, id, epoch, style, styleId, original, step, done, usageRoute, voiceOnly, temp = ref.textDirectory](QJsonObject result, QString error) {
@@ -1084,6 +1088,7 @@ bool Studio::executeHomeCommand(const QJsonObject &job, const QJsonObject &comma
                 db.transaction([&] {
                     require(styleId.isEmpty() || db.get("styles", styleId) == original, "风格已在学习期间修改");
                     if (result["learnedVoice"].toBool()) registerLearnedVoice(learned);
+                    StyleNames::finish(db,style,learned);
                     db.put("styles", learned["id"].toString(), learned);
                     auto state = db.get("jobs", id);
                     state["lastLearnedStyleId"] = learned["id"];
@@ -1344,7 +1349,6 @@ void Studio::connectFromHome(QJsonObject job) {
                 const auto connectionId = newId();
                 fields["id"] = connectionId;
                 require(saveConnection(fields), this->error());
-                selectChatConnection(connectionId, true);
                 auto saved = db.get("connections", connectionId);
                 saved["lastTest"] = nowISO();
                 db.put("connections", connectionId, saved);
@@ -1352,8 +1356,8 @@ void Studio::connectFromHome(QJsonObject job) {
                 logUsage(result, {{"id", id}, {"connectionId", connectionId},
                                   {"connectionName", request["name"]}, {"model", request["model"]}}, "test");
                 auto job = db.get("jobs", id);
-                job["reply"] = QString("已验证并添加「%1」，项目助手已切换到 %2。")
-                    .arg(request["name"].toString(), request["model"].toString());
+                job["reply"] = QString("已验证并添加「%1」，可在输入框下方选择该模型。")
+                    .arg(request["name"].toString());
                 finishJob(job);
             });
     };

@@ -42,23 +42,6 @@ Item {
         function status(state, progress = 1, stage = "plan") {
             inspectorFixture.setEditJobStatus(jobId, pid, state, progress, stage)
         }
-        function filter(label) {
-            const select = item("managerJobFilter")
-            tryVerify(() => select.visible)
-            // Uses the real ComboBox popup and scroll positioning, not a
-            // synthetic filter evaluator.
-            mouseClick(select)
-            tryVerify(() => select.popup.opened)
-            const index = select.find(label)
-            verify(index >= 0)
-            const list = select.popup.contentItem
-            list.positionViewAtIndex(index, ListView.Contain)
-            list.forceLayout()
-            tryVerify(() => !!list.itemAtIndex(index))
-            mouseClick(list.itemAtIndex(index))
-            tryCompare(select.popup, "visible", false)
-            compare(select.currentText, label)
-        }
         function init() {
             studio.activeConnectionId = "local"
             studio.newProject("自然对话终态验收")
@@ -186,31 +169,19 @@ Item {
             app.dismissNotice()
             tryVerify(()=>!app.notification.visible)
             waitForPolish(app.contentItem)
-            const badge=item("libraryJobStatus-"+jobId)
-            tryCompare(badge,"text","待补充")
-            compare(badge.color, Ant.Theme.secondary)
-            verify(!item("managerJobRetry-"+jobId).visible)
-            verify(!item("managerJobCancel-"+jobId).visible)
-            verify(!item("managerJobProgress-"+jobId).visible)
-            cap("awaiting-input-job-manager")
-            filter("待补充")
-            tryCompare(item("libraryJobStatus-"+jobId),"text","待补充")
-            filter("已完成")
-            tryVerify(() => !lookup("libraryJobStatus-"+jobId))
-            filter("全部")
-            status("awaiting_confirmation")
-            tryCompare(item("libraryJobStatus-"+jobId),"text","待确认")
-            verify(!item("managerJobProgress-"+jobId).visible)
-            verify(!item("managerJobRetry-"+jobId).visible)
-            status("failed",.25)
-            tryCompare(item("libraryJobStatus-"+jobId),"text","失败")
-            compare(item("libraryJobStatus-"+jobId).color,Ant.Theme.danger)
-            verify(item("managerJobRetry-"+jobId).visible)
-            status("completed")
-            tryCompare(item("libraryJobStatus-"+jobId),"text","已完成")
-            compare(item("libraryJobStatus-"+jobId).color,Ant.Theme.success)
-            verify(item("managerJobProgress-"+jobId).visible)
-            verify(!item("managerJobRetry-"+jobId).visible)
+            const list=item("sessionBatchList")
+            const singleHidden=()=>!lookup("libraryJobStatus-"+jobId) &&
+                  !list.rows.some(row=>row.id===jobId || row.jobs?.some(job=>job.id===jobId))
+            tryVerify(singleHidden)
+            cap("single-task-excluded-from-batches")
+            for(const state of ["awaiting_confirmation","failed","completed"]){
+                status(state,state==="failed" ? .25 : 1)
+                tryVerify(singleHidden)
+                mouseClick(item("libraryNav-全部项目"))
+                tryCompare(item("libraryProjectStatus-"+pid),"text",
+                           ({awaiting_confirmation:"待确认",failed:"失败",completed:"已完成"})[state])
+                mouseClick(item("libraryNav-批量任务"))
+            }
         }
     }
 }

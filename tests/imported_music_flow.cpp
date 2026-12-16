@@ -153,7 +153,15 @@ int main(int argc,char**argv){
             const auto project=ep.lastPlan["project"].toObject();QJsonArray segments;
             for(auto name:QStringList{"red.mp4","green.mp4","blue.mp4"}){
                 QString a;
-                if(!opaque)a=ref(project,"name",name,"assets");
+                if(!opaque){
+                    // Non-vision model receives video metadata in source order.
+                    // Resolve the synthetic fixture locally, never by asking
+                    // the provider to echo an unrequested filename.
+                    const auto local=ref(current(),"name",name,"assets");
+                    a=ref(project,"id",local,"assets");
+                    for(auto v:project["assets"].toArray())if(v.toObject()["kind"]=="video")
+                        require(!v.toObject().contains("name"),"unrequested source filename exposed");
+                }
                 else{
                     // Independent privacy fixture: select by actual source
                     // frame-derived evidence, not private display filenames.
@@ -188,7 +196,15 @@ int main(int argc,char**argv){
             }
             if(includeSound){
                 QString a;
-                if(!opaque){a=ref(project,"name",bed,"assets");require(!a.isEmpty(),"bed alias missing");}
+                if(!opaque){
+                    const auto local=bed=="bed.wav"?bedAsset["id"].toString():oldAsset["id"].toString();
+                    a=ref(project,"id",local,"assets");
+                    if(a.isEmpty()) {
+                        require(MusicPlacement::authority(ep.lastPlan["prompt"].toString(),current())["assetId"]!=local,
+                                "authorized bed alias missing");
+                        a=local; // deliberate negative candidate outside the grant
+                    }
+                }
                 else{
                     const auto intended=bed=="bed.wav"?bedAsset["id"].toString():oldAsset["id"].toString();
                     const auto owner=ep.lastPlan["prompt"].toString();

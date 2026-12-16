@@ -106,6 +106,7 @@ class Studio : public QObject {
     Q_PROPERTY(QString selectedClipId READ selectedClipId WRITE setSelectedClipId NOTIFY selectionChanged)
     Q_PROPERTY(QStringList selectedClipIds READ selectedClipIds NOTIFY selectionChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(bool editBlocked READ editBlocked NOTIFY busyChanged)
     Q_PROPERTY(bool reduceMotion READ reduceMotion NOTIFY reduceMotionChanged)
     Q_PROPERTY(bool saved READ saved NOTIFY feedbackChanged)
     Q_PROPERTY(QString previewQuality READ previewQuality WRITE setPreviewQuality NOTIFY settingsChanged)
@@ -169,6 +170,11 @@ class Studio : public QObject {
     QVariantList activeAssistantMessages() const;
     QVariantList attachments() const;
     QVariantList jobs() const;
+    Q_INVOKABLE QVariantList sessionBatches() const;
+    Q_INVOKABLE QVariantList sessionExports() const;
+    Q_INVOKABLE QVariantList styleSnapshot() const { return styles(); }
+    void expireTrash();
+    Q_INVOKABLE bool changeLibraryProjects(const QString &operation, const QStringList &ids);
     Q_INVOKABLE QVariantMap projectJobStates() const { return db.projectJobStates(); }
     QVariantList activeJobsView() const;
     Q_INVOKABLE QVariantMap jobSummaryById(const QString &id) const;
@@ -210,6 +216,7 @@ class Studio : public QObject {
         return persisted;
     }
     bool busy() const;
+    bool editBlocked() const { return busy() && !runningFilm(projectId()); }
     bool autoMemory() const;
     QVariantList sources() const {
         return db.list("sources").toVariantList();
@@ -278,6 +285,13 @@ class Studio : public QObject {
     Q_INVOKABLE void removeAttachment(const QString &id);
     Q_INVOKABLE QString selectedPlanDraftHint(const QString &project, const QString &text) const;
     Q_INVOKABLE bool send(const QString &text);
+    Q_INVOKABLE bool startFilm(const QString &styleId, const QString &request, const QVariantMap &options);
+    Q_INVOKABLE QVariantMap filmProgress() const;
+    Q_INVOKABLE void setFilmSettings(const QString &quality, int parallel);
+    Q_PROPERTY(QString filmQuality READ filmQuality NOTIFY settingsChanged)
+    Q_PROPERTY(int filmParallel READ filmParallel NOTIFY settingsChanged)
+    QString filmQuality() const { return prefs.value("filmQuality").toString("fine"); }
+    int filmParallel() const { return qBound(1,prefs.value("filmParallel").toInt(2),4); }
     // Controlled default-OFF local text-only scope proposal. No editing or
     // real online provider route; public generation is UI correlation only.
     Q_PROPERTY(bool readOnlyIntentProposalUiEnabled READ readOnlyIntentProposalUiEnabled CONSTANT)
@@ -547,6 +561,8 @@ class Studio : public QObject {
     bool reducedMotion = false;
     QString directory;
     Store db;
+    QSet<QString> sessionBatchJobs, sessionManualExports, sessionJobExports;
+    QVariantList exportRows(bool sessionOnly) const;
     QTimer draftWriteTimer, jobProgressTimer;
     bool lastBusy = false;
     QHash<QString, QString> pendingDrafts;
@@ -897,6 +913,15 @@ class Studio : public QObject {
                       std::shared_ptr<SelectedPlanHost::Run> selectedPlan = {});
     int normalRoleWorkerReservation(const QString&key)const;
     void planJob(QJsonObject job);
+    bool filmFollowup(const QString &text);
+    bool runningFilm(const QString &pid) const;
+    void filmStep(QJsonObject job);
+    void directEffects(QJsonObject job);
+    void checkEffects(QJsonObject job, const QString &path, const QStringList &issues);
+    void acceptFilmBoard(QJsonObject job, const QJsonObject &board, const QString &error);
+    void reviewFilm(QJsonObject job);
+    void fitFilmVoice(QJsonObject job, qint64 measuredMs);
+    void completeFilm(QJsonObject job, const QStringList &issues);
     bool manageCommand(const QJsonObject &job, const QJsonObject &cmd, const QString &step);
     void executeCommand(QJsonObject job, QJsonObject cmd);
     QString verifyEditStep(QJsonObject &job, const QJsonObject &command, const QString &step);

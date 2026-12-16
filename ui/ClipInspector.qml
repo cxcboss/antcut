@@ -140,7 +140,7 @@ Panel {
         if (activeTab === "文本") captionEditor.focusText()
     }
     function applyToEach(command, fieldsFor) {
-        if (!clipId || studio.busy) return
+        if (!clipId || studio.editBlocked) return
         if (!multiple) {
             studio.perform(command, Object.assign({clipId: clipId}, fieldsFor(clip)))
             return
@@ -295,12 +295,12 @@ Panel {
             }
             ActionButton {
                 objectName: "clipActions"
-                visible: !root.selectedCut
+                visible: !!root.clipId && !root.selectedCut
                 text: "⋯"
                 plain: true
                 implicitWidth: Theme.controlSm
                 implicitHeight: Theme.controlSm
-                hint: "片段与项目操作"
+                hint: "片段操作"
                 onClicked: options.popup()
                 AntMenu {
                     id: options
@@ -347,7 +347,7 @@ Panel {
             ActionButton {
                 visible: !root.multiple && root.activeTab === "调节"
                 text: "匹配全片色调"
-                enabled: !studio.busy
+                enabled: !studio.editBlocked
                 plain: true
                 implicitHeight: Theme.controlSm
                 onClicked: studio.technicalEdit("unifyPicture")
@@ -474,8 +474,8 @@ Panel {
                     }
                     RowLayout {
                         Layout.fillWidth: true
-                        ActionButton { text: "适应画布"; enabled: !studio.busy; onClicked: root.apply("framePicture", {mode: "fit"}) }
-                        ActionButton { text: "填满画布"; enabled: !studio.busy; onClicked: root.apply("framePicture", {mode: "fill"}) }
+                        ActionButton { text: "适应画布"; enabled: !studio.editBlocked; onClicked: root.apply("framePicture", {mode: "fit"}) }
+                        ActionButton { text: "填满画布"; enabled: !studio.editBlocked; onClicked: root.apply("framePicture", {mode: "fill"}) }
                     }
                     InspectorSlider {
                         objectName: "scaleX"

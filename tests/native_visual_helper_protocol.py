@@ -38,6 +38,8 @@ def main():
         seen = []
         images_seen = []
         errors = []
+        film_batches = []
+        test_film = False
 
         class Loopback(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -84,6 +86,12 @@ def main():
                     response = {"descriptions": ["暖红色" for _ in images],
                                 "segments": [{"description": "暖红色", "tone": "暖红色",
                                               "ocr": ["FORGED_REMOTE_OCR"]} for _ in images]}
+                    if test_film:
+                        assert b"filmObservationJob" not in raw
+                        assert f"恰好 {len(images)} 条" in body["messages"][0]["content"]
+                        film_batches.append(len(images))
+                        if len(film_batches) in (2, 3):
+                            response["descriptions"].pop()  # wrong length, must not save a partial batch
                     self.reply({"choices": [{"message": {"content": json.dumps(response, ensure_ascii=False)}}],
                                 "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
                 except Exception as exc:
@@ -197,6 +205,23 @@ def main():
                 assert len(images_seen) == before, "warm measured helper cache missed"
             else:
                 assert len(images_seen) == before + 3
+            if args.kind == "swift":
+                test_film = True
+                nine = [{"startMs": i, "sampleMs": i, "endMs": i+300} for i in range(0,2700,300)]
+                film = dict(request, nativeManagedVisualRequest=True, sourceStudy=True,
+                            sampling=dict(request["sampling"], samples=nine),
+                            filmObservationJob="1ed9f228-0e32-4c72-aca1-e697e0cef345")
+                for attempt, counts in enumerate(([4,4],[4,4,2])):
+                    proc = subprocess.run([str(helper)], input=json.dumps(dict(film, filmObservationAttempt=attempt)).encode(),
+                                          capture_output=True, env=env, timeout=90)
+                    failure = json.loads(proc.stdout)
+                    assert "analysis" not in failure and "抽帧顺序" in str(failure), (failure,errors)
+                    assert film_batches == counts and not errors, (film_batches, errors)
+                recovered = observe(dict(film, filmObservationAttempt=2))
+                assert film_batches == [4,4,2,1,1,1,1,1] and not errors, (film_batches,errors)
+                assert len(recovered["analysis"]["segments"]) == 9
+                assert recovered["usage"]["remoteRequests"] == 5
+                assert recovered["usage"]["cachedFrames"] == 4
             assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
             print(f"NATIVE_VISUAL_HELPER_ACTUAL {args.kind} posts={len(seen)} images={len(images_seen)} old_unmeasured=1 native_blue=1 forged_ocr_rejected=1")
         finally:

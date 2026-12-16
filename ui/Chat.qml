@@ -95,6 +95,7 @@ Panel {
     readonly property var latestProjectJob: projectChat && activeScope
         ? studio.jobs.find(j => j.projectId === scopeKey && j.scope === scopeKey && !j.manager && !j.batch) : null
     readonly property bool canRetryJob: latestProjectJob?.status === "failed" && !studio.busy && !pausedJob.id && !hasQueuedMessages
+    readonly property bool retryFilmCheck: canRetryJob && latestProjectJob.filmVersion === 1 && latestProjectJob.stage === "filmCheck"
     property var pausedJob: studio.activeJobsView.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
     property string scopeKey: studio.projectId || "home"
     // Restore the small draft synchronously for the new scope. History can
@@ -115,7 +116,15 @@ Panel {
     readonly property int historyPageSize: 30
     property int historyLimit: historyPageSize
     property var liveMessages: []
-    readonly property var activeStyle: studio.styles.find(style => style.id === studio.activeStyleId) || ({})
+    property bool checklistOpen: false
+    readonly property var film: {
+        const observed = studio.activeJobsView
+        return root.projectChat && root.scopeReady && root.scopeKey !== "home" && observed.some(job =>
+            job.filmVersion === 1 && job.scope === root.scopeKey) ? studio.filmProgress() : ({})
+    }
+    FilmDialog { id: filmDialog; host: root.host; owner: root }
+
+    readonly property var activeStyle: root.host.styleSnapshot.find(style => style.id === studio.activeStyleId) || ({})
     readonly property string styleStarterPrompt: "按照选择的风格剪辑视频"
     readonly property bool showStyleStarter: projectChat && scopeKey !== "home" && historyCount === 0 && liveMessages.length === 0
     readonly property bool hasStarterVideo: showStyleStarter && ((studio.project.clips || []).some(clip =>
@@ -129,7 +138,7 @@ Panel {
     readonly property var mention: projectChat || mentionDismissed ? null :
         draft.text.slice(0, draft.cursorPosition).match(/@([^\s@，,。！？：:「」]{0,28})$/)
     readonly property var matchingStyles: mention ?
-        studio.styles.filter(style => style.name.toLowerCase().includes(mention[1].toLowerCase())).slice(0, 6) : []
+        root.host.styleSnapshot.filter(style => style.name.toLowerCase().includes(mention[1].toLowerCase())).slice(0, 6) : []
     property bool historyDirty: true
     property bool liveDirty: true
     property bool restoringDraft: false
@@ -225,7 +234,7 @@ Panel {
         liveDirty = true
         scopeReset.restart()
     }
-    onScopeKeyChanged: { discardPendingNormalReview(); scheduleScopeRefresh() }
+    onScopeKeyChanged: { filmDialog.close(); checklistOpen = false; discardPendingNormalReview(); scheduleScopeRefresh() }
     onActiveScopeChanged: { if (!activeScope) discardPendingNormalReview(); scheduleScopeRefresh() }
     onScopeReadyChanged: if (!scopeReady) discardPendingNormalReview()
     Component.onCompleted: {
@@ -582,9 +591,11 @@ Panel {
         readonly property bool expanded: root.expandedMessages[message.id] ?? (row.live && (execution.steps || []).length <= 6)
         readonly property int elapsed: message.planning && message.createdAt ? Math.max(0,
             Math.floor((root.currentClock - Date.parse(message.createdAt)) / 1000)) : 0
-        readonly property string styleName: root.projectChat && fromUser && message.text === root.styleStarterPrompt
-            ? (studio.styles.find(style => style.id === message.styleId)?.name || "") : ""
-        readonly property string statusText: ({
+        readonly property string styleName: root.projectChat && fromUser && (message.text === root.styleStarterPrompt || !!message.filmJob)
+            ? (root.host.styleSnapshot.find(style => style.id === message.styleId)?.name || "") : ""
+        readonly property string statusText: message.status === "error" && root.retryFilmCheck &&
+            root.latestProjectJob.messageId === message.id && root.latestProjectJob.savedTimelineEdit
+            ? "已保存，检查未通过" : ({
             "queued": "等待中", "pending": "待处理", "steering": "正在引导",
             "received": "已接收", "running": "处理中", "error": "执行失败", "stopped": "已停止"
         })[message.status] || ""
@@ -875,6 +886,42 @@ Panel {
             }
         }
         Rectangle {
+            objectName: "filmTaskPlan"
+            Layout.fillWidth: true
+            visible: !!root.film.id
+            Layout.preferredHeight: progressHeader.height + (root.checklistOpen ? taskSteps.height : 0)
+            color: Theme.inset
+            radius: Theme.controlRadius
+            ActionButton {
+                id: progressHeader
+                width: parent.width
+                plain: true
+                text: root.film.id ? "需求清单  ·  " + (root.film.paused ? "已暂停" : root.film.steps[root.film.done])
+                    + "  " + root.film.done + "/" + root.film.steps.length + "  剩余 " + (root.film.steps.length - root.film.done) : ""
+                hint: root.film.phase || ""
+                onClicked: root.checklistOpen = !root.checklistOpen
+            }
+            ListView {
+                id: taskSteps
+                y: progressHeader.height
+                height: visible ? Math.min(contentHeight, root.height * 0.24) : 0
+                visible: root.checklistOpen && !!root.film.id
+                width: parent.width
+                clip: true
+                model: root.film.steps || []
+                ScrollBar.vertical: ScrollBar {}
+                delegate: LabelText {
+                    required property int index
+                    required property string modelData
+                    width: taskSteps.width
+                    leftPadding: 12
+                    height: Theme.controlSm
+                    text: (index < root.film.done ? "✓  " : (index + 1) + "   ") + modelData
+                    color: index === root.film.done ? Theme.accent : Theme.secondary
+                }
+            }
+        }
+        Rectangle {
             objectName: "homeTaskPlan"
             visible: root.plans.length > 0
             Layout.fillWidth: true
@@ -1014,20 +1061,22 @@ Panel {
                     width: parent.width
                     spacing: 5
                     ActionButton {
+                        objectName: root.projectChat ? "assistantSmartStarter" : ""
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: Math.min(root.columnWidth, implicitWidth)
+                        text: "AI 智能剪辑"
+                        primary: true
+                        enabled: root.hasStarterVideo && !studio.busy
+                        onClicked: filmDialog.choose("auto")
+                    }
+                    ActionButton {
                         id: styleStarter
                         objectName: root.projectChat ? "assistantStyleStarter" : ""
                         anchors.horizontalCenter: parent.horizontalCenter
                         width: Math.min(root.columnWidth, implicitWidth)
-                        text: root.styleStarterPrompt
-                        hint: root.activeStyle.name ? "剪辑风格 · " + root.activeStyle.name : "选择剪辑风格"
-                        enabled: root.hasStarterVideo
-                        onClicked: {
-                            if (!root.activeStyle.id) {
-                                styleMenu.popup()
-                                return
-                            }
-                            if (root.showStyleStarter) root.submitMessage(root.styleStarterPrompt, false)
-                        }
+                        text: "使用别人的风格剪辑"
+                        enabled: root.hasStarterVideo && !studio.busy
+                        onClicked: filmDialog.choose("style")
                     }
                     LabelText {
                         visible: !styleStarter.enabled
@@ -1255,23 +1304,6 @@ Panel {
                         }
                     }
                 }
-                ChatModels {
-                    id: chatModels
-                    Layout.fillWidth: true
-                    host: root.host
-                    management: !root.projectChat
-                    normalRolePopupOwner: normalChatMenus
-                }
-                LabelText {
-                    visible: !!chatModels.selected.catalogError
-                    text: "模型目录不可用，可填写模型 ID"
-                    color: Theme.secondary
-                    Layout.fillWidth: true
-                    font.pixelSize: 11
-                    ToolTip.visible: catalogHint.hovered
-                    ToolTip.text: chatModels.selected.catalogError || ""
-                    HoverHandler { id: catalogHint }
-                }
                 RowLayout {
                     visible: root.ordinaryDraftEntryVisible
                     Layout.fillWidth: true
@@ -1333,18 +1365,19 @@ Panel {
                     ActionButton {
                         visible: root.canRetryJob
                         objectName: visible ? "retryChatJob-" + root.latestProjectJob.messageId : ""
-                        text: "重试"
+                        text: root.retryFilmCheck ? "重新检查" : "重试"
+                        hint: root.retryFilmCheck ? "只检查已保存的时间线，不重新剪辑或导出" : ""
                         implicitHeight: Theme.controlSm
                         onClicked: if (root.canRetryJob) studio.retryJob(root.latestProjectJob.id)
                     }
                     ActionButton {
                         visible: !studio.busy && !!root.pausedJob.id
-                        text: "恢复任务"
+                        text: "继续"
                         implicitHeight: Theme.controlSm
-                        onClicked: studio.retryJob(root.pausedJob.id)
+                        onClicked: root.pausedJob.filmVersion === 1 ? studio.resumeQueue() : studio.retryJob(root.pausedJob.id)
                     }
                     ActionButton {
-                        visible: !studio.busy && (root.hasQueuedMessages || root.queuePaused)
+                        visible: !studio.busy && !root.pausedJob.id && (root.hasQueuedMessages || root.queuePaused)
                         enabled: root.historyReady
                         text: "继续队列"
                         implicitHeight: Theme.controlSm
@@ -1366,6 +1399,27 @@ Panel {
                             objectName: root.projectChat && studio.normalRoleUiEnabled === true ? "assistantAttachMenu" : ""
                             normalRolePopupOwner: normalChatMenus
                             AntMenuItem {
+                                visible: root.projectChat
+                                height: visible ? implicitHeight : 0
+                                text: "AI 智能剪辑"
+                                enabled: !studio.busy
+                                onTriggered: filmDialog.choose("auto")
+                            }
+                            AntMenuItem {
+                                visible: root.projectChat
+                                height: visible ? implicitHeight : 0
+                                text: "使用别人的风格剪辑"
+                                enabled: !studio.busy
+                                onTriggered: filmDialog.choose("style")
+                            }
+                            AntMenuItem {
+                                visible: root.projectChat
+                                height: visible ? implicitHeight : 0
+                                text: "内置技能"
+                                enabled: !studio.busy
+                                onTriggered: filmDialog.choose("skill")
+                            }
+                            AntMenuItem {
                                 text: "添加本地文件"
                                 onTriggered: root.host.pick(true)
                             }
@@ -1379,77 +1433,11 @@ Panel {
                             }
                         }
                     }
-                    ActionButton {
-                        visible: root.projectChat
-                        objectName: "editorStylePicker"
-                        text: root.compact ? "风格"
-                            : studio.activeStyleId === "none" ? "不选择风格" : (root.activeStyle.name || "风格").slice(0, 10)
-                        plain: true
-                        implicitHeight: Theme.controlSm
-                        hint: studio.activeStyleId === "none" ? "不选择风格" : "剪辑风格 · " + (root.activeStyle.name || "")
-                        onClicked: styleMenu.popup()
-                        AntMenu {
-                            id: styleMenu
-                            normalRolePopupOwner: normalChatMenus
-                            AntMenuItem {
-                                objectName: "editorStyleNone"
-                                text: "不选择风格"
-                                checkable: true
-                                checked: studio.activeStyleId === "none"
-                                onTriggered: studio.activeStyleId = "none"
-                            }
-                            Instantiator {
-                                model: studio.styles
-                                onObjectAdded: (index, item) => styleMenu.insertItem(index + 1, item)
-                                onObjectRemoved: (index, item) => styleMenu.removeItem(item)
-                                delegate: AntMenuItem {
-                                    required property var modelData
-                                    text: modelData.name
-                                    checkable: true
-                                    checked: modelData.id === studio.activeStyleId
-                                    onTriggered: studio.activeStyleId = modelData.id
-                                }
-                            }
-                            AntMenuItem {
-                                text: "从视频学习风格…"
-                                onTriggered: root.host.learnFromVideo()
-                            }
-                            AntMenuItem {
-                                text: "管理风格…"
-                                onTriggered: root.host.showManager("剪辑风格")
-                            }
-                        }
-                    }
-                    ActionButton {
-                        objectName: "editorSkillPicker"
-                        visible: root.projectChat
-                        text: "技能"
-                        plain: true
-                        implicitHeight: Theme.controlSm
-                        hint: "剪辑技能 · " + (studio.editorSkills.find(s => s.id === studio.activeSkillId)?.name || "自动匹配")
-                        onClicked: skillMenu.popup()
-                        AntMenu {
-                            id: skillMenu
-                            normalRolePopupOwner: normalChatMenus
-                            AntMenuItem {
-                                text: "自动匹配技能"
-                                checkable: true
-                                checked: studio.activeSkillId === "auto"
-                                onTriggered: studio.activeSkillId = "auto"
-                            }
-                            Instantiator {
-                                model: studio.editorSkills
-                                onObjectAdded: (index, menuItem) => skillMenu.insertItem(index + 1, menuItem)
-                                onObjectRemoved: (index, menuItem) => skillMenu.removeItem(menuItem)
-                                delegate: AntMenuItem {
-                                    required property var modelData
-                                    text: modelData.name
-                                    checkable: true
-                                    checked: studio.activeSkillId === modelData.id
-                                    onTriggered: studio.activeSkillId = modelData.id
-                                }
-                            }
-                        }
+                    ChatModels {
+                        host: root.host
+                        management: !root.projectChat
+                        normalRolePopupOwner: normalChatMenus
+                        Layout.minimumWidth: Theme.controlSm
                     }
                     Item {
                         Layout.fillWidth: true

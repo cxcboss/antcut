@@ -77,7 +77,7 @@ ColumnLayout {
         input.selectAll()
     }
     function setField(key, value) {
-        if (!caption.id || studio.busy) return
+        if (!caption.id || studio.editBlocked) return
         let changes = {}
         if (dirty && input.text.trim() && !input.inputMethodComposing) {
             changes.text = input.text
@@ -90,7 +90,7 @@ ColumnLayout {
         else
             studio.perform("subtitle", Object.assign({clipId: caption.id}, changes))
     }
-    readonly property bool canToggleCaption: singleCaption && !studio.busy && !dirty &&
+    readonly property bool canToggleCaption: singleCaption && !studio.editBlocked && !dirty &&
         editingProject !== "" && studio.project.id === editingProject && editingKey === selectionKey &&
         studio.selectedClipIds.length === 1 && studio.selectedClipIds[0] === caption.id && studio.selectedClipId === caption.id &&
         !!input && !input.inputMethodComposing

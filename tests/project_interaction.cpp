@@ -85,7 +85,7 @@ static bool logged(const QString &directory, const QString &name, const QString 
         while (!file.atEnd()) {
             const auto entry = QJsonDocument::fromJson(file.readLine()).object();
             const auto data = entry["data"].toObject();
-            if (entry["event"] == name && data["projectId"] == projectId && data["reason"] == reason) return true;
+            if (entry["event"] == name && data["projectId"].toString() == projectId && data["reason"].toString() == reason) return true;
         }
     }
     return false;
@@ -147,21 +147,48 @@ int main(int argc, char **argv) {
         seed.saveDocument(alternate);
         seed.saveDocument(offline);
         const int completedJobs = qBound(1, qEnvironmentVariableIntValue("ANT_BENCH_COMPLETED_JOBS"), 20000);
+        const bool libraryTest = qEnvironmentVariableIsSet("ANT_LIBRARY_TEST");
+        if (libraryTest) {
+            for (int i=0; i<120; ++i) {
+                auto key=QString("style-%1").arg(i);
+                seed.put("styles",key,{{"id",key},{"name",key},{"writing","简洁自然"},{"pace","快节奏"}});
+            }
+        }
         seed.transaction([&] {
             for (int i = 0; i < completedJobs; ++i) {
                 const auto id = QString("old-job-%1").arg(i);
                 const QJsonObject row{{"id", id}, {"status", "completed"}, {"projectId", doc.value("id")},
                                       {"scope", doc.value("id")}, {"createdAt", "2025-01-02T00:00:00Z"}};
-                seed.put("jobs", id, row);
-                seed.put("jobHeads", id, row);
+                auto job=row;
+                if (libraryTest) job["batchId"]=QString("batch-%1").arg(i/10);
+                seed.put("jobs", id, job);
+                seed.put("jobHeads", id, job);
             }
             const QJsonObject manager{{"id", "manager-job"}, {"status", "paused"}, {"manager", true}, {"projectId", id},
                                       {"scope", "home"}, {"createdAt", "2026-01-02T00:00:00Z"}};
             seed.put("jobs", "manager-job", manager);
             seed.put("jobHeads", "manager-job", manager);
         });
+        if (libraryTest) {
+            seed.put("exports","old",{{"id","old"},{"status","completed"}});
+            auto old = Edit::newDocument("expired");
+            old["trashedAt"] = "2020-01-01T00:00:00.000Z";
+            old["assets"] = QJsonArray{QJsonObject{{"path",sandbox.filePath("original.mp4")},{"kind","video"}}};
+            QFile source(sandbox.filePath("original.mp4"));
+            check(source.open(QIODevice::WriteOnly),"fixture source");
+            source.write("original"); source.close();
+            seed.saveDocument(old);
+        }
         MediaEngine media;
         Studio studio(sandbox.path(), &media);
+        if (libraryTest) {
+            check(studio.sessionBatches().isEmpty() && studio.sessionExports().isEmpty(),"prior session leaked");
+            studio.expireTrash();
+            check(seed.count("projects")==3 && QFileInfo::exists(sandbox.filePath("original.mp4")),"expiry or source retention");
+            check(!studio.changeLibraryProjects("trashProject",{id,"missing"}) &&
+                  seed.get("projects",id)["trashedAt"].toString().isEmpty(),"partial deletion");
+            studio.clearError();
+        }
         QQmlApplicationEngine qml;
         qml.rootContext()->setContextProperty("studio", &studio);
         qml.rootContext()->setContextProperty("media", &media);
@@ -176,8 +203,152 @@ int main(int argc, char **argv) {
         const auto clickControl = [&](const QString &name) {
             QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, itemCenter(window, name), 0);
         };
+        if (libraryTest) {
+            auto measure=[&](QString key,auto action){
+                QElapsedTimer timer;
+                timer.start();
+                action();
+                const auto handler=timer.nsecsElapsed()/1e6;
+                present(window);
+                qInfo()<<key<<handler<<timer.nsecsElapsed()/1e6;
+            };
+            auto library=itemNamed(window->contentItem(),"projectLibrary");
+            auto picked=[&] {return library->property("pickedIds").value<QJSValue>().toVariant().toStringList();};
+            auto center=itemCenter(window,"libraryProject-"+id);
+            measure("menu",[&]{QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,center,0);});
+            check(itemNamed(window->contentItem(),"trashSelection"),"project menu missing");
+            QTest::keyClick(window,Qt::Key_Escape);
+            present(window);
+            measure("batch",[&]{clickControl("libraryNav-批量任务");});
+            check(itemNamed(window->contentItem(),"sessionBatchList")->property("count").toInt()==0,"batch history visible");
+            clickControl("libraryNav-导出");
+            present(window);
+            auto exports=itemNamed(window->contentItem(),"libraryExportList");
+            check(exports && exports->property("count").toInt()==0,"export history visible");
+            clickControl("libraryNav-全部项目");
+            present(window);
+            auto view=itemNamed(window->contentItem(),"libraryProjectList");
+            const auto start=view->mapToScene(QPointF(-12,1)).toPoint();
+            QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,start,0);
+            QTest::mouseMove(window,start+QPoint(120,100),10);
+            QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,start+QPoint(120,100),0);
+            present(window);
+            check(picked().size()==2,"marquee selection");
+            QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,start,0);
+            QTest::mouseClick(window,Qt::LeftButton,Qt::ControlModifier,center,0);
+            auto other=itemCenter(window,"libraryProject-"+otherId);
+            QTest::mouseClick(window,Qt::LeftButton,Qt::ControlModifier,other,0);
+            present(window);
+
+            check(picked().size()==2,"modifier selection failed");
+            measure("multi-menu",[&]{QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,center,0);});
+            clickControl("favoriteSelection");
+            present(window);
+            check(seed.get("projects",id)["favorite"].toBool() && seed.get("projects",otherId)["favorite"].toBool(),
+                  "group favorite");
+            const auto menu=[&]{
+                QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,itemCenter(window,"libraryProject-"+id),0);
+                present(window);
+            };
+            menu();
+            clickControl("attachSelection");
+            present(window);
+            check(studio.attachments().size()==2,"group attachment");
+            auto search=itemNamed(window->contentItem(),"libraryProjectSearch");
+            search->forceActiveFocus();
+            search->setProperty("text","响应");
+            QTest::keyClick(window,Qt::Key_A,Qt::ControlModifier);
+            QTest::keyClick(window,Qt::Key_Backspace);
+            present(window);
+            check(search->property("text").toString().isEmpty() && picked().size()==2 &&
+                  seed.get("projects",id)["trashedAt"].toString().isEmpty(),"search shortcuts leaked");
+            menu();
+            clickControl("trashSelection");
+            present(window);
+            check(!seed.get("projects",id)["trashedAt"].toString().isEmpty() &&
+                  !seed.get("projects",otherId)["trashedAt"].toString().isEmpty() &&
+                  seed.get("projects",offlineId)["trashedAt"].toString().isEmpty(),"wrong trash targets");
+            clickControl("libraryNav-最近删除");
+            present(window);
+            QTest::keyClick(window,Qt::Key_A,Qt::ControlModifier);
+            present(window);
+            check(picked().size()==2,"select all trash");
+            QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,itemCenter(window,"libraryProject-"+id),0);
+            present(window);
+            auto restore=window->findChild<QObject*>("libraryRestoreMenu");
+            check(restore && restore->property("height").toReal()<=44,"restore menu has blank rows");
+            clickControl("restoreSelection");
+            present(window);
+            check(seed.get("projects",id)["trashedAt"].toString().isEmpty() &&
+                  seed.get("projects",otherId)["trashedAt"].toString().isEmpty(),"group restore");
+            clickControl("libraryNav-全部项目");
+            present(window);
+            clickControl("projectViewToggle");
+            present(window);
+            QTest::keyClick(window,Qt::Key_A,Qt::ControlModifier);
+            present(window);
+            check(picked().size()==3,"select all grid");
+            QTest::keyClick(window,Qt::Key_Delete);
+            present(window);
+            check(!seed.get("projects",offlineId)["trashedAt"].toString().isEmpty(),"delete shortcut");
+            clickControl("libraryNav-最近删除");
+            present(window);
+            QTest::keyClick(window, Qt::Key_A, Qt::ControlModifier);
+#ifdef Q_OS_MACOS
+            QTest::keyClick(window, Qt::Key_Backspace);
+#else
+            QTest::keyClick(window, Qt::Key_Delete);
+#endif
+            present(window);
+            auto cancel=window->findChild<QObject*>("confirmPurge");
+            check(cancel && cancel->property("visible").toBool(),"Mac delete shortcut");
+            QMetaObject::invokeMethod(cancel,"reject");
+            present(window);
+            check(seed.count("projects")==3,"cancel must preserve all projects");
+            clickControl("clearTrash");
+            present(window);
+            auto dialog=window->findChild<QObject*>("confirmPurge");
+            check(dialog && dialog->property("visible").toBool(),"purge dialog missing");
+            QMetaObject::invokeMethod(dialog,"accept");
+            present(window);
+            check(seed.count("projects")==0 && seed.count("documents")==0 && studio.attachments().isEmpty() &&
+                  seed.history(id).isEmpty() && seed.count("exports")==1,"purge scope");
+            check(logged(logDir,"library.projects_changed","","") && logged(logDir,"library.change_failed","","selection_unavailable"),
+                  "missing selection diagnostics");
+
+            measure("styles",[&]{clickControl("libraryNav-剪辑风格");});
+            QTest::qWait(100);
+            present(window);
+            auto list=itemNamed(window->contentItem(),"managerList");
+            check(list && list->property("count").toInt()>=120,"style list missing");
+            list->setProperty("contentY",1420.);
+            present(window);
+            const auto offset=list->property("contentY").toDouble();
+            check(offset>1000,"style list offset");
+            const auto editStyle=[&]{clickControl("edit_style-22");};
+            measure("edit",editStyle);
+            auto editor=window->findChild<QObject*>("managerEditor");
+            check(editor && editor->property("visible").toBool(),"style editor missing");
+            auto name=itemNamed(window->contentItem(),"managerName");
+            check(name,"style field missing");
+            name->setProperty("text","更新后");
+            measure("save",[&]{QMetaObject::invokeMethod(editor,"accept");});
+            check(seed.get("styles","style-22")["name"]=="更新后" &&
+                qAbs(list->property("contentY").toDouble()-offset)<2,"style save position");
+            editStyle();
+            present(window);
+            clickControl("deleteStyle");
+            present(window);
+            auto confirm=window->findChild<QObject*>("confirmManagerDelete");
+            check(confirm && confirm->property("visible").toBool(),"delete dialog missing");
+            measure("delete",[&]{QMetaObject::invokeMethod(confirm,"accept");});
+            check(seed.get("styles","style-22").isEmpty() &&
+                qAbs(list->property("contentY").toDouble()-offset)<2,"style delete position");
+            check(logged(logDir,"style.saved","","") && logged(logDir,"style.deleted","",""),"missing style diagnostics");
+            return 0;
+        }
         const auto pick = [&](const QString &projectId) {
-            QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier,
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                                itemCenter(window, "libraryProject-" + projectId), 0);
         };
         const auto open = [&](const QString &projectId, bool withPreview) {

@@ -38,23 +38,41 @@ PINS = {
 }
 
 
+# Xcode 27.3, macOS 15.0. Keep each tool pair with its build notice.
+MAC_27_3_PINS = {
+    **PINS,
+    "ffmpeg": [22045608, "61158c3863b796d67a1c5fe5714ac3e072b0428763aff2e3f1080cb237a66c95"],
+    "ffprobe": [21870328, "966bf67e04ee44e8cac467a5e1ebb0fbc14aae9033822a0e04b7e686cb5f293e"],
+    "source.txt": [984, "b1ebf3a857b3c717f0ce83cea92a4e8566541c4b00c01f70ad2fe3a9d4513eb4"],
+}
+
+
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
 
 
-def stage(bundle, supply):
-    require(bundle.is_absolute() and supply.is_absolute() and bundle.resolve() == bundle and
-            supply.resolve() == supply and bundle.is_dir() and supply.is_dir() and
-            (bundle / "Contents/Info.plist").is_file(), "需指定应用及媒体目录")
+def verified_media(supply):
+    require(supply.is_absolute() and supply.resolve() == supply and supply.is_dir(),
+            "缺少已核媒体包，请设置 ANTCUT_MAC_MEDIA_RUNTIME")
+    candidates = [PINS, MAC_27_3_PINS]
     media = {}
-    for name, (size, digest) in PINS.items():
+    for name in PINS:
         file = supply / name
         require(file.is_file() and not file.is_symlink() and file.stat().st_nlink == 1 and
-                file.stat().st_size == size, "媒体文件不完整")
+                any(file.stat().st_size == pins[name][0] for pins in candidates), "媒体文件不完整")
         blob = file.read_bytes()
-        require(len(blob) == size and hashlib.sha256(blob).hexdigest() == digest, "媒体文件校验失败")
+        fingerprint = [len(blob), hashlib.sha256(blob).hexdigest()]
+        candidates = [pins for pins in candidates if pins[name] == fingerprint]
+        require(candidates, "媒体文件校验失败或混用了不同构建的组件")
         media[name] = blob
+    return media
+
+
+def stage(bundle, supply):
+    require(bundle.is_absolute() and bundle.resolve() == bundle and bundle.is_dir() and
+            (bundle / "Contents/Info.plist").is_file(), "需指定应用目录")
+    media = verified_media(supply)
     helpers = bundle / "Contents/Helpers"
     notices = bundle / "Contents/Resources/ThirdParty/FFmpeg"
     for folder in (helpers, notices):
@@ -71,9 +89,13 @@ def stage(bundle, supply):
         with file.open("xb") as stream:
             stream.write(blob)
         file.chmod(0o755 if code else 0o644)
-        require(hashlib.sha256(file.read_bytes()).hexdigest() == PINS[name][1], "媒体复制失败")
+        require(file.read_bytes() == blob, "媒体复制失败")
 
 
 if __name__ == "__main__":
     require(len(sys.argv) == 2 and os.environ.get("ANTCUT_MAC_MEDIA_RUNTIME"), "缺少已核媒体包")
-    stage(Path(sys.argv[1]).resolve(), Path(os.environ["ANTCUT_MAC_MEDIA_RUNTIME"]))
+    supply = Path(os.environ["ANTCUT_MAC_MEDIA_RUNTIME"])
+    if sys.argv[1] == "--check":
+        verified_media(supply)
+    else:
+        stage(Path(sys.argv[1]).resolve(), supply)

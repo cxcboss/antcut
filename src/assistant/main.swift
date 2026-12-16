@@ -335,6 +335,23 @@ func worker(_ r: Obj) throws -> Obj {
   case "selectedReviewFrames": return try selectedReviewFrames(r)
   case "analyze": return try analyzeWithProvider(r)
   case "plan": return try plan(r)
+  case "filmBoard":
+    let conn = r["connection"] as? Obj ?? [:]
+    let instructions = str(r,"instructions"), user = str(r,"data")
+    let answer: (String,Obj)
+    switch str(conn,"kind") {
+    case "codex": answer = try codexText(instructions,conn,user:user)
+    case "gemini" where str(conn,"apiKey").isEmpty:
+      answer = try acpText(instructions+"\n"+user,conn)
+    case "api","gemini":
+      let sheets = (r["contactSheets"] as? [String] ?? []).compactMap { Data(base64Encoded: $0) }
+      guard sheets.count <= 4 && sheets.allSatisfy({ !$0.isEmpty && $0.count <= 2_000_000 }) else {
+        throw Failure("素材预览图无效")
+      }
+      answer = try apiText(instructions,user,conn,images:sheets,structured:true)
+    default: throw Failure("当前模型不能编排成片")
+    }
+    return ["board":try parsedMessage(answer.0),"usage":answer.1]
   case "roleCompositionSemanticCandidate": return try roleCompositionSemanticCandidate(r)
   case "sourceUnderstandingPlan": return try sourceUnderstandingPlan(r)
   case "recognizedCreativePlan": return try recognizedCreativePlan(r)

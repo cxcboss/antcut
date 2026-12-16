@@ -23,6 +23,7 @@ int main(int argc, char **argv) {
     QGuiApplication::setApplicationName("剪辑蚁");
     QGuiApplication::setApplicationVersion(ANT_VERSION);
     QGuiApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(true);
     QCommandLineParser args;
     args.addHelpOption();
     args.addVersionOption();
@@ -107,11 +108,15 @@ int main(int argc, char **argv) {
             QObject::connect(&updateTimer, &QTimer::timeout, &updater, &ReleaseUpdater::check);
             updateTimer.start(6 * 60 * 60 * 1000);
         }
+        QTimer trashCleanup;
+        QObject::connect(&trashCleanup, &QTimer::timeout, &studio, &Studio::expireTrash);
+        trashCleanup.start(60 * 1000);
         bool resumed = false;
         const auto restore = [&] {
             if (resumed) return;
             resumed = true;
             studio.resumeAfterOpen();
+            studio.expireTrash();
         };
         if (window) QObject::connect(window, &QQuickWindow::frameSwapped, &studio, restore,
                                      Qt::ConnectionType(Qt::QueuedConnection | Qt::SingleShotConnection));
