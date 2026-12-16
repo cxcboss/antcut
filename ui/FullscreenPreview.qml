@@ -69,7 +69,13 @@ FocusScope {
         radius: Theme.previewControlsRadius
         color: Theme.previewFullscreenChrome
         border.color: Theme.previewFullscreenBorder
-        visible: root.controlsShown
+        opacity: root.controlsShown ? 1 : 0
+        visible: opacity > 0 || root.controlsShown
+        enabled: root.controlsShown
+        Behavior on opacity {
+            enabled: root.visible && !Theme.reduceMotion
+            NumberAnimation { duration: Theme.menuMotionMs; easing.type: Easing.OutQuad }
+        }
         HoverHandler { id: barHover; onHoveredChanged: if (!hovered && !progress.pressed) idle.restart() }
         MouseArea { anchors.fill: parent }
         RowLayout {

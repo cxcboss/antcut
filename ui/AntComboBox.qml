@@ -32,6 +32,7 @@ ComboBox {
     }
     popup: Popup {
         id: choices
+        PopupEnter { target: choices }
         z: Theme.transientMenuLayer
         parent: Overlay.overlay
         popupType: Popup.Item

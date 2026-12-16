@@ -369,6 +369,28 @@ int main(int argc, char **argv) {
         check(clips().size() == count && !clip(first)["disabled"].toBool() &&
                   draft->property("text").toString().contains("v ") && !media.playing(),
               "typing shield");
+        const auto draftPoint = draft->mapToScene(draft->boundingRect().center()).toPoint();
+        const auto unsent = draft->property("text");
+        QTest::mouseMove(win, draftPoint);
+        QTest::mouseMove(win, immediateHover);
+        QTest::keyClick(win, Qt::Key_Space);
+        check(media.playing() && !draft->hasActiveFocus(), "hover takes playback back without a click");
+        key(Qt::Key_Space);
+        check(!media.playing(), "pause after leaving chat");
+        seek(1500);
+        key(Qt::Key_B, cmd);
+        check(clips().size() == count + 1, "split after leaving chat");
+        key(Qt::Key_Z, cmd);
+        check(clips().size() == count && draft->property("text") == unsent, "undo split leaves draft intact");
+        studio.setSelectedClipId(first);
+        key(Qt::Key_Backspace);
+        check(clip(first).isEmpty() && draft->property("text") == unsent, "delete targets timeline");
+        key(Qt::Key_Z, cmd);
+        check(!clip(first).isEmpty() && clips().size() == count, "undo deletion");
+        studio.setSelectedClipId(first);
+        QTest::mouseMove(win, draftPoint);
+        QTest::mouseClick(win, Qt::LeftButton, Qt::NoModifier, draftPoint);
+        check(draft->hasActiveFocus() && draft->property("text") == unsent, "one click resumes draft");
         win->contentItem()->forceActiveFocus();
         Store database(sandbox.path());
         const auto *previewCanvas = win->findChild<QQuickItem *>("playerPreviewCanvas");

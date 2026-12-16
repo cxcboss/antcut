@@ -141,12 +141,32 @@ Item {
             mouseClick(tile, tile.width / 2, 20)
             mouseMove(stage, 10, 10)
             tryCompare(stage, "sourceAssetId", asset.id)
+            mouseDoubleClickSequence(item("playerPreviewCanvas"), 35, 35)
+            verify(!item("fullscreenPreview").visible)
+            compare(stage.sourceAssetId, asset.id)
             mouseClick(item("returnToTimelinePreview"))
             compare(stage.sourceAssetId, "")
             compare(media.positionMs, 400)
             compare(studio.project.clips.length, 1)
         }
 
+        function test_doubleClickPreview() {
+            const canvas = item("playerPreviewCanvas")
+            const full = item("fullscreenPreview")
+            inspectorFixture.startLogFolderCheck()
+            try {
+                mouseDoubleClickSequence(canvas, 30, 30)
+                tryCompare(full, "visible", true)
+                verify(inspectorFixture.projectLogContains("editor.preview_mode", "result", "fullscreen"))
+                mouseDoubleClickSequence(full, 30, 30)
+                tryCompare(full, "visible", false)
+                verify(inspectorFixture.projectLogContains("editor.preview_mode", "result", "workspace"))
+                compare(media.positionMs, 400)
+                verify(canvas.visible)
+            } finally {
+                inspectorFixture.stopLogFolderCheck()
+            }
+        }
         function test_fullscreenControlsAndExit() {
             mouseClick(item("playerFullscreen"))
             const stage = item("fullscreenPreview")

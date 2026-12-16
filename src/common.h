@@ -106,6 +106,17 @@ inline void copyStyleDimension(QJsonObject &dest, const QJsonObject &src, const 
         return;
     dest[dim] = src[dim];
     if (dim == "writing") {
+        // Mixed styles keep the destination's cut and caption analysis, but
+        // the narrator and speech examples belong to the selected writer.
+        auto study = dest.value("referenceStudy").toObject();
+        const auto writer = src.value("referenceStudy").toObject();
+        for (auto key : {"narrative", "writingRules", "writingExample", "writingStudied"})
+            study.insert(key, writer.value(key));
+        if (!study.isEmpty()) {
+            const auto samples = writer.value("writingStudied").toBool(true) ? writer.value("examples").toArray() : QJsonArray{};
+            study["writingSamples"] = writer.value("writingSamples").toArray(samples);
+            dest["referenceStudy"] = study;
+        } else dest.remove("referenceStudy");
         for (auto key : {"writingExample", "learnedWritingExample"}) {
             if (src.contains(key))
                 dest[key] = src[key];

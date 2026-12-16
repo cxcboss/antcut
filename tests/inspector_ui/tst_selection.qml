@@ -87,6 +87,27 @@ Item {
                     inspectorTests.observedStages.push(task.progress)
             }
         }
+        function test_styleCardAudition() {
+            studio.goHome()
+            studio.saveStyle({id:"plain", voicePreset:"system"})
+            const selected = studio.activeStyleId
+            app.showManager("剪辑风格")
+            const dialog = findChild(app, "managementDialog")
+            tryCompare(dialog, "opened", true)
+            if (!studio.reduceMotion) tryVerify(() => dialog.opacity > 0 && dialog.opacity < 1)
+            dialog.close()
+            app.showManager("剪辑风格")
+            tryCompare(dialog, "opened", true)
+            tryCompare(dialog, "opacity", 1)
+            const listen = findVisible(dialog.contentItem, "styleListen_plain")
+            verify(!!listen && listen.enabled)
+            mouseClick(listen)
+            tryCompare(listen, "text", "停止")
+            compare(studio.previewVoiceId, "system")
+            mouseClick(listen)
+            tryCompare(studio, "previewVoiceId", "")
+            compare(studio.activeStyleId, selected)
+        }
         function test_referenceLearning() {
             studio.goHome()
             const route = inspectorFixture.configureStyleCloud()
@@ -142,6 +163,13 @@ Item {
             tryCompare(referenceSaved, "count", 3, 10000)
             tryVerify(ready)
 
+            mouseClick(control("edit_plain"))
+            tryCompare(editor, "visible", true)
+            const notes = findChild(editor.contentItem, "styleSceneStudy")
+            tryVerify(() => notes.text.includes("叙述人称与视角") && notes.text.includes("第一人称参与者")
+                      && notes.text.includes("角色取名与称呼") && notes.text.includes("按角色的动作起绰号"))
+            editor.reject()
+            tryCompare(editor, "visible", false)
             const committed = style().version
             studio.importVoiceReference("plain", script)
             tryVerify(() => task().status === "failed", 10000)
@@ -255,6 +283,11 @@ Item {
                 tryVerify(() => !!rowControl("edit"))
                 verify(!rowControl("learningLabel") && !rowControl("learningSpinner"))
                 compare(app.managerPanel.styleRecords.length, before + 1)
+                tryVerify(() => rowControl("styleCover")?.status === Image.Ready)
+                verify(rowControl("styleExample").text.length > 2)
+                verify(findVisible(app.managerPanel, "styleTrait_" + id + "_视角").text.includes("第一人称参与者"))
+                verify(findVisible(app.managerPanel, "styleTrait_" + id + "_称呼").text.includes("绰号"))
+                tryVerify(() => rowControl("styleExample").mapToItem(view, 0, rowControl("styleExample").height).y <= view.height)
                 capture("学习完成")
                 const style = studio.styles.find(row => row.id === id)
                 compare(style.name, "样片新风格")

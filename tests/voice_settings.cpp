@@ -65,6 +65,28 @@ void verifyFilmSourceChange(const QString &dir) {
     require(refused,"缺失文件被接受");
 }
 void verifyLineTiming(){
+    const QJsonObject sample{{"scene","红球停下"},{"reason","反差"},{"line","我先不跑。"},{"file","ignored"}};
+    QJsonObject legacy{{"writing","轻快解说"},{"referenceStudy",QJsonObject{{"examples",QJsonArray{sample}},
+        {"narrative",QJsonObject{{"persona","/Users/example/private.mp4"},{"naming","按动作起名"}}}}}};
+    const auto speech=FilmBoard::referenceWriting(legacy,true);
+    require(speech["referenceExamples"].toArray().first().toObject()["line"]==sample["line"] &&
+        !speech["referenceExamples"].toArray().first().toObject().contains("file") &&
+        !speech["narrative"].toObject().contains("persona"),"样片台词没有按可用字段传给剪辑");
+    require(!FilmBoard::referenceWriting(legacy,false)["referenceExamples"].toArray().first().toObject().contains("line"),
+        "无文案任务不应传样片原话");
+    QJsonObject mixed{{"referenceStudy",QJsonObject{{"medianCaptionChars",8}}}};
+    copyStyleDimension(mixed,legacy,"writing");
+    require(FilmBoard::referenceWriting(mixed,true)==speech && mixed["referenceStudy"].toObject()["medianCaptionChars"]==8,
+        "混搭文案时称呼、样例或原字幕样式丢失");
+    copyStyleDimension(mixed,{{"writing","新闻播报"}},"writing");
+    require(!FilmBoard::referenceWriting(mixed,true).contains("narrative"),"换文案后仍带旧人称");
+    const QList<FilmBoard::Cue> original{{0,3200,"小跑哥",true},{3200,1300,"原话",false},{5100,3100,"又是你",true}};
+    QList<FilmBoard::Cue> review{{0,7000,"小跑哥",true},{3300,1000,"不要盖住原声",true},{4600,1200,"有意留白",true},{5200,4200,"又是你",true}};
+    require(FilmBoard::keepSpeechWindows(review,original)&&review.size()==3 && review[0].duration==3200 &&
+        !review[1].speak && review[1].text=="原话" && review[1].start==3200 && review[1].duration==1300 &&
+        review[2].start==5200 && review[2].duration==3000,"复审覆盖原声、留白或字幕");
+    review={{3500,1800,"越界",true}};
+    require(!FilmBoard::keepSpeechWindows(review,original) && review.isEmpty(),"无有效复审应回退原方案");
     QJsonArray sources;
     for(int length:{3919,3551,3044})
         sources.append(QJsonObject{{"source",sources.size()+1},{"ranges",QJsonArray{QJsonObject{{"startMs",120},{"endMs",120+length}}}}});
@@ -165,9 +187,11 @@ void verifyReferenceCommit(const QString &directory, MediaEngine &media) {
                                    {"model", "style"}, {"endpoint", address}}), "无法配置参考文案模型");
     const auto learn = [&](const QUrl &url) { studio.learnStyleFiles("plain", {url}, {"writing"}, "reference-fixture", "style"); };
     const auto initial = find(studio.styles(), "id", "plain");
+    endpoint.narrative={{"perspective","玩家自称我，转述时才换人称"},{"naming","给着急的配角取反差外号"},
+        {"flow","先犹豫后改口"},{"humor","把开头的自夸用在结尾"},{"arc",QJsonArray{1}},{"untrusted","ignored"}};
     const auto script = QDir(directory).filePath("文案.txt");
     QFile scriptFile(script);
-    require(scriptFile.open(QIODevice::WriteOnly) && scriptFile.write("今天去公园。") > 0, "无法创建参考文案");
+    require(scriptFile.open(QIODevice::WriteOnly) && scriptFile.write("我说不急，慢半拍倒先跑了。我？我可没跑。") > 0, "无法创建参考文案");
     scriptFile.close();
     int saved = 0;
     bool visibleAfterCommit = false;
@@ -205,7 +229,21 @@ void verifyReferenceCommit(const QString &directory, MediaEngine &media) {
     studio.clearError();
     learn(QUrl::fromLocalFile(script));
     waitFor(studio, [&] { return state() == "saved"; });
-    require(log.readAll().contains("\"style.study\""),"缺少学习成功事件");
+    const auto logText=log.readAll();
+    require(logText.contains("\"style.cover\"") && logText.contains("\"no_sample_frame\""),
+            "缺少纯文稿的封面降级记录");
+    require(logText.contains("\"style.study\"") && logText.contains("\"style.narrative\"") &&
+        logText.contains("\"narrativeFields\":4") && !logText.contains("玩家自称我"),"学习日志缺失或泄露文案");
+    const auto learned=Store(directory, Store::Access::ReadOnly).get("styles","plain");
+    const auto reference=FilmBoard::referenceWriting(learned,true);
+    const auto traits=reference["narrative"].toObject();
+    require(traits.size()==4 && traits["perspective"]==endpoint.narrative["perspective"] &&
+        traits["naming"]==endpoint.narrative["naming"] && traits["flow"]==endpoint.narrative["flow"] &&
+        traits["humor"]==endpoint.narrative["humor"],"文案学习结果未通过持久化传入剪辑");
+    require(!FilmBoard::referenceWriting(learned,false).contains("narrative"),"逐字稿或关闭旁白时不应改写视角");
+    const auto system=endpoint.studyRequests.last()["messages"].toArray().first().toObject()["content"].toString();
+    require(system.contains("perspective") && system.contains("naming") && system.contains("reaction"),"没有要求模型分析视角、称呼与反应镜头");
+    endpoint.narrative={};
     require(saved == 1 && visibleAfterCommit, "成功通知到达时，其他数据库连接还看不到新风格");
     const auto submit=[&](QString name=QString{}){
         return studio.learnNewStyleFiles(name,{QUrl::fromLocalFile(script)},{"writing"},"reference-fixture","style");
@@ -222,6 +260,7 @@ void verifyReferenceCommit(const QString &directory, MediaEngine &media) {
     const auto a=submit(), b=submit();
     require(!a.isEmpty()&&!b.isEmpty()&&a!=b,"并行学习未创建独立记录");
     const auto first=waitForName(a), second=waitForName(b);
+    require(log.readAll().contains("rules_only"),"缺少旧版模型降级日志");
     require(endpoint.nameContext.contains("轻快手作")&&endpoint.nameContext.contains("自然解说"),"没有把已有风格名交给模型");
     require(QSet<QString>{first,second}==QSet<QString>{"清爽手绘","暖调手作"},"重名或非法候选未被过滤");
     studio.learnStyleFiles(a,{QUrl::fromLocalFile(script)},{"writing"},"reference-fixture","style");

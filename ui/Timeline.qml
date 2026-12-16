@@ -134,6 +134,7 @@ Panel {
     Component.onDestruction: if (ownsHoverFrame && media) media.clearHoverPreview()
 
     function resetProjectView() {
+        zoomMotion.stop()
         zoom = initialZoom()
         blade = false
         selectionAnchor = ""
@@ -520,15 +521,44 @@ Panel {
         else if (selectedIds.length > 1)
             studio.perform("removeClips", {clipIds: selectedIds, ripple: magnetic})
     }
-    function changeZoom(value, gestureX) {
+    // Animate discrete buttons only. Pinch, wheel and slider follow the hand directly.
+    NumberAnimation {
+        id: zoomMotion
+        target: root
+        property: "zoom"
+        duration: Theme.dialogMotionMs
+        easing.type: Easing.OutCubic
+        property real anchor
+        property real time
+    }
+    onZoomChanged: if (zoomMotion.running) positionZoom()
+    function positionZoom() {
+        trackScroll.contentX = Math.max(0, Math.min(rulerWidth - trackScroll.width,
+            zoomMotion.time * scale - zoomMotion.anchor))
+    }
+    function stepZoom(factor) {
+        const base = zoomMotion.running ? zoomMotion.to : zoom
+        changeZoom(factor ? base * factor : 1, undefined, true)
+    }
+    function changeZoom(value, gestureX, animate = false) {
+        zoomMotion.stop()
+        trackScroll.cancelFlick()
         const playheadX = media.positionMs * scale
         const visibleX = playheadX - trackScroll.contentX
         const anchor = gestureX === undefined
             ? (visibleX >= 0 && visibleX <= trackScroll.width ? visibleX : trackScroll.width / 2)
             : Math.max(0, Math.min(trackScroll.width, gestureX))
-        const time = (anchor + trackScroll.contentX) / scale
-        zoom = Math.max(1, Math.min(32, value))
-        trackScroll.contentX = Math.max(0, Math.min(rulerWidth - trackScroll.width, time * scale - anchor))
+        zoomMotion.anchor = anchor
+        zoomMotion.time = (anchor + trackScroll.contentX) / scale
+        const next = Math.max(1, Math.min(32, value))
+        if (animate && !Theme.reduceMotion && next !== zoom) {
+            zoomMotion.from = zoom
+            zoomMotion.to = next
+            zoomMotion.start()
+        } else {
+            zoom = next
+            positionZoom()
+        }
     }
     function seekFrame(frames) {
         const fps = studio.project.fps || 30
@@ -554,10 +584,12 @@ Panel {
         return edges.sort((a, b) => a.time - b.time)
     }
     function snapPosition(at, clip) {
-        if (!snapping || !scale) return Math.max(0, Math.round(at))
+        const free = { start: Math.max(0, Math.round(at)), guide: -1 }
+        if (!snapping || !scale) return free
         const radius = 8 / scale
         let delta = radius, offset = 0, bestOrder = Infinity
         function consider(distance, rank) {
+            if (at + distance < 0) return
             const magnitude = Math.abs(distance)
             if (magnitude < delta || (magnitude === delta && magnitude < radius && rank < bestOrder)) {
                 delta = magnitude
@@ -581,7 +613,9 @@ Panel {
                 if (edge.id !== clip.id) consider(edge.time - time, edge.order * 2 + end)
             }
         }
-        return Math.max(0, Math.round(at + offset))
+        if (bestOrder === Infinity) return free
+        const start = Math.round(at + offset)
+        return { start, guide: start + ((bestOrder & 1) ? clip.durationMs : 0) }
     }
     ColumnLayout {
         anchors.fill: parent
@@ -649,7 +683,7 @@ Panel {
                 glyph: "editMinus"
                 plain: true
                 hint: "缩小时间线"
-                onClicked: root.changeZoom(root.zoom / 1.5)
+                onClicked: root.stepZoom(1 / 1.5)
             }
             AntSlider {
                 Layout.preferredWidth: 74
@@ -662,13 +696,14 @@ Panel {
                 glyph: "editPlus1"
                 plain: true
                 hint: "放大时间线"
-                onClicked: root.changeZoom(root.zoom * 1.5)
+                objectName: "zoomTimelineIn"
+                onClicked: root.stepZoom(1.5)
             }
             ActionButton {
                 glyph: "editFit"
                 plain: true
                 hint: "适应窗口"
-                onClicked: root.changeZoom(1)
+                onClicked: root.stepZoom(0)
             }
         }
         Rectangle {
@@ -1184,8 +1219,8 @@ Panel {
                                 }
                                 function flashEdit(start, operation, duration) {
                                     flashMotion.stop()
-                                    editFlash.x = Math.max(0, start * root.scale - (operation === "cut" ? 2 : 0))
-                                    editFlash.width = operation === "cut" ? 4 : Math.max(6, duration * root.scale)
+                                    editFlash.atMs = start
+                                    editFlash.spanMs = operation === "cut" ? 0 : duration
                                     editFlash.border.color = operation === "remove" ? Theme.danger : Theme.focus
                                     editFlash.color = operation === "cut" ? Theme.focus : "transparent"
                                     editFlash.opacity = 1
@@ -1193,6 +1228,10 @@ Panel {
                                 }
                                 Rectangle {
                                     id: editFlash
+                                    property real atMs: 0
+                                    property real spanMs: 0
+                                    x: Math.max(0, atMs * root.scale - (spanMs ? 0 : 2))
+                                    width: spanMs ? Math.max(6, spanMs * root.scale) : 4
                                     objectName: "timelineEditMark-" + lane.trackType
                                     z: 6
                                     y: 2
@@ -1205,7 +1244,7 @@ Panel {
                                 SequentialAnimation {
                                     id: flashMotion
                                     PauseAnimation { duration: Theme.reduceMotion ? 490 : 190 }
-                                    NumberAnimation { target: editFlash; property: "opacity"; to: 0; duration: Theme.reduceMotion ? 0 : 250 }
+                                    NumberAnimation { target: editFlash; property: "opacity"; to: 0; duration: Theme.reduceMotion ? 0 : 250; easing.type: Easing.OutQuad }
                                 }
                                 // Keep adjacent clips mounted while scrolling between viewport-sized pages.
                                 readonly property int page: Math.floor(trackScroll.contentX / Math.max(320,trackScroll.width))
@@ -1399,11 +1438,14 @@ Panel {
                                         property real shift: 0
                                         property real trimOffset: 0
                                         readonly property bool moving: Math.abs(shift) > 3
+                                        readonly property var landing: moving
+                                            ? root.snapPosition(modelData.startMs + shift / root.scale, modelData)
+                                            : ({ start: modelData.startMs, guide: -1 })
                                         readonly property string clipName: modelData.track === "sticker"
                                             ? (modelData.graphic?.title || modelData.stickerText || StickerCatalog.templates.find(art => art.id === modelData.stickerId)?.name || "贴纸")
                                             : modelData.text || asset.name || "片段"
                                         z: moving || trimGrip.pressed ? 5 : root.selection === modelData.id ? 3 : marked ? 2 : 1
-                                        x: displayedStart * root.scale + shift +
+                                        x: (moving ? landing.start : displayedStart) * root.scale +
                                            (exiting ? Math.max(6, displayedDuration * root.scale) * .44 * (1 - reveal) : 0)
                                         y: moving && !Theme.reduceMotion ? 1 : 3
                                         width: Math.max(6, (displayedDuration + trimOffset) * root.scale) * (0.12 + 0.88 * reveal)
@@ -1493,9 +1535,10 @@ Panel {
                                         }
                                         Rectangle {
                                             parent: lane
-                                            z: 4
-                                            visible: block.moving && block.enabled && lane.visible
-                                            x: visible ? root.snapPosition(block.modelData.startMs + block.shift / root.scale, block.modelData) * root.scale : 0
+                                            z: 6
+                                            objectName: "snapGuide-" + block.modelData.id
+                                            visible: block.moving && block.landing.guide >= 0 && block.enabled && lane.visible
+                                            x: block.landing.guide * root.scale - 1
                                             width: 2
                                             height: lane.height
                                             color: Theme.focus
@@ -1553,7 +1596,8 @@ Panel {
                                                     return
                                                 }
                                                 const point = mapToItem(trackScroll, m.x, m.y)
-                                                const d = block.shift
+                                                const dragged = block.moving
+                                                const destination = block.landing.start
                                                 const vertical = Math.abs(point.y - initialY) >= 14
                                                 block.shift = 0
                                                 root.trackMoveY = -1
@@ -1565,14 +1609,13 @@ Panel {
                                                         media.seek(at)
                                                         studio.perform("split", {clipId: block.modelData.id, atMs: at})
                                                     }
-                                                } else if (Math.abs(d) > 3 || vertical) {
-                                                    // Continue from the pointer on release, including when video placement snaps.
+                                                } else if (dragged || vertical) {
                                                     startMotion.stop()
-                                                    block.displayedStart += d / root.scale
+                                                    block.displayedStart = destination
                                                     const placement = vertical ? root.dropPlacement(block.modelData.track, point.y) : ({})
                                                     studio.perform("move", Object.assign(placement, {
                                                         clipId: block.modelData.id,
-                                                        startMs: root.snapPosition(block.modelData.startMs + d / root.scale, block.modelData),
+                                                        startMs: destination,
                                                         magnetic: root.magnetic
                                                     }))
                                                     if (!startMotion.running) block.displayedStart = block.modelData.startMs
@@ -1585,7 +1628,7 @@ Panel {
                                                 root.trackMoveY = -1
                                                 if (block.moving && !Theme.reduceMotion) {
                                                     startMotion.stop()
-                                                    startMotion.from = block.displayedStart + block.shift / root.scale
+                                                    startMotion.from = block.landing.start
                                                     startMotion.to = block.modelData.startMs
                                                     startMotion.start()
                                                 }

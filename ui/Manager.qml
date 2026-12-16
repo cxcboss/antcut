@@ -90,6 +90,8 @@ Item {
         previewSlot = slot
         studio.previewVoice(presetId, styleId, draftReferencePreset || "")
     }
+    readonly property bool showingStyles: visible && section === "剪辑风格"
+    onShowingStylesChanged: if (showingStyles && !studio.voiceModel.installed) studio.refreshVoiceModel()
     onVisibleChanged: {
         if (!visible && previewSlot)
             stopPreview()
@@ -318,6 +320,7 @@ Item {
         }
         ListView {
             id: list
+            displayMarginEnd: root.section === "剪辑风格" ? 220 : 0
             objectName: "managerList"
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -340,8 +343,33 @@ Item {
                     readonly property var record: root.styleRecords[index] || ({})
                     readonly property var task: record.id ? studio.referenceTasks[record.id] || ({}) : ({})
                     readonly property bool learning: task.status === "running"
+                    readonly property var study: record.referenceStudy || ({})
+                    readonly property var traits: study.narrative || ({})
+                    readonly property string example: String(record.writingExample ||
+                        (study.examples || []).find(e => e.line)?.line || record.learnedWritingExample ||
+                        study.writingExample || "").split(/\r?\n/).find(line => line.trim()) || ""
+                    readonly property var voice: root.voiceSource(record)
+                    readonly property string preset: root.auditionFor(voice)
+                    readonly property string slot: "card_" + record.id
+                    readonly property bool listening: root.previewSlot === slot && !!preset && studio.previewVoiceId === preset
+                    readonly property bool cloud: /^(fish|azure):/.test(preset)
                     width: list.width - 12
-                    height: Theme.controlSm * 2
+                    height: Math.max(Theme.controlSm * 2, description.implicitHeight + 24, cover.visible ? 94 : 0)
+                    // A finished card grows in place. Keep its last line in view only
+                    // when the user is still looking at the selected learning task.
+                    onHeightChanged: {
+                        if (!record.id || learning || root.selectedStyleId !== record.id || height <= Theme.controlSm * 2) return
+                        fitCard.restart()
+                    }
+                    Timer {
+                        id: fitCard
+                        interval: 0
+                        onTriggered: {
+                            if (root.selectedStyleId === summary.record.id && summary.y >= list.contentY &&
+                                    summary.y < list.contentY + list.height && summary.y + summary.height > list.contentY + list.height &&
+                                    !list.moving) root.revealStyle(summary.record.id)
+                        }
+                    }
                     radius: Theme.controlRadius
                     color: Theme.inset
                     border.color: summary.learning && root.selectedStyleId === record.id ? Theme.focus : Theme.line
@@ -349,8 +377,23 @@ Item {
                         anchors.fill: parent
                         anchors.margins: 12
                         spacing: 12
+                        Image {
+                            id: cover
+                            objectName: "styleCover_" + summary.record.id
+                            visible: !!summary.record.coverUrl && status !== Image.Error && summary.width > 460
+                            Layout.preferredWidth: 102
+                            Layout.preferredHeight: 70
+                            source: summary.record.coverUrl || ""
+                            asynchronous: true
+                            sourceSize: Qt.size(306, 210)
+                            fillMode: Image.PreserveAspectFit
+                            clip: true
+                            Accessible.name: "参考样片封面"
+                        }
                         ColumnLayout {
+                            id: description
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             spacing: 4
                             LabelText {
                                 Layout.fillWidth: true
@@ -358,13 +401,46 @@ Item {
                                 font.weight: Font.DemiBold
                                 text: summary.record.name || ""
                             }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+                                visible: !!(summary.traits.perspective || summary.traits.humor || summary.traits.naming)
+                                Repeater {
+                                    model: [
+                                        ["视角", summary.traits.perspective],
+                                        ["幽默", summary.traits.humor],
+                                        ["称呼", summary.traits.naming]
+                                    ].filter(pair => !!pair[1])
+                                    LabelText {
+                                        required property var modelData
+                                        objectName: "styleTrait_" + summary.record.id + "_" + modelData[0]
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        text: modelData[0] + " · " + modelData[1]
+                                        font.pixelSize: 12
+                                        color: Theme.focus
+                                        HoverHandler { id: traitHover }
+                                        ToolTip.visible: truncated && traitHover.hovered
+                                        ToolTip.delay: 350
+                                        ToolTip.text: text.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                                    }
+                                }
+                            }
+                            LabelText {
+                                objectName: "styleExample_" + summary.record.id
+                                Layout.fillWidth: true
+                                visible: !!summary.example
+                                text: "“" + summary.example + "”"
+                                font.pixelSize: 13
+                            }
                             LabelText {
                                 Layout.fillWidth: true
                                 objectName: "styleDescription_" + summary.record.id
                                 color: summary.task.status === "failed" ? Theme.danger : Theme.secondary
                                 font.pixelSize: 12
                                 text: summary.learning || summary.task.status === "failed" ? summary.task.phase :
-                                    [summary.record.writing,summary.record.pace].filter(Boolean)
+                                    root.previewSlot === summary.slot && studio.previewVoiceStatus ? studio.previewVoiceStatus :
+                                    [summary.record.pace,summary.record.writing].filter(Boolean)
                                     .map(t => String(t).slice(0,100).replace(/\s+/g," ")).join(" · ") ||
                                     summary.record.voice || "自定义风格"
                             }
@@ -381,6 +457,18 @@ Item {
                                 Accessible.role: Accessible.StaticText
                                 Accessible.name: text
                             }
+                        }
+                        ActionButton {
+                            objectName: "styleListen_" + summary.record.id
+                            visible: !summary.learning && !!summary.preset
+                            enabled: !summary.learning && (summary.listening || root.canPreview(summary.preset, summary.voice))
+                            text: summary.listening ? "停止" : summary.cloud ? "云试听" : "试听"
+                            hint: summary.cloud ? "通过所选配音服务生成试听" : "试听这个风格的配音"
+                            HoverHandler { id: unavailable; enabled: !parent.enabled }
+                            ToolTip.visible: unavailable.hovered || (enabled && hovered)
+                            ToolTip.text: enabled ? hint : "请先安装配音模型或在编辑中选择可用音色"
+                            Accessible.name: text + " " + (summary.record.name || "")
+                            onClicked: root.togglePreview(summary.slot, summary.preset, summary.voice.id, summary.voice.voicePreset)
                         }
                         ActionButton {
                             visible: !summary.learning
@@ -684,6 +772,17 @@ Item {
                             lines.push("扫描画面 " + Math.round(rhythm.visualScanMs / 1000) + " 秒，明显变化 " + rhythm.strongChanges + " 处（含运动与闪光）")
                         if (study.captionLines !== undefined)
                             lines.push(study.captionLines ? "核对字幕 " + study.captionLines + " 句，典型行长 " + study.medianCaptionChars + " 字" : "未找到稳定字幕，沿用原设置")
+                        const traits = study.narrative || ({})
+                        for (const [key, label] of [
+                            ["perspective", "叙述人称与视角"], ["naming", "角色取名与称呼"],
+                            ["persona", "讲述者性格"], ["roles", "角色关系与对白"],
+                            ["audience", "观众互动"], ["diction", "用词与口头禅"],
+                            ["flow", "连读与停顿"], ["humor", "幽默与回扣"],
+                            ["arc", "开场、转折与收尾"], ["emotion", "情绪与语气"],
+                            ["reaction", "动作与反应镜头"], ["sound", "原声与留白"]
+                        ]) {
+                            if (traits[key]) lines.push(label + "\n" + traits[key])
+                        }
                         if (study.packagingRules?.length) lines.push("画面包装\n" + study.packagingRules.join("\n"))
                         if (study.writingRules?.length) lines.push("文案规则\n" + study.writingRules.join("\n"))
                         if (study.editingRules?.length) lines.push("剪辑规则\n" + study.editingRules.join("\n"))
@@ -1136,7 +1235,7 @@ Item {
                 AntCheckBox {
                     visible: studyOptions.checked
                     id: writing
-                    text: "文案"
+                    text: "文案（人称、角色称呼、语气与幽默等）"
                     checked: true
                 }
                 AntCheckBox {

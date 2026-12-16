@@ -149,7 +149,9 @@ Item {
     }
     MouseArea {
         id: blocker
-        enabled: root.coversAll()
+        // A disabled MouseArea can still block hover through its child handler.
+        visible: root.coversAll()
+        enabled: visible
         objectName: "assistantEditPointerBlocker"
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons

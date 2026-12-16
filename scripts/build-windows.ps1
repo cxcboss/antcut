@@ -6,6 +6,7 @@ param(
     [switch]$Test,
     [switch]$RustTimeline,
     [switch]$RustTarget,
+    [switch]$ReleaseValidation,
     [switch]$CandidateGate
 )
 
@@ -22,6 +23,19 @@ if ($CandidateGate) {
     }
     if (Test-Path $build) { throw 'Candidate gate must start with a clean build directory' }
     if (Test-Path $output) { throw 'Candidate gate must start with a clean dist directory' }
+}
+# The distribution suite runs on a clean hosted Windows machine. The full
+# regression and experimental candidate builds keep their own prerequisites.
+if ($ReleaseValidation) {
+    if (!$Test -or !$Package -or $CandidateGate -or $RustTimeline -or $RustTarget) {
+        throw 'Release validation requires the standard packaged build with tests'
+    }
+    $releaseTests = @(
+        'diagnostics_test','beat_draft','finish_tools','source_analysis','motion_flow',
+        'audio_library_test','release_update_test','transcription_test','home_workflow',
+        'mimo_style_plan','mimo_style_verify','mimo_style_starter','windows_media',
+        'provider_style_dimensions_unit','replay_store_test','caption_timing_test','timeline_gap_parity'
+    )
 }
 if ($Test) { $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot 'Fonts' }
 
@@ -267,8 +281,9 @@ function Test-Package([string]$Archive, [string]$Work) {
             stickers = @()
             workbench = @()
             shot_search = @()
-            preview_modes = @('PreviewModes::test_importedMaterialCategories')
-            chat_presentation = @('ChatPresentation::test_sendKeepsRejectedDraftAndPreventsDuplicate', 'ChatPresentation::test_stopDuringDispatch')
+            preview_modes = @('PreviewModes::test_importedMaterialCategories', 'PreviewModes::test_doubleClickPreview')
+            edit_motion = @('CommittedEditMotion::test_anchoredZoomAndEndSnap')
+            chat_presentation = @('ChatPresentation::test_sendKeepsRejectedDraftAndPreventsDuplicate', 'ChatPresentation::test_stopDuringDispatch', 'ChatPresentation::test_assistantShortcutFocus', 'ChatPresentation::test_continuousPanels')
         }
         foreach ($suite in $checks.Keys) {
             $report = "$Work/inspector-$suite.txt"
@@ -415,7 +430,12 @@ foreach ($expectedFlag in @("ANTCUT_RUST_TIMELINE:BOOL=$rustTimelineOption", "AN
     if ($cache -notcontains $expectedFlag) { throw "Unexpected Rust build flag: $expectedFlag" }
     Write-Output $expectedFlag
 }
-Invoke-Checked cmake @('--build', $build, '--config', 'Release', '--parallel')
+$buildArgs = @('--build', $build, '--config', 'Release', '--parallel')
+if ($ReleaseValidation) {
+    $buildArgs += @('--target', 'AntCut', 'inspector_ui', 'shot_search', 'chat_routing')
+    $buildArgs += @($releaseTests | Where-Object { $_ -notlike 'mimo_style_*' })
+}
+Invoke-Checked cmake $buildArgs
 if (!$Test -and !$Package) { return }
 
 # Upstream retains month-end archives for two years and other daily archives for only 14 days.
@@ -491,6 +511,13 @@ function Test-CompiledNative([string]$RuntimeRoot = "") {
         # shot_search exercises the shipped visual model and runs inside Test-Package.
         $ctestArgs = @('--test-dir', $build, '-C', 'Release', '--output-on-failure', '-E', '^shot_search$')
         if ($CandidateGate) { $ctestArgs += @('--no-tests=error','-LE','^candidate-package$','--output-junit', "$env:ANTCUT_GATE_STATE/evidence/ctest.xml") }
+        if ($ReleaseValidation) {
+            $ctestArgs += @('--no-tests=error','-R', ('^(' + ($releaseTests -join '|') + ')$'))
+            $inventory = & ctest @ctestArgs --show-only=json-v1 | Out-String | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or (Compare-Object $releaseTests $inventory.tests.name)) {
+                throw 'Windows distribution test inventory mismatch'
+            }
+        }
         Invoke-Checked ctest $ctestArgs
     } finally {
         $env:PATH = $originalPath

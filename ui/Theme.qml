@@ -5,6 +5,9 @@ import QtCore
 QtObject {
     id: theme
     readonly property bool reduceMotion: typeof studio !== "undefined" && !!studio.reduceMotion
+    readonly property int menuMotionMs: 110
+    readonly property int dialogMotionMs: 170
+    readonly property int disclosureMotionMs: 220
     property string mode: "system"
     readonly property bool dark: mode === "dark" || (mode === "system" && Application.styleHints.colorScheme === Qt.Dark)
 

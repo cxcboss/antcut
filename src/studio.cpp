@@ -462,7 +462,32 @@ QVariantList Studio::jobs() const {
     return newest(db.list("jobHeads"), "createdAt");
 }
 QVariantList Studio::styles() const {
-    return db.list("styles").toVariantList();
+    auto rows = db.list("styles").toVariantList();
+    // Resolve only local cache keys. Keep URLs out of saved styles and worker requests.
+    static const QRegularExpression digest(QStringLiteral("\\A[0-9a-f]{64}\\z"));
+    for (auto &value : rows) {
+        auto row = value.toMap();
+        const auto features = row.value("features").toMap();
+        const auto key = features.value("coverHash").toString();
+        QString path;
+        if (digest.match(key).hasMatch())
+            path = directory + "/analysis/style-covers/" + key + ".jpg";
+        else {
+            // Older untrimmed samples may already have an imported media cover.
+            const auto refs = features.value("references").toList();
+            for (auto it = refs.crbegin(); it != refs.crend(); ++it) {
+                const auto ref = it->toMap();
+                const auto hash = ref.value("hash").toString();
+                if (!ref.contains("study") || !digest.match(hash).hasMatch()) continue;
+                path = directory + "/covers/" + hash + "-v2.png";
+                if (QFileInfo(path).isFile()) break;
+            }
+        }
+        row.remove("coverUrl");
+        if (!path.isEmpty() && QFileInfo(path).isFile()) row["coverUrl"] = QUrl::fromLocalFile(path);
+        value = row;
+    }
+    return rows;
 }
 QVariantList Studio::connections() const {
     return db.list("connections").toVariantList();
@@ -922,6 +947,23 @@ void Studio::projectWorkspaceReady(const QString &id) {
     const auto elapsed = projectOpenTime.elapsed();
     projectOpenTime.invalidate();
     emit projectViewPrepared(id, elapsed);
+}
+
+void Studio::reportPreviewMode(bool fullscreen, bool blocked) {
+    if (projectId().isEmpty()) return;
+    QJsonObject data{{"projectId", Diagnostics::id(projectId())},
+                     {"result", blocked ? "blocked" : fullscreen ? "fullscreen" : "workspace"}};
+    if (blocked) data["reason"] = "interaction_locked";
+    Diagnostics::record("editor.preview_mode", data);
+}
+
+void Studio::reportEditorFocusTransfer(bool transferred, bool locked) {
+    if (projectId().isEmpty()) return;
+    QJsonObject data{{"projectId", Diagnostics::id(projectId())},
+                     {"result", transferred ? "transferred" : "retained"}};
+    if (!transferred) data["reason"] = locked ? "interaction_locked" : "focus_unchanged";
+    Diagnostics::record("editor.focus_transfer", data,
+                        transferred || locked ? Diagnostics::Level::Info : Diagnostics::Level::Warning);
 }
 
 void Studio::goHome() {

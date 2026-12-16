@@ -94,6 +94,13 @@ def check(executables, folder):
                           "editingRules": ["保留颜色变化瞬间"], "voiceName": "轻快观察",
                           "examples": [{"frame": 0, "scene": "色块", "line": "编造的台词",
                                         "reason": "先设观察目标", "edit": "保留揭晓"}]}
+                assert "perspective" in packet["messages"][0]["content"]
+                assert "naming" in packet["messages"][0]["content"]
+                answer["narrative"] = {"perspective":"第一人称玩家", "naming":"以动作给反复出现的配角起外号",
+                    "roles":"转述后再接话", "humor":"自嘲", "flow": "改口" * 160, "sound": ["invalid"], "ignored":"unknown"}
+                if packet["model"] == "fixture-next":
+                    assert payload["previousRules"]["narrative"]["perspective"] == "第一人称玩家"
+                    answer["narrative"] = {"humor":"结尾回扣开场"}
                 if packet["model"].startswith("fixture-long"):
                     with_speech = [frame for frame in frames if frame.get("spokenCues")]
                     answer["examples"] = [{"frame": frame["frame"], "scene": "色块", "reason": "观察"}
@@ -136,6 +143,16 @@ def check(executables, folder):
                 assert profile["speechSource"] == "timedSubtitle" and profile["matchedFrames"] >= 2
                 assert profile["examples"][0]["line"] == "先观察这片红色。"
                 assert profile["examples"][0]["reason"] == "先设观察目标"
+                assert len(profile["narrative"]["flow"]) == 160
+                assert set(profile["narrative"]) == {"perspective","naming","roles","humor","flow"}
+                assert profile["writingStudied"] and profile["narrative"]["perspective"] == "第一人称玩家"
+                second = run(executable, **dict(learning,style=style),connection=dict(route,model="fixture-next"))
+                combined = second["style"]["referenceStudy"]["narrative"]
+                assert combined["humor"] == "结尾回扣开场" and combined["naming"] == profile["narrative"]["naming"]
+                scene = run(executable, **dict(learning,style=style,dimensions=["scene"]),connection=dict(route,model="fixture-study"))
+                assert scene["style"]["referenceStudy"]["narrative"] == profile["narrative"]
+                assert not scene["style"]["referenceStudy"]["writingStudied"]
+                assert scene["style"]["referenceStudy"]["writingSamples"] == profile["examples"]
                 assert result["usage"]["remoteRequests"] == 1
                 scoped = run(executable, **learning, connection=dict(route, model="fixture-scoped"),
                              sourceRangesByPath={str(video): [{"startMs": 3900, "endMs": 5400}]})
@@ -157,6 +174,7 @@ def check(executables, folder):
                 native = "visualScanMs" in visual.get("rhythm", {})
                 expected = 36 if native else 12
                 assert visual["sampledFrames"] == expected and visual["matchedFrames"] == 0, visual
+                assert not visual.get("narrative") and not visual["writingStudied"]
                 assert not visual["timedSpeech"] and visual["speechSource"] != "localAsr", visual
                 assert all(not row.get("line") for row in visual["examples"]), visual
                 if native:

@@ -447,7 +447,8 @@ func learn(_ r: Obj) throws -> Obj {
       if voiceWindow == nil { notices.append("主要旁白证据不足，未提取零星人声。可单独提供已授权的清晰录音。") }
     }
   }
-  if hasVideo && text.isEmpty && cloudDims.contains("writing") {
+  let timelineCopy = str(r["timelineStyleEvidence"] as? Obj ?? [:], "learnedWritingExample")
+  if hasVideo && text.isEmpty && timelineCopy.isEmpty && cloudDims.contains("writing") {
     if cloudDims.count == 1 { throw Failure("未识别到可学习的旁白，请提供同名字幕或文稿") }
     cloudDims.remove("writing")
     notices.append("没有可核对的文稿，跳过文案学习")
@@ -523,7 +524,7 @@ func learn(_ r: Obj) throws -> Obj {
       addLearningUsage(counts, to: &usage)
       ref["hasAudio"] = hasAudio
       ref["hasNarration"] = !narration.isEmpty
-      if cloudDims.contains("writing") {
+      if study["writingStudied"] as? Bool == true {
         style["writing"] = (study["writingRules"] as? [String] ?? []).joined(separator: "\n")
         if let example = study["writingExample"] as? String { style["learnedWritingExample"] = example }
       }
@@ -546,6 +547,20 @@ func learn(_ r: Obj) throws -> Obj {
         } else if cloudDims == ["caption"] {
           throw Failure("云端模型没有识别到可核对的稳定字幕，请选择有清晰烧录字幕的样片")
         } else { notices.append("样片未识别到稳定的烧录字幕") }
+      }
+      // Reuse a frame from the authorized ranges. Never decode the full source for the card.
+      if !pictures.isEmpty {
+        let bytes = pictures[pictures.count / 2].bytes
+        let key = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let covers = url(cache).appendingPathComponent("style-covers")
+        do {
+          try fm.createDirectory(at: covers, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+          try bytes.write(to: covers.appendingPathComponent(key + ".jpg"), options: .atomic)
+          features["coverHash"] = key
+        } catch {
+          features.removeValue(forKey: "coverHash")
+          notices.append("未能缓存样片封面")
+        }
       }
       ref["study"] = study
       style["referenceStudy"] = study

@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 
 Menu {
     id: menu
+    PopupEnter { target: menu }
     palette: Theme.controlsPalette
     padding: 4
     overlap: 0

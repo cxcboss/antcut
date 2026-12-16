@@ -34,6 +34,139 @@ Item {
             return chip ? findChild(chip, "chatAttachmentLabel").text : ""
         }
 
+        function test_continuousPanels() {
+            studio.newProject("面板同步开合")
+            const editor = item("editingWorkspace")
+            const toggle = item("toggleAssistantDock")
+            const dock = item("assistantDock"), pane = item("projectAssistantPane")
+            const work = item("workArea")
+            app.requestActivate()
+            tryCompare(toggle, "visible", true)
+            waitForPolish(app.contentItem)
+            verify(waitForRendering(toggle))
+            if (!editor.assistantVisible) mouseClick(toggle)
+            tryCompare(dock, "reveal", 1)
+            waitForPolish(app.contentItem)
+            const opened = work.width, width = pane.width, full = work.width + dock.width + 6
+            const verifySlide = opening => {
+                let previous = work.width, intermediate = 0
+                mouseClick(toggle)
+                compare(editor.assistantVisible, opening)
+                for (let i=0; i<60; ++i) {
+                    wait(12)
+                    const now = work.width
+                    verify(opening ? now <= previous + 1 : now >= previous - 1, "工作台宽度反跳")
+                    verify(Math.abs(width - pane.width) <= 1, "对话内容被挤压重排")
+                    if (now > opened+3 && now < full-3 && previous !== now) ++intermediate
+                    previous = now
+                    if (dock.reveal === (opening ? 1 : 0)) break
+                }
+                tryCompare(work, "width", opening ? opened : full)
+                if (!studio.reduceMotion) verify(intermediate >= 3, "缺少连续的工作台宽度变化 " + intermediate)
+            }
+            verifySlide(false)
+            verifySlide(true)
+            mouseClick(toggle)
+            wait(100)
+            mouseClick(toggle)
+            tryCompare(dock, "reveal", 1)
+            tryCompare(work, "width", opened)
+            const jobId = "film-motion-test", pid = studio.projectId
+            inspectorFixture.setEditJobStatus(jobId, pid, "running", .1, "plan", true)
+            try {
+                const panel = findChild(pane, "filmTaskPlan"), header = findChild(pane, "filmProgressHeader")
+                tryCompare(panel, "visible", true)
+                tryCompare(header, "text", "需求清单  ·  选择镜头和编写文案")
+                waitForPolish(app.contentItem)
+                verify(waitForRendering(header))
+                tryCompare(panel, "height", header.height)
+                const closed = panel.height
+                mouseClick(header)
+                compare(pane.checklistOpen, true)
+                if (!studio.reduceMotion) tryVerify(() => panel.height > closed && panel.height < closed + panel.listHeight)
+                tryCompare(panel, "reveal", 1)
+                const steps = findChild(pane, "filmTaskSteps"), first = steps.itemAtIndex(0)
+                verify(!!first)
+                inspectorFixture.setEditJobStatus(jobId, pid, "running", .4, "plan", true)
+                wait(70)
+                compare(first, steps.itemAtIndex(0))
+                mouseClick(header)
+                wait(60)
+                mouseClick(header)
+                tryCompare(panel, "reveal", 1)
+                mouseClick(header)
+                tryCompare(panel, "height", closed)
+                tryCompare(steps, "visible", false)
+            } finally {
+                inspectorFixture.setEditJobStatus(jobId, pid, "")
+            }
+        }
+        function test_assistantShortcutFocus() {
+            studio.newProject("工作台键盘焦点")
+            const pid = studio.projectId
+            const editor = item("editingWorkspace")
+            if (!editor.assistantVisible) mouseClick(item("toggleAssistantDock"))
+            tryCompare(item("assistantDock"), "reveal", 1)
+            const draft = item("assistantDraft")
+            const timeline = item("timelinePane")
+            app.requestActivate()
+            tryCompare(app, "active", true)
+            waitForPolish(app.contentItem)
+            verify(waitForRendering(draft))
+            function focusChat() {
+                mouseMove(draft, draft.width / 2, draft.height / 2)
+                mouseClick(draft)
+                tryCompare(draft, "activeFocus", true)
+            }
+            inspectorFixture.startLogFolderCheck()
+            const job = "hover-lock"
+            try {
+                focusChat()
+                const unsent = "这条先不发"
+                inspectorFixture.enterText(draft, unsent)
+                compare(draft.text, unsent)
+                for (const name of ["timelinePane", "playerPane", "mediaBinPane", "inspectorPane"]) {
+                    const pane = item(name)
+                    verify(pane.visible, name)
+                    mouseMove(pane, pane.width / 2, pane.height / 2)
+                    keyClick(Qt.Key_B)
+                    verify(timeline.blade, name)
+                    keyClick(Qt.Key_A)
+                    verify(!timeline.blade)
+                    compare(draft.text, unsent)
+                    tryCompare(item("assistantIdleShade"), "visible", true)
+                    focusChat()
+                    tryCompare(item("assistantIdleShade"), "visible", false)
+                }
+                verify(inspectorFixture.projectLogContains("editor.focus_transfer", "result", "transferred"))
+                timeline.forceActiveFocus()
+                tryCompare(item("assistantIdleShade"), "visible", true)
+                keyClick(Qt.Key_Return)
+                compare(studio.messages.length, 0)
+                focusChat()
+                inspectorFixture.journeyPreedit(draft, "拼音")
+                mouseMove(timeline, 80, 40)
+                verify(draft.activeFocus && draft.inputMethodComposing)
+                inspectorFixture.journeyPreedit(draft, "")
+                mouseMove(timeline, 90, 40)
+                verify(!draft.activeFocus)
+                focusChat()
+                keyClick(Qt.Key_A, Qt.ControlModifier)
+                compare(draft.selectedText, unsent)
+                inspectorFixture.setEditJobStatus(job, pid, "running", .2, "execute")
+                tryCompare(editor, "interactionLocked", true)
+                mouseMove(timeline, 80, 40)
+                mouseClick(timeline, 80, 40)
+                verify(inspectorFixture.projectLogContains("editor.focus_transfer", "reason", "interaction_locked"))
+                verify(draft.activeFocus)
+                compare(draft.text, unsent)
+            } finally {
+                inspectorFixture.setEditJobStatus(job, pid, "")
+                inspectorFixture.stopLogFolderCheck()
+                studio.goHome()
+            }
+        }
+
         function test_modelMenuAndDefaults() {
             studio.goHome()
             const make = (id, name) => studio.saveConnection({id:id, kind:"api", name:name,
@@ -565,6 +698,55 @@ Item {
                 studio.stopTask()
                 studio.goHome()
                 studio.perform("setAutoMemory",{enabled:originalMemory})
+            }
+        }
+
+        function test_filmStyleNarrationJourney() {
+            const previous = studio.activeStyleId
+            studio.newProject("样片口吻与复审")
+            const pid = studio.project.id
+            const route = inspectorFixture.configureStyleCloud()
+            let styleId = ""
+            inspectorFixture.startLogFolderCheck()
+            try {
+                studio.activeConnectionId = route
+                styleId = studio.learnNewStyleFiles("第一人称试剪", [inspectorFixture.referenceFixture(false)], ["writing"], route, "style")
+                tryVerify(() => studio.referenceTasks[styleId]?.status === "saved", 15000)
+                studio.activeStyleId = styleId
+                studio.importBinUrls([inspectorFixture.captionedVideo()])
+                tryVerify(() => studio.project.assets.length === 1 && !studio.busy, 20000)
+                const starter = item("assistantStyleStarter")
+                verify(waitForRendering(starter))
+                mouseClick(starter)
+                const dialog = findChild(app, "filmDialog")
+                tryCompare(dialog, "opened", true)
+                findChild(dialog.contentItem,"filmBrief").text = "用系统语音写旁白和字幕，不加任何包装"
+                mouseClick(findChild(dialog.contentItem,"filmSubmit"))
+                tryVerify(() => studio.jobs.some(j => j.projectId === pid && j.filmVersion === 1), 5000)
+                tryVerify(() => !studio.busy, 60000)
+                const job = studio.jobs.find(j => j.projectId === pid && j.filmVersion === 1)
+                compare(job.status, "completed", JSON.stringify([job.stage,job.error,job.phase]))
+                verify(inspectorFixture.filmReceivedNarrative(), "编排和复审都应收到文案习惯")
+                verify(inspectorFixture.projectLogContains("film.step","result","narrative_applied"))
+                verify(inspectorFixture.projectLogContains("film.step","result","cue_aligned"))
+                const hasPayoff = () => studio.project.clips.some(c => c.track === "subtitle" && c.text === "叶子哥接手。" && c.startMs >= 4000)
+                verify(hasPayoff())
+                studio.undo()
+                tryVerify(() => !hasPayoff())
+                studio.redo()
+                tryVerify(hasPayoff)
+                studio.goHome()
+                studio.openProject(pid)
+                tryVerify(hasPayoff)
+            } finally {
+                inspectorFixture.stopLogFolderCheck()
+                studio.stopTask()
+                studio.clearError()
+                studio.activeStyleId = previous
+                studio.activeConnectionId = "local"
+                studio.goHome()
+                if (styleId) studio.deleteStyle(styleId)
+                studio.deleteConnection(route)
             }
         }
 

@@ -64,10 +64,11 @@ Item {
         if (!selectedEntry.present(studio.projectId, key)) entryReturnFocus = null
     }
     property var proposalBackend: studio
-    readonly property real proposalNoticeInset: assistantVisible && assistantPane.proposals.length
-        ? assistantDock.width + 8 : 0
+    readonly property real proposalNoticeInset: assistantDock.visible && assistantPane.proposals.length
+        ? assistantDock.width + 8 * assistantDock.reveal : 0
     readonly property alias douyinActionNotice: douyinPreview.actionNotice
     objectName: "editingWorkspace"
+    clip: assistantDock.reveal < 1 && assistantDock.visible
     required property var host
     readonly property alias activeJob: shield.activeJob
     readonly property bool interactionLocked: shield.blocksInput
@@ -78,6 +79,7 @@ Item {
     property int observedRevision: -1
     readonly property bool followingAssistant: studio.busy
     property bool assistantVisible: true
+    readonly property bool assistantFocused: assistantVisible && assistantDock.activeFocus
     readonly property bool compactWorkbench: workArea.width > 0 && workArea.width < Theme.workbenchWideThreshold
     property string compactPanel: "media"
     function showToolPane(name, focus = false) {
@@ -236,6 +238,21 @@ Item {
             studio.selectedClipId = clips[clips.length - 1].id
             media.seek(at)
         }
+    }
+    component EditorHover: HoverHandler {
+        onHoveredChanged: if (hovered && point.pressedButtons === Qt.NoButton) root.takeEditorFocus(parent)
+        // The composer can keep focus through IME composition or a popup.
+        // The next move within this pane should work without crossing the divider again.
+        onPointChanged: if (hovered && root.assistantFocused && point.pressedButtons === Qt.NoButton &&
+                            parent.contains(point.position)) root.takeEditorFocus(parent)
+    }
+    function takeEditorFocus(target) {
+        if (!assistantFocused || !host.active || !host.editing || modalOpen || normalRoleOwnedOverlay ||
+                normalRoleShortcutBlocked || host.activeFocusItem?.inputMethodComposing) return
+        // Transfer real keyboard focus so a TextArea cannot consume shortcut overrides
+        // or receive ordinary keystrokes while its conversation is dimmed.
+        target.forceActiveFocus(Qt.MouseFocusReason)
+        studio.reportEditorFocusTransfer(target.activeFocus, false)
     }
     function keepFocusOnChat() {
         if (!interactionLocked) return
@@ -485,10 +502,16 @@ Item {
     function togglePlayerFocus() {
         if (playerFocused) {
             playerFocused = false
+            studio.reportPreviewMode(false, false)
             host.visibility = previousVisibility
             if (previousFocusItem?.visible && previousFocusItem.enabled)
                 previousFocusItem.forceActiveFocus()
             previousFocusItem = null
+            return
+        }
+        if (interactionLocked) {
+            studio.reportPreviewMode(false, true)
+            host.showNotice("AI 正在操作", "info", 1300)
             return
         }
         clearSourcePreview()
@@ -496,6 +519,7 @@ Item {
         previousFocusItem = host.activeFocusItem
         media.clearHoverPreview()
         playerFocused = true
+        studio.reportPreviewMode(true, false)
         host.showFullScreen()
         focusPane.forceActiveFocus()
     }
@@ -567,7 +591,7 @@ Item {
             stored[view.objectName] = layoutSettings.value(key + "/" + view.objectName, "")
         // A restored pixel size must survive the asynchronous sizing of a newly loaded editor.
         const initial = (view, size) => stored[view.objectName] ? size() : Qt.binding(size)
-        assistantDock.SplitView.preferredWidth = initial(outer, () => Math.max(240, outer.width * .24))
+        assistantDock.SplitView.preferredWidth = initial(outer, () => Math.max(240, root.width * .24))
         leftDock.SplitView.preferredWidth = initial(docks, () => docks.width * (workspaceLayout === "media" ? .37 : .32))
         rightDock.SplitView.preferredWidth = initial(docks, () => docks.width * (workspaceLayout === "inspector" ? .37 : .32))
         timelineDock.SplitView.preferredHeight = initial(rows, () => rows.height * (workspaceLayout === "audio" ? .48 : .31))
@@ -594,14 +618,18 @@ Item {
         id: outer
         objectName: "assistantSplitRightV1"
         anchors.fill: parent
-        handle: Divider {}
+        // SplitView caches the handle width. Slide its last six pixels out
+        // with the dock so hiding the handle cannot bump the work area.
+        anchors.rightMargin: assistantDock.visible ? -Math.round(6 * (1 - assistantDock.reveal)) : 0
+        handle: Divider { enabled: assistantDock.reveal === 1 }
         onResizingChanged: if (!resizing) root.rememberLayout()
         Item {
             id: workArea
             objectName: "workArea"
             SplitView.fillWidth: true
-            SplitView.minimumWidth: Math.min(Theme.workbenchMinimumWidth, outer.width * .73)
+            SplitView.minimumWidth: Math.min(Theme.workbenchMinimumWidth, root.width * .73)
 
+            EditorHover { enabled: !root.interactionLocked }
             SplitView {
                 id: docks
                 objectName: "workspaceSplit"
@@ -697,32 +725,33 @@ Item {
                 }
             }
         }
-        Item {
+        FocusScope {
             id: assistantDock
             objectName: "assistantDock"
-            // Keep SplitView geometry stable until exit finishes. Only the
-            // contents move, so no per-frame timeline layout or settings writes.
+            // Keep preferredWidth (and the user's dragged width) intact. Only
+            // the visible slice and divider participate in the animated split.
+            readonly property real openMinimum: Math.min(178, root.width * .20)
+            readonly property real openMaximum: Math.max(openMinimum,
+                Math.min(root.width * .40, root.width - workArea.SplitView.minimumWidth - 8))
+            readonly property real openWidth: Math.max(openMinimum, Math.min(openMaximum, SplitView.preferredWidth))
             property real reveal: root.assistantVisible ? 1 : 0
             visible: root.assistantVisible || reveal > 0
             enabled: root.assistantVisible
             clip: reveal < 1
             Behavior on reveal {
                 enabled: root.ready && root.visible && !Theme.reduceMotion
-                NumberAnimation {
-                    duration: root.assistantVisible ? 250 : 165
-                    easing.type: Easing.BezierSpline
-                    easing.bezierCurve: root.assistantVisible ? [0.22, 1, 0.36, 1, 1, 1] : [0.4, 0, 1, 1, 1, 1]
-                }
+                NumberAnimation { duration: 340; easing.type: Easing.InOutSine }
             }
-            SplitView.minimumWidth: Math.min(178, outer.width * .20)
-            SplitView.maximumWidth: Math.max(SplitView.minimumWidth,
-                Math.min(outer.width * .40, outer.width - workArea.SplitView.minimumWidth - 8))
+            SplitView.minimumWidth: reveal === 1 ? openMinimum : Math.round(openWidth * reveal)
+            SplitView.maximumWidth: reveal === 1 ? openMaximum : Math.round(openWidth * reveal)
             Chat {
                 id: assistantPane
                 objectName: "projectAssistantPane"
-                anchors.fill: parent
-                opacity: assistantDock.reveal
-                transform: Translate { x: (1 - assistantDock.reveal) * 22 }
+                // Move as a single surface. Never rewrap the conversation to the
+                // narrow intermediate width or recreate its responsive controls.
+                anchors.left: parent.left
+                width: assistantDock.openWidth
+                height: parent.height
                 host: root.host
                 projectChat: true
                 ordinaryAllScopeAvailable: root.binSelection.length === 0
@@ -742,6 +771,20 @@ Item {
                 proposalBackend: root.proposalBackend
                 onProposalPreviewRequested: (id, sourceControl) => proposalPreview.openFor(id, sourceControl)
                 onStopRequested: shield.askToInterrupt()
+            }
+            // Visual only. The first click still reaches the composer, message or button.
+            Rectangle {
+                objectName: "assistantIdleShade"
+                anchors.fill: assistantPane
+                radius: assistantPane.radius
+                color: Theme.dark ? Theme.previewFullscreenCanvas : Theme.strongLine
+                enabled: false
+                visible: opacity > 0
+                opacity: root.assistantFocused ? 0 : (Theme.dark ? .4 : .28)
+                Behavior on opacity {
+                    enabled: !Theme.reduceMotion
+                    NumberAnimation { duration: 110; easing.type: Easing.OutQuad }
+                }
             }
         }
     }
@@ -809,17 +852,17 @@ Item {
             Connections {
                 target: studio
                 function onPanelChanged() {
-                    if (studio.busy && !Theme.reduceMotion)
-                        panelFade.restart()
+                    if (toolContent.visible && !Theme.reduceMotion && !panelFade.running)
+                        panelFade.start()
                 }
             }
             NumberAnimation {
                 id: panelFade
                 target: toolContent
                 property: "opacity"
-                from: 0.72
+                from: 0.82
                 to: 1
-                duration: 145
+                duration: Theme.dialogMotionMs
                 easing.type: Easing.OutQuad
             }
             anchors.fill: parent
@@ -1391,6 +1434,7 @@ Item {
         readonly property real sourcePositionMs: root.skimAsset.id ? root.skimPosition : root.sourcePlayer.positionMs
         readonly property var controlPlayer: root.showSource ? root.sourcePlayer : media
         readonly property bool compactControls: width < Theme.playerCompactWidth
+        EditorHover { enabled: root.readOnlyPreview }
         TapHandler {
             onTapped: if (!root.interactionLocked || root.readOnlyPreview) playerPane.forceActiveFocus(Qt.MouseFocusReason)
         }
@@ -1452,19 +1496,17 @@ Item {
                     ToolTip.text: "预览画质"
                 }
                 ActionButton {
+                    id: fullscreenButton
                     objectName: "playerFullscreen"
                     visible: !root.showSource
-                    hint: "播放器全屏"
+                    hint: "全屏播放（双击画面进入或退出）"
                     enabled: !media.preparingTimeline && media.durationMs > 0
                     hoverEnabled: !root.interactionLocked
                     opacity: root.interactionLocked ? .42 : enabled ? 1 : .42
                     glyph: "editFit"
                     plain: true
                     implicitHeight: Theme.controlSm
-                    onClicked: {
-                        if (root.interactionLocked) root.host.showNotice("AI 正在操作", "info", 1300)
-                        else root.togglePlayerFocus()
-                    }
+                    onClicked: root.togglePlayerFocus()
                 }
             }
             Rectangle {
@@ -1502,6 +1544,13 @@ Item {
                     visible: root.showSource && root.sourceAsset.kind === "audio"
                     color: Theme.secondary
                     source: "icons/editWave.svg"
+                }
+                // Behind sticker handles, outside the transport and source preview.
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: fullscreenButton.visible && fullscreenButton.enabled
+                    acceptedButtons: Qt.LeftButton
+                    onDoubleClicked: root.togglePlayerFocus()
                 }
                 StickerOverlay {
                     objectName: "stickerCanvasOverlay"
@@ -1652,7 +1701,10 @@ Item {
         entryRecognitionView: root.entryQueueView
         previewReadable: !media.preparingTimeline && media.durationMs > 0 && !media.exporting
         editSurfaces: [mediaPanel, inspector, timeline]
-        onBlockedInteraction: root.host.showNotice("AI 正在操作", "info", 1300)
+        onBlockedInteraction: {
+            if (root.assistantFocused) studio.reportEditorFocusTransfer(false, true)
+            root.host.showNotice("AI 正在操作", "info", 1300)
+        }
         onSourceRecognitionRequested: sourceRecognition.open()
         onEntryRecognitionRequested: (key, control) => root.openSelectedRecognition(key, control)
     }

@@ -116,6 +116,10 @@ Panel {
     readonly property int historyPageSize: 30
     property int historyLimit: historyPageSize
     property var liveMessages: []
+    component DisclosureMotion: NumberAnimation {
+        duration: Theme.disclosureMotionMs
+        easing.type: Easing.InOutSine
+    }
     property bool checklistOpen: false
     readonly property var film: {
         const observed = studio.activeJobsView
@@ -761,66 +765,78 @@ Panel {
                         }
                     }
                 }
-                Loader {
+                Item {
+                    id: details
+                    property real reveal: row.hasExecution && row.expanded ? 1 : 0
+                    Behavior on reveal {
+                        enabled: !Theme.reduceMotion && root.historyReady
+                        DisclosureMotion {}
+                    }
                     width: parent.width
-                    active: row.hasExecution && row.expanded
-                    visible: active
-                    sourceComponent: Column {
-                        objectName: "chatExecution-" + row.message.id
-                        spacing: 6
-                        Rectangle { width: parent.width; height: 1; color: Theme.line }
-                        LabelText {
-                            width: parent.width
-                            visible: !!text
-                            text: row.execution.plan || ""
-                            textFormat: Text.PlainText
-                            color: Theme.secondary
-                            wrapMode: Text.Wrap
-                            font.pixelSize: 11
-                        }
-                        Repeater {
-                            model: row.execution.steps || []
-                            RowLayout {
-                                required property var modelData
+                    height: Math.round(detailLoader.implicitHeight * reveal)
+                    visible: detailLoader.active
+                    clip: reveal < 1
+                    Loader {
+                        id: detailLoader
+                        width: parent.width
+                        active: row.hasExecution && (row.expanded || details.reveal > 0)
+                        sourceComponent: Column {
+                            objectName: "chatExecution-" + row.message.id
+                            spacing: 6
+                            Rectangle { width: parent.width; height: 1; color: Theme.line }
+                            LabelText {
                                 width: parent.width
-                                spacing: 8
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 2
-                                    LabelText {
+                                visible: !!text
+                                text: row.execution.plan || ""
+                                textFormat: Text.PlainText
+                                color: Theme.secondary
+                                wrapMode: Text.Wrap
+                                font.pixelSize: 11
+                            }
+                            Repeater {
+                                model: row.execution.steps || []
+                                RowLayout {
+                                    required property var modelData
+                                    width: parent.width
+                                    spacing: 8
+                                    ColumnLayout {
                                         Layout.fillWidth: true
-                                        text: modelData.label + (modelData.count > 1 ? " × " + modelData.count : "")
-                                        textFormat: Text.PlainText
-                                        wrapMode: Text.Wrap
-                                        font.pixelSize: 11
+                                        spacing: 2
+                                        LabelText {
+                                            Layout.fillWidth: true
+                                            text: modelData.label + (modelData.count > 1 ? " × " + modelData.count : "")
+                                            textFormat: Text.PlainText
+                                            wrapMode: Text.Wrap
+                                            font.pixelSize: 11
+                                        }
+                                        LabelText {
+                                            Layout.fillWidth: true
+                                            visible: !!modelData.detail
+                                            text: modelData.detail || ""
+                                            textFormat: Text.PlainText
+                                            wrapMode: Text.Wrap
+                                            font.pixelSize: 11
+                                            color: Theme.secondary
+                                        }
                                     }
                                     LabelText {
-                                        Layout.fillWidth: true
-                                        visible: !!modelData.detail
-                                        text: modelData.detail || ""
-                                        textFormat: Text.PlainText
-                                        wrapMode: Text.Wrap
-                                        font.pixelSize: 11
-                                        color: Theme.secondary
+                                        text: ({
+                                            "pending": "待执行", "running": "进行中", "completed": "已处理",
+                                            "failed": "未完成", "paused": "已暂停", "cancelled": "已停止",
+                                            "queued": "等待中"
+                                        })[modelData.status] || ""
+                                        color: modelData.status === "failed" ? Theme.danger
+                                            : modelData.status === "running" ? Theme.accent : Theme.secondary
+                                        font.pixelSize: 10
                                     }
-                                }
-                                LabelText {
-                                    text: ({
-                                        "pending": "待执行", "running": "进行中", "completed": "已处理",
-                                        "failed": "未完成", "paused": "已暂停", "cancelled": "已停止",
-                                        "queued": "等待中"
-                                    })[modelData.status] || ""
-                                    color: modelData.status === "failed" ? Theme.danger
-                                        : modelData.status === "running" ? Theme.accent : Theme.secondary
-                                    font.pixelSize: 10
                                 }
                             }
-                        }
-                        LabelText {
-                            visible: row.execution.omitted > 0
-                            text: visible ? "另有 " + row.execution.omitted + " 项操作" : ""
-                            color: Theme.muted
-                            font.pixelSize: 10
+                            LabelText {
+                                visible: row.execution.omitted > 0
+                                text: visible ? "另有 " + row.execution.omitted + " 项操作" : ""
+                                color: Theme.muted
+                                font.pixelSize: 10
+                            }
                         }
                     }
                 }
@@ -886,29 +902,54 @@ Panel {
             }
         }
         Rectangle {
+            id: taskPlan
             objectName: "filmTaskPlan"
             Layout.fillWidth: true
             visible: !!root.film.id
-            Layout.preferredHeight: progressHeader.height + (root.checklistOpen ? taskSteps.height : 0)
+            // Job progress changes frequently. Keep the model and scroll position
+            // stable until the actual step labels change.
+            readonly property string stepKey: JSON.stringify(root.film.steps || [])
+            readonly property var steps: JSON.parse(stepKey)
+            readonly property real listHeight: Math.min(steps.length * Theme.controlSm, root.height * .24)
+            property real reveal: root.checklistOpen && !!root.film.id ? 1 : 0
+            Behavior on reveal {
+                enabled: !Theme.reduceMotion && taskPlan.visible
+                DisclosureMotion {}
+            }
+            Layout.preferredHeight: progressHeader.height + Math.round(listHeight * reveal)
+            clip: true
             color: Theme.inset
             radius: Theme.controlRadius
             ActionButton {
                 id: progressHeader
+                objectName: "filmProgressHeader"
                 width: parent.width
+                rightPadding: 16
                 plain: true
-                text: root.film.id ? "需求清单  ·  " + (root.film.paused ? "已暂停" : root.film.steps[root.film.done])
-                    + "  " + root.film.done + "/" + root.film.steps.length + "  剩余 " + (root.film.steps.length - root.film.done) : ""
+                text: root.film.id ? "需求清单  ·  " + (root.film.paused ? "已暂停" : (taskPlan.steps[root.film.done] || "处理中")) : ""
                 hint: root.film.phase || ""
+                Accessible.description: root.checklistOpen ? "已展开" : "已折叠"
                 onClicked: root.checklistOpen = !root.checklistOpen
+                ThemedIcon {
+                    source: "icons/homeRight.svg"
+                    anchors.right: parent.right
+                    anchors.rightMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 10
+                    height: 10
+                    rotation: 90 * taskPlan.reveal
+                }
             }
             ListView {
                 id: taskSteps
+                objectName: "filmTaskSteps"
                 y: progressHeader.height
-                height: visible ? Math.min(contentHeight, root.height * 0.24) : 0
-                visible: root.checklistOpen && !!root.film.id
+                height: taskPlan.listHeight
+                visible: taskPlan.reveal > 0
+                enabled: root.checklistOpen
                 width: parent.width
                 clip: true
-                model: root.film.steps || []
+                model: taskPlan.steps
                 ScrollBar.vertical: ScrollBar {}
                 delegate: LabelText {
                     required property int index
@@ -943,9 +984,15 @@ Panel {
                 }
                 Flickable {
                     id: planScroll
-                    visible: root.plansExpanded
+                    property real reveal: root.plansExpanded ? 1 : 0
+                    Behavior on reveal {
+                        enabled: !Theme.reduceMotion && planScroll.parent.visible
+                        DisclosureMotion {}
+                    }
+                    visible: reveal > 0
+                    enabled: root.plansExpanded
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Math.min(138, planRows.implicitHeight)
+                    Layout.preferredHeight: Math.round(reveal * Math.min(138, planRows.implicitHeight))
                     contentWidth: width
                     contentHeight: planRows.implicitHeight
                     clip: true
@@ -1274,6 +1321,7 @@ Panel {
                         }
                         Popup {
                             id: styleSuggestions
+                            PopupEnter { target: styleSuggestions }
                             NormalRolePopupFence {
                                 target: styleSuggestions
                                 popupScope: normalChatMenus

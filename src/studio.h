@@ -244,6 +244,8 @@ class Studio : public QObject {
     Q_INVOKABLE void openProject(const QString &id);
     Q_INVOKABLE void openProjectFromLibrary(const QString &id);
     Q_INVOKABLE void projectWorkspaceReady(const QString &id);
+    Q_INVOKABLE void reportPreviewMode(bool fullscreen, bool blocked);
+    Q_INVOKABLE void reportEditorFocusTransfer(bool transferred, bool locked);
     Q_INVOKABLE void goHome();
     Q_INVOKABLE void reviseMotionGraphics(const QStringList &clipIds, const QVariantMap &design);
     Q_INVOKABLE void reviseMotionGraphic(const QString &clipId, const QVariantMap &design);

@@ -418,7 +418,7 @@ class InspectorTest final : public QObject {
         logSession.reset();
     }
     Q_INVOKABLE void setEditJobStatus(const QString &jobId, const QString &projectId, const QString &status,
-                                      double progress = 0, const QString &stage = QStringLiteral("plan")) {
+                                      double progress = 0, const QString &stage = QStringLiteral("plan"), bool film = false) {
         Store store(sandbox.path());
         if (status.isEmpty()) {
             store.erase("jobHeads", jobId);
@@ -431,6 +431,7 @@ class InspectorTest final : public QObject {
                        {"stage", "plan"},
                        {"createdAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}};
             }
+            if (film) job["filmVersion"] = 1;
             job["status"] = status;
             job["progress"] = progress;
             job["stage"] = stage;
@@ -476,6 +477,7 @@ class InspectorTest final : public QObject {
     }
     Q_INVOKABLE QString configureStyleCloud() {
         styleCloud = std::make_unique<SampleEndpoint>();
+        styleCloud->narrative = {{"perspective","第一人称参与者"}, {"naming","按角色的动作起绰号"}};
         styleCloud->videoCaptions = fixtureCaptions;
         styleCloud->outlineRatio = 4. / 540;
         styleCloud->example = "Now paint the leaf。我们在公园散步。";
@@ -485,6 +487,9 @@ class InspectorTest final : public QObject {
                                      {"visionModel", "style"}, {"visionAuto", false}, {"endpoint", endpoint}}))
             qFatal("Could not configure reference model fixture");
         return id;
+    }
+    Q_INVOKABLE bool filmReceivedNarrative() const {
+        return styleCloud && styleCloud->plannedNarrative && styleCloud->reviewedNarrative;
     }
     const QStringList fixtureCaptions{"First cut the paper", "Now paint the leaf", "Then add a green stem",
                                       "Show the finished craft"};

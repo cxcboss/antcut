@@ -7,13 +7,13 @@ int main(int argc,char**argv){
         const QJsonObject style{{"id","chosen-style"},{"name","Visual rhythm"},{"pace","Simple cuts"},
             {"writing","SPECIFIC_APPROVED_CAPTION_PROFILE"},{"writingExample","CAPTION_EXAMPLE"},
             {"voice","DISTINCT_PRIVATE_VOICE_PROFILE"},{"referenceAudio","PRIVATE_REFERENCE"},
-            {"referenceStudy",QJsonObject{{"summary","PRIVATE_UNSCOPED_MEMO"}}}};
+            {"referenceStudy",QJsonObject{{"summary","PRIVATE_UNSCOPED_MEMO"},{"narrative",QJsonObject{{"naming","昵称"},{"extra","hidden"}}}}}};
         const auto no=ProviderRequest::styleForPurpose(style,"按已选风格剪辑视频，现有字幕保持原样，现有旁白保持原样",true);
-        require(no.value("pace")=="Simple cuts"&&!no.contains("writing")&&!no.contains("voice")&&!no.contains("referenceStudy"),"visual-only style excludes writing and voice");
+        require(no.value("pace")=="Simple cuts"&&!no.contains("writing")&&!no.contains("voice")&&!no.contains("referenceStudy")&&!no.contains("narrative"),"visual-only style excludes writing and voice");
         const auto write=ProviderRequest::styleForPurpose(style,"按已选风格剪辑视频，添加字幕",true);
-        require(write.value("writing")=="SPECIFIC_APPROVED_CAPTION_PROFILE"&&write.value("writingExample")=="CAPTION_EXAMPLE"&&!write.contains("voice")&&!write.contains("referenceAudio"),"explicit authorized caption writing only");
+        require(write.value("writing")=="SPECIFIC_APPROVED_CAPTION_PROFILE"&&write.value("writingExample")=="CAPTION_EXAMPLE"&&!write.contains("voice")&&!write.contains("referenceAudio")&&write["narrative"].toObject()==QJsonObject{{"naming","昵称"}},"explicit authorized caption writing only");
         const auto voice=ProviderRequest::styleForPurpose(style,"按已选风格剪辑视频，生成旁白",true);
-        require(voice.value("voice")=="DISTINCT_PRIVATE_VOICE_PROFILE"&&!voice.contains("writing")&&!voice.contains("referenceStudy"),"explicit authorized voice only");
+        require(voice.value("voice")=="DISTINCT_PRIVATE_VOICE_PROFILE"&&!voice.contains("writing")&&!voice.contains("referenceStudy")&&!voice.contains("narrative"),"explicit authorized voice only");
         const auto unbound=ProviderRequest::styleForPurpose(style,"添加字幕，生成旁白",false);
         require(!unbound.contains("writing")&&!unbound.contains("voice"),"no scope no private style sections");
         const auto protectedStyle=ProviderRequest::styleForPurpose(style,"添加字幕，现有字幕保持原样，不需要旁白",true);

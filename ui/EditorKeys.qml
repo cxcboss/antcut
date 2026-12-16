@@ -60,7 +60,7 @@ Item {
         ["基础","全屏",["Ctrl+F"],"full"], ["基础","取消选择 / 退出预览或全屏",["Escape"],"escape"]
     ]
     function enabledFor(action) {
-        if (blocked || sheet.visible || editor?.modalOpen || typing || editor?.normalRoleShortcutBlocked ||
+        if (blocked || sheet.visible || editor?.modalOpen || typing || editor?.assistantFocused || editor?.normalRoleShortcutBlocked ||
                 host.normalRoleOverlayBlocked === true) return false
         // Navigation and creation do not write the current protected timeline.
         // Studio.busy is scoped by the current project (including dispatch), not all jobs.
@@ -125,8 +125,8 @@ Item {
         case "select": case "blade": t.blade = key === "blade"; break
         case "magnetic": t.magnetic = !t.magnetic; break
         case "snap": t.snapping = !t.snapping; break
-        case "zoomIn": case "zoomOut": t.changeZoom(t.zoom * (key === "zoomIn" ? 1.5 : 1/1.5)); break
-        case "fit": t.changeZoom(1); break
+        case "zoomIn": case "zoomOut": t.stepZoom(key === "zoomIn" ? 1.5 : 1/1.5); break
+        case "fit": t.stepZoom(0); break
         case "mark": studio.perform("addMarker", {atMs: at}); break
         case "prevMark": case "nextMark": t.jump(key === "nextMark" ? 1 : -1, true); break
         case "prevCut": case "nextCut": t.jump(key === "nextCut" ? 1 : -1, false); break

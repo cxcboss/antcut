@@ -50,6 +50,7 @@ ActionButton {
     // and can keep its parent from receiving hover changes.
     Popup {
         id: providers
+        PopupEnter { target: providers }
         parent: Overlay.overlay
         popupType: Popup.Item
         modal: true

@@ -11,6 +11,8 @@ public:
     QList<QJsonObject> captionRequests, studyRequests;
 
     bool reject = false;
+    QJsonObject narrative;
+    bool plannedNarrative = false, reviewedNarrative = false;
     QStringList videoCaptions;
     double outlineRatio = .012;
     QJsonArray nameSuggestions{"轻快手作","俯拍巧作","桌面趣剪"};
@@ -56,6 +58,25 @@ public:
                     {"editingRules", QJsonArray{"保持展示画面的可读性"}},
                     {"examples", QJsonArray{QJsonObject{{"frame", 0}, {"scene", "固定下方文字"}, {"reason", "文字避开画面主体"}}}}}
                     : QJsonObject{{"captions", captions}};
+                if (studying && !narrative.isEmpty()) answer["narrative"]=narrative;
+                const auto task=QJsonDocument::fromJson(input.toUtf8()).object();
+                if (!studying && task.contains("sources") && task.contains("allowVoice")) {
+                    plannedNarrative = !narrative.isEmpty() && task["narrative"].toObject()==narrative;
+                    answer={{"shots",QJsonArray{
+                        QJsonObject{{"source",1},{"inMs",0},{"durationMs",4000},{"voice","我来剪纸。"}},
+                        QJsonObject{{"source",1},{"inMs",4000},{"durationMs",4000},{"beat",true},{"voice","叶子哥来了。"}}}}};
+                } else if (!studying && task.contains("events") && task.contains("draft")) {
+                    reviewedNarrative = !narrative.isEmpty() && task["reference"].toObject()["narrative"].toObject()==narrative;
+                    const auto events=task["events"].toArray();
+                    int change=-1;
+                    for (const auto &v:events) if (v.toObject()["atMs"].toInteger()==4000) change=v.toObject()["frame"].toInt();
+                    answer={{"cues",QJsonArray{QJsonObject{{"frame",0},{"text","我先来。"}},
+                        QJsonObject{{"frame",change},{"text","叶子哥接手。"}}}}};
+                } else if (!studying && parts.size()>1 && !task.contains("referenceText")) {
+                    QJsonArray descriptions;
+                    for (int i=1;i<parts.size();++i) descriptions.append("手工演示，画面有纸张和叶子相关的操作提示。");
+                    answer={{"descriptions",descriptions},{"captions",captions}};
+                }
                 const auto catalog=QJsonDocument::fromJson(input.toUtf8()).object().value("existingStyleNames");
                 if(studying && catalog.isArray()){
                     nameContext=catalog.toArray();

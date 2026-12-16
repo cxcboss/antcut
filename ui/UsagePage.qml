@@ -298,6 +298,12 @@ ColumnLayout {
             readonly property string planStatus: root.planStatus(modelData)
             width: details.width
             height: entryLayout.implicitHeight
+            clip: true
+            property real reveal: active ? 1 : 0
+            Behavior on reveal {
+                enabled: !Theme.reduceMotion
+                NumberAnimation { duration: Theme.disclosureMotionMs; easing.type: Easing.InOutSine }
+            }
             component Pair: ColumnLayout {
                 required property string firstLine
                 required property string secondLine
@@ -348,7 +354,11 @@ ColumnLayout {
                 AntReadOnlyText {
                     id: detailText
                     objectName: "usageDetail-" + entry.modelData.id
-                    visible: entry.active
+                    visible: entry.reveal > 0
+                    enabled: entry.active
+                    opacity: entry.reveal
+                    Layout.minimumHeight: 0
+                    Layout.preferredHeight: implicitHeight * entry.reveal
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
                     Layout.leftMargin: 8; Layout.rightMargin: 8

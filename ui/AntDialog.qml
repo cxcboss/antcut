@@ -5,6 +5,7 @@ Dialog {
     id: root
     padding: 20
     property bool acceptEnabled: true
+    PopupEnter { target: root; duration: Theme.dialogMotionMs }
     focus: true
     dim: modal
     Overlay.modal: Rectangle { color: Theme.dark ? "#77000000" : "#40222A32" }
@@ -54,7 +55,7 @@ Dialog {
             }
         }
     }
-    onOpened: {
+    onAboutToShow: {
         let labels = [[Dialog.Ok, "确定"], [Dialog.Save, "保存"], [Dialog.Close, "关闭"], [Dialog.Cancel, "取消"], [Dialog.Yes, "删除"],
                       [Dialog.No, "取消"]]
         for (let pair of labels) {

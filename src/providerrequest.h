@@ -198,11 +198,22 @@ inline QJsonObject analysisRow(const QJsonObject&o){
     }
     out["analysis"]=analysis;return out;
 }
+inline QJsonObject narrative(const QJsonObject &study) {
+    const auto source=study.value("narrative").toObject();
+    QJsonObject result;
+    for (auto key : {"perspective", "naming", "persona", "roles", "audience", "diction", "flow", "humor", "arc", "emotion", "reaction", "sound"}) {
+        const auto value=source.value(key).toString().trimmed();
+        if (!value.isEmpty() && validText(value,320)) result[key]=value.left(160);
+    }
+    return result;
+}
 inline QJsonObject style(const QJsonObject&o){
     auto r=fields(o,{"id","name","writing","writingExample","learnedWritingExample","pace","voice","editNotes"},4096);
     if(o.value("features").isObject())r["features"]=fields(o.value("features").toObject(),{"rateWPM","addressStyle","questionStyle","exclamationStyle"});
     if(o.value("referenceStudy").isObject()){
         const auto a=o.value("referenceStudy").toObject();auto p=fields(a,{"summary","writingExample","rateWPM","voiceName"},1024);
+        const auto tone=narrative(a);
+        if(!tone.isEmpty())p["narrative"]=tone;
         for(auto k:{"writingRules","editingRules"})arrayField(p,a,k,8,512);
         if(a.value("examples").isArray())p["examples"]=rows(a.value("examples"),[](QJsonObject e){return fields(e,{"frame","scene","reason","intent","edit"},512);},8);
         r["referenceStudy"]=p;
@@ -349,6 +360,8 @@ inline QJsonObject styleForPurpose(const QJsonObject&supplied,const QString&p,bo
     }
     auto clean=fields(supplied,{"id","name","pace","editNotes"},2048);
     if(writing&&!writingHold){
+        const auto tone=narrative(supplied.value("referenceStudy").toObject());
+        if(!tone.isEmpty())clean["narrative"]=tone;
         const auto w=fields(supplied,{"writing","writingExample","learnedWritingExample"},4096);
         for(auto it=w.constBegin();it!=w.constEnd();++it)clean[it.key()]=it.value();
     }

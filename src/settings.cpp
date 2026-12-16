@@ -1230,6 +1230,7 @@ void Studio::learnReference(const QString &id, const QList<QUrl> &urls, const QV
                              const auto study=learned["referenceStudy"].toObject();
                              const auto rhythm=study["rhythm"].toObject();
                              Diagnostics::record("style.study",{{"taskId",taskId},{"result","saved"},
+                                 {"narrativeFields",study["narrative"].toObject().size()},
                                  {"frames",study["sampledFrames"].toInt()},{"matchedFrames",study["matchedFrames"].toInt()},
                                  {"captionLines",study["captionLines"].toInt()},{"speechWindows",study["speechWindowsRead"].toInt()},
                                  {"speechRetries",study["speechRetries"].toInt()},{"plannedWindows",study["speechWindowsPlanned"].toInt()},{"visualScanMs",rhythm["visualScanMs"].toInteger()},
@@ -1999,7 +2000,8 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         QTimer::singleShot(0, this, [this] { emit usageChanged(); });
         return true;
     };
-    auto finish = [this, key, p, done, delivered, drainStages, report, ordinaryPlanner, selected, note, singleCurrent,
+    const bool studyWriting = operation == "learn" && request.value("dimensions").toArray().contains("writing");
+    auto finish = [this, key, p, done, delivered, drainStages, report, ordinaryPlanner, selected, note, singleCurrent, studyWriting, learning = operation == "learn",
                    flashEvidence,flashPictures,flashRun,flashCurrent,flashAsset,flashRequestHash,
                    flashPlanObservations,flashLedgerKey,flashClaim](QString err, const QString &processReason = {}) {
         if (*delivered)
@@ -2106,6 +2108,25 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         if (err.isEmpty() && json.isEmpty())
             err = "AI 助手没有返回可读结果";
         const auto reason = !processReason.isEmpty() ? processReason : err.isEmpty() ? QString{} : Diagnostics::errorCode(err);
+        if (learning && reason.isEmpty()) {
+            const auto style = json.value("style").toObject();
+            const bool available = !style.value("features").toObject().value("coverHash").toString().isEmpty();
+            const bool video = style.value("referenceStudy").toObject().value("sampledFrames").toInt() > 0;
+            QJsonObject fields{{"jobId", Diagnostics::id(key)}, {"result", available ? "available" : "fallback"}};
+            if (!available) fields["reason"] = video ? "cover_unavailable" : "no_sample_frame";
+            Diagnostics::record("style.cover", fields);
+        }
+        if (studyWriting) {
+            const auto study = json.value("style").toObject().value("referenceStudy").toObject();
+            const auto traits = study.value("narrative").toObject();
+            const bool writing = study.value("writingStudied").toBool();
+            const auto issue = !reason.isEmpty() ? reason : !writing ? QStringLiteral("no_writing_evidence")
+                : traits.isEmpty() ? QStringLiteral("rules_only") : QString{};
+            QJsonObject observation{{"jobId", Diagnostics::id(key)}, {"count", traits.size()},
+                {"result", !reason.isEmpty() ? "failed" : issue.isEmpty() ? "available" : "fallback"}};
+            if (!issue.isEmpty()) observation["reason"] = issue;
+            Diagnostics::record("style.narrative", observation, reason.isEmpty() ? Diagnostics::Level::Info : Diagnostics::Level::Warning);
+        }
         report(reason, !data.isEmpty() ? int(parseError.error) : 0);
         if (!shuttingDown) {
             try {

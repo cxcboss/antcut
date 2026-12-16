@@ -58,6 +58,47 @@ Item {
             verify(!media.scrubbing)
             verify(Math.abs(media.positionMs / media.durationMs - 0.3) < 0.07)
         }
+        function test_anchoredZoomAndEndSnap() {
+            const timeline = item("timelinePane")
+            const viewport = item("timelineTrackScroll")
+            const first = studio.project.clips[0]
+            const wasSnapping = timeline.snapping
+            const wasMagnetic = timeline.magnetic
+            try {
+                timeline.magnetic = false
+                timeline.snapping = true
+                media.seek(400)
+                const at = media.positionMs * timeline.scale - viewport.contentX
+                mouseClick(item("zoomTimelineIn"))
+                tryCompare(timeline, "zoom", 1.5)
+                verify(Math.abs(media.positionMs * timeline.scale - viewport.contentX - at) < 1)
+                timeline.changeZoom(1)
+                const target = first.durationMs + 320
+                studio.perform("addClip", {assetId: first.assetId, startMs: target + 500})
+                studio.perform("addMarker", {atMs: target})
+                waitForPolish(app.contentItem)
+                const grip = item("timelineGrip-" + first.id)
+                const guide = item("snapGuide-" + first.id)
+                const pos = grip.mapToItem(viewport, 12, grip.height / 2)
+                const x = pos.x + 320 * timeline.scale + 3
+                mousePress(viewport, pos.x, pos.y)
+                mouseMove(viewport, x, pos.y, 24, Qt.LeftButton)
+                verify(guide.visible)
+                verify(Math.abs(guide.x + 1 - target * timeline.scale) < 1)
+                verify(Math.abs(grip.parent.x - 320 * timeline.scale) < 1)
+                timeline.snapping = false
+                verify(!guide.visible)
+                timeline.snapping = true
+                mouseRelease(viewport, x, pos.y)
+                tryCompare(clip(first.id), "startMs", 320)
+                verify(!guide.visible)
+                studio.undo()
+                compare(clip(first.id).startMs, 0)
+            } finally {
+                timeline.snapping = wasSnapping
+                timeline.magnetic = wasMagnetic
+            }
+        }
         function test_dragCreateTrackAndMarkExport() {
             const first = studio.project.clips[0]
             const viewport = item("timelineTrackScroll")
