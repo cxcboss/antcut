@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from provider_envelope_fixture import seal_fixture
 
 
 def fake_cli():
@@ -125,6 +124,7 @@ def build_cli(folder):
 
 
 def check_cancel(worker, folder, cli, env):
+    from provider_envelope_fixture import seal_fixture
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -159,6 +159,8 @@ def check_cancel(worker, folder, cli, env):
 
 
 def check(worker, folder):
+    # The standalone fake CLI runs outside the repository and needs no test driver imports.
+    from provider_envelope_fixture import seal_fixture
     cli = build_cli(folder)
     env = dict(os.environ, HOME=str(folder), USERPROFILE=str(folder), CODEX_HOME=str(folder / "codex-home"),
                OPENAI_API_KEY="fixture", GEMINI_API_KEY="fixture", GOOGLE_APPLICATION_CREDENTIALS="fixture",
