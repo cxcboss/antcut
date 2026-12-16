@@ -2995,13 +2995,15 @@ CaptionSample sampleCaptions(const QString &path, const QJsonObject &connection,
 
 QString referenceWhisperModel() {
     const auto installed = QCoreApplication::applicationDirPath() + "/models/ggml-tiny.bin";
-    const auto model = qEnvironmentVariable("ANT_WHISPER_MODEL", installed);
+    const auto configured = qEnvironmentVariable("ANT_WHISPER_MODEL");
+    const auto model = configured.isEmpty() ? installed : configured;
     if (!QFileInfo(model).isFile()) fail("缺少本地 Whisper 语音模型，请重新安装剪辑蚁");
     return model;
 }
 
 QString referenceWhisperExecutable() {
-    return executable(qEnvironmentVariable("ANT_WHISPER_CLI", "whisper-cli"));
+    const auto cli = qEnvironmentVariable("ANT_WHISPER_CLI");
+    return executable(cli.isEmpty() ? QStringLiteral("whisper-cli") : cli);
 }
 
 QString whisperTranscript(const QString &model, const QString &cli, const QString &wave,

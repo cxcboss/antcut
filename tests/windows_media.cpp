@@ -22,6 +22,7 @@
 #include <QtEndian>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 
 namespace {
@@ -924,7 +925,7 @@ int main(int argc, char **argv) {
         verifyDetailAdjustments(directory);
         qInfo("Unicode import, trim, caption, preview, H.264/AAC export, and draft reopen passed");
     } catch (const std::exception &error) {
-        qCritical("%s", error.what());
+        std::fprintf(stderr, "windows_media: %s\n", error.what());
         return 1;
     }
     return 0;

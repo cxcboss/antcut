@@ -522,7 +522,12 @@ function Test-CompiledNative([string]$RuntimeRoot = "") {
     } finally {
         $env:PATH = $originalPath
         foreach ($name in $speechEnvironment.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $speechEnvironment[$name], 'Process')
+            # PowerShell can coerce a missing string to an empty environment override.
+            if ($null -eq $speechEnvironment[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $speechEnvironment[$name], 'Process')
+            }
         }
         Remove-Item Env:QT_QPA_PLATFORM, Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue
         if ($installedVisionForTest -and (Test-Path -LiteralPath $visionDestination)) { Remove-Item -LiteralPath $visionDestination -Recurse -Force }
