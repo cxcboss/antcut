@@ -35,7 +35,7 @@ if ($ReleaseValidation) {
         'audio_library_test','release_update_test','transcription_test','home_workflow',
         'mimo_style_plan','mimo_style_verify','mimo_style_starter','windows_media',
         'provider_style_dimensions_unit','replay_store_test','caption_timing_test','timeline_gap_parity',
-        'native_visual_helper_protocol','windows_bundled_visual_provenance_actual'
+        'native_visual_helper_protocol','windows_bundled_visual_provenance_actual','provider_request_actual'
     )
 }
 if ($Test) { $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot 'Fonts' }

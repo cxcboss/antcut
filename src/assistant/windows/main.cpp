@@ -3812,6 +3812,52 @@ QJsonObject homeManagementPlan(const QJsonObject &request, const QJsonObject &co
     return answer;
 }
 
+// Studio derives the allowed repairs from the current draft and rechecks
+// them before applying any change. Only the anonymous timing table goes out.
+QJsonObject reviewTiming(const QJsonObject &timeline, QJsonObject connection) {
+    const auto rows = timeline.value("rows").toArray();
+    const auto allowed = timeline.value("allowed").toArray();
+    const auto valid = [](bool ok) {
+        if (!ok) fail("时间线复检数据不完整");
+    };
+    valid(connection.value("kind") == "api" && timeline.size() == 4 &&
+          !rows.isEmpty() && rows.size() <= 512 && timeline.value("allowed").isArray() &&
+          timeline.value("pictureEndMs").toInteger(-1) >= 0 && timeline.value("gaps").isArray());
+    const QStringList tracks{"video","audio","voice","subtitle","sticker"};
+    for (const auto &value : rows) {
+        const auto row = value.toObject();
+        const bool paired = row.contains("pair");
+        valid(row.size() == (paired ? 4 : 3) && tracks.contains(row.value("track").toString()) &&
+              row.value("startMs").toInteger(-1) >= 0 && row.value("durationMs").toInteger() > 0 &&
+              (!paired || row.value("pair").toInteger() > 0));
+    }
+    for (const auto &value : timeline.value("gaps").toArray()) {
+        const auto gap = value.toObject();
+        const auto start = gap.value("startMs").toInteger(-1);
+        valid(gap.size() == 2 && start >= 0 && gap.value("endMs").toInteger() > start);
+    }
+    const QStringList actions{"closeGaps","syncCaptions","trimTail"};
+    for (const auto &value : allowed) valid(actions.contains(value.toString()));
+    const auto prompt = QStringLiteral(
+        "检查时间线毫秒区间。pictureEndMs 是画面终点，gaps 是无画面区间。仅相同 pair 的字幕和旁白可以核对同步，不能声称听过声音。"
+        "只返回 JSON 对象 {\"repairs\":[],\"summary\":\"简短核对结果\"}。repairs 只选 allowed 中确有必要的操作，不重复。"
+        "合并画面空档用 closeGaps，配对字幕与旁白起止错位用 syncCaptions，裁掉超出画面的尾段用 trimTail。"
+        "其余问题只在摘要说明，没有需要修复的项目时返回空数组。");
+    connection["probeTimeout"] = 70000;
+    const auto [message, usage] = chat(connection, prompt, QString::fromUtf8(QJsonDocument(timeline).toJson(QJsonDocument::Compact)),
+                                       {}, false, {}, true);
+    const auto reply = modelObject(message);
+    const auto repairs = reply.value("repairs").toArray();
+    if (reply.size() != 2 || !reply.value("repairs").isArray() || reply.value("summary").toString().trimmed().isEmpty())
+        fail("在线时间线复检回复无法核对");
+    QSet<QString> seen;
+    for (const auto &action : repairs) {
+        if (!allowed.contains(action) || seen.contains(action.toString())) fail("在线时间线复检回复无法核对");
+        seen.insert(action.toString());
+    }
+    return {{"repairs",repairs},{"usage",usage}};
+}
+
 QJsonObject worker(const QJsonObject &r) {
     const auto op = r["op"].toString();
     const auto connection = r["connection"].toObject();
@@ -3841,6 +3887,7 @@ QJsonObject worker(const QJsonObject &r) {
     if (op == "opaqueGenericPlan") return opaqueGenericPlan(r);
     if (op == "opaqueDirectionalPlan") return opaqueGenericPlan(r,true);
     if (op == "reviewEditor") {
+        if (r.value("scope") == "timingAudit") return reviewTiming(r.value("timeline").toObject(), connection);
         QJsonObject evidence;
         for (const auto *key : {"intent", "skill", "timeline", "technicalReview", "frameTimesMs", "measuredBeatAlignment",
                                 "scope", "sourceStudy", "originalSpeech", "availableSourceObservations",

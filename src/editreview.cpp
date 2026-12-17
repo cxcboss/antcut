@@ -245,7 +245,6 @@ void Studio::reviewEdit(QJsonObject job) {
     auto document = db.get("documents", pid);
     auto gaps = Edit::videoGaps(document);
     QStringList issues;
-#ifdef Q_OS_MACOS
     // Online technical review receives only enabled track clocks and local
     // pair ordinals. A model may select repairs, never supply native commands.
     const bool locked = job.contains("singleVisionAtSend");
@@ -376,7 +375,6 @@ void Studio::reviewEdit(QJsonObject job) {
         });
         return;
     }
-#endif
     const bool audited = !job.value("timingAuditVerified").toString().isEmpty() &&
         job.value("timingAuditVerified").toString()==ScopeEvidence::snapshotHash(document);
     if (!audited && repair && !gaps.isEmpty()) {

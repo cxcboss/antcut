@@ -74,6 +74,13 @@ def main():
                                 if item.get("type") == "image_url":
                                     uri = item["image_url"]["url"]
                                     images.append(base64.b64decode(uri.split(",", 1)[1]))
+                    if fault in ("timing", "unauthorized", "duplicate"):
+                        assert not images and json.loads(body["messages"][-1]["content"]) == timeline
+                        actions = {"timing": ["syncCaptions"], "unauthorized": ["trimTail"],
+                                   "duplicate": ["syncCaptions", "syncCaptions"]}[fault]
+                        reply = json.dumps({"repairs": actions, "summary": "配对时间错位"})
+                        self.reply({"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]})
+                        return
                     if fault in ("probe-invalid", "probe-ok"):
                         assert not images
                         reply = "OK" if fault == "probe-invalid" else '{"ok":true}'
@@ -226,6 +233,23 @@ def main():
                       "remote_same_name_marker_retained=1 local_posts=0 actual_blue=1 "
                       "forged_remote_ocr_rejected=1")
                 return
+            timeline = {"rows": [{"track": "video", "startMs": 0, "durationMs": 3000},
+                                 {"track": "subtitle", "pair": 1, "startMs": 200, "durationMs": 1000},
+                                 {"track": "voice", "pair": 1, "startMs": 400, "durationMs": 1000}],
+                        "allowed": ["syncCaptions"], "gaps": [], "pictureEndMs": 3000}
+            audit = dict(op="reviewEditor", scope="timingAudit", timeline=timeline,
+                         frameSheet="ZmFrZQ==", connection=request["connection"])
+            for fault in ("timing", "unauthorized", "duplicate"):
+                before = len(seen)
+                proc = subprocess.run([str(helper)], input=json.dumps(audit).encode(),
+                                      capture_output=True, env=env, timeout=30, check=True)
+                reply = json.loads(proc.stdout)
+                assert len(seen) == before + 1 and not errors, (reply, errors)
+                if fault == "timing":
+                    assert reply["repairs"] == ["syncCaptions"], reply
+                else:
+                    assert "error" in reply and "repairs" not in reply, reply
+            fault = None
             old = observe(request)["analysis"]
             assert "nativeVisualEvidenceVersion" not in old
             assert len(images_seen) == 3 and not errors, errors
