@@ -681,6 +681,9 @@ bool Studio::send(const QString &input) {
             }
             if(FiniteArtifact::requested(previous)){answerOnly(QStringLiteral("请重新指定文字及时间。"));return;}
             if(FiniteTiming::requested(previous)){answerOnly(QStringLiteral("请重新指定片段和时间。"));return;}
+            if(previous["filmVersion"]==1 && previous["filmNoEdits"].toBool()){
+                answerOnly(QStringLiteral("请调整保留镜头选项或补充文案后重新发起智能剪辑。"));return;
+            }
             if(previous["filmVersion"]==1 && previous["stage"]=="filmCheck" && previous["status"]=="failed"){
                 retryJob(previous["id"].toString());
                 accepted=errorText.isEmpty();
@@ -3800,6 +3803,7 @@ void Studio::releaseSourceAnalysis(const QString &jobId) {
     // same owner/job remains active. Keep its config until terminal release.
     if(!activeJobs.contains(jobId)&&!longSourceNativeOwnerConfigs.isEmpty())
         longSourceNativeOwnerConfigs.remove(db.get("jobs",jobId).value("messageId").toString());
+    filmRetryAudio.remove(jobId);
     dropReadOnlyIntentProposal(jobId);
     dropRoleCompositionV2(jobId);
     dropMixedComposition(jobId);
@@ -4402,6 +4406,13 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 if (!err.isEmpty()) {
                     fields["reason"] = Diagnostics::errorCode(err);
                     fields["stage"] = job["analysisStep"];
+                    const auto issue=result.value("filmReplyIssue").toString();
+                    if(analysisLog.contains("filmObservationAttempt") && fields["reason"]=="vision_observation_invalid" &&
+                       QStringList{"not_json","count_mismatch","empty_description"}.contains(issue)){
+                        fields["filmReplyIssue"]=issue;
+                        fields["expectedFrames"]=qBound(0,result.value("expectedFrames").toInt(),4);
+                        fields["receivedFrames"]=qBound(0,result.value("receivedFrames").toInt(),10000);
+                    }
                     const bool retryFilm=job["filmVersion"]==1&&!singleVision&&routeId!="local"&&
                         job.value("filmFrameRetries").toObject().value(aid).toInt()<2&&fields["reason"]=="vision_observation_invalid";
                     fields["action"] = retryFilm ? "film_vision_retry" : automaticVision ? "retry_without_local_model"
@@ -4411,6 +4422,12 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                         Diagnostics::record("source_study.failed", {{"jobId", Diagnostics::id(id)}, {"assetId", Diagnostics::id(aid)},
                             {"reason", "analysis_failed"}, {"retryLocal", automaticVision}}, Diagnostics::Level::Warning);
                     if (retryFilm) {
+                        // Keep only the current job's local transcript in memory
+                        // across a format retry. Never bypass receipt validation.
+                        const auto evidence=audioCandidate->value("evidence").toObject();
+                        if(!needReceipt && SpeechEvidence::current(evidence) && evidence["status"]!="unavailable")
+                            filmRetryAudio.insert(id,{{"asset",aid},{"signature",signature},{"digest",digest},
+                                {"ranges",ranges},{"evidence",evidence}});
                         auto retries=job.value("filmFrameRetries").toObject();
                         retries[aid]=retries.value(aid).toInt()+1;
                         job["filmFrameRetries"]=retries;
@@ -4529,6 +4546,8 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 fields["result"] = reused ? "reused" : "recognized";
                 fields["frames"] = segments.size();
                 fields["workerCacheHit"] = !reused && result["cached"].toBool();
+                if(analysisLog.contains("filmObservationAttempt"))
+                    fields["filmReusedFrames"]=result["usage"].toObject()["cachedFrames"].toInt();
                 fields["published"] = publish;
                 Diagnostics::record("analysis.content_resolved", fields);
                 QStringList highlights;
@@ -4700,7 +4719,16 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             const auto cachedAudio = reusable["audio"].toObject();
             const auto audioStatus = cachedAudio["status"].toString();
             const bool audioCurrent = !needReceipt&&!audioStatus.isEmpty() && audioStatus != "unavailable" && SpeechEvidence::current(cachedAudio);
-            if (!reusable.isEmpty() && (!needSpeech || audioCurrent)) {
+            const auto priorFilm=filmRetryAudio.take(id);
+            if(filmObservation && filmAttempt>0 && needSpeech && !needReceipt &&
+               priorFilm["asset"]==aid && priorFilm["signature"]==signature && priorFilm["digest"]==digest &&
+               priorFilm["ranges"]==ranges && priorFilm["evidence"].isObject()){
+                *audioCandidate=QJsonObject{{"evidence",priorFilm["evidence"]}};
+                request["audio"]=priorFilm["evidence"];
+                Diagnostics::record("film.step",{{"jobId",Diagnostics::id(id)},{"projectId",Diagnostics::id(pid)},
+                    {"stage","analyze"},{"result","audio_reused"},{"attempt",filmAttempt}});
+                launch(request);
+            } else if (!reusable.isEmpty() && (!needSpeech || audioCurrent)) {
                 launch(request);
             } else if(!needReceipt&&needSpeech&&(visualTextStudy||nativeVisual)&&!priorTextAudio.isEmpty()){
                 request["audio"]=priorTextAudio;

@@ -480,6 +480,106 @@ Item {
             }
         }
 
+        function test_filmUncutTimeline() {
+            studio.newProject("单条原片智能剪辑")
+            const pid=studio.project.id
+            inspectorFixture.startLogFolderCheck()
+            try {
+                studio.activeConnectionId="local"
+                studio.importBinUrls([inspectorFixture.uncutFilmSource(false)])
+                tryVerify(()=>studio.project.assets.length===1 && !studio.busy,20000)
+                studio.dropTimelineAsset(studio.project.assets[0].id,0)
+                tryVerify(()=>studio.project.clips.length===1 && !studio.busy,20000)
+                const original=Object.assign({},studio.project.clips[0])
+                mouseClick(item("assistantSmartStarter"))
+                const dialog=findChild(app,"filmDialog")
+                tryCompare(dialog,"opened",true)
+                compare(findChild(dialog.contentItem,"filmPreserve").checked,false)
+                mouseClick(findChild(dialog.contentItem,"filmSubmit"))
+                tryVerify(()=>studio.jobs.some(j=>j.projectId===pid && j.filmVersion===1))
+                tryVerify(()=>!studio.busy,180000)
+                const job=studio.jobs.find(j=>j.projectId===pid && j.filmVersion===1)
+                compare(job.status,"completed",JSON.stringify([job.error,job.stage,job.filmPreserve]))
+                verify(job.filmScanned)
+                verify(inspectorFixture.projectLogContains("film.step","result","checked"))
+                const shots=studio.project.clips.filter(c=>c.track==="video")
+                verify(shots.length>1)
+                verify(shots.every(c=>c.inMs>=0 && c.inMs+c.durationMs<=original.durationMs),JSON.stringify([original.durationMs,shots.map(c=>[c.inMs,c.durationMs])]))
+                verify(shots.reduce((total,c)=>total+c.durationMs,0)<original.durationMs)
+                studio.undoRound()
+                tryVerify(()=>studio.project.clips.length===1)
+                compare(studio.project.clips[0].id,original.id)
+                compare(studio.project.clips[0].durationMs,original.durationMs)
+            } finally {
+                inspectorFixture.stopLogFolderCheck()
+                studio.stopTask()
+                studio.goHome()
+            }
+        }
+
+        function test_filmPreserveNoEdits() {
+            studio.newProject("保留剪辑不能空跑")
+            const pid=studio.project.id
+            inspectorFixture.startLogFolderCheck()
+            try {
+                studio.activeConnectionId="local"
+                studio.importUrls([fixtureFiles[1]])
+                tryVerify(()=>studio.project.clips.length===1 && !studio.busy,20000)
+                studio.perform("addMarker",{atMs:300})
+                const revision=studio.project.revision
+                mouseClick(item("assistantSmartStarter"))
+                const dialog=findChild(app,"filmDialog")
+                tryCompare(dialog,"opened",true)
+                verify(findChild(dialog.contentItem,"filmPreserve").checked)
+                mouseClick(findChild(dialog.contentItem,"filmSubmit"))
+                tryVerify(()=>studio.jobs.some(j=>j.projectId===pid && j.filmVersion===1))
+                tryVerify(()=>!studio.busy,60000)
+                const job=studio.jobs.find(j=>j.projectId===pid && j.filmVersion===1)
+                compare(job.status,"failed")
+                verify(job.error.includes("保留") && !job.filmScanned)
+                verify(!findChild(app.contentItem,"retryChatJob-"+job.messageId))
+                verify(inspectorFixture.projectLogContains("job.failed","reason","film_no_edits"))
+                verify(!inspectorFixture.projectLogContains("film.step","result","preview_start"))
+                compare(studio.project.revision,revision)
+                compare(studio.project.markers[0].atMs,300)
+            } finally {
+                inspectorFixture.stopLogFolderCheck()
+                studio.stopTask()
+                studio.goHome()
+            }
+        }
+
+        function test_filmSingleFrameRetry() {
+            studio.newProject("单帧视觉模型重试")
+            const pid=studio.project.id
+            const route=inspectorFixture.configureSingleImageCloud()
+            inspectorFixture.startLogFolderCheck()
+            try {
+                studio.activeConnectionId=route
+                studio.importBinUrls([inspectorFixture.uncutFilmSource(true)])
+                tryVerify(()=>studio.project.assets.length===1 && !studio.busy,20000)
+                verify(studio.startFilm("none","AI 智能剪辑，剪成8秒，不加任何包装",{voice:false,captions:false}))
+                tryVerify(()=>!studio.busy,90000)
+                const job=studio.jobs.find(j=>j.projectId===pid && j.filmVersion===1)
+                compare(job.status,"completed",JSON.stringify([job.stage,job.error,job.phase]))
+                verify(inspectorFixture.projectLogContains("analysis.content_failed","action","film_vision_retry"))
+                if (Qt.platform.os === "windows")
+                    verify(inspectorFixture.projectLogContains("analysis.content_failed","filmReplyIssue","count_mismatch"))
+                verify(inspectorFixture.projectLogContains("analysis.content_resolved","visionRoute","remote_model"))
+                verify(inspectorFixture.projectLogContains("film.step","result","audio_reused"))
+                compare(job.filmFrameRetries[studio.project.assets[0].id],2)
+                compare(studio.project.clips.filter(c=>c.track==="video").length,2)
+                verify(job.filmScanned)
+            } finally {
+                inspectorFixture.stopLogFolderCheck()
+                studio.stopTask()
+                studio.clearError()
+                studio.activeConnectionId="local"
+                studio.deleteConnection(route)
+                studio.goHome()
+            }
+        }
+
         function test_filmBriefNoSilentLocalFallback() {
             studio.newProject("长文案与模型能力")
             const pid=studio.project.id

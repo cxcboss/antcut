@@ -7321,6 +7321,9 @@ void Studio::retryJob(const QString &id) {
         require(!selectedPlanReserved(id),"请重新发起本批编排");
         auto j = db.get("jobs", id);
         if(j.value("filmVersion")==1 && j.value("stage")=="filmCheck" && j.value("status")=="failed"){
+            require(!j.value("commands").toArray().isEmpty()||j.value("effectsOnly").toBool()||
+                    db.hasRoundEdits(j.value("projectId").toString(),id),
+                    "上次没有生成剪辑步骤，请调整保留镜头选项或补充文案后重新发起智能剪辑。");
             // A failed review already has a committed edit history. Never
             // replay it, request new media, or export on a review retry.
             const auto pid=j.value("projectId").toString(),mid=j.value("messageId").toString();

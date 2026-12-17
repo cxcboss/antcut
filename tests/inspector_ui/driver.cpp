@@ -288,6 +288,16 @@ class InspectorTest final : public QObject {
             {"stage",job.value("stage").toString()},{"scopeReferenceAnchor",job.value("scopeReferenceAnchor").toObject().toVariantMap()},
             {"outcomePartial",job.value("outcomePartial").toBool()}};
     }
+    Q_INVOKABLE QUrl uncutFilmSource(bool silentTrack) {
+        const auto path=sandbox.filePath(silentTrack?"silent-track.mp4":"uncut.mp4");
+        if(silentTrack)
+            ffmpeg({"-f","lavfi","-i","testsrc2=size=192x108:rate=25:duration=8",
+                    "-f","lavfi","-i","anullsrc=r=48000:cl=mono:d=8","-c:a","aac","-c:v","mpeg4",path});
+        else
+            ffmpeg({"-f","lavfi","-i","testsrc2=size=192x108:rate=25:duration=37.4",
+                    "-an","-c:v","mpeg4",path});
+        return QUrl::fromLocalFile(path);
+    }
     Q_INVOKABLE QUrl filmSourceCopy() {
         const auto path=sandbox.filePath("film-metadata.mp4");
         if(!QFileInfo::exists(path)&&!QFile::copy(sandbox.filePath("有声.mp4"),path))
@@ -486,6 +496,11 @@ class InspectorTest final : public QObject {
         if (!studio->saveConnection({{"id", id}, {"name", "风格测试服务"}, {"kind", "api"}, {"model", "style"},
                                      {"visionModel", "style"}, {"visionAuto", false}, {"endpoint", endpoint}}))
             qFatal("Could not configure reference model fixture");
+        return id;
+    }
+    Q_INVOKABLE QString configureSingleImageCloud() {
+        const auto id=configureStyleCloud();
+        styleCloud->singleImageOnly=true;
         return id;
     }
     Q_INVOKABLE bool filmReceivedNarrative() const {

@@ -10,7 +10,7 @@ public:
     QTcpServer server;
     QList<QJsonObject> captionRequests, studyRequests;
 
-    bool reject = false;
+    bool reject = false, singleImageOnly = false;
     QJsonObject narrative;
     bool plannedNarrative = false, reviewedNarrative = false;
     QStringList videoCaptions;
@@ -73,9 +73,13 @@ public:
                     answer={{"cues",QJsonArray{QJsonObject{{"frame",0},{"text","我先来。"}},
                         QJsonObject{{"frame",change},{"text","叶子哥接手。"}}}}};
                 } else if (!studying && parts.size()>1 && !task.contains("referenceText")) {
-                    QJsonArray descriptions;
-                    for (int i=1;i<parts.size();++i) descriptions.append("手工演示，画面有纸张和叶子相关的操作提示。");
-                    answer={{"descriptions",descriptions},{"captions",captions}};
+                    QJsonArray descriptions,segments;
+                    for (int i=1;i<parts.size();++i) {
+                        descriptions.append("手工演示，画面有纸张和叶子相关的操作提示。");
+                        segments.append(QJsonObject{{"description",descriptions.last()}});
+                        if(singleImageOnly)break;
+                    }
+                    answer={{"descriptions",descriptions},{"segments",segments},{"captions",captions}};
                 }
                 const auto catalog=QJsonDocument::fromJson(input.toUtf8()).object().value("existingStyleNames");
                 if(studying && catalog.isArray()){

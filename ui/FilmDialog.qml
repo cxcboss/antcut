@@ -31,7 +31,7 @@ AntDialog {
         durationChoice.currentIndex = 0
         speech.checked = true
         captions.checked = true
-        keep.checked = (studio.project.clips || []).length > 0
+        keep.checked = (studio.project.clips || []).length > 0 && !(kind === "auto" && studio.freshFilmSource())
         output.checked = false
         message.text = ""
         open()
@@ -107,6 +107,7 @@ AntDialog {
             }
             AntCheckBox {
                 id: keep
+                objectName: "filmPreserve"
                 visible: (studio.project.clips || []).length > 0
                 text: "保留已有镜头顺序和时长"
             }

@@ -4,6 +4,7 @@ import QtQuick.Controls.Basic
 AbstractButton {
     id: root
     property string glyph: ""
+    property int glyphSize: 15
     property bool primary: false
     property color primaryColor: Theme.primary
     property color primaryTextColor: primaryColor == Theme.accent ? Theme.accentText : Theme.inverseText
@@ -13,7 +14,7 @@ AbstractButton {
     property bool darkOverlay: false
     property string hint: ""
     implicitHeight: Theme.controlSm
-    implicitWidth: Math.max(Theme.controlSm, 18 + (glyph ? 15 : 0) + (glyph && text ? 6 : 0) + buttonLabel.implicitWidth)
+    implicitWidth: Math.max(Theme.controlSm, 18 + (glyph ? glyphSize : 0) + (glyph && text ? 6 : 0) + buttonLabel.implicitWidth)
     hoverEnabled: enabled
     opacity: enabled ? 1 : 0.42
     Accessible.name: text || hint
@@ -40,15 +41,15 @@ AbstractButton {
             ThemedIcon {
                 visible: root.glyph.length > 0 && root.glyph !== "grid"
                 source: visible ? "icons/" + root.glyph + ".svg" : ""
-                width: 15
-                height: 15
+                width: root.glyphSize
+                height: root.glyphSize
                 color: root.darkOverlay ? Theme.previewControlInk : root.primary ? root.primaryTextColor : Theme.secondary
                 anchors.verticalCenter: parent.verticalCenter
                 fillMode: Image.PreserveAspectFit
             }
             LabelText {
                 id: buttonLabel
-                width: Math.max(0, Math.min(implicitWidth, root.availableWidth - 16 - (root.glyph ? 21 : 0)))
+                width: Math.max(0, Math.min(implicitWidth, root.availableWidth - 16 - (root.glyph ? root.glyphSize + 6 : 0)))
                 visible: root.text.length > 0
                 text: root.text
                 color: root.darkOverlay ? Theme.previewControlInk : root.primary ? root.primaryTextColor : Theme.text

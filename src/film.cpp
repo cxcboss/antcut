@@ -285,6 +285,19 @@ QVariantMap Studio::filmProgress() const {
     return QVariantMap{{"steps",steps.toVariantList()},{"done",done},{"id",job["id"].toString()},
         {"phase",job["phase"].toString()},{"paused",job["status"]=="paused"}};
 }
+// Only the initial import (or import followed by a drop) can opt into
+// automatic cutting by default. Never infer this from clip count alone.
+bool Studio::freshFilmSource() const {
+    const auto clips=current.value("clips").toArray(),assets=current.value("assets").toArray();
+    const auto revision=current.value("revision").toInteger();
+    if(activeConnectionId()!="local"||revision<1||revision>2||clips.size()!=1||assets.size()!=1||
+       !onlyPrimary(current))return false;
+    const auto clip=clips.first().toObject(),asset=assets.first().toObject();
+    return asset["kind"]=="video"&&clip["assetId"]==asset["id"]&&!clip["disabled"].toBool()&&
+        clip["startMs"]==0&&clip["inMs"]==0&&clip["durationMs"]==asset["durationMs"]&&
+        db.manualClipFields(current).value(clip["id"].toString()).toArray()==QJsonArray{"created"};
+}
+
 bool Studio::startFilm(const QString &styleId,const QString &request,const QVariantMap &options) {
     bool accepted=false;
     safe([&]{
@@ -328,7 +341,7 @@ bool Studio::startFilm(const QString &styleId,const QString &request,const QVari
         require(conn["kind"]=="local"||!ProviderRequest::privateText(prompt),"请移除私密信息");
         const auto id=newId(),mid=newId();
         const bool fromBin=doc["clips"].toArray().isEmpty();
-        const bool preserve=!fromBin&&(!onlyPrimary(doc)||opts["preserve"].toBool()||containsAny(requestInstruction,{"保留剪辑","不动镜头","不改画面","只加字幕","只加配音"}));
+        const bool preserve=!fromBin&&(!onlyPrimary(doc)||opts["preserve"].toBool()||containsAny(requestInstruction,{"保留剪辑","保留已有镜头顺序和时长","不动镜头","不改画面","只加字幕","只加配音"}));
         QJsonObject owner{{"id",mid},{"role","user"},{"text",prompt},{"status","running"},{"filmJob",id},
             {"styleId",useStyle?styleId:"none"},{"connectionId",cid},{"requestedModel",model},{"createdAt",nowISO()}};
         QJsonObject job{{"id",id},{"messageId",mid},{"name",doc["name"]},{"projectId",pid},{"scope",pid},{"prompt",prompt},
@@ -519,6 +532,15 @@ void Studio::filmStep(QJsonObject job) {
                (EffectDirector::requested(brief)||(!job["filmOptions"].toObject()["preserve"].toBool()&&
                 !EffectDirector::matches(brief,"只加|只做|只改|仅做|保留剪辑|不动镜头|不改画面|不要包装|不用包装|不要效果|不加任何")))){
                 directEffects(job);return;
+            }
+            if(commands.isEmpty()&&job["filmPreserve"].toBool()&&!job["effectsOnly"].toBool()&&
+               !db.hasRoundEdits(pid,id)){
+                job["filmNoEdits"]=true;job["wantsExport"]=false;job["outcomeNotVerified"]=true;
+                logFilm(job,"no_edits");updateJob(job);
+                failJob(id,onlyPrimary(doc)
+                    ? "已保留原有镜头，本轮没有可执行的修改。要重新选剪，请取消勾选「保留已有镜头顺序和时长」，或提供字幕、旁白文案。"
+                    : "已保留原有镜头，本轮没有可执行的修改。请指定要补充的内容，例如字幕或旁白文案。");
+                return;
             }
             job["stage"]="filmCheck";job["phase"]="检查成片";job["progress"]=0.9;
             updateJob(job);queueAdvance(id);return;

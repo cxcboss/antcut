@@ -34,7 +34,8 @@ if ($ReleaseValidation) {
         'diagnostics_test','beat_draft','finish_tools','source_analysis','motion_flow',
         'audio_library_test','release_update_test','transcription_test','home_workflow',
         'mimo_style_plan','mimo_style_verify','mimo_style_starter','windows_media',
-        'provider_style_dimensions_unit','replay_store_test','caption_timing_test','timeline_gap_parity'
+        'provider_style_dimensions_unit','replay_store_test','caption_timing_test','timeline_gap_parity',
+        'native_visual_helper_protocol','windows_bundled_visual_provenance_actual'
     )
 }
 if ($Test) { $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot 'Fonts' }
@@ -283,7 +284,10 @@ function Test-Package([string]$Archive, [string]$Work) {
             shot_search = @()
             preview_modes = @('PreviewModes::test_importedMaterialCategories', 'PreviewModes::test_doubleClickPreview')
             edit_motion = @('CommittedEditMotion::test_anchoredZoomAndEndSnap')
-            chat_presentation = @('ChatPresentation::test_sendKeepsRejectedDraftAndPreventsDuplicate', 'ChatPresentation::test_stopDuringDispatch', 'ChatPresentation::test_assistantShortcutFocus', 'ChatPresentation::test_continuousPanels')
+            chat_presentation = @('ChatPresentation::test_sendKeepsRejectedDraftAndPreventsDuplicate', 'ChatPresentation::test_stopDuringDispatch',
+                'ChatPresentation::test_assistantShortcutFocus', 'ChatPresentation::test_continuousPanels',
+                'ChatPresentation::test_filmUncutTimeline', 'ChatPresentation::test_filmPreserveNoEdits',
+                'ChatPresentation::test_filmSingleFrameRetry')
         }
         foreach ($suite in $checks.Keys) {
             $report = "$Work/inspector-$suite.txt"
@@ -327,6 +331,7 @@ function Test-Package([string]$Archive, [string]$Work) {
         Remove-Item Env:ANT_MOTION_RUNTIME, Env:QT_QPA_PLATFORM, Env:ANTCUT_ASR_UI_SAMPLE, Env:QT_QUICK_BACKEND -ErrorAction SilentlyContinue
     }
 
+    Invoke-Checked "$packageRoot/Helpers/node.exe" @("$repo/tests/windows_vision_launcher.cjs", "$packageRoot/LocalVision/ollama.cjs")
     $failures = @()
     foreach ($script in @('windows_localplan.py', 'windows_official_cli.py', 'windows_local_vision.py', 'windows_cloud_audio_learning.py')) {
         try { Invoke-Checked python @("$repo/tests/$script", $assistant) }
@@ -433,7 +438,7 @@ foreach ($expectedFlag in @("ANTCUT_RUST_TIMELINE:BOOL=$rustTimelineOption", "AN
 $buildArgs = @('--build', $build, '--config', 'Release', '--parallel')
 if ($ReleaseValidation) {
     $buildArgs += @('--target', 'AntCut', 'inspector_ui', 'shot_search', 'chat_routing')
-    $buildArgs += @($releaseTests | Where-Object { $_ -notlike 'mimo_style_*' })
+    $buildArgs += @($releaseTests | Where-Object { $_ -notlike 'mimo_style_*' -and $_ -notin @('native_visual_helper_protocol','windows_bundled_visual_provenance_actual') })
 }
 Invoke-Checked cmake $buildArgs
 if (!$Test -and !$Package) { return }

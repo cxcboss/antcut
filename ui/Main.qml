@@ -636,10 +636,37 @@ ApplicationWindow {
                 anchors.rightMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 8
+                readonly property int iconExtent: 20
+                ActionButton {
+                    objectName: "saveStatusButton"
+                    visible: app.editing
+                    plain: true
+                    glyph: "titleSave"
+                    glyphSize: titleActions.iconExtent
+                    hint: (studio.saved ? "已保存" : "保存中") + " · 查看编辑历史"
+                    opacity: studio.saved ? 1 : 0.55
+                    onClicked: app.showManager("编辑历史")
+                }
+                ActionButton {
+                    id: assistantToggle
+                    objectName: "toggleAssistantDock"
+                    visible: app.editing
+                    glyph: "titleAssistant"
+                    glyphSize: titleActions.iconExtent
+                    plain: true
+                    active: workspaceLoader.item?.assistantVisible ?? false
+                    hint: active ? "收起剪辑助手" : "展开剪辑助手"
+                    Accessible.name: hint
+                    onClicked: {
+                        workspaceLoader.item?.toggleAssistant()
+                        if (!workspaceLoader.item?.assistantVisible) forceActiveFocus(Qt.ShortcutFocusReason)
+                    }
+                }
                 ActionButton {
                     objectName: "appSettingsButton"
                     text: app.editing ? "" : app.hasUpdate ? "设置 · 有更新" : "设置"
-                    glyph: "editTune"
+                    glyph: "titleSettings"
+                    glyphSize: titleActions.iconExtent
                     plain: true
                     hint: app.hasUpdate ? "有可用更新" : "设置"
                     Accessible.name: app.hasUpdate ? "设置 · 有可用更新" : "设置"
@@ -654,37 +681,9 @@ ApplicationWindow {
                     }
                 }
                 ActionButton {
-                    visible: app.editing
-                    objectName: "shortcutSheetButton"
-                    plain: true
-                    text: "快捷键"
-                    onClicked: app.showShortcuts()
-                }
-                ActionButton {
-                    visible: app.editing
-                    plain: true
-                    glyph: "editCheckCircle"
-                    text: studio.saved ? "已保存" : "保存中"
-                    onClicked: app.showManager("编辑历史")
-                }
-                ActionButton {
-                    id: assistantToggle
-                    objectName: "toggleAssistantDock"
-                    visible: app.editing
-                    glyph: "editAssist"
-                    plain: true
-                    active: workspaceLoader.item?.assistantVisible ?? false
-                    hint: active ? "收起剪辑助手" : "展开剪辑助手"
-                    Accessible.name: hint
-                    onClicked: {
-                        workspaceLoader.item?.toggleAssistant()
-                        if (!workspaceLoader.item?.assistantVisible) forceActiveFocus(Qt.ShortcutFocusReason)
-                    }
-                }
-                ActionButton {
                     id: editingToolsButton
                     objectName: "editingToolsButton"
-                    visible: app.editing
+                    visible: false
                     text: "剪辑工具"
                     glyph: "editTune"
                     onClicked: editingToolsMenu.popup(editingToolsButton, 0, editingToolsButton.height)
@@ -699,29 +698,6 @@ ApplicationWindow {
                         AntMenuItem { objectName: "finishToolsAction"; text: "竖屏构图与质检"; onTriggered: app.toolDialog(finishDialog).open() }
                     }
                 }
-                LabelText {
-                    objectName: "manualExportInspectionNote"
-                    text: Qt.platform.os === "osx" ? (studio.manualVideoNote || "") : ""
-                    visible: app.editing && text.length > 0
-                    height: Theme.controlSm
-                    color: Theme.secondary
-                }
-                ActionButton {
-                    objectName: "stopManualExportInspection"
-                    readonly property var operation: Qt.platform.os === "osx" ? studio.manualVideoStopAction : null
-                    property var pressedOperation: null
-                    visible: app.editing && !!operation
-                    enabled: visible
-                    plain: true
-                    text: "停止核验"
-                    onPressed: pressedOperation = operation
-                    onCanceled: pressedOperation = null
-                    onClicked: {
-                        const original = pressedOperation
-                        pressedOperation = null
-                        if (original && original === operation) original.trigger()
-                    }
-                }
                 ActionButton {
                     id: exportAction
                     objectName: "exportAction"
@@ -730,7 +706,8 @@ ApplicationWindow {
                     enabled: media.exporting || (!studio.busy && !media.preparingTimeline && media.durationMs > 0)
                     primary: enabled
                     primaryColor: Theme.accent
-                    glyph: enabled ? "editExportActive" : "editExport"
+                    glyph: "titleExport"
+                    glyphSize: titleActions.iconExtent
                     text: media.exporting ? "取消导出 " + Math.round(media.exportProgress * 100) + "%"
                         : app.exportSegments.length ? "导出 · " + app.exportSegments.length : "导出"
                     onClicked: {
@@ -751,6 +728,35 @@ ApplicationWindow {
                         AntMenuItem { text: "管理导出片段…"; onTriggered: exportSegmentsDialog.open() }
                         AntMenuItem { text: "另存为视频…"; onTriggered: app.exportFile() }
                     }
+                }
+            }
+        }
+        RowLayout {
+            Layout.alignment: Qt.AlignHCenter
+            visible: app.editing && (inspectionNote.text.length > 0 || !!stopInspection.operation)
+            LabelText {
+                id: inspectionNote
+                objectName: "manualExportInspectionNote"
+                text: Qt.platform.os === "osx" ? (studio.manualVideoNote || "") : ""
+                visible: app.editing && text.length > 0
+                height: Theme.controlSm
+                color: Theme.secondary
+            }
+            ActionButton {
+                id: stopInspection
+                objectName: "stopManualExportInspection"
+                readonly property var operation: Qt.platform.os === "osx" ? studio.manualVideoStopAction : null
+                property var pressedOperation: null
+                visible: app.editing && !!operation
+                enabled: visible
+                plain: true
+                text: "停止核验"
+                onPressed: pressedOperation = operation
+                onCanceled: pressedOperation = null
+                onClicked: {
+                    const original = pressedOperation
+                    pressedOperation = null
+                    if (original && original === operation) original.trigger()
                 }
             }
         }

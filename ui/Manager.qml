@@ -138,6 +138,7 @@ Item {
         voiceSettings.checked = !!current.ttsConnectionId
         mixOptions.checked = !!(styleMix.writingStyleId || styleMix.paceStyleId || styleMix.voiceStyleId)
         scope.currentIndex = Math.max(0, scope.model.findIndex(s => s.id === (current.scope || "global")))
+        editDialog.page = 0
         editScroll.contentY = 0
         if (section === "剪辑风格") rememberPosition()
         editDialog.open()
@@ -154,7 +155,8 @@ Item {
                 studio.saveMemory(record)
         }
         if (section === "剪辑风格") {
-            const form = Object.assign({}, styleMix, {
+            const form = Object.assign({}, mixOptions.checked ? styleMix :
+                {writingStyleId: "", paceStyleId: "", voiceStyleId: ""}, {
                 name: fieldName.text.trim(), writing: fieldText.text, pace: fieldPace.text,
                 writingExample: writingExample.text.trim(),
                 learnedWritingExample: learnedWriting.text.trim(), editNotes: learnedNotes.text.trim(),
@@ -220,10 +222,6 @@ Item {
     function openLearning(id) {
         learn.styleId = id
         sampleName.clear()
-        writing.checked = true
-        captionLook.checked = !id
-        pace.checked = !!id
-        voice.checked = !!id
         learn.open()
     }
     function erase(record) {
@@ -602,7 +600,13 @@ Item {
         id: editDialog
         objectName: "managerEditor"
         anchors.centerIn: Overlay.overlay
-        width: Math.min(470, (root.Window.window ? root.Window.window.width : 800) - 32)
+        readonly property bool isStyle: root.section === "剪辑风格"
+        property int page: 0
+        onPageChanged: {
+            if (root.previewSlot === "editor") root.stopPreview()
+            editScroll.contentY = 0
+        }
+        width: Math.min(isStyle ? 660 : 470, (root.Window.window ? root.Window.window.width : 800) - 32)
         modal: true
         title: (root.current.id ? "编辑" : "新增") + root.section
         standardButtons: Dialog.Save | Dialog.Cancel
@@ -612,59 +616,11 @@ Item {
             root.save()
             root.restorePosition()
         }
-        contentItem: Flickable {
-            id: editScroll
-            clip: true
-            implicitHeight: Math.min(fields.implicitHeight, Math.max(200, (root.Window.window ? root.Window.window.height : 640) - 150))
-            contentHeight: fields.implicitHeight
-            contentWidth: width
-            boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar {
-                policy: editScroll.contentHeight > editScroll.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
-            }
-            ColumnLayout {
-                id: fields
-                width: editScroll.width - (editScroll.contentHeight > editScroll.height ? 12 : 0)
-                spacing: 8
-                Flow {
-                    visible: root.section === "剪辑风格" && !!root.current.id
-                    Layout.fillWidth: true
-                    spacing: 8
-                    ActionButton {
-                        objectName: "select_" + root.current.id
-                        text: active ? "已选用" : "选用"
-                        active: root.current.id === studio.activeStyleId
-                        onClicked: studio.activeStyleId = root.current.id
-                    }
-                    ActionButton {
-                        objectName: "learnStyle_" + root.current.id
-                        text: "追加学习…"
-                        enabled: root.editingTask.status !== "running"
-                        onClicked: root.openLearning(root.current.id)
-                    }
-                    ActionButton {
-                        objectName: "importVoice_" + root.current.id
-                        enabled: root.editingTask.status !== "running"
-                        text: "导入克隆音色…"
-                        onClicked: {
-                            root.stopPreview()
-                            voiceFile.styleId = root.current.id
-                            voiceFile.open()
-                        }
-                    }
-                    ActionButton {
-                        objectName: "deleteStyle"
-                        visible: root.current.id !== "plain" && !root.current.builtIn
-                        text: "删除"
-                        onClicked: root.erase(root.current)
-                    }
-                }
-                LabelText {
-                    visible: !!text
-                    Layout.fillWidth: true
-                    text: root.editingTask.phase || ""
-                    color: root.editingTask.status === "failed" ? Theme.danger : Theme.secondary
-                }
+        contentItem: ColumnLayout {
+            spacing: 12
+            RowLayout {
+                visible: root.section !== "本地记忆"
+                Layout.fillWidth: true
                 LabelText {
                     visible: fieldName.visible
                     text: "名称"
@@ -674,421 +630,532 @@ Item {
                     objectName: "managerName"
                     visible: root.section !== "本地记忆"
                     Layout.fillWidth: true
+                    placeholderText: "输入风格名称"
+                    Accessible.name: "风格名称"
                     readOnly: root.current.id === "codex-official"
                 }
-                LabelText {
-                    visible: fieldText.visible
-                    text: root.section === "本地记忆" ? "记忆内容" : "文案风格"
+            }
+            RowLayout {
+                visible: root.section === "剪辑风格" && !!root.current.id
+                Layout.fillWidth: true
+                spacing: 8
+                ActionButton {
+                    objectName: "select_" + root.current.id
+                    text: active ? "已选用" : "选用"
+                    active: root.current.id === studio.activeStyleId
+                    onClicked: studio.activeStyleId = root.current.id
                 }
-                AntTextArea {
-                    id: fieldText
-                    objectName: "managerText"
-                    visible: root.section !== "模型连接"
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 66
-                    padding: 9
-                    font.pixelSize: 13
-                    selectByMouse: true
-                    wrapMode: TextEdit.Wrap
-                    background: Rectangle {
-                        color: Theme.inset
-                        radius: 6
-                        border.color: fieldText.activeFocus ? Theme.focus : Theme.line
-                    }
+                ActionButton {
+                    objectName: "learnStyle_" + root.current.id
+                    text: "追加学习…"
+                    enabled: root.editingTask.status !== "running"
+                    onClicked: root.openLearning(root.current.id)
                 }
-                LabelText {
-                    visible: writingExample.visible
-                    text: "示例文案"
-                }
-                AntTextArea {
-                    id: writingExample
-                    objectName: "styleWritingExample"
-                    visible: root.section === "剪辑风格"
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 68
-                    padding: 9
-                    font.pixelSize: 13
-                    selectByMouse: true
-                    wrapMode: TextEdit.Wrap
-                    placeholderText: "粘贴一段希望模仿的文案"
-                    Accessible.name: "示例文案"
-                    background: Rectangle {
-                        color: Theme.inset
-                        radius: 6
-                        border.color: writingExample.activeFocus ? Theme.focus : Theme.line
-                    }
-                }
-                LabelText { visible: learnedWriting.visible; text: "已学习的文案" }
-                AntTextArea {
-                    id: learnedWriting
-                    objectName: "styleLearnedWriting"
-                    visible: root.section === "剪辑风格" && (!!root.current.learnedWritingExample ||
-                             (!root.current.builtIn && !!root.current.editNotes))
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 84
-                    padding: 9
-                    selectByMouse: true
-                    wrapMode: TextEdit.Wrap
-                    Accessible.name: "已学习的文案"
-                }
-                LabelText { visible: learnedNotes.visible; text: learnedNotes.title }
-                AntTextArea {
-                    id: learnedNotes
-                    readonly property string title: root.current.builtIn ? "剪辑规则" : "已学习的剪辑特点"
-                    objectName: "styleLearnedNotes"
-                    visible: root.section === "剪辑风格" && !!root.current.editNotes
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: 96
-                    padding: 9
-                    selectByMouse: true
-                    wrapMode: TextEdit.Wrap
-                    Accessible.name: title
-                }
-                LabelText { visible: studyNotes.visible; text: "画面与台词分析" }
-                AntTextArea {
-                    id: studyNotes
-                    objectName: "styleSceneStudy"
-                    readonly property var study: root.current.referenceStudy || ({})
-                    visible: root.section === "剪辑风格" && !!study.summary
-                    readOnly: true
-                    selectByMouse: true
-                    wrapMode: TextEdit.Wrap
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: Math.min(230, Math.max(92, implicitHeight))
-                    Accessible.name: "画面与台词分析"
-                    text: {
-                        if (!study.summary) return ""
-                        const lines = [study.summary]
-                        if (study.sampledFrames > 0 && study.matchedFrames !== undefined) {
-                            const source = {timedSubtitle: "样片字幕", localAsr: "本地语音转写"}[study.speechSource]
-                            lines.push("画面附近有时间码的台词 " + study.matchedFrames + "/" + study.sampledFrames + " 帧" +
-                                       (source ? " · " + source : ""))
-                        }
-                        const rhythm = study.rhythm || ({})
-                        if (study.speechWindowsPlanned > 0 && study.speechScannedMs !== undefined)
-                            lines.push("音轨已读取 " + study.speechWindowsRead + "/" + study.speechWindowsPlanned + " 段，共 " +
-                                Math.round(study.speechScannedMs / 1000) + " 秒")
-                        if (rhythm.visualScanMs > 0)
-                            lines.push("扫描画面 " + Math.round(rhythm.visualScanMs / 1000) + " 秒，明显变化 " + rhythm.strongChanges + " 处（含运动与闪光）")
-                        if (study.captionLines !== undefined)
-                            lines.push(study.captionLines ? "核对字幕 " + study.captionLines + " 句，典型行长 " + study.medianCaptionChars + " 字" : "未找到稳定字幕，沿用原设置")
-                        const traits = study.narrative || ({})
-                        for (const [key, label] of [
-                            ["perspective", "叙述人称与视角"], ["naming", "角色取名与称呼"],
-                            ["persona", "讲述者性格"], ["roles", "角色关系与对白"],
-                            ["audience", "观众互动"], ["diction", "用词与口头禅"],
-                            ["flow", "连读与停顿"], ["humor", "幽默与回扣"],
-                            ["arc", "开场、转折与收尾"], ["emotion", "情绪与语气"],
-                            ["reaction", "动作与反应镜头"], ["sound", "原声与留白"]
-                        ]) {
-                            if (traits[key]) lines.push(label + "\n" + traits[key])
-                        }
-                        if (study.packagingRules?.length) lines.push("画面包装\n" + study.packagingRules.join("\n"))
-                        if (study.writingRules?.length) lines.push("文案规则\n" + study.writingRules.join("\n"))
-                        if (study.editingRules?.length) lines.push("剪辑规则\n" + study.editingRules.join("\n"))
-                        for (const example of study.examples || []) {
-                            const title = (Number(example.atMs) / 1000).toFixed(1) + " 秒 · " + example.scene
-                            lines.push([title, example.line, example.reason, example.edit].filter(Boolean).join("\n"))
-                        }
-                        return lines.join("\n\n")
-                    }
-                }
-                AntComboBox {
-                    id: scope
-                    visible: root.section === "本地记忆"
-                    textRole: "name"
-                    model: [
-                        {
-                            id: "global",
-                            name: "所有项目"
-                        }
-                    ].concat(root.section === "本地记忆" && root.visible ? studio.projects.filter(p => !p.trashedAt) : [])
-                    Layout.fillWidth: true
-                }
-                GridLayout {
-                    visible: root.section === "剪辑风格"
-                    Layout.fillWidth: true
-                    columns: 2
-                    columnSpacing: 8
-                    rowSpacing: 8
-                    LabelText { text: "剪辑节奏" }
-                    AntField {
-                        id: fieldPace
-                        Layout.fillWidth: true
-                        Accessible.name: "剪辑节奏"
-                    }
-                    LabelText { text: "字幕样式" }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        AntComboBox {
-                            id: captionPosition
-                            objectName: "styleCaptionPosition"
-                            Accessible.name: "字幕位置"
-                            enabled: !exactPosition.checked
-                            Layout.fillWidth: true
-                            model: root.captionPositions
-                            textRole: "name"
-                            currentIndex: 2
-                        }
-                        InspectorNumber {
-                            id: captionSize
-                            objectName: "styleCaptionSize"
-                            label: "字幕字号"
-                            amount: 42
-                            minimum: 8
-                            maximum: 512
-                        }
-                        ActionButton {
-                            objectName: "styleCaptionColor"
-                            text: "字色"
-                            hint: "字幕颜色 " + root.draftCaptionColor
-                            onClicked: {
-                                styleColor.selectedColor = root.draftCaptionColor
-                                styleColor.open()
-                            }
-                        }
-                        Rectangle {
-                            implicitWidth: 15
-                            implicitHeight: 15
-                            radius: 4
-                            color: root.draftCaptionColor
-                            border.color: Theme.strongLine
-                        }
-                    }
-                    LabelText { text: "字幕位置" }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        AntCheckBox {
-                            id: exactPosition
-                            text: "精确位置"
-                        }
-                        LabelText { visible: exactPosition.checked; text: "横" }
-                        InspectorNumber {
-                            id: positionX
-                            objectName: "styleCaptionX"
-                            visible: exactPosition.checked
-                            amount: 50
-                            label: "字幕横向位置"
-                            minimum: 0; maximum: 100; decimals: 1; increment: 1; suffix: "%"
-                        }
-                        LabelText { visible: exactPosition.checked; text: "纵" }
-                        InspectorNumber {
-                            id: positionY
-                            objectName: "styleCaptionY"
-                            visible: exactPosition.checked
-                            amount: 88
-                            label: "字幕纵向位置"
-                            minimum: 0; maximum: 100; decimals: 1; increment: 1; suffix: "%"
-                        }
-                    }
-                    LabelText { text: "字幕描边" }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        AntCheckBox {
-                            id: outlineToggle
-                            text: "开启"
-                            Accessible.name: "风格字幕描边"
-                        }
-                        InspectorNumber {
-                            id: outlineSize
-                            visible: outlineToggle.checked
-                            label: "描边粗细"
-                            minimum: .5; maximum: 24; decimals: 1; increment: .5; suffix: "px"
-                            amount: 3
-                        }
-                        ActionButton {
-                            visible: outlineToggle.checked
-                            text: "颜色"
-                            hint: "描边颜色 " + root.draftOutlineColor
-                            onClicked: {
-                                styleOutlineColor.selectedColor = root.draftOutlineColor
-                                styleOutlineColor.open()
-                            }
-                        }
-                    }
-                    LabelText { text: "描边样式"; visible: outlineToggle.checked }
-                    AntComboBox {
-                        id: outlineShape
-                        Layout.fillWidth: true
-                        visible: outlineToggle.checked
-                        Accessible.name: "风格字幕描边样式"
-                        textRole: "label"
-                        model: [{id: "round", label: "圆角"}, {id: "miter", label: "尖角"}, {id: "bevel", label: "斜角"}]
-                    }
-                    LabelText { text: "字幕底板" }
-                    AntCheckBox { id: captionPlate; text: "显示底板" }
-                    LabelText { text: "配音描述" }
-                    AntField {
-                        id: fieldVoice
-                        Layout.fillWidth: true
-                        Accessible.name: "配音描述"
-                    }
-                    LabelText { text: "配音音色" }
-                    VoicePicker {
-                        id: editVoice
-                        objectName: "editVoice"
-                        visible: fieldVoice.visible
-                        Layout.fillWidth: true
-                        readonly property var draftStyle: Object.assign({}, root.current, {
-                            voiceStyleId: root.styleMix.voiceStyleId || "",
-                            ttsConnectionId: root.draftTtsConnection,
-                            voicePreset: root.draftPreset,
-                            cloneModel: cloneModel.text.trim()
-                        })
-                        readonly property var source: root.voiceSource(draftStyle)
-                        readonly property string auditionPreset: root.auditionFor(source)
-                        alternateName: root.alternateVoiceName(draftStyle)
-                        options: visible ? root.voiceOptionsFor(root.current) : []
-                        presetId: alternateName ? "" : auditionPreset
-                        cloudPreview: /^(fish|azure):/.test(auditionPreset)
-                        canPreview: root.canPreview(auditionPreset, source)
-                        previewing: root.previewSlot === "editor" && !!auditionPreset && studio.previewVoiceId === auditionPreset
-                        onPreviewRequested: root.togglePreview("editor", auditionPreset, source.id || "", source.voicePreset)
-                        onChosen: id => {
-                            root.stopPreview()
-                            root.draftPreset = id
-                            root.styleMix = Object.assign({}, root.styleMix, {voiceStyleId: ""})
-                            root.draftTtsConnection = ""
-                        }
-                    }
-                }
-                LabelText {
-                    visible: fieldVoice.visible && root.previewSlot === "editor" && !!text
-                    Layout.fillWidth: true
-                    font.pixelSize: 12
-                    color: Theme.secondary
-                    wrapMode: Text.Wrap
-                    text: root.previewSlot === "editor" ? studio.previewVoiceStatus : ""
-                }
-                ModelInstall {
-                    objectName: "editModelInstall"
-                    visible: fieldVoice.visible && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
-                    Layout.fillWidth: true
-                }
-                AntCheckBox {
-                    id: voiceSettings
-                    visible: fieldVoice.visible
-                    text: "高级配音设置"
-                }
-                LabelText {
-                    visible: ttsConnection.visible
-                    text: "配音服务"
-                }
-                AntComboBox {
-                    id: ttsConnection
-                    visible: fieldVoice.visible && voiceSettings.checked
-                    Layout.fillWidth: true
-                    textRole: "name"
-                    currentIndex: model.findIndex(c => c.id === root.draftTtsConnection)
-                    displayText: currentIndex < 0 ? "配音服务已移除" : currentText
-                    model: [
-                        {
-                            id: "",
-                            name: "本机配音"
-                        }
-                    ].concat(studio.connections.filter(c => c.kind === "fish"))
-                    onActivated: index => {
+                ActionButton {
+                    objectName: "importVoice_" + root.current.id
+                    enabled: root.editingTask.status !== "running"
+                    text: "导入克隆音色…"
+                    onClicked: {
                         root.stopPreview()
-                        root.draftTtsConnection = model[index].id
-                        root.styleMix = Object.assign({}, root.styleMix, {voiceStyleId: ""})
-                        if (root.draftTtsConnection && !root.draftPreset.startsWith("learned:"))
-                            root.draftPreset = "reference"
-                        else if (root.draftPreset === "reference" && !root.referenceAudio(root.current))
-                            root.draftPreset = (studio.voiceOptions[0] || {}).id || ""
+                        voiceFile.styleId = root.current.id
+                        voiceFile.open()
                     }
                 }
-                RowLayout {
-                    visible: Qt.platform.os !== "windows" && ttsConnection.visible && ttsConnection.currentIndex === 0
-                    Layout.fillWidth: true
-                    AntField {
-                        id: cloneModel
-                        Layout.fillWidth: true
-                        placeholderText: "本地 Qwen3-TTS 模型目录（可选）"
-                    }
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    objectName: "deleteStyle"
+                    plain: true
+                    visible: root.current.id !== "plain" && !root.current.builtIn
+                    text: "删除"
+                    onClicked: root.erase(root.current)
+                }
+            }
+            LabelText {
+                visible: !!text
+                font.pixelSize: 12
+                Layout.fillWidth: true
+                text: root.editingTask.phase || ""
+                color: root.editingTask.status === "failed" ? Theme.danger : Theme.secondary
+            }
+            RowLayout {
+                visible: editDialog.isStyle
+                Layout.fillWidth: true
+                spacing: 4
+                Repeater {
+                    model: ["文案与节奏", "字幕", "配音", "风格组合", "学习分析"]
                     ActionButton {
-                        text: "选择"
-                        onClicked: modelFolder.open()
+                        required property int index
+                        required property string modelData
+                        objectName: "stylePage_" + index
+                        visible: index !== 4 || !!studyNotes.study.summary
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        text: modelData
+                        active: editDialog.page === index
+                        plain: true
+                        onClicked: editDialog.page = index
                     }
                 }
-                ModelInstall {
-                    objectName: "voiceModelInstall"
-                    visible: fieldVoice.visible && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
-                    Layout.fillWidth: true
+            }
+            Rectangle { visible: editDialog.isStyle; Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
+            Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                id: editScroll
+                clip: true
+                implicitHeight: editDialog.isStyle ? Math.min(410, (root.Window.window?.height ?? 640) - 336)
+                                                   : fields.implicitHeight
+                contentHeight: fields.implicitHeight
+                contentWidth: width
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {
+                    policy: editScroll.contentHeight > editScroll.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
                 }
-                RowLayout {
-                    visible: root.section === "剪辑风格" && root.host.editing
-                    Layout.fillWidth: true
-                    Repeater {
-                        model: [["文案", "writingStyleId"], ["节奏", "paceStyleId"], ["配音", "voiceStyleId"]]
-                        ColumnLayout {
-                            id: dim
-                            required property var modelData
+                ColumnLayout {
+                    id: fields
+                    width: editScroll.width - (editScroll.contentHeight > editScroll.height ? 12 : 0)
+                    spacing: 8
+                    GridLayout {
+                        visible: editDialog.isStyle && editDialog.page === 0
+                        Layout.fillWidth: true
+                        columns: 2
+                        columnSpacing: 8
+                        rowSpacing: 8
+                        LabelText { text: "剪辑节奏" }
+                        AntField {
+                            id: fieldPace
+                            placeholderText: "例如，开场快切，关键动作后留白"
                             Layout.fillWidth: true
-                            spacing: 3
-                            LabelText {
-                                text: dim.modelData[0]
-                                font.pixelSize: 11
+                            Accessible.name: "剪辑节奏"
+                        }
+                    }
+                    LabelText {
+                        visible: fieldText.visible
+                        text: root.section === "本地记忆" ? "记忆内容" : "文案风格"
+                    }
+                    AntTextScroll {
+                        visible: root.section === "本地记忆" || (editDialog.isStyle && editDialog.page === 0)
+                        Layout.fillWidth: true
+                        editor: fieldText
+                        minimumEditorHeight: 74
+                        maximumEditorHeight: 144
+                        AntTextArea {
+                            id: fieldText
+                            Accessible.name: root.section === "本地记忆" ? "记忆内容" : "文案风格"
+                            placeholderText: editDialog.isStyle ? "描述叙述视角、语气和用词习惯" : ""
+                            objectName: "managerText"
+                        }
+                    }
+                    LabelText {
+                        visible: writingExample.visible
+                        text: "示例文案"
+                    }
+                    AntTextScroll {
+                        visible: editDialog.isStyle && editDialog.page === 0
+                        Layout.fillWidth: true
+                        editor: writingExample
+                        minimumEditorHeight: 80
+                        maximumEditorHeight: 144
+                        AntTextArea {
+                            id: writingExample
+                            objectName: "styleWritingExample"
+                            placeholderText: "粘贴一段希望模仿的文案"
+                            Accessible.name: "示例文案"
+                        }
+                    }
+                    LabelText { visible: learnedWriting.visible; text: "已学习的文案" }
+                    AntTextScroll {
+                        visible: editDialog.isStyle && editDialog.page === 0 && (!!root.current.learnedWritingExample ||
+                                 (!root.current.builtIn && !!root.current.editNotes))
+                        Layout.fillWidth: true
+                        editor: learnedWriting
+                        minimumEditorHeight: 94
+                        maximumEditorHeight: 144
+                        AntTextArea {
+                            id: learnedWriting
+                            objectName: "styleLearnedWriting"
+                            Accessible.name: "已学习的文案"
+                        }
+                    }
+                    LabelText { visible: learnedNotes.visible; text: learnedNotes.title }
+                    AntTextScroll {
+                        visible: editDialog.isStyle && editDialog.page === 0 && !!root.current.editNotes
+                        Layout.fillWidth: true
+                        editor: learnedNotes
+                        minimumEditorHeight: 96
+                        maximumEditorHeight: 144
+                        AntTextArea {
+                            id: learnedNotes
+                            readonly property string title: root.current.builtIn ? "剪辑规则" : "已学习的剪辑特点"
+                            objectName: "styleLearnedNotes"
+                            Accessible.name: title
+                        }
+                    }
+                    LabelText { visible: studyNotes.visible; text: "画面与台词分析" }
+                    AntTextScroll {
+                        visible: editDialog.isStyle && editDialog.page === 4 && !!studyNotes.study.summary
+                        Layout.fillWidth: true
+                        editor: studyNotes
+                        minimumEditorHeight: 180
+                        maximumEditorHeight: Math.max(180, editScroll.height - 36)
+                        AntTextArea {
+                            id: studyNotes
+                            objectName: "styleSceneStudy"
+                            readonly property var study: root.current.referenceStudy || ({})
+                            readOnly: true
+                            textFormat: TextEdit.PlainText
+                            Accessible.name: "画面与台词分析"
+                            text: {
+                                if (!study.summary) return ""
+                                const lines = [study.summary]
+                                if (study.sampledFrames > 0 && study.matchedFrames !== undefined) {
+                                    const source = {timedSubtitle: "样片字幕", localAsr: "本地语音转写"}[study.speechSource]
+                                    lines.push("画面附近有时间码的台词 " + study.matchedFrames + "/" + study.sampledFrames + " 帧" +
+                                               (source ? " · " + source : ""))
+                                }
+                                const rhythm = study.rhythm || ({})
+                                if (study.speechWindowsPlanned > 0 && study.speechScannedMs !== undefined)
+                                    lines.push("音轨已读取 " + study.speechWindowsRead + "/" + study.speechWindowsPlanned + " 段，共 " +
+                                        Math.round(study.speechScannedMs / 1000) + " 秒")
+                                if (rhythm.visualScanMs > 0)
+                                    lines.push("扫描画面 " + Math.round(rhythm.visualScanMs / 1000) + " 秒，明显变化 " + rhythm.strongChanges + " 处（含运动与闪光）")
+                                if (study.captionLines !== undefined)
+                                    lines.push(study.captionLines ? "核对字幕 " + study.captionLines + " 句，典型行长 " + study.medianCaptionChars + " 字" : "未找到稳定字幕，沿用原设置")
+                                const traits = study.narrative || ({})
+                                for (const [key, label] of [
+                                    ["perspective", "叙述人称与视角"], ["naming", "角色取名与称呼"],
+                                    ["persona", "讲述者性格"], ["roles", "角色关系与对白"],
+                                    ["audience", "观众互动"], ["diction", "用词与口头禅"],
+                                    ["flow", "连读与停顿"], ["humor", "幽默与回扣"],
+                                    ["arc", "开场、转折与收尾"], ["emotion", "情绪与语气"],
+                                    ["reaction", "动作与反应镜头"], ["sound", "原声与留白"]
+                                ]) {
+                                    if (traits[key]) lines.push(label + "\n" + traits[key])
+                                }
+                                if (study.packagingRules?.length) lines.push("画面包装\n" + study.packagingRules.join("\n"))
+                                if (study.writingRules?.length) lines.push("文案规则\n" + study.writingRules.join("\n"))
+                                if (study.editingRules?.length) lines.push("剪辑规则\n" + study.editingRules.join("\n"))
+                                for (const example of study.examples || []) {
+                                    const title = (Number(example.atMs) / 1000).toFixed(1) + " 秒 · " + example.scene
+                                    lines.push([title, example.line, example.reason, example.edit].filter(Boolean).join("\n"))
+                                }
+                                return lines.join("\n\n")
                             }
+                        }
+                    }
+                    AntComboBox {
+                        id: scope
+                        visible: root.section === "本地记忆"
+                        textRole: "name"
+                        model: [
+                            {
+                                id: "global",
+                                name: "所有项目"
+                            }
+                        ].concat(root.section === "本地记忆" && root.visible ? studio.projects.filter(p => !p.trashedAt) : [])
+                        Layout.fillWidth: true
+                    }
+                    GridLayout {
+                        visible: editDialog.isStyle && editDialog.page === 1
+                        Layout.fillWidth: true
+                        columns: 2
+                        columnSpacing: 16
+                        rowSpacing: 14
+                        LabelText { text: "字幕样式" }
+                        RowLayout {
+                            Layout.fillWidth: true
                             AntComboBox {
+                                id: captionPosition
+                                objectName: "styleCaptionPosition"
+                                Accessible.name: "字幕位置"
+                                enabled: !exactPosition.checked
                                 Layout.fillWidth: true
-                                objectName: "project_" + dim.modelData[1]
+                                model: root.captionPositions
                                 textRole: "name"
-                                model: [
-                                    {
-                                        id: "",
-                                        name: "随当前风格"
+                                currentIndex: 2
+                            }
+                            InspectorNumber {
+                                id: captionSize
+                                objectName: "styleCaptionSize"
+                                label: "字幕字号"
+                                amount: 42
+                                minimum: 8
+                                maximum: 512
+                            }
+                            ActionButton {
+                                objectName: "styleCaptionColor"
+                                text: "字色"
+                                hint: "字幕颜色 " + root.draftCaptionColor
+                                onClicked: {
+                                    styleColor.selectedColor = root.draftCaptionColor
+                                    styleColor.open()
+                                }
+                            }
+                            Rectangle {
+                                implicitWidth: 15
+                                implicitHeight: 15
+                                radius: 4
+                                color: root.draftCaptionColor
+                                border.color: Theme.strongLine
+                            }
+                        }
+                        LabelText { text: "字幕位置" }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            AntCheckBox {
+                                id: exactPosition
+                                text: "精确位置"
+                            }
+                            LabelText { visible: exactPosition.checked; text: "横" }
+                            InspectorNumber {
+                                id: positionX
+                                objectName: "styleCaptionX"
+                                visible: exactPosition.checked
+                                amount: 50
+                                label: "字幕横向位置"
+                                minimum: 0; maximum: 100; decimals: 1; increment: 1; suffix: "%"
+                            }
+                            LabelText { visible: exactPosition.checked; text: "纵" }
+                            InspectorNumber {
+                                id: positionY
+                                objectName: "styleCaptionY"
+                                visible: exactPosition.checked
+                                amount: 88
+                                label: "字幕纵向位置"
+                                minimum: 0; maximum: 100; decimals: 1; increment: 1; suffix: "%"
+                            }
+                        }
+                        LabelText { text: "字幕描边" }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            AntCheckBox {
+                                id: outlineToggle
+                                text: "开启"
+                                Accessible.name: "风格字幕描边"
+                            }
+                            InspectorNumber {
+                                id: outlineSize
+                                visible: outlineToggle.checked
+                                label: "描边粗细"
+                                minimum: .5; maximum: 24; decimals: 1; increment: .5; suffix: "px"
+                                amount: 3
+                            }
+                            ActionButton {
+                                visible: outlineToggle.checked
+                                text: "颜色"
+                                hint: "描边颜色 " + root.draftOutlineColor
+                                onClicked: {
+                                    styleOutlineColor.selectedColor = root.draftOutlineColor
+                                    styleOutlineColor.open()
+                                }
+                            }
+                            Rectangle {
+                                visible: outlineToggle.checked
+                                implicitWidth: 15; implicitHeight: 15; radius: 4
+                                color: root.draftOutlineColor
+                                border.color: Theme.strongLine
+                            }
+                        }
+                        LabelText { text: "描边样式"; visible: outlineToggle.checked }
+                        AntComboBox {
+                            id: outlineShape
+                            Layout.fillWidth: true
+                            visible: outlineToggle.checked
+                            Accessible.name: "风格字幕描边样式"
+                            textRole: "label"
+                            model: [{id: "round", label: "圆角"}, {id: "miter", label: "尖角"}, {id: "bevel", label: "斜角"}]
+                        }
+                        LabelText { text: "字幕底板" }
+                        AntCheckBox { id: captionPlate; text: "显示底板" }
+                    }
+                    GridLayout {
+                        visible: editDialog.isStyle && editDialog.page === 2
+                        Layout.fillWidth: true
+                        columns: 2
+                        columnSpacing: 16
+                        rowSpacing: 14
+                        LabelText { text: "配音描述" }
+                        AntField {
+                            id: fieldVoice
+                            placeholderText: "描述音色、语速和情绪"
+                            Layout.fillWidth: true
+                            Accessible.name: "配音描述"
+                        }
+                        LabelText { text: "配音音色" }
+                        VoicePicker {
+                            id: editVoice
+                            objectName: "editVoice"
+                            visible: fieldVoice.visible
+                            Layout.fillWidth: true
+                            readonly property var draftStyle: Object.assign({}, root.current, {
+                                voiceStyleId: mixOptions.checked ? root.styleMix.voiceStyleId || "" : "",
+                                ttsConnectionId: root.draftTtsConnection,
+                                voicePreset: root.draftPreset,
+                                cloneModel: cloneModel.text.trim()
+                            })
+                            readonly property var source: root.voiceSource(draftStyle)
+                            readonly property string auditionPreset: root.auditionFor(source)
+                            alternateName: root.alternateVoiceName(draftStyle)
+                            options: visible ? root.voiceOptionsFor(root.current) : []
+                            presetId: alternateName ? "" : auditionPreset
+                            cloudPreview: /^(fish|azure):/.test(auditionPreset)
+                            canPreview: root.canPreview(auditionPreset, source)
+                            previewing: root.previewSlot === "editor" && !!auditionPreset && studio.previewVoiceId === auditionPreset
+                            onPreviewRequested: root.togglePreview("editor", auditionPreset, source.id || "", source.voicePreset)
+                            onChosen: id => {
+                                root.stopPreview()
+                                root.draftPreset = id
+                                root.styleMix = Object.assign({}, root.styleMix, {voiceStyleId: ""})
+                                root.draftTtsConnection = ""
+                            }
+                        }
+                    }
+                    LabelText {
+                        visible: fieldVoice.visible && root.previewSlot === "editor" && !!text
+                        Layout.fillWidth: true
+                        font.pixelSize: 12
+                        color: Theme.secondary
+                        wrapMode: Text.Wrap
+                        text: root.previewSlot === "editor" ? studio.previewVoiceStatus : ""
+                    }
+                    ModelInstall {
+                        objectName: "editModelInstall"
+                        visible: fieldVoice.visible && (!studio.voiceModel.installed || !!studio.voiceModel.busy)
+                        Layout.fillWidth: true
+                    }
+                    AntCheckBox {
+                        id: voiceSettings
+                        visible: fieldVoice.visible
+                        text: "高级配音设置"
+                    }
+                    LabelText {
+                        visible: ttsConnection.visible
+                        text: "配音服务"
+                    }
+                    AntComboBox {
+                        id: ttsConnection
+                        visible: fieldVoice.visible && voiceSettings.checked
+                        Layout.fillWidth: true
+                        textRole: "name"
+                        currentIndex: model.findIndex(c => c.id === root.draftTtsConnection)
+                        displayText: currentIndex < 0 ? "配音服务已移除" : currentText
+                        model: [
+                            {
+                                id: "",
+                                name: "本机配音"
+                            }
+                        ].concat(studio.connections.filter(c => c.kind === "fish"))
+                        onActivated: index => {
+                            root.stopPreview()
+                            root.draftTtsConnection = model[index].id
+                            root.styleMix = Object.assign({}, root.styleMix, {voiceStyleId: ""})
+                            if (root.draftTtsConnection && !root.draftPreset.startsWith("learned:"))
+                                root.draftPreset = "reference"
+                            else if (root.draftPreset === "reference" && !root.referenceAudio(root.current))
+                                root.draftPreset = (studio.voiceOptions[0] || {}).id || ""
+                        }
+                    }
+                    RowLayout {
+                        visible: Qt.platform.os !== "windows" && ttsConnection.visible && ttsConnection.currentIndex === 0
+                        Layout.fillWidth: true
+                        AntField {
+                            id: cloneModel
+                            Layout.fillWidth: true
+                            placeholderText: "本地 Qwen3-TTS 模型目录（可选）"
+                        }
+                        ActionButton {
+                            text: "选择"
+                            onClicked: modelFolder.open()
+                        }
+                    }
+                    LabelText {
+                        visible: editDialog.isStyle && editDialog.page === 3 && root.host.editing
+                        text: "当前项目 · 选择后立即生效"
+                        font.weight: Font.DemiBold
+                    }
+                    RowLayout {
+                        visible: editDialog.isStyle && editDialog.page === 3 && root.host.editing
+                        Layout.fillWidth: true
+                        Repeater {
+                            model: [["文案", "writingStyleId"], ["节奏", "paceStyleId"], ["配音", "voiceStyleId"]]
+                            ColumnLayout {
+                                id: dim
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 3
+                                LabelText {
+                                    text: dim.modelData[0]
+                                    font.pixelSize: 11
+                                }
+                                AntComboBox {
+                                    Layout.fillWidth: true
+                                    objectName: "project_" + dim.modelData[1]
+                                    textRole: "name"
+                                    model: [
+                                        {
+                                            id: "",
+                                            name: "随当前风格"
+                                        }
+                                    ].concat(root.host.editing && editDialog.visible ? root.styleChoices : [])
+                                    currentIndex: Math.max(0, model.findIndex(s => s.id === (studio.project[dim.modelData[1]] || "")))
+                                    onActivated: i => {
+                                        let ids = {
+                                            writingStyleId: studio.project.writingStyleId || "",
+                                            paceStyleId: studio.project.paceStyleId || "",
+                                            voiceStyleId: studio.project.voiceStyleId || ""
+                                        }
+                                        ids[dim.modelData[1]] = model[i].id
+                                        studio.perform("setStyleDimensions", ids)
                                     }
-                                ].concat(root.host.editing && editDialog.visible ? root.styleChoices : [])
-                                currentIndex: Math.max(0, model.findIndex(s => s.id === (studio.project[dim.modelData[1]] || "")))
-                                onActivated: i => {
-                                    let ids = {
-                                        writingStyleId: studio.project.writingStyleId || "",
-                                        paceStyleId: studio.project.paceStyleId || "",
-                                        voiceStyleId: studio.project.voiceStyleId || ""
-                                    }
-                                    ids[dim.modelData[1]] = model[i].id
-                                    studio.perform("setStyleDimensions", ids)
                                 }
                             }
                         }
                     }
-                }
-                AntCheckBox {
-                    id: mixOptions
-                    visible: fieldVoice.visible
-                    text: "组合已有风格"
-                }
-                RowLayout {
-                    visible: fieldVoice.visible && mixOptions.checked
-                    Layout.fillWidth: true
-                    Repeater {
-                        model: [["文案", "writingStyleId"], ["节奏", "paceStyleId"], ["配音", "voiceStyleId"]]
-                        ColumnLayout {
-                            id: styleSlot
-                            required property var modelData
-                            Layout.fillWidth: true
-                            LabelText {
-                                text: styleSlot.modelData[0]
-                                font.pixelSize: 11
-                            }
-                            AntComboBox {
-                                objectName: "edit_" + styleSlot.modelData[1]
+                    AntCheckBox {
+                        id: mixOptions
+                        objectName: "styleMixOptions"
+                        visible: editDialog.isStyle && editDialog.page === 3
+                        text: "为此风格组合文案、节奏与配音"
+                    }
+                    LabelText {
+                        visible: editDialog.isStyle && editDialog.page === 3 && !mixOptions.checked
+                        text: "默认使用本风格的设置。勾选后，可分别选用其他风格的文案、节奏或配音。"
+                        color: Theme.secondary
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    RowLayout {
+                        visible: editDialog.isStyle && editDialog.page === 3 && mixOptions.checked
+                        Layout.fillWidth: true
+                        Repeater {
+                            model: [["文案", "writingStyleId"], ["节奏", "paceStyleId"], ["配音", "voiceStyleId"]]
+                            ColumnLayout {
+                                id: styleSlot
+                                required property var modelData
                                 Layout.fillWidth: true
-                                Layout.preferredWidth: 90
-                                textRole: "name"
-                                model: [
-                                    {
-                                        id: "",
-                                        name: "本风格"
+                                LabelText {
+                                    text: styleSlot.modelData[0]
+                                    font.pixelSize: 11
+                                }
+                                AntComboBox {
+                                    objectName: "edit_" + styleSlot.modelData[1]
+                                    Layout.fillWidth: true
+                                    Layout.preferredWidth: 90
+                                    textRole: "name"
+                                    model: [
+                                        {
+                                            id: "",
+                                            name: "本风格"
+                                        }
+                                    ].concat(mixOptions.checked ? root.styleChoices.filter(s => s.id !== root.current.id) : [])
+                                    currentIndex: Math.max(0, model.findIndex(s => s.id === (root.styleMix[styleSlot.modelData[1]] || "")))
+                                    onActivated: i => {
+                                        if (styleSlot.modelData[1] === "voiceStyleId")
+                                            root.stopPreview()
+                                        let mix = Object.assign({}, root.styleMix)
+                                        mix[styleSlot.modelData[1]] = model[i].id
+                                        root.styleMix = mix
                                     }
-                                ].concat(mixOptions.checked ? root.styleChoices.filter(s => s.id !== root.current.id) : [])
-                                currentIndex: Math.max(0, model.findIndex(s => s.id === (root.styleMix[styleSlot.modelData[1]] || "")))
-                                onActivated: i => {
-                                    if (styleSlot.modelData[1] === "voiceStyleId")
-                                        root.stopPreview()
-                                    let mix = Object.assign({}, root.styleMix)
-                                    mix[styleSlot.modelData[1]] = model[i].id
-                                    root.styleMix = mix
                                 }
                             }
                         }
@@ -1149,7 +1216,6 @@ Item {
         onOpened: {
             standardButton(Dialog.Ok).text = "选择样片…"
             learningModel.currentIndex = 0
-            studyOptions.checked = false
             voice.checked = false
             sceneStudy.checked = writing.checked = pace.checked = captionLook.checked = true
             learningScroll.contentY = 0
@@ -1166,6 +1232,7 @@ Item {
                 id: learningFields
                 width: learningScroll.width - (learningScroll.contentHeight > learningScroll.height ? 12 : 0)
                 spacing: 8
+                LabelText { visible: sampleName.visible; text: "风格名称（选填）" }
                 AntField {
                     id: sampleName
                     objectName: "newStyleSampleName"
@@ -1176,6 +1243,7 @@ Item {
                     placeholderText: learn.needsCloud ? "留空由 AI 起名（2–8 个字）" : "风格名称（选填）"
                     Accessible.name: "新风格名称"
                 }
+                LabelText { visible: learn.needsCloud; text: "学习模型" }
                 AntComboBox {
                     id: learningModel
                     visible: learn.needsCloud
@@ -1216,34 +1284,27 @@ Item {
                     Layout.minimumWidth: 0
                     Layout.preferredWidth: 0
                     wrapMode: Text.Wrap
-                    text: learn.needsCloud ? "所选云端 AI 将分析样片画面、文案和节奏。可能发送抽帧、参考文稿及用于识别的音频片段。"
-                                           : "仅学习音色时，在本机处理参考录音。"
+                    text: learn.needsCloud ? "将按勾选内容向所选云端模型发送样片抽帧、参考文稿或用于识别的音频片段。"
+                                           : voice.checked ? "仅学习音色时，在本机处理参考录音。" : "请至少选择一项学习内容。"
                     color: Theme.secondary
                     font.pixelSize: 12
                 }
-                AntCheckBox {
-                    id: studyOptions
-                    text: "选择学习内容"
-                    checked: false
+                LabelText {
+                    text: "学习内容"
+                    font.weight: Font.DemiBold
+                    Layout.topMargin: 6
                 }
-                AntCheckBox {
-                    visible: studyOptions.checked
-                    id: sceneStudy
-                    text: "画面、台词与剪辑动机"
-                    checked: true
+                GridLayout {
+                    columns: 2
+                    Layout.fillWidth: true
+                    columnSpacing: 14
+                    rowSpacing: 2
+                    AntCheckBox { id: sceneStudy; text: "画面与台词"; checked: true; Layout.fillWidth: true }
+                    AntCheckBox { id: writing; text: "文案与语气"; checked: true; Layout.fillWidth: true }
+                    AntCheckBox { id: pace; text: "剪辑节奏"; checked: true; Layout.fillWidth: true }
+                    AntCheckBox { id: captionLook; text: "字幕样式"; checked: true; Layout.fillWidth: true }
                 }
-                AntCheckBox {
-                    visible: studyOptions.checked
-                    id: writing
-                    text: "文案（人称、角色称呼、语气与幽默等）"
-                    checked: true
-                }
-                AntCheckBox {
-                    visible: studyOptions.checked
-                    id: pace
-                    text: "节奏"
-                    checked: true
-                }
+                Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.line }
                 AntCheckBox {
                     id: voice
                     text: "提取已获授权的主要旁白音色"
@@ -1258,12 +1319,6 @@ Item {
                     wrapMode: Text.Wrap
                     color: Theme.secondary
                     font.pixelSize: 12
-                }
-                AntCheckBox {
-                    visible: studyOptions.checked
-                    id: captionLook
-                    text: "字幕样式"
-                    checked: true
                 }
             }
         }

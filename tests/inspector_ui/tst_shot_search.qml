@@ -23,15 +23,14 @@ Item {
             tryVerify(() => studio.project.clips[0].inMs === 250)
             app.requestActivate()
             const tools = findChild(app.contentItem, "editingToolsButton")
-            mouseClick(tools)
+            compare(tools.visible, false)
             const menu = findChild(tools, "editingToolsMenu")
-            tryCompare(menu, "visible", true)
             let action = null
             for (let i = 0; i < menu.count; ++i) {
                 if (menu.itemAt(i).objectName === "shotSearchAction") action = menu.itemAt(i)
             }
             verify(!!action)
-            mouseClick(action)
+            action.triggered()
             const dialog = findChild(app, "shotSearchTool")
             tryCompare(dialog, "visible", true)
             const build = findChild(dialog.contentItem, "shotBuildIndex")

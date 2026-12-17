@@ -287,6 +287,7 @@ class Studio : public QObject {
     Q_INVOKABLE void removeAttachment(const QString &id);
     Q_INVOKABLE QString selectedPlanDraftHint(const QString &project, const QString &text) const;
     Q_INVOKABLE bool send(const QString &text);
+    Q_INVOKABLE bool freshFilmSource() const;
     Q_INVOKABLE bool startFilm(const QString &styleId, const QString &request, const QVariantMap &options);
     Q_INVOKABLE QVariantMap filmProgress() const;
     Q_INVOKABLE void setFilmSettings(const QString &quality, int parallel);
@@ -732,6 +733,7 @@ class Studio : public QObject {
     inline static const QString flashOriginSpace = QStringLiteral("ordinarySingleVisionOrigin/v1");
     QHash<QString, QPointer<MediaEngine>> renderers;
     QHash<QString, std::shared_ptr<std::atomic_bool>> motionRenders;
+    QHash<QString, QJsonObject> filmRetryAudio;
     QHash<QString, std::shared_ptr<std::atomic_bool>> sourceAudioCancels;
     QHash<QString,std::shared_ptr<MixedCompositionHost::Run>> mixedCompositionRuns;
     // Display correlation only; no durable or replayable send capability.

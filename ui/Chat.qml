@@ -94,7 +94,8 @@ Panel {
     readonly property bool activeScope: projectChat === host.editing
     readonly property var latestProjectJob: projectChat && activeScope
         ? studio.jobs.find(j => j.projectId === scopeKey && j.scope === scopeKey && !j.manager && !j.batch) : null
-    readonly property bool canRetryJob: latestProjectJob?.status === "failed" && !studio.busy && !pausedJob.id && !hasQueuedMessages
+    readonly property bool canRetryJob: latestProjectJob?.status === "failed" && !latestProjectJob.filmNoEdits &&
+        !studio.busy && !pausedJob.id && !hasQueuedMessages
     readonly property bool retryFilmCheck: canRetryJob && latestProjectJob.filmVersion === 1 && latestProjectJob.stage === "filmCheck"
     property var pausedJob: studio.activeJobsView.find(j => j.status === "paused" && (projectChat ? j.projectId === studio.project.id : j.scope === "home")) || ({})
     property string scopeKey: studio.projectId || "home"

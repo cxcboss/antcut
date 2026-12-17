@@ -175,6 +175,8 @@ QString errorCode(const QString &message) {
         return "audio_authority_denied";
     if (reason.startsWith(u"模型未返回可执行的时间线剪辑指令") || reason == emptyPlanNotice())
         return "empty_timeline_plan";
+    if (reason.startsWith(u"已保留原有镜头，本轮没有可执行的修改")) return "film_no_edits";
+    if (reason.startsWith(u"连接测试收到回复，但未返回有效的 JSON 确认")) return "connection_reply_not_json";
     if (reason.startsWith(u"模型回复缺少可读取的 JSON 对象")) return "plan_reply_not_json";
     if (reason.startsWith(u"每次最多向项目助手查询两项记录")) return "plan_lookup_limit";
     if (reason.startsWith(u"模型返回的剪辑指令 commands")) return "plan_commands_invalid";
@@ -215,7 +217,9 @@ QString errorCode(const QString &message) {
     if (reason.startsWith(u"未能抽取当前片段内的画面") || reason.startsWith(u"无法读取视频、图片或音频"))
         return "source_decode_failed";
     if (reason.startsWith(u"无法编码画面")) return "frame_encode_failed";
+    if (reason.startsWith(u"本机画面模型安装失败")) return "local_vision_install_failed";
     if (reason.startsWith(u"缺少本机画面识别组件")) return "local_vision_unavailable";
+    if (reason.startsWith(u"视觉模型回复不完整或无法确认")) return "vision_reply_incomplete";
     if (reason.startsWith(u"视觉模型返回的描述与抽帧数量不符") ||
         reason.startsWith(u"视觉模型未描述全部抽帧") ||
         reason.startsWith(u"视觉模型未按抽帧顺序返回有效描述") ||

@@ -40,6 +40,7 @@ def main():
         errors = []
         film_batches = []
         test_film = False
+        fault = None
 
         class Loopback(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -73,6 +74,11 @@ def main():
                                 if item.get("type") == "image_url":
                                     uri = item["image_url"]["url"]
                                     images.append(base64.b64decode(uri.split(",", 1)[1]))
+                    if fault in ("probe-invalid", "probe-ok"):
+                        assert not images
+                        reply = "OK" if fault == "probe-invalid" else '{"ok":true}'
+                        self.reply({"choices": [{"message": {"content": reply}}]})
+                        return
                     assert images, "no genuine sampled frame sent"
                     for jpeg in images:
                         rgb = subprocess.run([args.ffmpeg, "-nostdin", "-v", "error", "-i", "pipe:0",
@@ -86,11 +92,38 @@ def main():
                     response = {"descriptions": ["暖红色" for _ in images],
                                 "segments": [{"description": "暖红色", "tone": "暖红色",
                                               "ocr": ["FORGED_REMOTE_OCR"]} for _ in images]}
+                    if fault == "mac-format":
+                        response.pop("segments")
                     if test_film:
                         assert b"filmObservationJob" not in raw
                         assert f"恰好 {len(images)} 条" in body["messages"][0]["content"]
                         film_batches.append(len(images))
+                        if fault in ("descriptions", "single", "empty", "partial"):
+                            if fault == "descriptions":
+                                response = {"descriptions": response["descriptions"]}
+                            elif fault == "single":
+                                response = {"description": "单张画面"}
+                            elif fault == "empty":
+                                response = {"descriptions": ["  " for _ in images]}
+                            else:
+                                response["segments"].pop()  # a complete alternate list cannot hide missing rows
+                            self.reply({"choices": [{"message": {"content": json.dumps(response)}}]})
+                            return
+                        if fault == "truncated":
+                            self.reply({"choices": [{"message": {"content": "{"}, "finish_reason": "length"}]})
+                            return
+                        if fault == "mixed":
+                            pair.wait(timeout=10)
+                            if json.loads(body["messages"][1]["content"][0]["text"])["frames"][0]["startMs"]:
+                                self.send_error(503)
+                            else:
+                                self.reply({"choices": [{"message": {"content": "invalid JSON"}, "finish_reason": "stop"}]})
+                            return
+                        if args.kind == "windows" and len(film_batches) == 3:
+                            self.reply({"choices": [{"message": {"content": "invalid JSON"}, "finish_reason": "stop"}]})
+                            return
                         if len(film_batches) in (2, 3):
+                            response["segments"].pop()
                             response["descriptions"].pop()  # wrong length, must not save a partial batch
                     self.reply({"choices": [{"message": {"content": json.dumps(response, ensure_ascii=False)}}],
                                 "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
@@ -142,6 +175,7 @@ def main():
                 assert helper.with_name("LocalVision").joinpath("observe.cjs").is_file(), \
                     "bundled runtime missing; strict local proof cannot be claimed"
                 bounded = [{"startMs": 1000, "endMs": 2000}]
+                # At 25 fps the first frame at or after 1500 ms is at 1520 ms.
                 sample = [{"startMs": 1000, "endMs": 2000, "sampleMs": 1500}]
                 local_request = dict(request, connection={"id": "local", "kind": "local",
                                                           "name": "本机识别", "vision": False},
@@ -159,7 +193,8 @@ def main():
                 assert local["analysis"]["visualTextEvidenceVersion"] == 1
                 assert len(local_frames) == 1
                 frame = local_frames[0]
-                assert all(frame[k] == sample[0][k] for k in sample[0]), frame
+                assert frame["startMs"] == 1000 and frame["endMs"] == 2000, frame
+                assert frame["sampleMs"] == 1520, frame
                 assert "visualProvider" not in frame, frame
                 assert frame["tone"] == "蓝色", frame
                 # Blank solid color is not literal text. A low candidate (if
@@ -205,23 +240,62 @@ def main():
                 assert len(images_seen) == before, "warm measured helper cache missed"
             else:
                 assert len(images_seen) == before + 3
-            if args.kind == "swift":
-                test_film = True
-                nine = [{"startMs": i, "sampleMs": i, "endMs": i+300} for i in range(0,2700,300)]
-                film = dict(request, nativeManagedVisualRequest=True, sourceStudy=True,
-                            sampling=dict(request["sampling"], samples=nine),
-                            filmObservationJob="1ed9f228-0e32-4c72-aca1-e697e0cef345")
-                for attempt, counts in enumerate(([4,4],[4,4,2])):
-                    proc = subprocess.run([str(helper)], input=json.dumps(dict(film, filmObservationAttempt=attempt)).encode(),
-                                          capture_output=True, env=env, timeout=90)
+            if args.kind == "windows":
+                fault = "mac-format"
+                assert_native(observe(dict(request, nativeManagedVisualRequest=True, nativeVisualEvidenceVersion=1)))
+                assert len(images_seen) == before + 6 and not errors, errors
+                fault = None
+            test_film = True
+            nine = [{"startMs": i, "sampleMs": i, "endMs": i+300} for i in range(0,2700,300)]
+            film = dict(request, nativeManagedVisualRequest=True, sourceStudy=True,
+                        sampling=dict(request["sampling"], samples=nine),
+                        filmObservationJob="1ed9f228-0e32-4c72-aca1-e697e0cef345")
+            for attempt, counts in enumerate(([4,4],[4,4,2])):
+                proc = subprocess.run([str(helper)], input=json.dumps(dict(film, filmObservationAttempt=attempt)).encode(),
+                                      capture_output=True, env=env, timeout=90)
+                failure = json.loads(proc.stdout)
+                assert "analysis" not in failure and "抽帧顺序" in str(failure), (failure,errors)
+                if args.kind == "windows":
+                    assert failure["filmReplyIssue"] == ("not_json" if attempt else "count_mismatch"), failure
+                    assert (failure["expectedFrames"], failure["receivedFrames"]) == ((2, 0) if attempt else (4, 3))
+                assert film_batches == counts and not errors, (film_batches, errors)
+            recovered = observe(dict(film, filmObservationAttempt=2))
+            assert film_batches == [4,4,2,1,1,1,1,1] and not errors, (film_batches,errors)
+            assert len(recovered["analysis"]["segments"]) == 9
+            assert recovered["usage"]["remoteRequests"] == 5
+            assert recovered["usage"]["cachedFrames"] == 4
+            if args.kind == "windows":
+                assert not list(cache.glob("film-*.json"))
+                for fault, workers, expected in (("truncated", 1, "未自动重发"), ("mixed", 2, "503")):
+                    pair = threading.Barrier(2)
+                    film_batches.clear()
+                    req = dict(film, sampling=dict(film["sampling"], workers=workers))
+                    proc = subprocess.run([str(helper)], input=json.dumps(req).encode(), capture_output=True,
+                                          env=env, timeout=90, check=True)
                     failure = json.loads(proc.stdout)
-                    assert "analysis" not in failure and "抽帧顺序" in str(failure), (failure,errors)
-                    assert film_batches == counts and not errors, (film_batches, errors)
-                recovered = observe(dict(film, filmObservationAttempt=2))
-                assert film_batches == [4,4,2,1,1,1,1,1] and not errors, (film_batches,errors)
-                assert len(recovered["analysis"]["segments"]) == 9
-                assert recovered["usage"]["remoteRequests"] == 5
-                assert recovered["usage"]["cachedFrames"] == 4
+                    assert expected in failure["error"] and "analysis" not in failure, (failure,errors)
+                    assert film_batches == [4]*workers and not errors, (film_batches,errors)
+                    assert not list(cache.glob("film-*.json"))
+                for fault in ("descriptions", "single"):
+                    req = dict(film, filmObservationAttempt=2 if fault == "single" else 0,
+                               sampling=dict(film["sampling"], samples=nine[:2]))
+                    rows = observe(req)["analysis"]["segments"]
+                    assert [f["startMs"] for f in rows] == [0, 300]
+                    assert [f["description"] for f in rows] == ["单张画面" if fault == "single" else "暖红色"] * 2
+                for fault, reason in (("empty", "empty_description"), ("partial", "count_mismatch")):
+                    proc = subprocess.run([str(helper)], input=json.dumps(film).encode(), capture_output=True,
+                                          env=env, timeout=90, check=True)
+                    failure = json.loads(proc.stdout)
+                    assert "analysis" not in failure and failure["filmReplyIssue"] == reason, failure
+                for fault in ("probe-invalid", "probe-ok"):
+                    req = dict(op="test", connection=request["connection"])
+                    proc = subprocess.run([str(helper)], input=json.dumps(req).encode(), capture_output=True,
+                                          env=env, timeout=30, check=True)
+                    probe = json.loads(proc.stdout)
+                    if fault == "probe-invalid":
+                        assert "连接测试" in probe["error"] and "JSON" in probe["error"], probe
+                    else:
+                        assert "reply" in probe and not errors, (probe, errors)
             assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
             print(f"NATIVE_VISUAL_HELPER_ACTUAL {args.kind} posts={len(seen)} images={len(images_seen)} old_unmeasured=1 native_blue=1 forged_ocr_rejected=1")
         finally:
