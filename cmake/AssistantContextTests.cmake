@@ -14,7 +14,7 @@ function(antcut_context_cases target)
 endfunction()
 
 foreach(target IN ITEMS
-        studio_flow recovery edit_test voice_settings effect_director home_workflow keyboard_flow
+        video_understanding studio_flow recovery edit_test voice_settings effect_director home_workflow keyboard_flow
         projectroute_native projectroute_gain_flow home_batch_sibling_isolation_actual
         home_directory_batch_actual local_conversation_history_actual local_conversation_history_audio_actual
         legacy_prior_active_actual prior_directional_actual request_intent_historical_scope_actual

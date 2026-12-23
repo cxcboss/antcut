@@ -480,6 +480,38 @@ Item {
             }
         }
 
+        function test_filmVideoNotice() {
+            studio.newProject("视频理解的模型切换")
+            const api="fixture-video-openai", cli="fixture-video-codex"
+            const dialog=findChild(app,"filmDialog")
+            try {
+                verify(studio.saveConnection({id:api,kind:"api",endpoint:"https://api.openai.com/v1",
+                    model:"gpt-6.2-astra",visionAuto:false}))
+                verify(studio.saveConnection({id:cli,kind:"codex",model:"gpt-6.2-astra"}))
+                studio.importBinUrls([inspectorFixture.uncutFilmSource(false)])
+                tryVerify(()=>studio.project.assets.length===1 && !studio.busy,20000)
+                verify(studio.chooseChatModel(api,"gpt-6.3-astra"))
+                mouseClick(item("assistantSmartStarter"))
+                tryCompare(dialog,"opened",true)
+                const notice=findChild(dialog.contentItem,"filmVideoNotice")
+                tryCompare(notice,"visible",true)
+                verify(notice.text.includes("OpenAI") && notice.text.includes("上传"))
+                verify(studio.chooseChatModel(cli,"gpt-6.3-astra"))
+                tryCompare(notice,"route","codex_video")
+                verify(notice.text.includes("Codex"))
+                verify(studio.chooseChatModel(cli,""))
+                tryCompare(notice,"route","codex_default")
+                verify(studio.chooseChatModel(api,"gpt-6.2-astra"))
+                tryCompare(notice,"visible",false)
+            } finally {
+                if (dialog) dialog.close()
+                studio.activeConnectionId="local"
+                studio.deleteConnection(api)
+                studio.deleteConnection(cli)
+                studio.goHome()
+            }
+        }
+
         function test_filmUncutTimeline() {
             studio.newProject("单条原片智能剪辑")
             const pid=studio.project.id

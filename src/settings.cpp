@@ -1813,10 +1813,29 @@ void Studio::launchWorker(const QString &key, QJsonObject request,
         done({}, "找不到应用内置的 AI 助手");
         return;
     }
-    if (workers.contains(key) || cliWorkers.contains(key)) {
+    if (workers.contains(key) || cliWorkers.contains(key) || videoTasks.contains(key)) {
         report("worker_busy");
         done({}, "操作已经在进行");
         return;
+    }
+    if (request.take("videoUnderstanding").toBool()) {
+        if (lane || flashEvidence || operation!="analyze" || !activeJobs.contains(key) ||
+            request.contains("multimodalEvidenceVersion") || request.contains("visualTextStudy") ||
+            !connection.value("vision").toBool() || connection.value("model").toString()!=connection.value("visionModel").toString()) {
+            done({},"当前识别任务不允许发送视频。"); return;
+        }
+        launchVideoTask(key,request,[workerCurrent]{ return workerCurrent(true); },done,onStage);
+        return;
+    }
+    // Preserve single-model ownership checks above, but give local pixel
+    // measurement only the requested timestamps and no remote credentials.
+    if (request.take("measureVideoScenes").toBool()) {
+        if (lane || flashEvidence || operation!="analyze" || !request.contains("nativeVisualEvidenceVersion")) {
+            done({},"本机画面核对范围无效。"); return;
+        }
+        request["connection"]=QJsonObject{{"kind","local"},{"vision",false}};
+        request.remove("audio");
+        request["sourceStudy"]=false;
     }
     // A reservation can only refuse work. Never replay an uncertain request,
     // even if the process terminates before it delivers its first byte.

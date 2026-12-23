@@ -423,6 +423,14 @@ Item {
                 kind.activated(kind.currentIndex)
                 compare(findVisible(editor.contentItem, "managerName").text, "OpenAI")
                 verify(findVisible(editor.contentItem, "refreshConnectionModels").enabled)
+                const modelField = findVisible(editor.contentItem, "connectionModel")
+                const videoHint = findChild(editor.contentItem, "videoConnectionHint")
+                modelField.text = "gpt-6.3-astra"
+                tryCompare(videoHint, "visible", true)
+                verify(videoHint.text.includes("OpenAI"))
+                modelField.text = "gpt-6.2-astra"
+                tryCompare(videoHint, "visible", false)
+                modelField.clear()
                 verify(studio.saveConnection({id:"fixture-openai-name", kind:"api", provider:"openai",
                     endpoint:"http://127.0.0.1:1/v1", name:"我的连接", visionAuto:false}))
                 kind.activated(kind.currentIndex)

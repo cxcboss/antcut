@@ -438,6 +438,7 @@ class Studio : public QObject {
     Q_INVOKABLE bool selectChatModel(const QString &id, const QString &model, bool management);
     Q_INVOKABLE bool saveChatModels(const QString &id, const QStringList &models);
     Q_INVOKABLE bool saveConnection(const QVariantMap &map);
+    Q_INVOKABLE QString videoRoute(const QString &kind, const QString &endpoint, const QString &model) const;
     Q_INVOKABLE QString connectionEndpointError(const QString &address) const;
     Q_INVOKABLE void deleteConnection(const QString &id);
     Q_INVOKABLE void testConnection(const QString &id);
@@ -705,6 +706,9 @@ class Studio : public QObject {
     QString statusText = QStringLiteral("已保存"), errorText, activePanel = QStringLiteral("素材");
     bool persisted = true;
     QHash<QString, QPointer<AssistantProcess>> workers;
+    QHash<QString, std::function<void()>> videoTasks;
+    void launchVideoTask(const QString &key, QJsonObject request, std::function<bool()> authorized,
+                         std::function<void(QJsonObject,QString)> done, std::function<void(const QString &)> onStage);
     QHash<QString, QPointer<QProcess>> cliWorkers;
     QSet<QString> activeJobs, imports;
     QHash<QString, QString> dispatching;

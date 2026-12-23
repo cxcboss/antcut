@@ -112,6 +112,20 @@ AntDialog {
                 text: "保留已有镜头顺序和时长"
             }
             AntCheckBox { id: output; text: "剪完导出视频" }
+            LabelText {
+                objectName: "filmVideoNotice"
+                readonly property var connection: studio.connections.find(c => c.id === studio.activeConnectionId) || ({})
+                readonly property string route: studio.videoRoute(connection.kind || "", connection.endpoint || "",
+                    studio.editorModelChoices[studio.activeConnectionId] ?? connection.model ?? "")
+                visible: !!route
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: Theme.secondary
+                font.pixelSize: 12
+                text: route === "openai_video" ? "将本次剪辑片段及启用的原声上传至 OpenAI，分析后请求删除。"
+                    : (route === "codex_default" ? "若默认模型为 GPT-6.3 Astra，" : "")
+                    + "将通过 Codex 视频工具上传剪辑片段及启用的原声。工具不可用时改用抽帧。"
+            }
             RowLayout {
                 Layout.fillWidth: true
                 Item { Layout.fillWidth: true }

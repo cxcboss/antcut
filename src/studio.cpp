@@ -308,6 +308,8 @@ Studio::~Studio() {
 #endif
     appShutdown->store(true);
     shuttingDown = true;
+    for (const auto &cancel : std::as_const(videoTasks)) cancel();
+    videoTasks.clear();
     manualExportRun.reset(); // The durable marker remains eligible for normal cold recovery.
     if(selectedPlanRun)observeSelectedPlan(true);
     selectedRecognitionPreview={};retireSelectedRecognition(selectedRecognition.owner);

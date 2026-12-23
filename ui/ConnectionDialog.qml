@@ -289,6 +289,16 @@ AntDialog {
                     placeholderText: "自动查找官方工具"
                 }
             }
+            LabelText {
+                readonly property string route: studio.videoRoute(sheet.kind, endpoint.text.trim(), modelInput.text.trim())
+                visible: !!route
+                objectName: "videoConnectionHint"
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                color: Theme.secondary
+                text: route === "openai_video" ? "剪辑时自动将所选时段上传至 OpenAI，分析后请求删除。"
+                    : "GPT-6.3 Astra 可通过 Codex 视频工具查看剪辑片段。工具不可用时自动改用抽帧。"
+            }
             AntCheckBox {
                 id: singleVision
                 objectName: "singleVisionModelOnly"

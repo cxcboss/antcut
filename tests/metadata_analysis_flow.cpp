@@ -12,7 +12,7 @@ QJsonObject terminalJob(Store &db,const QString &pid,const QString &prompt) {
     for (const auto &entry:db.list("jobs")) {
         const auto j=entry.toObject();
         if (j["projectId"]==pid && j["prompt"]==prompt &&
-            QStringList{"completed","failed","cancelled","paused"}.contains(j["status"].toString())) return j;
+            QStringList{"completed","awaiting_input","failed","cancelled","paused"}.contains(j["status"].toString())) return j;
     }
     return {};
 }
@@ -79,9 +79,16 @@ int main(int argc,char **argv) {
             studio.newProject("内容判断");const auto pid=studio.projectId();studio.importUrls(urls);
             awaitCondition(studio,[&]{return studio.timelineClips().size()==3;});
             const auto original=db.get("documents",pid);const auto query=QStringLiteral("剪掉第2段会不会损失必要信息？");
-            require(studio.send(query),studio.error());const auto job=waitJob(studio,db,pid,query);
+            require(studio.send(query),studio.error());
+            QJsonObject job;
+            awaitCondition(studio,[&]{job=terminalJob(db,pid,query);return !job.isEmpty()&&!studio.busy();});
+            // Local observations cannot establish the user's retention criteria.
+            require(job["status"]=="awaiting_input" && job["localReadEvidenceAnswer"].toBool() &&
+                job["reply"].toString().contains("必须保留哪些信息") && job["commands"].toArray().isEmpty(),
+                "expected a scoped clarification without editing");
             const auto observed=job["analysis"].toArray();
-            require(!observed.isEmpty()&&db.get("documents",pid)==original,"content question lost genuine source evidence or altered draft");
+            require(observed.size()==1 && observed.first().toObject()["assetId"]==original["clips"].toArray().at(1).toObject()["assetId"]
+                && db.get("documents",pid)==original,"content question lost genuine source evidence or altered draft");
             for (const auto &record:observed) {
                 const auto ref=record.toObject()["ref"].toString();const auto data=db.get(SourceAnalysis::dataSpace,ref);
                 require(!ref.isEmpty()&&!data["segments"].toArray().isEmpty(),"fresh content observation not persisted");

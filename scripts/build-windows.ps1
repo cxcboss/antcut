@@ -31,7 +31,7 @@ if ($ReleaseValidation) {
         throw 'Release validation requires the standard packaged build with tests'
     }
     $releaseTests = @(
-        'diagnostics_test','beat_draft','finish_tools','source_analysis','motion_flow',
+        'video_understanding','diagnostics_test','beat_draft','finish_tools','source_analysis','motion_flow',
         'audio_library_test','release_update_test','transcription_test','home_workflow',
         'mimo_style_plan','mimo_style_verify','mimo_style_starter','windows_media',
         'provider_style_dimensions_unit','replay_store_test','caption_timing_test','timeline_gap_parity',

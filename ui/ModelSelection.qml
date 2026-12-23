@@ -79,7 +79,8 @@ AntDialog {
                 required property string modelData
                 objectName: "pickModel-" + modelData
                 width: results.width - 12
-                text: modelData + ((sheet.connection.visionModels || []).includes(modelData) ? "  ·  支持图片" : "")
+                text: modelData + (studio.videoRoute(sheet.connection.kind || "", sheet.connection.endpoint || "", modelData)
+                    ? "  ·  视频理解" : (sheet.connection.visionModels || []).includes(modelData) ? "  ·  支持图片" : "")
                 checked: sheet.picked.includes(modelData)
                 onToggled: sheet.toggle(modelData)
             }

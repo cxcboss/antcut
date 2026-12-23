@@ -30,7 +30,8 @@ ActionButton {
             const id = (raw || "").trim()
             if (!id || seen.has(id)) continue
             const visual = (c.visionModels || []).includes(id) || c.visionModel === id
-            items.push({label: visual ? id + " · 视觉" : id, value: id})
+            const video = studio.videoRoute(c.kind, c.endpoint || "", id)
+            items.push({label: id + (video ? " · 视频理解" : visual ? " · 视觉" : ""), value: id})
             seen.add(id)
         }
         items.push({label: "管理模型…", manage: true})

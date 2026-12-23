@@ -24,6 +24,8 @@ QString SourceAnalysis::fileDigest(const QString &path, const QString &signature
 
 namespace {
 QJsonObject scoped(QJsonObject data, const QJsonArray &available, const QJsonArray &ranges) {
+    // A scene description can describe an action across its entire interval.
+    if (data.contains("videoRoute") && available != ranges) return {};
     const auto observations = data["segments"].toArray();
     QJsonArray segments;
     for (const auto &range : ranges) {
@@ -73,6 +75,7 @@ QJsonArray SourceAnalysis::reuseSamples(Store &db, const QString &digest, QJsonA
     for (const auto &v : missing) windows.insert(v.toObject()["startMs"].toInteger(), v.toObject());
     QMap<qint64, QJsonObject> found;
     const auto collect = [&](const QJsonObject &data) {
+        if (data.contains("videoRoute")) return;
         for (const auto &v : data["segments"].toArray()) {
             auto frame = v.toObject();
             const auto t = frame["sampleMs"].toInteger(-1);

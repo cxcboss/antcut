@@ -11,6 +11,7 @@
 #include "common.h"
 #include "stylenames.h"
 #include "core/analysisinput.h"
+#include "core/videochannel.h"
 #include "core/readevidence.h"
 #include "core/sourceanalysis.h"
 #include "core/visualtextevidence.h"
@@ -2902,7 +2903,7 @@ void Studio::beginTimelineRebuild(QJsonObject &job) {
 
 void Studio::advance(const QString &id) {
     if(selectedPlanReserved(id))return;
-    if (shuttingDown || !activeJobs.contains(id) || workers.contains(id) || cliWorkers.contains(id))
+    if (shuttingDown || !activeJobs.contains(id) || workers.contains(id) || cliWorkers.contains(id) || videoTasks.contains(id))
         return;
     auto j = db.get("jobs", id);
     if (j["status"] != "running")
@@ -3803,6 +3804,7 @@ void Studio::releaseSourceAnalysis(const QString &jobId) {
     // same owner/job remains active. Keep its config until terminal release.
     if(!activeJobs.contains(jobId)&&!longSourceNativeOwnerConfigs.isEmpty())
         longSourceNativeOwnerConfigs.remove(db.get("jobs",jobId).value("messageId").toString());
+    if (auto cancel = videoTasks.take(jobId)) cancel();
     filmRetryAudio.remove(jobId);
     dropReadOnlyIntentProposal(jobId);
     dropRoleCompositionV2(jobId);
@@ -3845,7 +3847,10 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
     }
     const bool legacyRebuild=ProviderRebuild::pending(j);
     const auto rebuildProof=legacyRebuild?ProviderRebuild::current(db,j,doc):QJsonObject{};
-    const auto configuredKind=db.get("connections",j.value("connectionId").toString()).value("kind").toString();
+    auto selectedConnection=db.get("connections",j.value("connectionId").toString());
+    const auto configuredKind=selectedConnection.value("kind").toString();
+    if(j.contains("requestedModel"))selectedConnection["model"]=j.value("requestedModel");
+    const auto videoRoute=VideoChannel::route(selectedConnection);
     if(legacyRebuild&&!configuredKind.isEmpty()&&configuredKind!="local"&&rebuildProof.isEmpty()){
         failJob(id,"重剪原片范围已变化，请重新发起。");return;
     }
@@ -4143,7 +4148,25 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 }));
                 return;
             }
+            const bool preferVideo = a["kind"]=="video" && !videoRoute.isEmpty() && !strictRead &&
+                !readScoped && !visualTextStudy && !directional && !selectedStyle && !ProviderWholeScope::emptyCreative(j);
+            bool videoSound = preferVideo && needSpeech && assetHasOriginalAudio(a);
+            // Never include muted/detached source sound in the visual upload.
+            if (videoSound) for (auto value : doc.value("clips").toArray()) {
+                const auto clip = value.toObject();
+                if (clip.value("assetId") == aid && !clip.value("disabled").toBool() &&
+                    (clip.value("audioDetached").toBool() || clip.value("volume").toDouble(1)<=0 ||
+                     clip.value("muted").toBool())) videoSound = false;
+            }
             auto reusable = (strictRead||singleVision||onlineFilm)?QJsonObject{}:SourceAnalysis::lookup(db, digest, ranges);
+            if (preferVideo) {
+                if (reusable.value("videoRoute")!=videoRoute || reusable.value("videoSound")!=videoSound ||
+                    videoRoute=="codex_default") reusable={};
+            } else if (reusable.contains("videoRoute")) {
+                // A video observation may describe sound or movement absent
+                // from an isolated frame. Do not treat it as a local sample.
+                reusable={};
+            }
             if(strictRead){
                 // Only a private local observation record may supply literal
                 // or semantic frame evidence. A prior generic creative model
@@ -4206,7 +4229,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             }
             const auto sampleCount = sampling["samples"].toArray().size();
             QJsonArray previousFrames;
-            if (!onlineFilm && !singleVision && !strictRead && !refresh && !visualTextStudy && !nativeVisual && reusable.isEmpty()) {
+            if (!preferVideo && !onlineFilm && !singleVision && !strictRead && !refresh && !visualTextStudy && !nativeVisual && reusable.isEmpty()) {
                 auto missing = sampling["samples"].toArray();
                 previousFrames = SourceAnalysis::reuseSamples(db, digest, missing);
                 if (missing.isEmpty() && !previousFrames.isEmpty()) {
@@ -4228,7 +4251,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             if(filmObservation)analysisLog["filmObservationAttempt"]=filmAttempt;
             analysisLog["sourceStudy"] = sourceStudy;
             analysisLog["libraryOnly"] = libraryOnly;
-            Diagnostics::record("analysis.cache_checked", analysisLog);
+
             auto connection = reusable.isEmpty() ? connectionConfig(j["connectionId"].toString())
                 : db.get("connections", j["connectionId"].toString());
             if (j.contains("requestedModel"))
@@ -4240,7 +4263,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             const auto capabilities = db.get("connections", connection["id"].toString())["visionModels"].toArray();
             const bool officialImages = capabilities.isEmpty() &&
                 (connection["kind"] == "codex" || connection["kind"] == "gemini");
-            if (capabilities.contains(selected) || officialImages || (sourceStudy && officialVisionModel(connection))) {
+            if (preferVideo || capabilities.contains(selected) || officialImages || (sourceStudy && officialVisionModel(connection))) {
                 connection["vision"] = true;
                 connection["visionModel"] = selected;
             }
@@ -4248,7 +4271,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 if(connection["visionModel"].toString()!=selected) connection.remove("visionModel");
                 const auto saved=db.get("connections",connection["id"].toString());
                 const bool manualVision=capabilities.isEmpty()&&saved["visionModel"].toString().isEmpty()&&saved["vision"].toBool();
-                if(!capabilities.contains(selected)&&!officialImages&&!officialVisionModel(connection)&&
+                if(!preferVideo&&!capabilities.contains(selected)&&!officialImages&&!officialVisionModel(connection)&&
                    saved["visionModel"]!=selected&&!manualVision)connection["vision"]=false;
             }
             bool automaticVision = false;
@@ -4300,6 +4323,13 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     automaticVision=false;
                 }
             }
+            const bool sendVideo = preferVideo && !VideoChannel::route(connection).isEmpty() &&
+                !j.value("videoUnavailable").toBool() && filmAttempt==0;
+            if (sendVideo) {
+                analysisLog["requestedFrames"]=0;
+                analysisLog["videoRoute"]=videoRoute;
+            }
+            Diagnostics::record("analysis.cache_checked", analysisLog);
             if(onlineFilm&&(connection["kind"]=="local"||(!connection["vision"].toBool()&&connection["visionModel"].toString().isEmpty()))){
                 releaseSourceAnalysis(id);
                 Diagnostics::record("film.step",{{"jobId",Diagnostics::id(id)},{"projectId",Diagnostics::id(pid)},{"stage","analyze"},
@@ -4309,7 +4339,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             }
             // A supplied narrative needs a visual match, not a second local
             // interpretation. Only admit whole videos approved above.
-            if(visualBrief && !singleVision && connection["kind"]=="api" && connection["vision"].toBool() &&
+            if(visualBrief && !preferVideo && !singleVision && connection["kind"]=="api" && connection["vision"].toBool() &&
                a["kind"]=="video" && ranges.size()==1 &&
                ranges.first().toObject()["startMs"]==0 && ranges.first().toObject()["endMs"]==a["durationMs"]) {
                 releaseSourceAnalysis(id);
@@ -4343,7 +4373,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 (sourceStudy ? QStringLiteral("source-study-v2/") : titleScan ? QStringLiteral("title-v1/") :
                 libraryOnly ? QStringLiteral("bin-v1/") : QString{}) +
                 (
-                vision ? "adaptive-frames-v1/" + connection["id"].toString() + "/" + endpoint + "/" + model
+                vision ? (sendVideo ? "video-scenes-v1/" : "adaptive-frames-v1/") + connection["id"].toString() + "/" + endpoint + "/" + model
                        : fallbackVariant);
             const auto scopeKey = QString::fromUtf8(QJsonDocument(ranges).toJson(QJsonDocument::Compact));
             const auto identity = strictRead?scopedFrameKey:original.canonicalFilePath() + "|" + variant + "|" + scopeKey;
@@ -4354,6 +4384,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
             const auto audioOptions=std::make_shared<AudioTiming::SourceEvidenceOptions>();
             auto useResult = [this, id, epoch = epochs.value(id), a, aid, pid, identity, signature, digest, refresh, previousFrames, ranges, automaticVision, canSkipAsset, sourceStudy, visualTextStudy,
                               analysisLog, analysisTimer,strictRead,needSpeech,needReceipt,nativeVisual,directional,sourceCert,selectedStyle,styleProof,audioCandidate,audioOptions,singleVision,
+                              frameFallback=preferVideo && !sendVideo && !VideoChannel::route(connection).isEmpty(),
                               routeId=vision ? connection["id"].toString() : QStringLiteral("local"),
                               routeName=vision ? connection["name"].toString() : db.get("connections", "local")["name"].toString(),
                               routeModel=vision ? model : fallbackModel](QJsonObject result, QString err) {
@@ -4515,7 +4546,7 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     if (!observed) {
                         fields["reason"] = "missing_observations";
                         fields["stage"] = "check_coverage";
-                        fields["frames"] = segments.size();
+                        fields[data.contains("videoRoute")?"scenes":"frames"] = segments.size();
                         fields["missingRange"] = QJsonObject{{"startMs", first}, {"endMs", end}};
                         fields["action"] = canSkipAsset ? "skip_library_asset" : "fail_job";
                         Diagnostics::record("analysis.content_failed", fields, Diagnostics::Level::Warning);
@@ -4544,7 +4575,8 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                     return;
                 }
                 fields["result"] = reused ? "reused" : "recognized";
-                fields["frames"] = segments.size();
+                if (data.contains("videoRoute")) fields["visionRoute"]=data.value("videoRoute");
+                fields[data.contains("videoRoute")?"scenes":"frames"] = segments.size();
                 fields["workerCacheHit"] = !reused && result["cached"].toBool();
                 if(analysisLog.contains("filmObservationAttempt"))
                     fields["filmReusedFrames"]=result["usage"].toObject()["cachedFrames"].toInt();
@@ -4577,6 +4609,9 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                                        {"sourceRanges", ranges}, {"path", a["path"]}, {"signature", signature},
                                        {"activityName", a["name"]}, {"activityFrames", int(segments.size())},
                                        {"activityDetail", highlights.join('\n')}};
+                if(data.contains("videoRoute")) record["activityVideo"]=data.value("videoRoute");
+                if(result.value("usedFrameFallback").toBool() || (frameFallback && !data.contains("videoRoute")))
+                    record["activityVideo"]="fallback";
                 if(needReceipt){
                     record["audioReceipt"]=audioReceipt;record["audioCacheHit"]=audioCandidate->value("cacheHit").toBool();
                     AudioTiming::publishSourceEvidence(*audioCandidate,*audioOptions);
@@ -4613,6 +4648,14 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                                 {"cacheDir", SourceAnalysis::cacheDirectory(directory)},
                                 {"progressToken", newId()},
                                 {"connection", connection}};
+            if(sendVideo){
+                request["videoUnderstanding"]=true;
+                request["videoSound"]=videoSound;
+                request["videoHasAudio"]=assetHasOriginalAudio(a);
+                request["videoQuality"]=j.value("filmQuality");
+                request["videoSignature"]=signature;
+                request["videoRevision"]=doc.value("revision");
+            }
             if(filmObservation){
                 request["filmObservationJob"]=id;
                 request["filmObservationAttempt"]=filmAttempt;
@@ -4624,7 +4667,18 @@ void Studio::beginAnalysis(QJsonObject j, const QJsonObject &identified) {
                 if (epochs.value(id) != epoch || !activeJobs.contains(id)) return;
                 int count = 0, total = 0;
                 QString phase, step;
-                if (event == "analysis-reading") {
+                if (event.startsWith("video-")) {
+                    step = "video_understanding";
+                    if (event=="video-check") phase="检查 Codex 视频能力";
+                    else if (event.startsWith("video-prepare:"))
+                        phase=QString("准备视频片段 · %1/%2").arg(event.section(':',1,1),event.section(':',2,2));
+                    else if (event=="video-upload") phase="上传本次剪辑区间到 OpenAI";
+                    else if (event=="video-openai") phase="OpenAI 正在查看视频";
+                    else if (event=="video-codex") phase="Codex 正在查看视频";
+                    else if (event=="video-local") phase="在本机核对镜头色调和文字";
+                    else if (event=="video-fallback") phase="视频理解不可用，改用当前模型识别画面";
+                    else return;
+                } else if (event == "analysis-reading") {
                     phase = libraryOnly ? "读取素材库原片" : "读取时间线选中的画面";
                     step = "decode_frames";
                 } else if (event == "analysis-observing") {

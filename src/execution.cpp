@@ -943,6 +943,10 @@ QJsonObject Studio::assistantExecution(const QJsonObject &job) const {
         if (name.isEmpty()) continue;
         const auto frames = record["activityFrames"].toInt();
         auto details = QStringLiteral("观察 %1 帧画面").arg(frames);
+        const auto video = record.value("activityVideo").toString();
+        if (video=="openai_video" || video=="codex_video")
+            details = QStringLiteral("%1 视频理解 · %2 个片段").arg(video=="openai_video"?"OpenAI":"Codex").arg(frames);
+        if (video=="fallback") details.prepend(QStringLiteral("视频理解不可用，已改用抽帧 · "));
         if (record["cached"].toBool()) details += QStringLiteral(" · 已复用分析");
         const auto observations = record["activityDetail"].toString();
         if (!observations.isEmpty()) details += '\n' + observations;
@@ -1192,7 +1196,7 @@ void Studio::planJob(QJsonObject j) {
         // Low-confidence candidates and local frame identities are never
         // included in ordinary planning/creative/edit/metadata payloads.
         ref["analysis"] = visualTextStudy?QJsonValue(data):VisualTextEvidence::stripped(data);
-        refs.append(without(ref, {"path", "signature", "contentId", "ref", "activityName", "activityFrames", "activityDetail", "audioReceipt", "audioCacheHit"}));
+        refs.append(without(ref, {"path", "signature", "contentId", "ref", "activityName", "activityFrames", "activityDetail", "activityVideo", "audioReceipt", "audioCacheHit"}));
     }
     if (((!checking && !recovering) || needsFreshEvidence) && !pid.isEmpty() && (ready.size() != ranges.size() ||
         (!ranges.isEmpty() && j["analysisRanges"] != ranges))) {

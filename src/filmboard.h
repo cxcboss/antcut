@@ -148,7 +148,9 @@ inline QJsonArray evidence(Store &db,const QJsonObject &j) {
             voices.append(QJsonObject{{"at",begin},{"end",end},{"text",word["text"].toString().left(320)}});
             if(voices.size()>=perAsset)break;
         }
-        rows.append(QJsonObject{{"source",rows.size()+1},{"ranges",ref["sourceRanges"]},{"frames",frames},{"speech",voices}});
+        QJsonObject row{{"source",rows.size()+1},{"ranges",ref["sourceRanges"]},{"frames",frames},{"speech",voices}};
+        if (data.contains("videoRoute")) row["videoScenes"]=true;
+        rows.append(row);
     }
     require(!rows.isEmpty(),"没有可用的画面记录");
     return rows;

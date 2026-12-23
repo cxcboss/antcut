@@ -621,6 +621,15 @@ void Studio::filmStep(QJsonObject job) {
         }
         conn["model"]=live["requestedModel"];
         QString instructions=FilmBoard::directions();
+        for (const auto &ref : live.value("analysis").toArray()) {
+            const auto video=ref.toObject().value("activityVideo").toString();
+            if (video=="openai_video" || video=="codex_video") {
+                instructions+="videoScenes 为真的素材中，frames 的 at 和 end 是视频理解给出的原片镜头区间，"
+                    "优先在动作、视线或节拍衔接处切换，保留动作起因和结果，避免在动作中间生硬切断。"
+                    "只在允许的 ranges 内选镜头，原话和旁白位置以 speech 为准。";
+                break;
+            }
+        }
         if(live["style"].toObject()["referenceStudy"].isObject()){
             instructions+=narrationGuide()+"需要保留反应或音效时在该镜填 hold:true 并省略 voice，前句不得跨入该镜。";
             instructions+="每个镜头必须有实际画面，durationMs 必须为正整数。该 source 的 startMs ≤ inMs < endMs，inMs 加 durationMs 不得超过 endMs。最后一镜结束就停止，不要输出片尾占位或时长为零的镜头。若给出 suggestedDurations，说明目标接近素材总长，优先采用这组已核准时长，按叙事调整顺序和旁白，不用补尾帧。参考 referenceTiming 的实测节奏和包装规则，模仿讲解时机、句长、留白与镜头变化。medianCueMs 是转写段时长，medianChangeMs 是明显画面变化间隔，均为毫秒，并非切点。画面变化少时优先保留连贯动作。原片中的人物、商品、品牌和文案不得套用到新素材上。参考片只提供写法，事实只能取自用户和本次 sources。自写旁白时逐镜匹配能看见的细节，不虚构人气、评价、经历、价格、味道或动机。不要把不同画面要讲的内容提前塞进开场。";

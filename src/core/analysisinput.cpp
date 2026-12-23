@@ -1,4 +1,5 @@
 #include "analysisinput.h"
+#include "videochannel.h"
 #include "observationneed.h"
 #include "../scopeevidence.h"
 #include "../legacyscoped.h"
@@ -10,6 +11,7 @@
 
 bool officialVisionModel(const QJsonObject &connection) {
     if (connection["kind"] != "api") return false;
+    if (VideoChannel::route(connection) == "openai_video") return true;
     static const QSet<QString> hosts{"api.xiaomimimo.com", "token-plan-cn.xiaomimimo.com", "token-plan-sgp.xiaomimimo.com",
                                      "token-plan-ams.xiaomimimo.com"};
     static const QSet<QString> models{"mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"};

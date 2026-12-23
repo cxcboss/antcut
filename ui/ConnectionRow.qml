@@ -6,7 +6,8 @@ Rectangle {
     id: row
     required property var modelData
     signal editRequested(var record)
-    readonly property string method: ({local:"本机处理", api:"Chat Completions", codex:"Codex 官方登录",
+    readonly property string video: studio.videoRoute(modelData.kind || "", modelData.endpoint || "", modelData.model || "")
+    readonly property string method: video === "openai_video" ? "OpenAI · 视频理解" : ({local:"本机处理", api:"Chat Completions", codex:"Codex 官方登录",
                                        gemini:"Google Antigravity", fish:"Fish Audio 配音", azure:"Azure Speech 配音"})[modelData.kind] || ""
     width: ListView.view.width - 4
     height: body.implicitHeight + 22
@@ -31,7 +32,7 @@ Rectangle {
             LabelText {
                 Layout.fillWidth: true
                 text: [row.method, row.modelData.endpoint,
-                       row.modelData.visionModel ? "视觉 · " + row.modelData.visionModel : ""].filter(Boolean).join("  ·  ")
+                       row.video === "codex_video" ? "视频理解" : row.video ? "" : row.modelData.visionModel ? "视觉 · " + row.modelData.visionModel : ""].filter(Boolean).join("  ·  ")
                 color: Theme.secondary
                 font.pixelSize: 12
                 ToolTip.text: text
