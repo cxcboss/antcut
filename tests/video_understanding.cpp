@@ -239,8 +239,15 @@ int fakeCodex(const QStringList &args) {
         answer=scenes(behavior=="trim"?3000:4000);
     } else if (args.join(' ').contains("--image=")) {
         QJsonArray images;
+        // Match each helper's requested image schema, one entry per actual input.
+#ifdef Q_OS_WIN
+        for (auto arg : args) if (arg.startsWith("--image="))
+            images.append(QJsonObject{{"description","逐帧观察"},{"ocr",QJsonArray{}}});
+        answer=QString::fromUtf8(json({{"segments",images}}));
+#else
         for (auto arg : args) if (arg.startsWith("--image=")) images.append("逐帧观察");
         answer=QString::fromUtf8(json({{"descriptions",images}}));
+#endif
     } else {
         if (!text.contains("videoScenes") || !text.contains("第二段蓝色")) return 4;
         if (behavior=="trim") answer=R"({"shots":[{"source":1,"inMs":2000,"durationMs":1500}],"summary":"蓝色片段"})";
